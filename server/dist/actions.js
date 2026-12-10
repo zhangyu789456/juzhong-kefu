@@ -6155,6 +6155,48 @@ var ticketEvents = sqliteTable("ticket_events", {
   detail: text("detail").notNull().default(""),
   createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
 });
+var accounts = sqliteTable("accounts", {
+  id: integer2("id").primaryKey({ autoIncrement: true }),
+  username: text("username").notNull().unique(),
+  name: text("name").notNull(),
+  phone: text("phone").notNull().default(""),
+  email: text("email").notNull().default(""),
+  role: text("role", { enum: ["admin", "agent"] }).notNull().default("agent"),
+  passwordHash: text("password_hash").notNull(),
+  mustChangePassword: integer2("must_change_password").notNull().default(0),
+  enabled: integer2("enabled").notNull().default(1),
+  agentName: text("agent_name").notNull().default(""),
+  failedAttempts: integer2("failed_attempts").notNull().default(0),
+  lockedUntil: integer2("locked_until", { mode: "timestamp_ms" }),
+  lastLoginAt: integer2("last_login_at", { mode: "timestamp_ms" }),
+  createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date),
+  updatedAt: integer2("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
+});
+var sessions = sqliteTable("sessions", {
+  id: text("id").primaryKey(),
+  accountId: integer2("account_id").notNull(),
+  expiresAt: integer2("expires_at", { mode: "timestamp_ms" }).notNull(),
+  createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date),
+  lastSeenAt: integer2("last_seen_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
+});
+var verificationCodes = sqliteTable("verification_codes", {
+  id: integer2("id").primaryKey({ autoIncrement: true }),
+  target: text("target").notNull(),
+  purpose: text("purpose", { enum: ["login", "register", "reset"] }).notNull(),
+  codeHash: text("code_hash").notNull(),
+  expiresAt: integer2("expires_at", { mode: "timestamp_ms" }).notNull(),
+  attempts: integer2("attempts").notNull().default(0),
+  consumedAt: integer2("consumed_at", { mode: "timestamp_ms" }),
+  createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
+});
+var accountEvents = sqliteTable("account_events", {
+  id: integer2("id").primaryKey({ autoIncrement: true }),
+  actor: text("actor").notNull().default(""),
+  target: text("target").notNull().default(""),
+  action: text("action").notNull(),
+  detail: text("detail").notNull().default(""),
+  createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
+});
 
 // src/actions.ts
 var channelEnum = _enum(["\u7F51\u7AD9", "\u516C\u4F17\u53F7", "\u5C0F\u7A0B\u5E8F", "APP", "\u5BF9\u8BDD\u94FE\u63A5"]);
@@ -6220,7 +6262,17 @@ var settingsSchema = object({
   accountPasswordHash: string2().max(300).default(""),
   hasAccountPassword: boolean2().default(false),
   twoFactorEnabled: boolean2().default(false),
-  updateServerUrl: string2().trim().max(500).default("")
+  updateServerUrl: string2().trim().max(500).default(""),
+  verifySmsUrl: string2().trim().max(500).default(""),
+  verifySmsToken: string2().max(500).default(""),
+  hasVerifySmsToken: boolean2().default(false),
+  verifySmsTemplateId: string2().trim().max(80).default(""),
+  verifySmsSignName: string2().trim().max(40).default(""),
+  verifyEmailProvider: _enum(["webhook", "resend"]).default("webhook"),
+  verifyEmailUrl: string2().trim().max(500).default(""),
+  verifyEmailToken: string2().max(500).default(""),
+  hasVerifyEmailToken: boolean2().default(false),
+  verifyEmailFrom: string2().trim().max(120).default("")
 });
 var metricComparison = object({
   current: number2().nullable(),
@@ -6274,7 +6326,17 @@ var defaultSettings = {
   accountPasswordHash: "",
   hasAccountPassword: false,
   twoFactorEnabled: false,
-  updateServerUrl: ""
+  updateServerUrl: "",
+  verifySmsUrl: "",
+  verifySmsToken: "",
+  hasVerifySmsToken: false,
+  verifySmsTemplateId: "",
+  verifySmsSignName: "",
+  verifyEmailProvider: "webhook",
+  verifyEmailUrl: "",
+  verifyEmailToken: "",
+  hasVerifyEmailToken: false,
+  verifyEmailFrom: ""
 };
 async function loadSettings(ctx) {
   const db = ctx.db();
@@ -6300,7 +6362,7 @@ async function loadSettings(ctx) {
 }
 async function persistSettings(ctx, s) {
   const db = ctx.db();
-  const data = JSON.stringify({ ...s, hasWechatSecret: false, hasAccountPassword: false });
+  const data = JSON.stringify({ ...s, hasWechatSecret: false, hasAccountPassword: false, hasVerifySmsToken: false, hasVerifyEmailToken: false });
   const existing = await db.select().from(settings).where(eq(settings.id, 1));
   if (existing[0])
     await db.update(settings).set({ data }).where(eq(settings.id, 1));
@@ -6343,17 +6405,303 @@ async function verifyAccountPasswordHash(password, stored) {
     diff |= actual.charCodeAt(i) ^ expected.charCodeAt(i);
   return diff === 0;
 }
-async function requireVerifiedAccount(s, currentPassword) {
-  if (!s.accountPasswordHash)
-    throw new Error("\u5C1A\u672A\u8BBE\u7F6E\u767B\u5F55\u5BC6\u7801\uFF0C\u8BF7\u5148\u8BBE\u7F6E\u5BC6\u7801\u540E\u518D\u64CD\u4F5C");
-  if (!await verifyAccountPasswordHash(currentPassword, s.accountPasswordHash)) {
-    throw new Error("\u5BC6\u7801\u9519\u8BEF\uFF0C\u8BF7\u91CD\u8BD5");
+var DEFAULT_ADMIN_USERNAME = "admin";
+var DEFAULT_ADMIN_PASSWORD = "admin123456";
+var MAX_FAILED_ATTEMPTS = 5;
+var LOCK_MINUTES = 15;
+var SESSION_DAYS_REMEMBER = 30;
+var SESSION_DAYS_DEFAULT = 1;
+var CODE_TTL_MINUTES = 10;
+var CODE_MAX_ATTEMPTS = 5;
+var sessionTokenField = string2().max(200).default("");
+var roleEnum = _enum(["admin", "agent"]);
+var accountOut = object({
+  id: number2(),
+  username: string2(),
+  name: string2(),
+  phone: string2(),
+  email: string2(),
+  role: roleEnum,
+  enabled: boolean2(),
+  mustChangePassword: boolean2(),
+  agentName: string2(),
+  lastLoginAt: string2().nullable(),
+  createdAt: string2()
+});
+function accountToOut(a) {
+  return {
+    id: a.id,
+    username: a.username,
+    name: a.name,
+    phone: a.phone,
+    email: a.email,
+    role: a.role,
+    enabled: a.enabled === 1,
+    mustChangePassword: a.mustChangePassword === 1,
+    agentName: a.agentName,
+    lastLoginAt: a.lastLoginAt ? a.lastLoginAt.toISOString() : null,
+    createdAt: a.createdAt.toISOString()
+  };
+}
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return bytesToHex(new Uint8Array(digest));
+}
+function randomToken() {
+  return bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
+}
+async function ensureDefaultAdmin(ctx) {
+  const db = ctx.db();
+  const existing = await db.select({ id: accounts.id }).from(accounts).limit(1);
+  if (existing.length > 0)
+    return;
+  const s = await loadSettings(ctx);
+  await db.insert(accounts).values({
+    username: DEFAULT_ADMIN_USERNAME,
+    name: "\u7BA1\u7406\u5458",
+    role: "admin",
+    passwordHash: await hashAccountPassword(DEFAULT_ADMIN_PASSWORD),
+    mustChangePassword: 1,
+    enabled: 1,
+    agentName: s.agents[0]?.name ?? "\u7BA1\u7406\u5458",
+    phone: s.accountPhone,
+    email: s.accountEmail
+  });
+}
+async function findAccountByLogin(ctx, login) {
+  const db = ctx.db();
+  const value = login.trim();
+  const rows = await db.select().from(accounts).limit(500);
+  const lower = value.toLowerCase();
+  return rows.find((a) => a.username.toLowerCase() === lower || a.phone === value || a.email.toLowerCase() === lower) ?? null;
+}
+async function createSession(ctx, accountId, remember) {
+  const db = ctx.db();
+  const token = randomToken();
+  const days = remember ? SESSION_DAYS_REMEMBER : SESSION_DAYS_DEFAULT;
+  await db.insert(sessions).values({
+    id: await sha256Hex(token),
+    accountId,
+    expiresAt: new Date(Date.now() + days * 86400000)
+  });
+  return token;
+}
+async function deleteAccountSessions(ctx, accountId, exceptToken = "") {
+  const db = ctx.db();
+  const rows = await db.select().from(sessions).where(eq(sessions.accountId, accountId));
+  const keepId = exceptToken ? await sha256Hex(exceptToken) : "";
+  for (const row of rows) {
+    if (row.id !== keepId)
+      await db.delete(sessions).where(eq(sessions.id, row.id));
   }
 }
-async function updateAccountSecurity(ctx, patch) {
+async function logAccountEvent(ctx, actor, target, action, detail = "") {
+  const db = ctx.db();
+  await db.insert(accountEvents).values({ actor, target, action, detail });
+}
+async function requireAuth(ctx, sessionToken, opts = {}) {
+  await ensureDefaultAdmin(ctx);
+  if (!sessionToken)
+    throw new Error("\u8BF7\u5148\u767B\u5F55");
+  const db = ctx.db();
+  const session = (await db.select().from(sessions).where(eq(sessions.id, await sha256Hex(sessionToken))))[0];
+  if (!session || session.expiresAt.getTime() <= Date.now()) {
+    if (session)
+      await db.delete(sessions).where(eq(sessions.id, session.id));
+    throw new Error("\u767B\u5F55\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
+  }
+  const account = (await db.select().from(accounts).where(eq(accounts.id, session.accountId)))[0];
+  if (!account)
+    throw new Error("\u8D26\u53F7\u4E0D\u5B58\u5728\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
+  if (account.enabled !== 1)
+    throw new Error("\u8D26\u53F7\u5DF2\u88AB\u505C\u7528\uFF0C\u8BF7\u8054\u7CFB\u7BA1\u7406\u5458");
+  if (account.mustChangePassword === 1 && !opts.allowMustChange) {
+    throw new Error("\u9996\u6B21\u767B\u5F55\u8BF7\u5148\u4FEE\u6539\u521D\u59CB\u5BC6\u7801");
+  }
+  if (opts.admin && account.role !== "admin")
+    throw new Error("\u53EA\u6709\u7BA1\u7406\u5458\u53EF\u4EE5\u8FDB\u884C\u6B64\u64CD\u4F5C");
+  await db.update(sessions).set({ lastSeenAt: new Date }).where(eq(sessions.id, session.id));
+  return account;
+}
+async function optionalAuth(ctx, sessionToken) {
+  if (!sessionToken)
+    return null;
+  try {
+    return await requireAuth(ctx, sessionToken, { allowMustChange: true });
+  } catch {
+    return null;
+  }
+}
+async function applyLoginSeat(ctx, account) {
   const s = await loadSettings(ctx);
-  await persistSettings(ctx, { ...s, ...patch });
+  const seat = s.agents.find((a) => a.name === account.agentName);
+  const onlineSeats = s.agents.filter((a) => a.enabled && a.presence !== "offline").length;
+  if (!seat || !seat.enabled || seat.presence !== "offline") {
+    return { seatFull: false, onlineSeats, seatLimit: s.seatLimit };
+  }
+  if (onlineSeats >= s.seatLimit)
+    return { seatFull: true, onlineSeats, seatLimit: s.seatLimit };
+  await persistSettings(ctx, {
+    ...s,
+    avatarUrls: {},
+    agents: s.agents.map((a) => a.name === account.agentName ? { ...a, presence: "online", online: true } : a)
+  });
+  return { seatFull: false, onlineSeats: onlineSeats + 1, seatLimit: s.seatLimit };
+}
+async function setSeatPresence(ctx, agentName, presence) {
+  const s = await loadSettings(ctx);
+  if (!s.agents.some((a) => a.name === agentName))
+    return;
+  await persistSettings(ctx, {
+    ...s,
+    avatarUrls: {},
+    agents: s.agents.map((a) => a.name === agentName ? { ...a, presence, online: a.enabled && presence !== "offline" } : a)
+  });
+}
+async function ensureSeatForAccount(ctx, name, accountLabel) {
+  const s = await loadSettings(ctx);
+  if (s.agents.some((a) => a.name === name))
+    return;
+  await persistSettings(ctx, {
+    ...s,
+    avatarUrls: {},
+    agents: [...s.agents, {
+      name,
+      group: "",
+      online: false,
+      account: accountLabel,
+      presence: "offline",
+      enabled: true,
+      capacity: 5
+    }]
+  });
+}
+function assertLoginNotLocked(account) {
+  if (account.lockedUntil && account.lockedUntil.getTime() > Date.now()) {
+    const minutes = Math.max(1, Math.ceil((account.lockedUntil.getTime() - Date.now()) / 60000));
+    throw new Error(`\u5BC6\u7801\u8F93\u9519\u6B21\u6570\u8FC7\u591A\uFF0C\u8D26\u53F7\u5DF2\u9501\u5B9A\uFF0C\u8BF7 ${minutes} \u5206\u949F\u540E\u518D\u8BD5`);
+  }
+}
+async function recordFailedLogin(ctx, account) {
+  const db = ctx.db();
+  const attempts = account.failedAttempts + 1;
+  if (attempts >= MAX_FAILED_ATTEMPTS) {
+    await db.update(accounts).set({
+      failedAttempts: 0,
+      lockedUntil: new Date(Date.now() + LOCK_MINUTES * 60000),
+      updatedAt: new Date
+    }).where(eq(accounts.id, account.id));
+    return `\u5BC6\u7801\u9519\u8BEF\u6B21\u6570\u8FC7\u591A\uFF0C\u8D26\u53F7\u5DF2\u9501\u5B9A ${LOCK_MINUTES} \u5206\u949F\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5`;
+  }
+  await db.update(accounts).set({ failedAttempts: attempts, updatedAt: new Date }).where(eq(accounts.id, account.id));
+  return `\u8D26\u53F7\u6216\u5BC6\u7801\u4E0D\u6B63\u786E\uFF0C\u8FD8\u53EF\u5C1D\u8BD5 ${MAX_FAILED_ATTEMPTS - attempts} \u6B21`;
+}
+async function finishLogin(ctx, account, remember) {
+  const db = ctx.db();
+  await db.update(accounts).set({
+    failedAttempts: 0,
+    lockedUntil: null,
+    lastLoginAt: new Date,
+    updatedAt: new Date
+  }).where(eq(accounts.id, account.id));
+  const seat = await applyLoginSeat(ctx, account);
+  if (seat.seatFull && account.role !== "admin") {
+    return {
+      ok: false,
+      sessionToken: "",
+      user: accountToOut(account),
+      message: `\u5750\u5E2D\u5DF2\u6EE1\uFF08\u5728\u7EBF ${seat.onlineSeats}/${seat.seatLimit}\uFF09\uFF0C\u6682\u65F6\u65E0\u6CD5\u767B\u5F55\u63A5\u5F85\u3002\u8BF7\u8054\u7CFB\u7BA1\u7406\u5458\u5C06\u4E0D\u5728\u5C97\u7684\u5BA2\u670D\u5F3A\u5236\u4E0B\u7EBF\u540E\u91CD\u8BD5\u3002`,
+      seatFull: true
+    };
+  }
+  const sessionToken = await createSession(ctx, account.id, remember);
   ctx.invalidateQueries();
+  return {
+    ok: true,
+    sessionToken,
+    user: accountToOut(account),
+    message: seat.seatFull ? `\u5750\u5E2D\u5DF2\u6EE1\uFF08\u5728\u7EBF ${seat.onlineSeats}/${seat.seatLimit}\uFF09\uFF1A\u4F60\u5DF2\u4EE5\u7BA1\u7406\u5458\u8EAB\u4EFD\u767B\u5F55\uFF0C\u53EF\u5728\u8BBE\u7F6E\u4E2D\u5F3A\u5236\u4E0B\u7EBF\u4E0D\u5728\u5C97\u7684\u5BA2\u670D\u817E\u51FA\u5750\u5E2D\u3002` : "\u767B\u5F55\u6210\u529F",
+    seatFull: seat.seatFull
+  };
+}
+var loginResponse = object({
+  ok: boolean2(),
+  sessionToken: string2(),
+  user: accountOut.nullable(),
+  message: string2(),
+  seatFull: boolean2()
+});
+function isPhoneTarget(v) {
+  return /^1[3-9]\d{9}$/.test(v);
+}
+function isEmailTarget(v) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
+}
+function verifyChannelConfigured(s, target) {
+  if (isPhoneTarget(target))
+    return Boolean(s.verifySmsUrl.trim());
+  if (s.verifyEmailProvider === "resend")
+    return Boolean(s.verifyEmailToken && s.verifyEmailFrom.trim());
+  return Boolean(s.verifyEmailUrl.trim());
+}
+async function deliverVerificationCode(s, target, code, purpose) {
+  const text = `\u60A8\u7684\u9A8C\u8BC1\u7801\u662F ${code}\uFF0C${CODE_TTL_MINUTES} \u5206\u949F\u5185\u6709\u6548\uFF0C\u8BF7\u52FF\u6CC4\u9732\u3002`;
+  const post = async (url, headers, body) => {
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new Error("\u53D1\u9001\u670D\u52A1\u5730\u5740\u4E0D\u5408\u6CD5\uFF0C\u8BF7\u7BA1\u7406\u5458\u5728\u8BBE\u7F6E\u4E2D\u68C0\u67E5");
+    }
+    if (parsed.hostname === "169.254.169.254")
+      throw new Error("\u53D1\u9001\u670D\u52A1\u5730\u5740\u4E0D\u5408\u6CD5\uFF0C\u8BF7\u7BA1\u7406\u5458\u5728\u8BBE\u7F6E\u4E2D\u68C0\u67E5");
+    let res;
+    try {
+      res = await fetch(parsed.toString(), {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...headers },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(1e4)
+      });
+    } catch {
+      throw new Error("\u9A8C\u8BC1\u7801\u53D1\u9001\u5931\u8D25\uFF1A\u53D1\u9001\u670D\u52A1\u65E0\u6CD5\u8FDE\u63A5\uFF0C\u8BF7\u7BA1\u7406\u5458\u68C0\u67E5\u670D\u52A1\u914D\u7F6E\u540E\u91CD\u8BD5");
+    }
+    if (!res.ok)
+      throw new Error(`\u9A8C\u8BC1\u7801\u53D1\u9001\u5931\u8D25\uFF1A\u53D1\u9001\u670D\u52A1\u8FD4\u56DE HTTP ${res.status}\uFF0C\u8BF7\u7BA1\u7406\u5458\u68C0\u67E5\u670D\u52A1\u914D\u7F6E`);
+  };
+  if (isPhoneTarget(target)) {
+    await post(s.verifySmsUrl.trim(), s.verifySmsToken ? { Authorization: `Bearer ${s.verifySmsToken}` } : {}, { phone: target, code, purpose, templateId: s.verifySmsTemplateId, signName: s.verifySmsSignName, content: text });
+    return;
+  }
+  if (s.verifyEmailProvider === "resend") {
+    await post("https://api.resend.com/emails", { Authorization: `Bearer ${s.verifyEmailToken}` }, { from: s.verifyEmailFrom.trim(), to: [target], subject: `${s.brandName}\u9A8C\u8BC1\u7801`, text });
+    return;
+  }
+  await post(s.verifyEmailUrl.trim(), s.verifyEmailToken ? { Authorization: `Bearer ${s.verifyEmailToken}` } : {}, { email: target, code, purpose, subject: `${s.brandName}\u9A8C\u8BC1\u7801`, content: text });
+}
+async function consumeVerificationCode(ctx, target, purpose, code) {
+  const db = ctx.db();
+  const rows = await db.select().from(verificationCodes).where(eq(verificationCodes.target, target)).orderBy(desc(verificationCodes.id)).limit(20);
+  const row = rows.find((r) => r.purpose === purpose && !r.consumedAt);
+  if (!row)
+    throw new Error("\u9A8C\u8BC1\u7801\u4E0D\u5B58\u5728\u6216\u5DF2\u5931\u6548\uFF0C\u8BF7\u91CD\u65B0\u83B7\u53D6");
+  if (row.expiresAt.getTime() <= Date.now()) {
+    await db.update(verificationCodes).set({ consumedAt: new Date }).where(eq(verificationCodes.id, row.id));
+    throw new Error("\u9A8C\u8BC1\u7801\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u83B7\u53D6");
+  }
+  if (row.attempts >= CODE_MAX_ATTEMPTS) {
+    await db.update(verificationCodes).set({ consumedAt: new Date }).where(eq(verificationCodes.id, row.id));
+    throw new Error("\u9A8C\u8BC1\u7801\u5C1D\u8BD5\u6B21\u6570\u8FC7\u591A\uFF0C\u5DF2\u5931\u6548\uFF0C\u8BF7\u91CD\u65B0\u83B7\u53D6");
+  }
+  if (!await verifyAccountPasswordHash(code, row.codeHash)) {
+    const attempts = row.attempts + 1;
+    await db.update(verificationCodes).set({
+      attempts,
+      ...attempts >= CODE_MAX_ATTEMPTS ? { consumedAt: new Date } : {}
+    }).where(eq(verificationCodes.id, row.id));
+    throw new Error(attempts >= CODE_MAX_ATTEMPTS ? "\u9A8C\u8BC1\u7801\u9519\u8BEF\u6B21\u6570\u8FC7\u591A\uFF0C\u5DF2\u5931\u6548\uFF0C\u8BF7\u91CD\u65B0\u83B7\u53D6" : `\u9A8C\u8BC1\u7801\u4E0D\u6B63\u786E\uFF0C\u8FD8\u53EF\u5C1D\u8BD5 ${CODE_MAX_ATTEMPTS - attempts} \u6B21`);
+  }
+  await db.update(verificationCodes).set({ consumedAt: new Date }).where(eq(verificationCodes.id, row.id));
 }
 var TRANSFER_NOTICE = /\u5DF2\u8F6C\u4EBA\u5DE5|\u6B63\u5728\u4E3A\u60A8\u8F6C\u63A5|\u4E3A\u60A8\u8F6C\u63A5\u4EBA\u5DE5|\u8F6C\u63A5\u4EBA\u5DE5\u5BA2\u670D|\u7B49\u5F85\u5BA2\u670D\u63A5\u5165/;
 function isOpeningClause(clause) {
@@ -6664,9 +7012,19 @@ function assertCanAccept(s) {
   if (s.accountStatus === "seatsFull")
     throw new Error("\u5750\u5E2D\u5DF2\u6EE1\uFF0C\u6682\u65F6\u4E0D\u80FD\u63A5\u5F85\u65B0\u5BF9\u8BDD\uFF0C\u8BF7\u91CA\u653E\u5750\u5E2D\u540E\u91CD\u8BD5");
 }
-var CURRENT_VERSION = "1.2.0";
+var CURRENT_VERSION = "1.3.0";
 var CURRENT_VERSION_DATE = "2026-12-10";
 var VERSION_HISTORY = [
+  {
+    version: "1.3.0",
+    date: "2026-12-10",
+    notes: [
+      "\u8D26\u53F7\u767B\u5F55\uFF1A\u8D26\u53F7\u5BC6\u7801\u767B\u5F55\u3001\u6CE8\u518C\u3001\u9A8C\u8BC1\u7801\u767B\u5F55\u4E0E\u5FD8\u8BB0\u5BC6\u7801\uFF0C\u8F93\u9519\u591A\u6B21\u9501\u5B9A",
+      "\u6210\u5458\u7BA1\u7406\uFF1A\u7BA1\u7406\u5458\u6DFB\u52A0/\u505C\u7528/\u5220\u9664\u6210\u5458\u3001\u91CD\u7F6E\u5BC6\u7801\u5E76\u8E22\u4E0B\u7EBF\uFF0C\u89D2\u8272\u5206\u7BA1\u7406\u5458\u4E0E\u666E\u901A\u5BA2\u670D",
+      "\u9ED8\u8BA4\u7BA1\u7406\u5458 admin \u9996\u6B21\u767B\u5F55\u5F3A\u5236\u6539\u5BC6\u7801\uFF1B\u767B\u5F55\u68C0\u67E5\u5750\u5E2D\u4E0A\u9650\uFF0C\u5750\u5E2D\u6EE1\u660E\u786E\u63D0\u793A",
+      "\u9A8C\u8BC1\u7801\u53D1\u9001\u670D\u52A1\u53EF\u5728\u8BBE\u7F6E\u4E2D\u914D\u7F6E\u77ED\u4FE1/\u90AE\u7BB1\u63A5\u53E3\uFF0C\u672A\u914D\u7F6E\u65F6\u660E\u786E\u63D0\u793A\u4E0D\u53EF\u7528"
+    ]
+  },
   {
     version: "1.2.0",
     date: "2026-12-10",
@@ -6724,11 +7082,545 @@ async function assertAssignable(ctx, assignee, conversationId, selfAccept = fals
 }
 var FAILURE_REASONS = { blocked: "\u5185\u5BB9\u88AB\u62E6\u622A", platform: "\u5E73\u53F0\u8D26\u53F7\u4E0D\u53EF\u7528" };
 var Actions = {
+  authStatus: defineAction({
+    description: "\u767B\u5F55\u9875\u72B6\u6001\uFF1A\u54C1\u724C\u540D\u3001\u9ED8\u8BA4\u7BA1\u7406\u5458\u5BC6\u7801\u662F\u5426\u4ECD\u672A\u4FEE\u6539\u3001\u9A8C\u8BC1\u7801\u4E0E\u5FAE\u4FE1\u767B\u5F55\u662F\u5426\u5DF2\u914D\u7F6E",
+    request: object({}),
+    response: object({
+      brandName: string2(),
+      defaultPasswordActive: boolean2(),
+      smsConfigured: boolean2(),
+      emailConfigured: boolean2(),
+      wechatConfigured: boolean2(),
+      wechatAppId: string2(),
+      wechatRedirectUri: string2()
+    }),
+    async handler(ctx) {
+      await ensureDefaultAdmin(ctx);
+      const s = await loadSettings(ctx);
+      const db = ctx.db();
+      const admin = (await db.select().from(accounts).where(eq(accounts.username, DEFAULT_ADMIN_USERNAME)))[0];
+      return {
+        brandName: s.brandName,
+        defaultPasswordActive: Boolean(admin && admin.mustChangePassword === 1),
+        smsConfigured: Boolean(s.verifySmsUrl.trim()),
+        emailConfigured: s.verifyEmailProvider === "resend" ? Boolean(s.verifyEmailToken && s.verifyEmailFrom.trim()) : Boolean(s.verifyEmailUrl.trim()),
+        wechatConfigured: Boolean(s.wechatAppId && s.wechatAppSecret && s.wechatRedirectUri),
+        wechatAppId: s.wechatAppId,
+        wechatRedirectUri: s.wechatRedirectUri
+      };
+    }
+  }),
+  login: defineAction({
+    description: "\u8D26\u53F7\u5BC6\u7801\u767B\u5F55\uFF08\u624B\u673A\u53F7/\u90AE\u7BB1/\u7528\u6237\u540D\u5747\u53EF\uFF09\uFF1B\u8F93\u9519 5 \u6B21\u9501\u5B9A 15 \u5206\u949F\uFF0C\u5750\u5E2D\u6EE1\u65F6\u666E\u901A\u5BA2\u670D\u65E0\u6CD5\u767B\u5F55",
+    request: object({
+      account: string2().trim().min(1).max(120),
+      password: string2().min(1).max(100),
+      remember: boolean2().default(true)
+    }),
+    response: loginResponse,
+    async handler(ctx, args) {
+      await ensureDefaultAdmin(ctx);
+      const account = await findAccountByLogin(ctx, args.account);
+      if (!account)
+        return { ok: false, sessionToken: "", user: null, message: "\u8D26\u53F7\u4E0D\u5B58\u5728\uFF0C\u8BF7\u68C0\u67E5\u540E\u91CD\u8BD5\uFF0C\u6216\u5148\u6CE8\u518C", seatFull: false };
+      if (account.enabled !== 1)
+        return { ok: false, sessionToken: "", user: null, message: "\u8D26\u53F7\u5DF2\u88AB\u505C\u7528\uFF0C\u8BF7\u8054\u7CFB\u7BA1\u7406\u5458", seatFull: false };
+      try {
+        assertLoginNotLocked(account);
+      } catch (e) {
+        return { ok: false, sessionToken: "", user: null, message: e instanceof Error ? e.message : "\u8D26\u53F7\u5DF2\u9501\u5B9A", seatFull: false };
+      }
+      if (!await verifyAccountPasswordHash(args.password, account.passwordHash)) {
+        return { ok: false, sessionToken: "", user: null, message: await recordFailedLogin(ctx, account), seatFull: false };
+      }
+      return finishLogin(ctx, account, args.remember);
+    }
+  }),
+  register: defineAction({
+    description: "\u6CE8\u518C\u65B0\u8D26\u53F7\uFF08\u624B\u673A\u53F7\u6216\u90AE\u7BB1 + \u5BC6\u7801\uFF09\uFF0C\u6CE8\u518C\u5373\u5F00\u901A\u4E3A\u666E\u901A\u5BA2\u670D\u5E76\u81EA\u52A8\u767B\u5F55\uFF1B\u91CD\u590D\u6CE8\u518C\u540C\u4E00\u624B\u673A\u53F7/\u90AE\u7BB1\u4F1A\u88AB\u62D2\u7EDD",
+    request: object({
+      account: string2().trim().min(1).max(120),
+      name: string2().trim().min(1).max(30),
+      password: string2().min(8).max(100),
+      confirmPassword: string2().min(1).max(100),
+      code: string2().trim().max(10).default("")
+    }),
+    response: loginResponse,
+    async handler(ctx, args) {
+      await ensureDefaultAdmin(ctx);
+      const target = args.account.trim();
+      if (!isPhoneTarget(target) && !isEmailTarget(target)) {
+        throw new Error("\u6CE8\u518C\u8D26\u53F7\u8BF7\u586B\u624B\u673A\u53F7\u6216\u90AE\u7BB1");
+      }
+      if (args.password !== args.confirmPassword)
+        throw new Error("\u4E24\u6B21\u8F93\u5165\u7684\u5BC6\u7801\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u91CD\u65B0\u8F93\u5165");
+      const existing = await findAccountByLogin(ctx, target);
+      if (existing)
+        throw new Error("\u8BE5\u624B\u673A\u53F7/\u90AE\u7BB1\u5DF2\u6CE8\u518C\uFF0C\u8BF7\u76F4\u63A5\u767B\u5F55\u6216\u627E\u56DE\u5BC6\u7801");
+      const db = ctx.db();
+      const sameName = (await db.select().from(accounts).limit(500)).some((a) => a.name === args.name.trim());
+      if (sameName)
+        throw new Error("\u8BE5\u59D3\u540D\u5DF2\u88AB\u4F7F\u7528\uFF0C\u8BF7\u6362\u4E00\u4E2A\u59D3\u540D\u6216\u52A0\u533A\u5206\uFF08\u5982\u5C0F\u738B2\uFF09");
+      const s = await loadSettings(ctx);
+      if (verifyChannelConfigured(s, target)) {
+        if (!args.code)
+          throw new Error("\u8BF7\u5148\u83B7\u53D6\u5E76\u586B\u5199\u9A8C\u8BC1\u7801");
+        await consumeVerificationCode(ctx, target, "register", args.code);
+      }
+      const inserted = await db.insert(accounts).values({
+        username: target,
+        name: args.name.trim(),
+        phone: isPhoneTarget(target) ? target : "",
+        email: isEmailTarget(target) ? target : "",
+        role: "agent",
+        passwordHash: await hashAccountPassword(args.password),
+        mustChangePassword: 0,
+        enabled: 1,
+        agentName: args.name.trim()
+      }).returning();
+      const account = inserted[0];
+      if (!account)
+        throw new Error("\u6CE8\u518C\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5");
+      await ensureSeatForAccount(ctx, account.name, target);
+      await logAccountEvent(ctx, account.name, account.name, "\u6CE8\u518C\u8D26\u53F7", target);
+      return finishLogin(ctx, account, true);
+    }
+  }),
+  sendVerificationCode: defineAction({
+    description: "\u53D1\u9001\u9A8C\u8BC1\u7801\uFF08\u767B\u5F55/\u6CE8\u518C/\u627E\u56DE\u5BC6\u7801\uFF09\uFF1A\u771F\u5B9E\u751F\u6210\u5B58\u5E93\u300110 \u5206\u949F\u8FC7\u671F\uFF1B\u53D1\u9001\u670D\u52A1\u672A\u914D\u7F6E\u65F6\u660E\u786E\u62A5\u9519\u4E0D\u5047\u88C5\u6210\u529F",
+    request: object({
+      target: string2().trim().min(1).max(120),
+      purpose: _enum(["login", "register", "reset"])
+    }),
+    response: object({ ok: boolean2(), configured: boolean2(), message: string2() }),
+    async handler(ctx, args) {
+      await ensureDefaultAdmin(ctx);
+      const target = args.target.trim();
+      if (!isPhoneTarget(target) && !isEmailTarget(target)) {
+        throw new Error("\u8BF7\u586B\u5199\u6B63\u786E\u7684\u624B\u673A\u53F7\u6216\u90AE\u7BB1");
+      }
+      const s = await loadSettings(ctx);
+      if (!verifyChannelConfigured(s, target)) {
+        return {
+          ok: false,
+          configured: false,
+          message: isPhoneTarget(target) ? "\u672A\u914D\u7F6E\u77ED\u4FE1\u53D1\u9001\u670D\u52A1\uFF0C\u9A8C\u8BC1\u7801\u6682\u4E0D\u53EF\u7528\u3002\u8BF7\u7BA1\u7406\u5458\u5728\u300C\u8BBE\u7F6E \u2192 \u6210\u5458\u7BA1\u7406 \u2192 \u9A8C\u8BC1\u7801\u53D1\u9001\u670D\u52A1\u300D\u4E2D\u914D\u7F6E\u540E\u4F7F\u7528\uFF0C\u6216\u6539\u7528\u8D26\u53F7\u5BC6\u7801\u767B\u5F55\u3002" : "\u672A\u914D\u7F6E\u90AE\u7BB1\u53D1\u9001\u670D\u52A1\uFF0C\u9A8C\u8BC1\u7801\u6682\u4E0D\u53EF\u7528\u3002\u8BF7\u7BA1\u7406\u5458\u5728\u300C\u8BBE\u7F6E \u2192 \u6210\u5458\u7BA1\u7406 \u2192 \u9A8C\u8BC1\u7801\u53D1\u9001\u670D\u52A1\u300D\u4E2D\u914D\u7F6E\u540E\u4F7F\u7528\uFF0C\u6216\u6539\u7528\u8D26\u53F7\u5BC6\u7801\u767B\u5F55\u3002"
+        };
+      }
+      const existing = await findAccountByLogin(ctx, target);
+      if (args.purpose === "register" && existing)
+        throw new Error("\u8BE5\u624B\u673A\u53F7/\u90AE\u7BB1\u5DF2\u6CE8\u518C\uFF0C\u8BF7\u76F4\u63A5\u767B\u5F55");
+      if (args.purpose !== "register" && !existing)
+        throw new Error("\u672A\u627E\u5230\u8BE5\u624B\u673A\u53F7/\u90AE\u7BB1\u7ED1\u5B9A\u7684\u8D26\u53F7");
+      if (existing && existing.enabled !== 1)
+        throw new Error("\u8D26\u53F7\u5DF2\u88AB\u505C\u7528\uFF0C\u8BF7\u8054\u7CFB\u7BA1\u7406\u5458");
+      const db = ctx.db();
+      const recent = (await db.select().from(verificationCodes).where(eq(verificationCodes.target, target)).orderBy(desc(verificationCodes.id)).limit(20)).filter((r) => r.purpose === args.purpose);
+      const last = recent[0];
+      if (last && Date.now() - last.createdAt.getTime() < 60000) {
+        throw new Error("\u9A8C\u8BC1\u7801\u53D1\u9001\u592A\u9891\u7E41\uFF0C\u8BF7 60 \u79D2\u540E\u518D\u8BD5");
+      }
+      if (recent.filter((r) => Date.now() - r.createdAt.getTime() < 3600000).length >= 5) {
+        throw new Error("\u9A8C\u8BC1\u7801\u53D1\u9001\u6B21\u6570\u8FC7\u591A\uFF0C\u8BF7 1 \u5C0F\u65F6\u540E\u518D\u8BD5");
+      }
+      for (const r of recent) {
+        if (!r.consumedAt) {
+          await db.update(verificationCodes).set({ consumedAt: new Date }).where(eq(verificationCodes.id, r.id));
+        }
+      }
+      const code = String(1e5 + (crypto.getRandomValues(new Uint32Array(1))[0] ?? 0) % 900000);
+      const inserted = await db.insert(verificationCodes).values({
+        target,
+        purpose: args.purpose,
+        codeHash: await hashAccountPassword(code),
+        expiresAt: new Date(Date.now() + CODE_TTL_MINUTES * 60000)
+      }).returning({ id: verificationCodes.id });
+      try {
+        await deliverVerificationCode(s, target, code, args.purpose);
+      } catch (e) {
+        const id = inserted[0]?.id;
+        if (id)
+          await db.update(verificationCodes).set({ consumedAt: new Date }).where(eq(verificationCodes.id, id));
+        throw e;
+      }
+      return { ok: true, configured: true, message: `\u9A8C\u8BC1\u7801\u5DF2\u53D1\u9001\uFF0C${CODE_TTL_MINUTES} \u5206\u949F\u5185\u6709\u6548` };
+    }
+  }),
+  loginWithCode: defineAction({
+    description: "\u624B\u673A\u53F7/\u90AE\u7BB1\u9A8C\u8BC1\u7801\u767B\u5F55\uFF1A\u771F\u5B9E\u6BD4\u5BF9\u5B58\u5E93\u9A8C\u8BC1\u7801\uFF08\u8FC7\u671F/\u6B21\u6570\u8D85\u9650\u62D2\u7EDD\uFF09\uFF0C\u5750\u5E2D\u6EE1\u65F6\u666E\u901A\u5BA2\u670D\u65E0\u6CD5\u767B\u5F55",
+    request: object({
+      target: string2().trim().min(1).max(120),
+      code: string2().trim().min(1).max(10),
+      remember: boolean2().default(true)
+    }),
+    response: loginResponse,
+    async handler(ctx, args) {
+      await ensureDefaultAdmin(ctx);
+      const account = await findAccountByLogin(ctx, args.target.trim());
+      if (!account)
+        return { ok: false, sessionToken: "", user: null, message: "\u672A\u627E\u5230\u8BE5\u624B\u673A\u53F7/\u90AE\u7BB1\u7ED1\u5B9A\u7684\u8D26\u53F7", seatFull: false };
+      if (account.enabled !== 1)
+        return { ok: false, sessionToken: "", user: null, message: "\u8D26\u53F7\u5DF2\u88AB\u505C\u7528\uFF0C\u8BF7\u8054\u7CFB\u7BA1\u7406\u5458", seatFull: false };
+      try {
+        assertLoginNotLocked(account);
+      } catch (e) {
+        return { ok: false, sessionToken: "", user: null, message: e instanceof Error ? e.message : "\u8D26\u53F7\u5DF2\u9501\u5B9A", seatFull: false };
+      }
+      await consumeVerificationCode(ctx, args.target.trim(), "login", args.code.trim());
+      return finishLogin(ctx, account, args.remember);
+    }
+  }),
+  resetPasswordWithCode: defineAction({
+    description: "\u5FD8\u8BB0\u5BC6\u7801\uFF1A\u7528\u7ED1\u5B9A\u624B\u673A\u53F7/\u90AE\u7BB1\u7684\u9A8C\u8BC1\u7801\u91CD\u7F6E\u65B0\u5BC6\u7801\uFF0C\u91CD\u7F6E\u540E\u65E7\u4F1A\u8BDD\u5168\u90E8\u5931\u6548",
+    request: object({
+      target: string2().trim().min(1).max(120),
+      code: string2().trim().min(1).max(10),
+      newPassword: string2().min(8).max(100),
+      confirmPassword: string2().min(1).max(100)
+    }),
+    response: object({ ok: boolean2(), message: string2() }),
+    async handler(ctx, args) {
+      await ensureDefaultAdmin(ctx);
+      if (args.newPassword !== args.confirmPassword)
+        throw new Error("\u4E24\u6B21\u8F93\u5165\u7684\u65B0\u5BC6\u7801\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u91CD\u65B0\u8F93\u5165");
+      const account = await findAccountByLogin(ctx, args.target.trim());
+      if (!account)
+        throw new Error("\u672A\u627E\u5230\u8BE5\u624B\u673A\u53F7/\u90AE\u7BB1\u7ED1\u5B9A\u7684\u8D26\u53F7");
+      await consumeVerificationCode(ctx, args.target.trim(), "reset", args.code.trim());
+      const db = ctx.db();
+      await db.update(accounts).set({
+        passwordHash: await hashAccountPassword(args.newPassword),
+        mustChangePassword: 0,
+        failedAttempts: 0,
+        lockedUntil: null,
+        updatedAt: new Date
+      }).where(eq(accounts.id, account.id));
+      await deleteAccountSessions(ctx, account.id);
+      await setSeatPresence(ctx, account.agentName, "offline");
+      ctx.invalidateQueries();
+      return { ok: true, message: "\u5BC6\u7801\u5DF2\u91CD\u7F6E\uFF0C\u8BF7\u7528\u65B0\u5BC6\u7801\u767B\u5F55" };
+    }
+  }),
+  getSession: defineAction({
+    description: "\u6821\u9A8C\u5F53\u524D\u767B\u5F55\u4F1A\u8BDD\u5E76\u8FD4\u56DE\u5F53\u524D\u8D26\u53F7\uFF08\u5237\u65B0\u4FDD\u6301\u767B\u5F55\uFF09",
+    request: object({ sessionToken: sessionTokenField }),
+    response: object({ user: accountOut.nullable() }),
+    async handler(ctx, args) {
+      const account = await optionalAuth(ctx, args.sessionToken);
+      return { user: account ? accountToOut(account) : null };
+    }
+  }),
+  logout: defineAction({
+    description: "\u9000\u51FA\u767B\u5F55\uFF1A\u4F1A\u8BDD\u771F\u5B9E\u5931\u6548\uFF0C\u5750\u5E2D\u4E0B\u7EBF\u817E\u51FA\u4F4D\u7F6E",
+    request: object({ sessionToken: sessionTokenField }),
+    response: object({ ok: boolean2() }),
+    async handler(ctx, args) {
+      const account = await optionalAuth(ctx, args.sessionToken);
+      if (args.sessionToken) {
+        const db = ctx.db();
+        await db.delete(sessions).where(eq(sessions.id, await sha256Hex(args.sessionToken)));
+      }
+      if (account)
+        await setSeatPresence(ctx, account.agentName, "offline");
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  setMyPresence: defineAction({
+    description: "\u5207\u6362\u81EA\u5DF1\u7684\u5728\u7EBF\u72B6\u6001\uFF08\u5728\u7EBF/\u5FD9\u788C/\u79BB\u7EBF\uFF09\uFF1B\u5750\u5E2D\u6EE1\u65F6\u4E0A\u7EBF\u88AB\u62D2\u7EDD\u5E76\u63D0\u793A\u5750\u5E2D\u5DF2\u6EE1",
+    request: object({
+      sessionToken: sessionTokenField,
+      presence: _enum(["online", "busy", "offline"])
+    }),
+    response: object({ ok: boolean2(), presence: _enum(["online", "busy", "offline"]) }),
+    async handler(ctx, args) {
+      const account = await requireAuth(ctx, args.sessionToken);
+      const s = await loadSettings(ctx);
+      const seat = s.agents.find((a) => a.name === account.agentName);
+      if (args.presence !== "offline" && seat && seat.presence === "offline") {
+        const onlineSeats = s.agents.filter((a) => a.enabled && a.presence !== "offline").length;
+        if (onlineSeats >= s.seatLimit) {
+          throw new Error(`\u5750\u5E2D\u5DF2\u6EE1\uFF08\u5728\u7EBF ${onlineSeats}/${s.seatLimit}\uFF09\uFF0C\u8BF7\u7BA1\u7406\u5458\u5F3A\u5236\u4E0B\u7EBF\u4E0D\u5728\u5C97\u7684\u5BA2\u670D\u540E\u91CD\u8BD5`);
+        }
+      }
+      await setSeatPresence(ctx, account.agentName, args.presence);
+      ctx.invalidateQueries();
+      return { ok: true, presence: args.presence };
+    }
+  }),
+  listAccounts: defineAction({
+    description: "\u6210\u5458\u5217\u8868\uFF08\u7BA1\u7406\u5458\uFF09\uFF1A\u8D26\u53F7\u3001\u89D2\u8272\u3001\u542F\u505C\u3001\u5728\u7EBF\u72B6\u6001\u4E0E\u5750\u5E2D\u5360\u7528",
+    request: object({ sessionToken: sessionTokenField }),
+    response: object({
+      items: array(accountOut.extend({
+        presence: _enum(["online", "busy", "offline", "none"]),
+        loggedIn: boolean2(),
+        locked: boolean2()
+      })),
+      onlineSeats: number2(),
+      seatLimit: number2()
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db();
+      const rows = await db.select().from(accounts).orderBy(asc(accounts.id)).limit(500);
+      const sessionRows = await db.select().from(sessions).limit(2000);
+      const now = Date.now();
+      const loggedInIds = new Set(sessionRows.filter((x) => x.expiresAt.getTime() > now).map((x) => x.accountId));
+      const s = await loadSettings(ctx);
+      return {
+        items: rows.map((a) => ({
+          ...accountToOut(a),
+          presence: s.agents.find((x) => x.name === a.agentName)?.presence ?? "none",
+          loggedIn: loggedInIds.has(a.id),
+          locked: Boolean(a.lockedUntil && a.lockedUntil.getTime() > now)
+        })),
+        onlineSeats: s.agents.filter((a) => a.enabled && a.presence !== "offline").length,
+        seatLimit: s.seatLimit
+      };
+    }
+  }),
+  createAccount: defineAction({
+    description: "\u7BA1\u7406\u5458\u6DFB\u52A0\u6210\u5458\uFF1A\u767B\u5F55\u8D26\u53F7\uFF08\u624B\u673A\u53F7\u6216\u90AE\u7BB1\uFF09\u3001\u59D3\u540D\u3001\u89D2\u8272\u3001\u521D\u59CB\u5BC6\u7801\uFF08\u81F3\u5C11 6 \u4F4D\uFF09\uFF0C\u9996\u6B21\u767B\u5F55\u63D0\u793A\u6539\u5BC6\u7801",
+    request: object({
+      sessionToken: sessionTokenField,
+      account: string2().trim().min(1).max(120),
+      name: string2().trim().min(1).max(30),
+      role: roleEnum.default("agent"),
+      password: string2().min(6).max(100)
+    }),
+    response: object({ ok: boolean2(), user: accountOut }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken, { admin: true });
+      const target = args.account.trim();
+      if (!isPhoneTarget(target) && !isEmailTarget(target)) {
+        throw new Error("\u767B\u5F55\u8D26\u53F7\u8BF7\u586B\u624B\u673A\u53F7\u6216\u90AE\u7BB1");
+      }
+      if (await findAccountByLogin(ctx, target))
+        throw new Error("\u8BE5\u767B\u5F55\u8D26\u53F7\u5DF2\u5B58\u5728");
+      const db = ctx.db();
+      const sameName = (await db.select().from(accounts).limit(500)).some((a) => a.name === args.name.trim());
+      if (sameName)
+        throw new Error("\u8BE5\u59D3\u540D\u5DF2\u88AB\u4F7F\u7528\uFF0C\u8BF7\u6362\u4E00\u4E2A\u59D3\u540D\u6216\u52A0\u533A\u5206\uFF08\u5982\u5C0F\u738B2\uFF09");
+      const inserted = await db.insert(accounts).values({
+        username: target,
+        name: args.name.trim(),
+        phone: isPhoneTarget(target) ? target : "",
+        email: isEmailTarget(target) ? target : "",
+        role: args.role,
+        passwordHash: await hashAccountPassword(args.password),
+        mustChangePassword: 1,
+        enabled: 1,
+        agentName: args.name.trim()
+      }).returning();
+      const account = inserted[0];
+      if (!account)
+        throw new Error("\u6DFB\u52A0\u6210\u5458\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5");
+      await ensureSeatForAccount(ctx, account.name, target);
+      await logAccountEvent(ctx, authUser.name, account.name, "\u6DFB\u52A0\u6210\u5458", `${target} \xB7 ${account.role === "admin" ? "\u7BA1\u7406\u5458" : "\u666E\u901A\u5BA2\u670D"}`);
+      ctx.invalidateQueries();
+      return { ok: true, user: accountToOut(account) };
+    }
+  }),
+  updateAccount: defineAction({
+    description: "\u7BA1\u7406\u5458\u4FEE\u6539\u6210\u5458\u59D3\u540D/\u89D2\u8272/\u624B\u673A\u53F7/\u90AE\u7BB1\uFF1B\u81F3\u5C11\u4FDD\u7559\u4E00\u4E2A\u542F\u7528\u7684\u7BA1\u7406\u5458",
+    request: object({
+      sessionToken: sessionTokenField,
+      id: number2().int().positive(),
+      name: string2().trim().min(1).max(30),
+      role: roleEnum,
+      phone: string2().trim().max(20).default(""),
+      email: string2().trim().max(120).default("")
+    }),
+    response: object({ ok: boolean2() }),
+    async handler(ctx, args) {
+      const me = await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db();
+      const rows = await db.select().from(accounts).limit(500);
+      const target = rows.find((a) => a.id === args.id);
+      if (!target)
+        throw new Error("\u6210\u5458\u4E0D\u5B58\u5728");
+      if (args.phone && !isPhoneTarget(args.phone))
+        throw new Error("\u8BF7\u8F93\u5165\u6B63\u786E\u7684 11 \u4F4D\u624B\u673A\u53F7");
+      if (args.email && !isEmailTarget(args.email))
+        throw new Error("\u8BF7\u8F93\u5165\u6B63\u786E\u7684\u90AE\u7BB1\u5730\u5740");
+      if (rows.some((a) => a.id !== args.id && a.name === args.name.trim())) {
+        throw new Error("\u8BE5\u59D3\u540D\u5DF2\u88AB\u4F7F\u7528\uFF0C\u8BF7\u6362\u4E00\u4E2A\u59D3\u540D\u6216\u52A0\u533A\u5206");
+      }
+      for (const value of [args.phone, args.email]) {
+        if (value && rows.some((a) => a.id !== args.id && (a.username.toLowerCase() === value.toLowerCase() || a.phone === value || a.email.toLowerCase() === value.toLowerCase()))) {
+          throw new Error("\u8BE5\u624B\u673A\u53F7/\u90AE\u7BB1\u5DF2\u88AB\u5176\u4ED6\u8D26\u53F7\u4F7F\u7528");
+        }
+      }
+      if (target.role === "admin" && args.role !== "admin" && rows.filter((a) => a.role === "admin" && a.enabled === 1).length <= 1) {
+        throw new Error("\u81F3\u5C11\u4FDD\u7559\u4E00\u4E2A\u7BA1\u7406\u5458\u8D26\u53F7\uFF0C\u4E0D\u80FD\u628A\u552F\u4E00\u7684\u7BA1\u7406\u5458\u6539\u6210\u666E\u901A\u5BA2\u670D");
+      }
+      if (target.id === me.id && args.role !== "admin") {
+        throw new Error("\u4E0D\u80FD\u628A\u81EA\u5DF1\u7684\u7BA1\u7406\u5458\u89D2\u8272\u6539\u6389\uFF0C\u8BF7\u7531\u5176\u4ED6\u7BA1\u7406\u5458\u64CD\u4F5C");
+      }
+      await db.update(accounts).set({
+        name: args.name.trim(),
+        role: args.role,
+        phone: args.phone,
+        email: args.email,
+        updatedAt: new Date
+      }).where(eq(accounts.id, args.id));
+      await logAccountEvent(ctx, me.name, args.name.trim(), target.role !== args.role ? "\u5207\u6362\u89D2\u8272" : "\u4FEE\u6539\u6210\u5458", target.role !== args.role ? `${target.role === "admin" ? "\u7BA1\u7406\u5458" : "\u666E\u901A\u5BA2\u670D"} \u2192 ${args.role === "admin" ? "\u7BA1\u7406\u5458" : "\u666E\u901A\u5BA2\u670D"}` : "\u59D3\u540D/\u8054\u7CFB\u65B9\u5F0F\u5DF2\u66F4\u65B0");
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  resetAccountPassword: defineAction({
+    description: "\u7BA1\u7406\u5458\u91CD\u7F6E\u6210\u5458\u5BC6\u7801\uFF08\u81F3\u5C11 6 \u4F4D\uFF09\uFF1A\u8BE5\u6210\u5458\u5168\u90E8\u4F1A\u8BDD\u7ACB\u5373\u5931\u6548\u88AB\u8E22\u4E0B\u7EBF\uFF0C\u9996\u6B21\u767B\u5F55\u63D0\u793A\u6539\u5BC6\u7801",
+    request: object({
+      sessionToken: sessionTokenField,
+      id: number2().int().positive(),
+      password: string2().min(6).max(100)
+    }),
+    response: object({ ok: boolean2() }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db();
+      const target = (await db.select().from(accounts).where(eq(accounts.id, args.id)))[0];
+      if (!target)
+        throw new Error("\u6210\u5458\u4E0D\u5B58\u5728");
+      await db.update(accounts).set({
+        passwordHash: await hashAccountPassword(args.password),
+        mustChangePassword: 1,
+        failedAttempts: 0,
+        lockedUntil: null,
+        updatedAt: new Date
+      }).where(eq(accounts.id, args.id));
+      await deleteAccountSessions(ctx, args.id);
+      await setSeatPresence(ctx, target.agentName, "offline");
+      await logAccountEvent(ctx, authUser.name, target.name, "\u91CD\u7F6E\u5BC6\u7801", "\u65E7\u4F1A\u8BDD\u5DF2\u5168\u90E8\u5931\u6548");
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  setAccountEnabled: defineAction({
+    description: "\u7BA1\u7406\u5458\u505C\u7528/\u542F\u7528\u6210\u5458\uFF1A\u505C\u7528\u540E\u7ACB\u5373\u767B\u4E0D\u8FDB\u53BB\u4E14\u73B0\u6709\u4F1A\u8BDD\u5931\u6548\uFF1B\u81F3\u5C11\u4FDD\u7559\u4E00\u4E2A\u542F\u7528\u7684\u7BA1\u7406\u5458",
+    request: object({
+      sessionToken: sessionTokenField,
+      id: number2().int().positive(),
+      enabled: boolean2()
+    }),
+    response: object({ ok: boolean2() }),
+    async handler(ctx, args) {
+      const me = await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db();
+      const rows = await db.select().from(accounts).limit(500);
+      const target = rows.find((a) => a.id === args.id);
+      if (!target)
+        throw new Error("\u6210\u5458\u4E0D\u5B58\u5728");
+      if (!args.enabled) {
+        if (target.id === me.id)
+          throw new Error("\u4E0D\u80FD\u505C\u7528\u81EA\u5DF1\u7684\u8D26\u53F7");
+        if (target.role === "admin" && rows.filter((a) => a.role === "admin" && a.enabled === 1).length <= 1) {
+          throw new Error("\u81F3\u5C11\u4FDD\u7559\u4E00\u4E2A\u542F\u7528\u7684\u7BA1\u7406\u5458\u8D26\u53F7\uFF0C\u4E0D\u80FD\u505C\u7528\u552F\u4E00\u7684\u7BA1\u7406\u5458");
+        }
+      }
+      await db.update(accounts).set({ enabled: args.enabled ? 1 : 0, updatedAt: new Date }).where(eq(accounts.id, args.id));
+      if (!args.enabled) {
+        await deleteAccountSessions(ctx, args.id);
+        await setSeatPresence(ctx, target.agentName, "offline");
+      }
+      await logAccountEvent(ctx, me.name, target.name, args.enabled ? "\u542F\u7528\u6210\u5458" : "\u505C\u7528\u6210\u5458", args.enabled ? "" : "\u73B0\u6709\u4F1A\u8BDD\u5DF2\u5931\u6548");
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  deleteAccount: defineAction({
+    description: "\u7BA1\u7406\u5458\u79FB\u9664\u6210\u5458\uFF1A\u5220\u9664\u540E\u767B\u5F55\u4E0D\u4E86\u4E14\u4E0D\u53EF\u6062\u590D\uFF1B\u81F3\u5C11\u4FDD\u7559\u4E00\u4E2A\u7BA1\u7406\u5458\uFF0C\u4E0D\u80FD\u5220\u81EA\u5DF1",
+    request: object({
+      sessionToken: sessionTokenField,
+      id: number2().int().positive()
+    }),
+    response: object({ ok: boolean2() }),
+    async handler(ctx, args) {
+      const me = await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db();
+      const rows = await db.select().from(accounts).limit(500);
+      const target = rows.find((a) => a.id === args.id);
+      if (!target)
+        throw new Error("\u6210\u5458\u4E0D\u5B58\u5728");
+      if (target.id === me.id)
+        throw new Error("\u4E0D\u80FD\u5220\u9664\u81EA\u5DF1\u7684\u8D26\u53F7");
+      if (target.role === "admin" && rows.filter((a) => a.role === "admin").length <= 1) {
+        throw new Error("\u81F3\u5C11\u4FDD\u7559\u4E00\u4E2A\u7BA1\u7406\u5458\u8D26\u53F7\uFF0C\u4E0D\u80FD\u5220\u5149\u7BA1\u7406\u5458");
+      }
+      await deleteAccountSessions(ctx, args.id);
+      await db.delete(accounts).where(eq(accounts.id, args.id));
+      await logAccountEvent(ctx, me.name, target.name, "\u79FB\u9664\u6210\u5458", target.username);
+      const s = await loadSettings(ctx);
+      if (s.agents.length > 1 && s.agents.some((a) => a.name === target.agentName)) {
+        await persistSettings(ctx, {
+          ...s,
+          avatarUrls: {},
+          agents: s.agents.filter((a) => a.name !== target.agentName)
+        });
+      } else {
+        await setSeatPresence(ctx, target.agentName, "offline");
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  forceOfflineAccount: defineAction({
+    description: "\u7BA1\u7406\u5458\u5F3A\u5236\u4E0B\u7EBF\u6210\u5458\uFF1A\u4F1A\u8BDD\u5931\u6548\u3001\u5750\u5E2D\u79BB\u7EBF\u817E\u51FA\u4F4D\u7F6E\uFF08\u4E0D\u80FD\u5F3A\u5236\u4E0B\u7EBF\u81EA\u5DF1\uFF09",
+    request: object({
+      sessionToken: sessionTokenField,
+      id: number2().int().positive()
+    }),
+    response: object({ ok: boolean2() }),
+    async handler(ctx, args) {
+      const me = await requireAuth(ctx, args.sessionToken, { admin: true });
+      if (args.id === me.id)
+        throw new Error("\u4E0D\u80FD\u5F3A\u5236\u4E0B\u7EBF\u81EA\u5DF1");
+      const db = ctx.db();
+      const target = (await db.select().from(accounts).where(eq(accounts.id, args.id)))[0];
+      if (!target)
+        throw new Error("\u6210\u5458\u4E0D\u5B58\u5728");
+      await deleteAccountSessions(ctx, args.id);
+      await setSeatPresence(ctx, target.agentName, "offline");
+      await logAccountEvent(ctx, me.name, target.name, "\u5F3A\u5236\u4E0B\u7EBF", "\u4F1A\u8BDD\u5DF2\u5931\u6548\uFF0C\u5750\u5E2D\u5DF2\u817E\u51FA");
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  listAccountEvents: defineAction({
+    description: "\u6210\u5458\u64CD\u4F5C\u8BB0\u5F55\uFF08\u7BA1\u7406\u5458\uFF09\uFF1A\u6DFB\u52A0/\u4FEE\u6539/\u5207\u6362\u89D2\u8272/\u91CD\u7F6E\u5BC6\u7801/\u505C\u7528\u542F\u7528/\u79FB\u9664/\u5F3A\u5236\u4E0B\u7EBF\uFF0C\u6700\u65B0\u5728\u524D",
+    request: object({ sessionToken: sessionTokenField }),
+    response: object({
+      items: array(object({
+        id: number2(),
+        actor: string2(),
+        target: string2(),
+        action: string2(),
+        detail: string2(),
+        createdAt: string2()
+      }))
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db();
+      const rows = await db.select().from(accountEvents).orderBy(desc(accountEvents.id)).limit(100);
+      return { items: rows.map((r) => ({
+        id: r.id,
+        actor: r.actor,
+        target: r.target,
+        action: r.action,
+        detail: r.detail,
+        createdAt: r.createdAt.toISOString()
+      })) };
+    }
+  }),
   getSettings: defineAction({
     description: "\u8BFB\u53D6\u5BA2\u670D\u7CFB\u7EDF\u8BBE\u7F6E\uFF08\u54C1\u724C\u3001\u6B22\u8FCE\u8BED\u3001AI \u6A21\u5F0F\u3001\u6E20\u9053\u3001\u5BA2\u670D\u6210\u5458\u3001AI HTTP \u5DE5\u5177\uFF09",
-    request: object({}),
+    request: object({ sessionToken: sessionTokenField }),
     response: object({ settings: settingsSchema }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const s = await loadSettings(ctx);
       const avatarUrls = {};
       for (const [name, key] of Object.entries(s.avatarOverrides)) {
@@ -6741,17 +7633,27 @@ var Actions = {
         httpTools: s.httpTools.map((t) => ({ ...t, authValue: "", hasAuth: Boolean(t.authValue) })),
         wechatAppSecret: "",
         hasWechatSecret: Boolean(s.wechatAppSecret),
+        verifySmsToken: "",
+        hasVerifySmsToken: Boolean(s.verifySmsToken),
+        verifyEmailToken: "",
+        hasVerifyEmailToken: Boolean(s.verifyEmailToken),
+        accountPhone: authUser.phone,
+        accountEmail: authUser.email,
         accountPasswordHash: "",
-        hasAccountPassword: Boolean(s.accountPasswordHash),
+        hasAccountPassword: true,
         avatarUrls
       } };
     }
   }),
   saveSettings: defineAction({
     description: "\u4FDD\u5B58\u5BA2\u670D\u7CFB\u7EDF\u8BBE\u7F6E",
-    request: object({ settings: settingsSchema }),
+    request: object({
+      sessionToken: sessionTokenField,
+      settings: settingsSchema
+    }),
     response: object({ ok: boolean2() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db();
       const prev = await loadSettings(ctx);
       const merged = {
@@ -6763,6 +7665,10 @@ var Actions = {
         accountPasswordHash: prev.accountPasswordHash,
         hasAccountPassword: false,
         twoFactorEnabled: prev.twoFactorEnabled,
+        verifySmsToken: args.settings.verifySmsToken || prev.verifySmsToken || "",
+        hasVerifySmsToken: false,
+        verifyEmailToken: args.settings.verifyEmailToken || prev.verifyEmailToken || "",
+        hasVerifyEmailToken: false,
         avatarOverrides: prev.avatarOverrides,
         avatarUrls: {},
         memberLevels: prev.memberLevels,
@@ -6778,115 +7684,146 @@ var Actions = {
         throw new Error(`\u5750\u5E2D\u5DF2\u6EE1\uFF1A\u5F53\u524D\u5728\u7EBF ${onlineSeats} \u4EBA\uFF0C\u5DF2\u8D85\u8FC7\u5750\u5E2D\u4E0A\u9650 ${merged.seatLimit} \u4E2A\uFF0C\u8BF7\u5148\u5C06\u4E0D\u5728\u5C97\u7684\u5BA2\u670D\u5F3A\u5236\u79BB\u7EBF\u518D\u4E0A\u7EBF`);
       }
       merged.agents = merged.agents.map((a) => ({ ...a, online: a.enabled && a.presence !== "offline" }));
+      const forcedOffline = merged.agents.filter((a) => a.presence === "offline" && prev.agents.some((x) => x.name === a.name && x.presence !== "offline") && a.name !== authUser.agentName).map((a) => a.name);
       const data = JSON.stringify(merged);
       const existing = await db.select().from(settings).where(eq(settings.id, 1));
       if (existing[0])
         await db.update(settings).set({ data }).where(eq(settings.id, 1));
       else
         await db.insert(settings).values({ id: 1, data });
+      if (forcedOffline.length) {
+        const accountRows = await db.select().from(accounts).limit(500);
+        for (const row of accountRows) {
+          if (forcedOffline.includes(row.agentName))
+            await deleteAccountSessions(ctx, row.id);
+        }
+      }
       ctx.invalidateQueries();
       return { ok: true };
     }
   }),
   verifyAccountPassword: defineAction({
     description: "\u8EAB\u4EFD\u9A8C\u8BC1\uFF1A\u6838\u5BF9\u5F53\u524D\u767B\u5F55\u5BC6\u7801\u662F\u5426\u6B63\u786E\uFF08\u654F\u611F\u64CD\u4F5C\u524D\u4E00\u6B65\uFF0C\u4E0D\u6539\u53D8\u4EFB\u4F55\u6570\u636E\uFF09",
-    request: object({ password: string2().min(1).max(100) }),
+    request: object({
+      sessionToken: sessionTokenField,
+      password: string2().min(1).max(100)
+    }),
     response: object({ ok: boolean2(), hasPassword: boolean2() }),
     async handler(ctx, args) {
-      const s = await loadSettings(ctx);
-      if (!s.accountPasswordHash)
-        return { ok: false, hasPassword: false };
-      return { ok: await verifyAccountPasswordHash(args.password, s.accountPasswordHash), hasPassword: true };
-    }
-  }),
-  setInitialAccountPassword: defineAction({
-    description: "\u9996\u6B21\u8BBE\u7F6E\u767B\u5F55\u5BC6\u7801\uFF08\u4E8C\u6B21\u786E\u8BA4\uFF0C\u53EA\u5B58\u54C8\u5E0C\uFF09\uFF1B\u5DF2\u8BBE\u7F6E\u8FC7\u5BC6\u7801\u65F6\u62D2\u7EDD\uFF0C\u6539\u5BC6\u8D70 changeAccountPassword",
-    request: object({
-      newPassword: string2().min(8).max(100),
-      confirmPassword: string2().min(1).max(100)
-    }),
-    response: object({ ok: boolean2() }),
-    async handler(ctx, args) {
-      const s = await loadSettings(ctx);
-      if (s.accountPasswordHash)
-        throw new Error("\u767B\u5F55\u5BC6\u7801\u5DF2\u8BBE\u7F6E\uFF0C\u4FEE\u6539\u5BC6\u7801\u8BF7\u5148\u9A8C\u8BC1\u5F53\u524D\u5BC6\u7801");
-      if (args.newPassword !== args.confirmPassword)
-        throw new Error("\u4E24\u6B21\u8F93\u5165\u7684\u5BC6\u7801\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u91CD\u65B0\u8F93\u5165");
-      await updateAccountSecurity(ctx, { accountPasswordHash: await hashAccountPassword(args.newPassword) });
-      return { ok: true };
+      const authUser = await requireAuth(ctx, args.sessionToken, { allowMustChange: true });
+      return { ok: await verifyAccountPasswordHash(args.password, authUser.passwordHash), hasPassword: true };
     }
   }),
   changeAccountPhone: defineAction({
     description: "\u4FEE\u6539\u8D26\u53F7\u624B\u673A\u53F7\uFF08\u5FC5\u987B\u5148\u9A8C\u8BC1\u5F53\u524D\u5BC6\u7801\uFF0C\u670D\u52A1\u7AEF\u590D\u9A8C\uFF09",
     request: object({
+      sessionToken: sessionTokenField,
       currentPassword: string2().min(1).max(100),
       phone: string2().trim().regex(/^1[3-9]\d{9}$/, "\u8BF7\u8F93\u5165\u6B63\u786E\u7684 11 \u4F4D\u624B\u673A\u53F7")
     }),
     response: object({ ok: boolean2() }),
     async handler(ctx, args) {
-      const s = await loadSettings(ctx);
-      await requireVerifiedAccount(s, args.currentPassword);
-      await updateAccountSecurity(ctx, { accountPhone: args.phone });
+      const authUser = await requireAuth(ctx, args.sessionToken, { allowMustChange: true });
+      if (!await verifyAccountPasswordHash(args.currentPassword, authUser.passwordHash)) {
+        throw new Error("\u5BC6\u7801\u9519\u8BEF\uFF0C\u8BF7\u91CD\u8BD5");
+      }
+      const clash = await findAccountByLogin(ctx, args.phone);
+      if (clash && clash.id !== authUser.id)
+        throw new Error("\u8BE5\u624B\u673A\u53F7\u5DF2\u88AB\u5176\u4ED6\u8D26\u53F7\u4F7F\u7528");
+      const db = ctx.db();
+      await db.update(accounts).set({ phone: args.phone, updatedAt: new Date }).where(eq(accounts.id, authUser.id));
+      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
   changeAccountEmail: defineAction({
     description: "\u4FEE\u6539\u8D26\u53F7\u90AE\u7BB1\uFF08\u5FC5\u987B\u5148\u9A8C\u8BC1\u5F53\u524D\u5BC6\u7801\uFF0C\u670D\u52A1\u7AEF\u590D\u9A8C\uFF09",
     request: object({
+      sessionToken: sessionTokenField,
       currentPassword: string2().min(1).max(100),
       email: string2().trim().max(120).regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/, "\u8BF7\u8F93\u5165\u6B63\u786E\u7684\u90AE\u7BB1\u5730\u5740")
     }),
     response: object({ ok: boolean2() }),
     async handler(ctx, args) {
-      const s = await loadSettings(ctx);
-      await requireVerifiedAccount(s, args.currentPassword);
-      await updateAccountSecurity(ctx, { accountEmail: args.email });
+      const authUser = await requireAuth(ctx, args.sessionToken, { allowMustChange: true });
+      if (!await verifyAccountPasswordHash(args.currentPassword, authUser.passwordHash)) {
+        throw new Error("\u5BC6\u7801\u9519\u8BEF\uFF0C\u8BF7\u91CD\u8BD5");
+      }
+      const clash = await findAccountByLogin(ctx, args.email);
+      if (clash && clash.id !== authUser.id)
+        throw new Error("\u8BE5\u90AE\u7BB1\u5DF2\u88AB\u5176\u4ED6\u8D26\u53F7\u4F7F\u7528");
+      const db = ctx.db();
+      await db.update(accounts).set({ email: args.email, updatedAt: new Date }).where(eq(accounts.id, authUser.id));
+      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
   changeAccountPassword: defineAction({
     description: "\u4FEE\u6539\u767B\u5F55\u5BC6\u7801\uFF08\u5FC5\u987B\u5148\u9A8C\u8BC1\u5F53\u524D\u5BC6\u7801\uFF0C\u65B0\u5BC6\u7801\u4E8C\u6B21\u786E\u8BA4\uFF0C\u53EA\u5B58\u54C8\u5E0C\uFF09",
     request: object({
+      sessionToken: sessionTokenField,
       currentPassword: string2().min(1).max(100),
       newPassword: string2().min(8).max(100),
       confirmPassword: string2().min(1).max(100)
     }),
     response: object({ ok: boolean2() }),
     async handler(ctx, args) {
-      const s = await loadSettings(ctx);
-      await requireVerifiedAccount(s, args.currentPassword);
+      const authUser = await requireAuth(ctx, args.sessionToken, { allowMustChange: true });
+      if (!await verifyAccountPasswordHash(args.currentPassword, authUser.passwordHash)) {
+        throw new Error("\u5F53\u524D\u5BC6\u7801\u9519\u8BEF\uFF0C\u8BF7\u91CD\u8BD5");
+      }
       if (args.newPassword !== args.confirmPassword)
         throw new Error("\u4E24\u6B21\u8F93\u5165\u7684\u65B0\u5BC6\u7801\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u91CD\u65B0\u8F93\u5165");
-      await updateAccountSecurity(ctx, { accountPasswordHash: await hashAccountPassword(args.newPassword) });
+      if (args.newPassword === args.currentPassword)
+        throw new Error("\u65B0\u5BC6\u7801\u4E0D\u80FD\u4E0E\u5F53\u524D\u5BC6\u7801\u76F8\u540C");
+      const db = ctx.db();
+      await db.update(accounts).set({
+        passwordHash: await hashAccountPassword(args.newPassword),
+        mustChangePassword: 0,
+        failedAttempts: 0,
+        lockedUntil: null,
+        updatedAt: new Date
+      }).where(eq(accounts.id, authUser.id));
+      await deleteAccountSessions(ctx, authUser.id, args.sessionToken);
+      ctx.invalidateQueries();
       return { ok: true };
     }
   }),
   setTwoFactorEnabled: defineAction({
     description: "\u53CC\u91CD\u8BA4\u8BC1\u5F00\u5173\uFF1A\u9A8C\u8BC1\u7801\u901A\u9053\u672A\u914D\u7F6E\u65F6\u5F00\u542F\u88AB\u62D2\u7EDD\u5E76\u4FDD\u6301\u5173\u95ED\uFF1B\u5173\u95ED\u5FC5\u987B\u5148\u9A8C\u8BC1\u5F53\u524D\u5BC6\u7801",
     request: object({
+      sessionToken: sessionTokenField,
       enabled: boolean2(),
       currentPassword: string2().max(100).default("")
     }),
     response: object({ ok: boolean2(), twoFactorEnabled: boolean2(), message: string2() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const s = await loadSettings(ctx);
       if (args.enabled) {
         return {
           ok: false,
           twoFactorEnabled: s.twoFactorEnabled,
-          message: "\u77ED\u4FE1/\u90AE\u7BB1\u9A8C\u8BC1\u7801\u901A\u9053\u672A\u914D\u7F6E\uFF0C\u53CC\u91CD\u8BA4\u8BC1\u6682\u4E0D\u53EF\u7528\uFF0C\u5F00\u5173\u4FDD\u6301\u5173\u95ED"
+          message: "\u53CC\u91CD\u8BA4\u8BC1\u767B\u5F55\u9A8C\u8BC1\u5C1A\u672A\u5F00\u901A\uFF0C\u5F00\u5173\u4FDD\u6301\u5173\u95ED"
         };
       }
-      await requireVerifiedAccount(s, args.currentPassword);
-      await updateAccountSecurity(ctx, { twoFactorEnabled: false });
+      if (!await verifyAccountPasswordHash(args.currentPassword, authUser.passwordHash)) {
+        throw new Error("\u5BC6\u7801\u9519\u8BEF\uFF0C\u8BF7\u91CD\u8BD5");
+      }
+      await persistSettings(ctx, { ...s, avatarUrls: {}, twoFactorEnabled: false });
+      ctx.invalidateQueries();
       return { ok: true, twoFactorEnabled: false, message: "\u53CC\u91CD\u8BA4\u8BC1\u5DF2\u5173\u95ED" };
     }
   }),
   mySummary: defineAction({
     description: "\u300C\u6211\u7684\u300D\u9875\u6570\u5B57\uFF1A\u4ECA\u65E5\u63A5\u5F85\uFF08\u5F53\u5929\u6709\u5BA2\u670D\u53D1\u6D88\u606F\u6216\u63A5\u5165\u8BB0\u5F55\u7684\u771F\u5B9E\u5BF9\u8BDD\u6570\uFF09\u4E0E\u5F85\u5904\u7406\u5DE5\u5355\uFF08\u672A\u5173\u95ED\u7684\u771F\u5B9E\u5DE5\u5355\u6570\uFF09\uFF0C\u6F14\u793A\u6570\u636E\u4E0D\u8BA1\u5165",
-    request: object({ timeZone: string2().max(64).default("Asia/Shanghai") }),
+    request: object({
+      sessionToken: sessionTokenField,
+      timeZone: string2().max(64).default("Asia/Shanghai")
+    }),
     response: object({ todayHandled: number2(), openTickets: number2() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db();
       let timeZone = args.timeZone;
       try {
@@ -6901,7 +7838,14 @@ var Actions = {
         return Date.UTC(get("year"), get("month") - 1, get("day"));
       };
       const todayKey = dayKey(new Date);
-      const realConvIds = new Set((await db.select({ id: conversations.id, isDemo: conversations.isDemo }).from(conversations).limit(2000)).filter((c) => c.isDemo !== 1).map((c) => c.id));
+      const realConvs = (await db.select({
+        id: conversations.id,
+        isDemo: conversations.isDemo,
+        assignee: conversations.assignee
+      }).from(conversations).limit(2000)).filter((c) => c.isDemo !== 1);
+      const realConvIds = new Set(realConvs.map((c) => c.id));
+      const assigneeOf = new Map(realConvs.map((c) => [c.id, c.assignee]));
+      const ownOnly = authUser.role !== "admin";
       const msgs = await db.select({
         conversationId: messages.conversationId,
         sender: messages.sender,
@@ -6912,23 +7856,33 @@ var Actions = {
       for (const m of msgs) {
         if (!realConvIds.has(m.conversationId) || dayKey(m.createdAt) !== todayKey)
           continue;
-        if (m.sender === "agent" || m.sender === "system" && /^\u5BA2\u670D .+ \u5DF2\u63A5\u5165$/.test(m.body)) {
+        if (ownOnly) {
+          if (m.sender === "system" && m.body === `\u5BA2\u670D ${authUser.agentName} \u5DF2\u63A5\u5165` || m.sender === "agent" && assigneeOf.get(m.conversationId) === authUser.agentName) {
+            handledToday.add(m.conversationId);
+          }
+        } else if (m.sender === "agent" || m.sender === "system" && /^\u5BA2\u670D .+ \u5DF2\u63A5\u5165$/.test(m.body)) {
           handledToday.add(m.conversationId);
         }
       }
-      const openTickets = (await db.select({ status: tickets.status, isDemo: tickets.isDemo }).from(tickets).limit(1000)).filter((t) => t.isDemo !== 1 && t.status !== "\u5DF2\u5173\u95ED").length;
+      const openTickets = (await db.select({
+        status: tickets.status,
+        isDemo: tickets.isDemo,
+        owner: tickets.owner
+      }).from(tickets).limit(1000)).filter((t) => t.isDemo !== 1 && t.status !== "\u5DF2\u5173\u95ED" && (!ownOnly || t.owner === authUser.agentName || t.owner === "")).length;
       return { todayHandled: handledToday.size, openTickets };
     }
   }),
   setAvatar: defineAction({
     description: "\u4E0A\u4F20\u66F4\u6362\u67D0\u4EBA\u7684\u5934\u50CF\uFF08\u672C\u5730\u56FE\u7247\u6587\u4EF6\uFF0C\u5B58\u5165 blobs \u5E76\u8BB0\u5F55\u8986\u76D6\u5173\u7CFB\uFF09",
     request: object({
+      sessionToken: sessionTokenField,
       name: string2().trim().min(1).max(80),
       dataBase64: string2().min(1).max(3000000),
       mimeType: _enum(["image/jpeg", "image/png", "image/webp", "image/gif"])
     }),
     response: object({ ok: boolean2() }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const binary = atob(args.dataBase64);
       if (binary.length > 2 * 1024 * 1024)
         throw new Error("\u5934\u50CF\u56FE\u7247\u4E0D\u80FD\u8D85\u8FC7 2MB\uFF0C\u8BF7\u6362\u4E00\u5F20\u8F83\u5C0F\u7684\u56FE\u7247");
@@ -6956,9 +7910,13 @@ var Actions = {
   }),
   removeAvatar: defineAction({
     description: "\u5220\u9664\u67D0\u4EBA\u4E0A\u4F20\u7684\u5934\u50CF\uFF0C\u6062\u590D\u9ED8\u8BA4\u7167\u7247\u5934\u50CF",
-    request: object({ name: string2().trim().min(1).max(80) }),
+    request: object({
+      sessionToken: sessionTokenField,
+      name: string2().trim().min(1).max(80)
+    }),
     response: object({ ok: boolean2() }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const s = await loadSettings(ctx);
       const oldKey = s.avatarOverrides[args.name];
       if (!oldKey)
@@ -6975,14 +7933,15 @@ var Actions = {
   }),
   getVersionInfo: defineAction({
     description: "\u8BFB\u53D6\u5F53\u524D\u7248\u672C\u53F7\u3001\u66F4\u65B0\u65F6\u95F4\u3001\u66F4\u65B0\u670D\u52A1\u5668\u914D\u7F6E\u72B6\u6001\u4E0E\u5386\u53F2\u7248\u672C\u66F4\u65B0\u8BB0\u5F55",
-    request: object({}),
+    request: object({ sessionToken: sessionTokenField }),
     response: object({
       currentVersion: string2(),
       updatedAt: string2(),
       updateServerConfigured: boolean2(),
       history: array(object({ version: string2(), date: string2(), notes: array(string2()) }))
     }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const s = await loadSettings(ctx);
       return {
         currentVersion: CURRENT_VERSION,
@@ -6994,7 +7953,7 @@ var Actions = {
   }),
   checkUpdate: defineAction({
     description: "\u68C0\u67E5\u66F4\u65B0\uFF1A\u672A\u914D\u7F6E\u66F4\u65B0\u670D\u52A1\u5668\u65F6\u660E\u786E\u63D0\u793A\u5E76\u8FD4\u56DE\u5185\u7F6E\u7248\u672C\uFF1B\u5DF2\u914D\u7F6E\u65F6\u67E5\u8BE2\u7248\u672C\u6E05\u5355\u5E76\u6BD4\u8F83\u7248\u672C\u53F7",
-    request: object({}),
+    request: object({ sessionToken: sessionTokenField }),
     response: object({
       status: _enum(["not_configured", "up_to_date", "update_available", "error"]),
       currentVersion: string2(),
@@ -7002,7 +7961,8 @@ var Actions = {
       notes: array(string2()),
       message: string2()
     }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const s = await loadSettings(ctx);
       const urlText = s.updateServerUrl.trim();
       if (!urlText) {
@@ -7050,9 +8010,13 @@ var Actions = {
   }),
   applyUpdate: defineAction({
     description: "\u7ACB\u5373\u66F4\u65B0\uFF08\u63A5\u53E3\u5C42\uFF09\uFF1A\u5F53\u524D\u73AF\u5883\u65E0\u6CD5\u76F4\u63A5\u5B89\u88C5\u65B0\u7248\u65F6\u660E\u786E\u8BF4\u660E\uFF0C\u4E0D\u4F2A\u9020\u66F4\u65B0\u6210\u529F",
-    request: object({ version: string2().max(30).default("") }),
+    request: object({
+      sessionToken: sessionTokenField,
+      version: string2().max(30).default("")
+    }),
     response: object({ ok: boolean2(), message: string2() }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const s = await loadSettings(ctx);
       if (!s.updateServerUrl.trim()) {
         return { ok: false, message: "\u672A\u914D\u7F6E\u66F4\u65B0\u670D\u52A1\uFF0C\u5F53\u524D\u4E3A\u5185\u7F6E\u7248\u672C\uFF0C\u65E0\u6CD5\u5728\u7EBF\u66F4\u65B0" };
@@ -7063,11 +8027,13 @@ var Actions = {
   setMemberLevel: defineAction({
     description: "\u624B\u52A8\u8BBE\u7F6E\u5BA2\u6237\u4F1A\u5458\u7B49\u7EA7\uFF080 \u666E\u901A / 1 \u94F6\u5361 / 2 \u91D1\u5361 / 3 \u94BB\u77F3\u5361\uFF0C\u7B49\u7EA7\u540D\u79F0\u53EF\u5728\u8BBE\u7F6E\u4E2D\u6539\uFF09",
     request: object({
+      sessionToken: sessionTokenField,
       name: string2().trim().min(1).max(80),
       level: number2().int().min(0).max(3)
     }),
     response: object({ ok: boolean2() }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const s = await loadSettings(ctx);
       const memberLevels = { ...s.memberLevels };
       if (args.level === 0)
@@ -7081,9 +8047,10 @@ var Actions = {
   }),
   listConversations: defineAction({
     description: "\u5217\u51FA\u5168\u90E8\u5BF9\u8BDD\uFF08\u542B\u6700\u540E\u4E00\u6761\u6D88\u606F\u9884\u89C8\uFF09\uFF0C\u6309\u6700\u8FD1\u66F4\u65B0\u5012\u5E8F",
-    request: object({}),
+    request: object({ sessionToken: sessionTokenField }),
     response: object({ conversations: array(convOut) }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const db = ctx.db();
       const rows = await db.select().from(conversations).orderBy(desc(conversations.updatedAt)).limit(200);
       const msgs = await db.select().from(messages).orderBy(desc(messages.id)).limit(1000);
@@ -7103,9 +8070,13 @@ var Actions = {
   }),
   getConversation: defineAction({
     description: "\u8BFB\u53D6\u5355\u4E2A\u5BF9\u8BDD\u53CA\u5176\u5168\u90E8\u6D88\u606F",
-    request: object({ id: number2().int().positive() }),
+    request: object({
+      sessionToken: sessionTokenField,
+      id: number2().int().positive()
+    }),
     response: object({ conversation: convOut.nullable(), messages: array(msgOut) }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const db = ctx.db();
       const rows = await db.select().from(conversations).where(eq(conversations.id, args.id));
       const row = rows[0];
@@ -7295,6 +8266,7 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   agentSend: defineAction({
     description: "\u5BA2\u670D\u5728\u5DE5\u4F5C\u53F0\u56DE\u590D\u8BBF\u5BA2\uFF08\u81EA\u52A8\u63A5\u5165\u5BF9\u8BDD\uFF09\uFF1B\u5DF2\u88AB\u4ED6\u4EBA\u63A5\u5165\u65F6\u62D2\u7EDD\u62A2\u63A5\uFF0C\u6A21\u62DF\u5931\u8D25\u65F6\u6D88\u606F\u843D\u5E93\u4E3A\u672A\u9001\u8FBE\u5E76\u5199\u660E\u539F\u56E0",
     request: object({
+      sessionToken: sessionTokenField,
       conversationId: number2().int().positive(),
       body: string2().trim().min(1).max(2000),
       agentName: string2().max(30).default("\u6211"),
@@ -7302,12 +8274,14 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
     }),
     response: object({ ok: boolean2(), delivered: boolean2(), failureReason: string2() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db();
       const rows = await db.select().from(conversations).where(eq(conversations.id, args.conversationId));
       const conv = rows[0];
       if (!conv)
         throw new Error("\u5BF9\u8BDD\u4E0D\u5B58\u5728");
-      if (conv.status === "active" && conv.assignee && conv.assignee !== args.agentName) {
+      const agentName = authUser.agentName;
+      if (conv.status === "active" && conv.assignee && conv.assignee !== agentName) {
         throw new Error(`\u5DF2\u88AB ${conv.assignee} \u63A5\u5165`);
       }
       if (conv.status !== "active")
@@ -7316,7 +8290,7 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
       await addMessage(ctx, conv.id, "agent", args.body, failureReason ? { deliveryStatus: "failed", failureReason } : { deliveryStatus: "sent", failureReason: "" });
       await db.update(conversations).set({
         status: "active",
-        assignee: conv.assignee || args.agentName,
+        assignee: conv.assignee || agentName,
         unread: 0,
         updatedAt: new Date
       }).where(eq(conversations.id, conv.id));
@@ -7327,11 +8301,13 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   retryMessage: defineAction({
     description: "\u91CD\u8BD5\u53D1\u9001\u4E00\u6761\u672A\u9001\u8FBE\u6D88\u606F\uFF1B\u6A21\u62DF\u5931\u8D25\u65F6\u4ECD\u672A\u9001\u8FBE\u5E76\u66F4\u65B0\u539F\u56E0\uFF0C\u6B63\u5E38\u65F6\u6807\u8BB0\u5DF2\u9001\u8FBE",
     request: object({
+      sessionToken: sessionTokenField,
       messageId: number2().int().positive(),
       simulateFailure: _enum(["none", "blocked", "platform"]).default("none")
     }),
     response: object({ ok: boolean2(), delivered: boolean2(), failureReason: string2() }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const db = ctx.db();
       const rows = await db.select().from(messages).where(eq(messages.id, args.messageId));
       const msg = rows[0];
@@ -7345,9 +8321,13 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   }),
   autoAssign: defineAction({
     description: "\u6309\u5206\u914D\u7B56\u7565\u81EA\u52A8\u5206\u914D\u5BF9\u8BDD\uFF1A\u8F6E\u6D41\u5206\u914D\u6309\u6700\u5927\u63A5\u5F85\u6570\u6BD4\u4F8B\u644A\u3001\u4F18\u5148\u5206\u914D\u6309\u540D\u5355\u987A\u5E8F\uFF1B\u6392\u961F\u5F00\u542F\u65F6\u63A5\u6EE1\u4E0D\u6D3E\u5355\uFF1B\u56DE\u5934\u5BA2\u53EF\u4F18\u5148\u6D3E\u7ED9\u4E0A\u6B21\u5BA2\u670D",
-    request: object({ conversationId: number2().int().positive() }),
+    request: object({
+      sessionToken: sessionTokenField,
+      conversationId: number2().int().positive()
+    }),
     response: object({ assigned: string2(), message: string2() }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const db = ctx.db();
       const conv = (await db.select().from(conversations).where(eq(conversations.id, args.conversationId)))[0];
       if (!conv)
@@ -7390,6 +8370,7 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   updateConversation: defineAction({
     description: "\u66F4\u65B0\u5BF9\u8BDD\u72B6\u6001\u3001\u63A5\u5F85\u5BA2\u670D\u3001\u6807\u7B7E\u3001\u5907\u6CE8\u6216\u6EE1\u610F\u5EA6\u8BC4\u5206\uFF08\u5BA2\u670D\u63A5\u5165\u5BF9\u8BDD\u65F6\u6E05\u96F6\u672A\u8BFB\uFF0C\u70B9\u5F00\u9884\u89C8\u4E0D\u6E05\uFF09",
     request: object({
+      sessionToken: sessionTokenField,
       id: number2().int().positive(),
       status: statusEnum.optional(),
       assignee: string2().max(30).optional(),
@@ -7400,7 +8381,10 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
     }),
     response: object({ ok: boolean2() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db();
+      if (args.intent === "accept")
+        args = { ...args, assignee: authUser.agentName };
       if (args.intent === "accept") {
         const existing = (await db.select().from(conversations).where(eq(conversations.id, args.id)))[0];
         if (!existing)
@@ -7439,7 +8423,7 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   }),
   listKnowledge: defineAction({
     description: "\u5217\u51FA\u77E5\u8BC6\u5E93\u95EE\u7B54",
-    request: object({}),
+    request: object({ sessionToken: sessionTokenField }),
     response: object({ items: array(object({
       id: number2(),
       question: string2(),
@@ -7449,7 +8433,8 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
       hits: number2(),
       isDemo: boolean2()
     })) }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db();
       const rows = await db.select().from(knowledge).orderBy(desc(knowledge.updatedAt)).limit(500);
       return { items: rows.map((r) => ({ id: r.id, question: r.question, answer: r.answer, category: r.category, enabled: r.enabled === 1, hits: r.hits, isDemo: r.isDemo === 1 })) };
@@ -7458,6 +8443,7 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   saveKnowledge: defineAction({
     description: "\u65B0\u589E\u6216\u4FEE\u6539\u4E00\u6761\u77E5\u8BC6\u5E93\u95EE\u7B54",
     request: object({
+      sessionToken: sessionTokenField,
       id: number2().int().positive().optional(),
       question: string2().trim().min(1).max(300),
       answer: string2().trim().min(1).max(3000),
@@ -7466,6 +8452,7 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
     }),
     response: object({ id: number2() }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db();
       if (args.id) {
         const existing = (await db.select().from(knowledge).where(eq(knowledge.id, args.id)))[0];
@@ -7493,9 +8480,13 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   }),
   deleteKnowledge: defineAction({
     description: "\u5220\u9664\u4E00\u6761\u77E5\u8BC6\u5E93\u95EE\u7B54",
-    request: object({ id: number2().int().positive() }),
+    request: object({
+      sessionToken: sessionTokenField,
+      id: number2().int().positive()
+    }),
     response: object({ ok: boolean2() }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db();
       await db.delete(knowledge).where(eq(knowledge.id, args.id));
       ctx.invalidateQueries();
@@ -7505,6 +8496,7 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   previewKnowledgeImport: defineAction({
     description: "\u4ECE\u516C\u5F00\u7F51\u9875 URL \u6216\u7C98\u8D34\u7684\u6587\u6863\u6587\u672C\u751F\u6210\u77E5\u8BC6\u5E93\u95EE\u7B54\u8349\u7A3F\uFF0C\u8349\u7A3F\u4E0D\u843D\u5E93\u3001\u4E0D\u751F\u6548\uFF0C\u987B\u9010\u6761\u786E\u8BA4\u540E\u624D\u52A0\u5165\u77E5\u8BC6\u5E93",
     request: object({
+      sessionToken: sessionTokenField,
       source: _enum(["url", "text"]),
       url: string2().trim().max(500).default(""),
       text: string2().max(20000).default(""),
@@ -7516,6 +8508,7 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
       drafts: array(object({ question: string2(), answer: string2(), category: string2() }))
     }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       let content = "";
       let sourceLabel = "";
       if (args.source === "url") {
@@ -7543,7 +8536,7 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   }),
   listPhrases: defineAction({
     description: "\u5217\u51FA\u5F53\u524D\u5BA2\u670D\u53EF\u89C1\u7684\u5FEB\u6377\u8BDD\u672F\uFF08\u56E2\u961F\u8BDD\u672F\u5168\u5458\u53EF\u89C1\uFF0C\u4E2A\u4EBA\u8BDD\u672F\u4EC5\u672C\u4EBA\u53EF\u89C1\uFF09",
-    request: object({}),
+    request: object({ sessionToken: sessionTokenField }),
     response: object({ items: array(object({
       id: number2(),
       title: string2(),
@@ -7553,9 +8546,10 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
       owner: string2(),
       isDemo: boolean2()
     })) }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db();
-      const me = (await loadSettings(ctx)).agents[0]?.name ?? "\u6211";
+      const me = authUser.agentName;
       const rows = await db.select().from(phrases).orderBy(desc(phrases.id)).limit(300);
       return {
         items: rows.filter((r) => r.scope === "team" || r.owner === me).map((r) => ({ id: r.id, title: r.title, body: r.body, category: r.category, scope: r.scope, owner: r.owner, isDemo: r.isDemo === 1 }))
@@ -7565,6 +8559,7 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   savePhrase: defineAction({
     description: "\u65B0\u589E\u6216\u4FEE\u6539\u4E00\u6761\u5FEB\u6377\u8BDD\u672F\uFF0C\u53EF\u9009\u56E2\u961F\u8BDD\u672F\uFF08\u5168\u5458\u53EF\u89C1\uFF09\u6216\u4E2A\u4EBA\u8BDD\u672F\uFF08\u4EC5\u672C\u4EBA\u53EF\u89C1\uFF09",
     request: object({
+      sessionToken: sessionTokenField,
       id: number2().int().positive().optional(),
       title: string2().trim().min(1).max(80),
       body: string2().trim().min(1).max(2000),
@@ -7573,13 +8568,20 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
     }),
     response: object({ id: number2() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db();
-      const me = (await loadSettings(ctx)).agents[0]?.name ?? "\u6211";
+      const me = authUser.agentName;
+      if (args.scope === "team" && authUser.role !== "admin") {
+        throw new Error("\u56E2\u961F\u8BDD\u672F\u53EA\u6709\u7BA1\u7406\u5458\u53EF\u4EE5\u6DFB\u52A0\u6216\u4FEE\u6539\uFF0C\u4F60\u53EF\u4EE5\u7BA1\u7406\u81EA\u5DF1\u7684\u4E2A\u4EBA\u8BDD\u672F");
+      }
       const owner = args.scope === "personal" ? me : "";
       if (args.id) {
         const existing = (await db.select().from(phrases).where(eq(phrases.id, args.id)))[0];
         if (existing && existing.scope === "personal" && existing.owner !== me) {
           throw new Error("\u8FD9\u662F\u5176\u4ED6\u5BA2\u670D\u7684\u4E2A\u4EBA\u8BDD\u672F\uFF0C\u4F60\u65E0\u6743\u4FEE\u6539");
+        }
+        if (existing && existing.scope === "team" && authUser.role !== "admin") {
+          throw new Error("\u56E2\u961F\u8BDD\u672F\u53EA\u6709\u7BA1\u7406\u5458\u53EF\u4EE5\u4FEE\u6539");
         }
         const adopted = existing && (existing.title !== args.title || existing.body !== args.body || existing.category !== args.category);
         await db.update(phrases).set({ title: args.title, body: args.body, category: args.category, scope: args.scope, owner, ...adopted ? { isDemo: 0 } : {} }).where(eq(phrases.id, args.id));
@@ -7593,14 +8595,21 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   }),
   deletePhrase: defineAction({
     description: "\u5220\u9664\u4E00\u6761\u5FEB\u6377\u8BDD\u672F\uFF08\u4ED6\u4EBA\u7684\u4E2A\u4EBA\u8BDD\u672F\u4E0D\u53EF\u5220\uFF09",
-    request: object({ id: number2().int().positive() }),
+    request: object({
+      sessionToken: sessionTokenField,
+      id: number2().int().positive()
+    }),
     response: object({ ok: boolean2() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db();
-      const me = (await loadSettings(ctx)).agents[0]?.name ?? "\u6211";
+      const me = authUser.agentName;
       const existing = (await db.select().from(phrases).where(eq(phrases.id, args.id)))[0];
       if (existing && existing.scope === "personal" && existing.owner !== me) {
         throw new Error("\u8FD9\u662F\u5176\u4ED6\u5BA2\u670D\u7684\u4E2A\u4EBA\u8BDD\u672F\uFF0C\u4F60\u65E0\u6743\u5220\u9664");
+      }
+      if (existing && existing.scope === "team" && authUser.role !== "admin") {
+        throw new Error("\u56E2\u961F\u8BDD\u672F\u53EA\u6709\u7BA1\u7406\u5458\u53EF\u4EE5\u5220\u9664");
       }
       await db.delete(phrases).where(eq(phrases.id, args.id));
       ctx.invalidateQueries();
@@ -7609,7 +8618,7 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   }),
   listTickets: defineAction({
     description: "\u5217\u51FA\u5168\u90E8\u5DE5\u5355\uFF08\u542B\u8D1F\u8D23\u4EBA\u3001\u5904\u7406\u8BB0\u5F55\u65F6\u95F4\u7EBF\u4E0E\u6F14\u793A\u6807\u8BB0\uFF0C\u524D\u7AEF\u9ED8\u8BA4\u9690\u85CF\u6F14\u793A\u5DE5\u5355\uFF09",
-    request: object({}),
+    request: object({ sessionToken: sessionTokenField }),
     response: object({ items: array(object({
       id: number2(),
       title: string2(),
@@ -7630,7 +8639,8 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
         createdAt: string2()
       }))
     })) }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const db = ctx.db();
       const rows = await db.select().from(tickets).orderBy(desc(tickets.updatedAt)).limit(300);
       const events = await db.select().from(ticketEvents).orderBy(asc(ticketEvents.id)).limit(3000);
@@ -7665,6 +8675,7 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   saveTicket: defineAction({
     description: "\u65B0\u5EFA\u6216\u66F4\u65B0\u5DE5\u5355\uFF08\u8BBF\u5BA2\u7559\u8A00\u4E5F\u53EF\u751F\u6210\u5DE5\u5355\uFF09\uFF1B\u72B6\u6001\u53EA\u80FD\u5411\u524D\u6D41\u8F6C\uFF0C\u53D8\u66F4\u4F1A\u7559\u5904\u7406\u8BB0\u5F55",
     request: object({
+      sessionToken: sessionTokenField,
       id: number2().int().positive().optional(),
       title: string2().trim().min(1).max(200),
       description: string2().max(3000).default(""),
@@ -7676,7 +8687,9 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
     }),
     response: object({ id: number2() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db();
+      args = { ...args, agentName: authUser.agentName };
       if (args.id) {
         const existing = await getTicket(ctx, args.id);
         assertTicketStatusForward(existing.status, args.status);
@@ -7721,13 +8734,16 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   claimTicket: defineAction({
     description: "\u5BA2\u670D\u8BA4\u9886\u5DE5\u5355\u6210\u4E3A\u8D1F\u8D23\u4EBA\uFF08\u5DF2\u88AB\u4ED6\u4EBA\u8BA4\u9886\u5219\u62D2\u7EDD\uFF09",
     request: object({
+      sessionToken: sessionTokenField,
       id: number2().int().positive(),
       agentName: string2().trim().min(1).max(30)
     }),
     response: object({ ok: boolean2(), owner: string2() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db();
       const s = await loadSettings(ctx);
+      args = { ...args, agentName: authUser.agentName };
       if (!s.agents.some((a) => a.name === args.agentName))
         throw new Error("\u8BA4\u9886\u4EBA\u4E0D\u5728\u56E2\u961F\u6210\u5458\u4E2D");
       const ticket = await getTicket(ctx, args.id);
@@ -7746,14 +8762,17 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   transferTicket: defineAction({
     description: "\u8D1F\u8D23\u4EBA\u628A\u5DE5\u5355\u8F6C\u4EA4\u7ED9\u56E2\u961F\u6210\u5458\u4E2D\u7684\u53E6\u4E00\u4F4D\u5BA2\u670D",
     request: object({
+      sessionToken: sessionTokenField,
       id: number2().int().positive(),
       agentName: string2().trim().min(1).max(30),
       toAgent: string2().trim().min(1).max(30)
     }),
     response: object({ ok: boolean2(), owner: string2() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db();
       const s = await loadSettings(ctx);
+      args = { ...args, agentName: authUser.agentName };
       if (!s.agents.some((a) => a.name === args.toAgent))
         throw new Error("\u8F6C\u4EA4\u5BF9\u8C61\u4E0D\u5728\u56E2\u961F\u6210\u5458\u4E2D");
       const ticket = await getTicket(ctx, args.id);
@@ -7774,13 +8793,16 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   updateTicketStatus: defineAction({
     description: "\u53D8\u66F4\u5DE5\u5355\u72B6\u6001\uFF08\u5F85\u5904\u7406\u2192\u5904\u7406\u4E2D\u2192\u5DF2\u89E3\u51B3\u2192\u5DF2\u5173\u95ED\u5355\u5411\u6D41\u8F6C\uFF0C\u4E0D\u53EF\u56DE\u9000\uFF09\uFF0C\u5E76\u7559\u5904\u7406\u8BB0\u5F55",
     request: object({
+      sessionToken: sessionTokenField,
       id: number2().int().positive(),
       status: ticketStatusEnum,
       agentName: string2().trim().min(1).max(30)
     }),
     response: object({ ok: boolean2(), status: ticketStatusEnum }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db();
+      args = { ...args, agentName: authUser.agentName };
       const ticket = await getTicket(ctx, args.id);
       assertTicketStatusForward(ticket.status, args.status);
       if (args.status === ticket.status)
@@ -7794,15 +8816,17 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   addTicketNote: defineAction({
     description: "\u7ED9\u5DE5\u5355\u6DFB\u52A0\u4E00\u6761\u5907\u6CE8\uFF0C\u8BB0\u5165\u5904\u7406\u8BB0\u5F55\u65F6\u95F4\u7EBF",
     request: object({
+      sessionToken: sessionTokenField,
       id: number2().int().positive(),
       agentName: string2().trim().min(1).max(30),
       body: string2().trim().min(1).max(1000)
     }),
     response: object({ ok: boolean2() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db();
       await getTicket(ctx, args.id);
-      await addTicketEvent(ctx, args.id, "note", args.agentName, args.body);
+      await addTicketEvent(ctx, args.id, "note", authUser.agentName, args.body);
       await db.update(tickets).set({ updatedAt: new Date }).where(eq(tickets.id, args.id));
       ctx.invalidateQueries();
       return { ok: true };
@@ -7810,9 +8834,13 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   }),
   deleteTicket: defineAction({
     description: "\u5220\u9664\u5DE5\u5355\uFF08\u8FDE\u540C\u5176\u5904\u7406\u8BB0\u5F55\uFF09",
-    request: object({ id: number2().int().positive() }),
+    request: object({
+      sessionToken: sessionTokenField,
+      id: number2().int().positive()
+    }),
     response: object({ ok: boolean2() }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db();
       await db.delete(ticketEvents).where(eq(ticketEvents.ticketId, args.id));
       await db.delete(tickets).where(eq(tickets.id, args.id));
@@ -7822,7 +8850,11 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   }),
   stats: defineAction({
     description: "\u5BA2\u670D\u6570\u636E\u7EDF\u8BA1\uFF1A\u6309\u65F6\u95F4\u8303\u56F4\uFF08\u8FD17\u5929/\u8FD130\u5929/\u5168\u90E8\uFF0C\u6309\u5BF9\u8BDD\u521B\u5EFA\u65F6\u95F4\uFF09\u7EDF\u8BA1\u603B\u91CF\u3001\u72B6\u6001\u3001\u6E20\u9053\u3001\u6EE1\u610F\u5EA6\u3001AI \u72EC\u7ACB\u89E3\u51B3\u7387\u3001\u5E73\u5747\u9996\u6B21\u54CD\u5E94\u65F6\u957F\u3001\u8F6C\u4EBA\u5DE5\u7387\u4E0E\u8D8B\u52BF\uFF0C\u5E76\u7ED9\u51FA\u6838\u5FC3\u6307\u6807\u4E0E\u4E0A\u4E00\u7B49\u957F\u5468\u671F\uFF08\u4ECA\u65E5\u5BF9\u8BDD\u4E0E\u6628\u65E5\uFF09\u7684\u73AF\u6BD4\uFF1A\u4E0A\u671F\u503C\u3001\u7EDD\u5BF9\u5DEE\u503C\u3001\u73AF\u6BD4\u767E\u5206\u6BD4\u4E0E\u5206\u6BCD/\u6837\u672C\u6570\uFF08\u6F14\u793A\u6570\u636E\u4E0D\u8BA1\u5165\uFF09",
-    request: object({ range: _enum(["7d", "30d", "all"]).default("7d"), timeZone: string2().max(64).default("Asia/Shanghai") }),
+    request: object({
+      sessionToken: sessionTokenField,
+      range: _enum(["7d", "30d", "all"]).default("7d"),
+      timeZone: string2().max(64).default("Asia/Shanghai")
+    }),
     response: object({
       range: _enum(["7d", "30d", "all"]),
       total: number2(),
@@ -7865,6 +8897,7 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
       })
     }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db();
       let timeZone = args.timeZone;
       try {
@@ -7886,7 +8919,7 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
       const inRange = (d) => rangeStartKey == null || dayKey(d) >= rangeStartKey;
       const inPrevRange = (d) => prevStartKey != null && rangeStartKey != null && dayKey(d) >= prevStartKey && dayKey(d) < rangeStartKey;
       const allConvs = await db.select().from(conversations).limit(2000);
-      const realConvs = allConvs.filter((c) => c.isDemo !== 1);
+      const realConvs = allConvs.filter((c) => c.isDemo !== 1 && (authUser.role === "admin" || c.assignee === authUser.agentName));
       const convs = realConvs.filter((c) => inRange(c.createdAt));
       const prevConvs = prevStartKey == null ? null : realConvs.filter((c) => inPrevRange(c.createdAt));
       const allMsgs = (await db.select({
@@ -7895,7 +8928,7 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
         sender: messages.sender,
         createdAt: messages.createdAt
       }).from(messages).limit(1e4)).sort((a, b) => a.id - b.id);
-      const realTickets = (await db.select().from(tickets).limit(1000)).filter((t) => t.isDemo !== 1);
+      const realTickets = (await db.select().from(tickets).limit(1000)).filter((t) => t.isDemo !== 1 && (authUser.role === "admin" || t.owner === authUser.agentName));
       const tix = realTickets.filter((t) => inRange(t.createdAt));
       const prevTix = prevStartKey == null ? null : realTickets.filter((t) => inPrevRange(t.createdAt));
       const computePeriod = (periodConvs, periodTickets) => {
@@ -8136,6 +9169,7 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   testHttpTool: defineAction({
     description: "\u6309 AI HTTP \u5DE5\u5177\u89C4\u5219\u6D4B\u8BD5\u8C03\u7528\u7528\u6237\u914D\u7F6E\u7684\u516C\u7F51\u63A5\u53E3\uFF0813\u79D2\u8D85\u65F6\u30011MB\u4E0A\u9650\u30013000\u5B57\u7B26\u622A\u65AD\uFF09",
     request: object({
+      sessionToken: sessionTokenField,
       tool: httpTool,
       args: record(string2(), union([string2(), number2(), boolean2(), array(string2())])).default({}),
       customer: object({
@@ -8148,6 +9182,7 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
     }),
     response: object({ ok: boolean2(), status: number2(), body: string2(), truncated: boolean2(), error: string2() }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       const stored = await loadSettings(ctx);
       const savedTool = stored.httpTools.find((x) => x.id === args.tool.id);
       const t = savedTool && !args.tool.authValue ? savedTool : args.tool;
@@ -8156,9 +9191,10 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   }),
   loadStarter: defineAction({
     description: "\u8F7D\u5165\u5E38\u7528\u95EE\u7B54\u4E0E\u5FEB\u6377\u8BDD\u672F\u6A21\u677F\uFF08\u5DF2\u6709\u7684\u4E0D\u91CD\u590D\u6DFB\u52A0\uFF09\uFF0C\u4F9B\u7528\u6237\u6539\u6210\u81EA\u5DF1\u7684\u5185\u5BB9",
-    request: object({}),
+    request: object({ sessionToken: sessionTokenField }),
     response: object({ ok: boolean2(), knowledgeAdded: number2(), phrasesAdded: number2() }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db();
       const existingKb = await db.select().from(knowledge).limit(500);
       const existingPh = await db.select().from(phrases).limit(500);
@@ -8181,9 +9217,10 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   }),
   loadDemo: defineAction({
     description: "\u8F7D\u5165\u6F14\u793A\u6570\u636E\uFF08\u793A\u4F8B\u5BF9\u8BDD\u3001\u77E5\u8BC6\u5E93\u3001\u8BDD\u672F\u3001\u5DE5\u5355\uFF09\uFF0C\u4EC5\u5728\u7528\u6237\u4E3B\u52A8\u70B9\u51FB\u65F6\u6267\u884C",
-    request: object({}),
+    request: object({ sessionToken: sessionTokenField }),
     response: object({ ok: boolean2() }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db();
       const now = Date.now();
       const existingKb = await db.select().from(knowledge).limit(500);
@@ -8255,7 +9292,7 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   }),
   demoSummary: defineAction({
     description: "\u7EDF\u8BA1\u5F53\u524D\u6F14\u793A\u6570\u636E\u6761\u6570\uFF08\u5BF9\u8BDD\u3001\u5DE5\u5355\u3001\u6A21\u677F\u95EE\u7B54\u3001\u6A21\u677F\u8BDD\u672F\uFF09\uFF0C\u4F9B\u4E00\u952E\u6E05\u9664\u524D\u786E\u8BA4",
-    request: object({}),
+    request: object({ sessionToken: sessionTokenField }),
     response: object({
       conversations: number2(),
       tickets: number2(),
@@ -8263,7 +9300,8 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
       phrases: number2(),
       total: number2()
     }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db();
       const [convs, tix, kb, ph] = await Promise.all([
         db.select({ id: conversations.id }).from(conversations).where(eq(conversations.isDemo, 1)),
@@ -8282,7 +9320,7 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
   }),
   clearDemo: defineAction({
     description: "\u4E00\u952E\u6E05\u9664\u5168\u90E8\u6F14\u793A\u6570\u636E\uFF08\u6F14\u793A\u5BF9\u8BDD\u53CA\u6D88\u606F\u3001\u6F14\u793A\u5DE5\u5355\u53CA\u5904\u7406\u8BB0\u5F55\u3001\u6A21\u677F\u95EE\u7B54\u4E0E\u8BDD\u672F\uFF09\uFF0C\u4E0D\u52A8\u771F\u5B9E\u6570\u636E",
-    request: object({}),
+    request: object({ sessionToken: sessionTokenField }),
     response: object({
       ok: boolean2(),
       conversations: number2(),
@@ -8292,7 +9330,8 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
       phrases: number2(),
       total: number2()
     }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db();
       const demoConvs = await db.select({ id: conversations.id }).from(conversations).where(eq(conversations.isDemo, 1));
       const demoTickets = await db.select({ id: tickets.id }).from(tickets).where(eq(tickets.isDemo, 1));

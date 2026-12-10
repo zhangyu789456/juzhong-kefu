@@ -97,3 +97,58 @@ export const ticketEvents = sqliteTable("ticket_events", {
   detail: text("detail").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
+
+// 登录账号：管理员/普通客服两种角色。密码只存 PBKDF2 哈希；
+// username 为登录账号（手机号/邮箱/用户名，唯一），phone/email 可单独绑定用于登录与找回。
+// agent_name 关联设置里的坐席姓名（接待/工单/话术归属口径），默认管理员关联第一位坐席。
+export const accounts = sqliteTable("accounts", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  username: text("username").notNull().unique(),
+  name: text("name").notNull(),
+  phone: text("phone").notNull().default(""),
+  email: text("email").notNull().default(""),
+  role: text("role", { enum: ["admin", "agent"] }).notNull().default("agent"),
+  passwordHash: text("password_hash").notNull(),
+  // 1=仍在用初始/默认密码，登录后必须先改密码才能进工作台
+  mustChangePassword: integer("must_change_password").notNull().default(0),
+  enabled: integer("enabled").notNull().default(1),
+  agentName: text("agent_name").notNull().default(""),
+  failedAttempts: integer("failed_attempts").notNull().default(0),
+  lockedUntil: integer("locked_until", { mode: "timestamp_ms" }),
+  lastLoginAt: integer("last_login_at", { mode: "timestamp_ms" }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 登录会话：只存令牌的 SHA-256 哈希，明文令牌只在登录响应里给客户端一次。
+// 重置密码/停用/删除/强制下线时删除该账号会话，立即踢下线。
+export const sessions = sqliteTable("sessions", {
+  id: text("id").primaryKey(),
+  accountId: integer("account_id").notNull(),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  lastSeenAt: integer("last_seen_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 验证码：真实生成、只存加盐哈希，10 分钟过期，最多试 5 次，用过即失效。
+// 发送走设置里配置的短信/邮箱服务接口；未配置时不生成、不假装发送成功。
+export const verificationCodes = sqliteTable("verification_codes", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  target: text("target").notNull(),
+  purpose: text("purpose", { enum: ["login", "register", "reset"] }).notNull(),
+  codeHash: text("code_hash").notNull(),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  attempts: integer("attempts").notNull().default(0),
+  consumedAt: integer("consumed_at", { mode: "timestamp_ms" }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 成员操作记录：添加/修改/重置密码/停用启用/移除/强制下线/注册，真实落库供管理员查看
+export const accountEvents = sqliteTable("account_events", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  actor: text("actor").notNull().default(""),
+  target: text("target").notNull().default(""),
+  action: text("action").notNull(),
+  detail: text("detail").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});

@@ -86,6 +86,20 @@ const settingsSchema = z.object({
   // 在线更新服务地址（版本清单 JSON 的公网 https 地址）；未配置时检查更新
   // 只读系统内置版本清单并明确提示，不伪造已下载/已安装
   updateServerUrl: z.string().trim().max(500).default(""),
+  // 验证码发送服务（管理员在设置里配置，配置后无需改代码即可真实发送）：
+  // 短信走通用 HTTP 接口（POST JSON {phone, code, purpose, templateId, signName}，
+  // 可带 Authorization: Bearer <token>）；邮箱可走通用 HTTP 接口或 Resend 官方接口。
+  // token 只存服务端，getSettings 清空明文、只给 has 标记；未配置时发送明确报错。
+  verifySmsUrl: z.string().trim().max(500).default(""),
+  verifySmsToken: z.string().max(500).default(""),
+  hasVerifySmsToken: z.boolean().default(false),
+  verifySmsTemplateId: z.string().trim().max(80).default(""),
+  verifySmsSignName: z.string().trim().max(40).default(""),
+  verifyEmailProvider: z.enum(["webhook", "resend"]).default("webhook"),
+  verifyEmailUrl: z.string().trim().max(500).default(""),
+  verifyEmailToken: z.string().max(500).default(""),
+  hasVerifyEmailToken: z.boolean().default(false),
+  verifyEmailFrom: z.string().trim().max(120).default(""),
 });
 type Settings = z.infer<typeof settingsSchema>;
 
@@ -144,6 +158,16 @@ const defaultSettings: Settings = {
   hasAccountPassword: false,
   twoFactorEnabled: false,
   updateServerUrl: "",
+  verifySmsUrl: "",
+  verifySmsToken: "",
+  hasVerifySmsToken: false,
+  verifySmsTemplateId: "",
+  verifySmsSignName: "",
+  verifyEmailProvider: "webhook",
+  verifyEmailUrl: "",
+  verifyEmailToken: "",
+  hasVerifyEmailToken: false,
+  verifyEmailFrom: "",
 };
 
 async function loadSettings(ctx: Ctx): Promise<Settings> {
@@ -170,7 +194,7 @@ async function loadSettings(ctx: Ctx): Promise<Settings> {
 
 async function persistSettings(ctx: Ctx, s: Settings) {
   const db = ctx.db<typeof schema>();
-  const data = JSON.stringify({ ...s, hasWechatSecret: false, hasAccountPassword: false });
+  const data = JSON.stringify({ ...s, hasWechatSecret: false, hasAccountPassword: false, hasVerifySmsToken: false, hasVerifyEmailToken: false });
   const existing = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
   if (existing[0]) await db.update(schema.settings).set({ data }).where(eq(schema.settings.id, 1));
   else await db.insert(schema.settings).values({ id: 1, data });
@@ -210,17 +234,276 @@ async function verifyAccountPasswordHash(password: string, stored: string): Prom
   for (let i = 0; i < actual.length; i++) diff |= actual.charCodeAt(i) ^ expected.charCodeAt(i);
   return diff === 0;
 }
-/* 敏感操作服务端复验：不信任前端「已验证」状态，每次修改都重新核对当前密码 */
-async function requireVerifiedAccount(s: Settings, currentPassword: string) {
-  if (!s.accountPasswordHash) throw new Error("尚未设置登录密码，请先设置密码后再操作");
-  if (!(await verifyAccountPasswordHash(currentPassword, s.accountPasswordHash))) {
-    throw new Error("密码错误，请重试");
-  }
+/* ================= 账号登录 / 会话 / 角色权限 =================
+密码 PBKDF2 加盐哈希存库；会话令牌随机生成、库里只存 SHA-256 哈希；
+输错 5 次锁定 15 分钟（按账号计数，成功登录清零）；
+默认管理员 admin / admin123456，首次登录强制改密码；
+普通客服只能接待对话、处理工单、看自己的数据，管理员管全部。 */
+const DEFAULT_ADMIN_USERNAME = "admin";
+const DEFAULT_ADMIN_PASSWORD = "admin123456";
+const MAX_FAILED_ATTEMPTS = 5;
+const LOCK_MINUTES = 15;
+const SESSION_DAYS_REMEMBER = 30;
+const SESSION_DAYS_DEFAULT = 1;
+const CODE_TTL_MINUTES = 10;
+const CODE_MAX_ATTEMPTS = 5;
+const sessionTokenField = z.string().max(200).default("");
+const roleEnum = z.enum(["admin", "agent"]);
+type AccountRow = typeof schema.accounts.$inferSelect;
+const accountOut = z.object({
+id: z.number(), username: z.string(), name: z.string(), phone: z.string(), email: z.string(),
+role: roleEnum, enabled: z.boolean(), mustChangePassword: z.boolean(), agentName: z.string(),
+lastLoginAt: z.string().nullable(), createdAt: z.string(),
+});
+function accountToOut(a: AccountRow): z.infer<typeof accountOut> {
+return {
+id: a.id, username: a.username, name: a.name, phone: a.phone, email: a.email,
+role: a.role, enabled: a.enabled === 1, mustChangePassword: a.mustChangePassword === 1,
+agentName: a.agentName,
+lastLoginAt: a.lastLoginAt? a.lastLoginAt.toISOString(): null,
+createdAt: a.createdAt.toISOString(),
+};
 }
-async function updateAccountSecurity(ctx: Ctx, patch: Partial<Settings>) {
-  const s = await loadSettings(ctx);
-  await persistSettings(ctx, { ...s, ...patch });
-  ctx.invalidateQueries();
+async function sha256Hex(text: string): Promise<string> {
+const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+return bytesToHex(new Uint8Array(digest));
+}
+function randomToken(): string {
+return bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
+}
+/* 账号表为空时内置默认管理员（真实建行、密码哈希存库），关联第一位坐席姓名，
+这样接待/工单/话术的既有归属口径不变。已有账号时不重复创建。 */
+async function ensureDefaultAdmin(ctx: Ctx): Promise<void> {
+const db = ctx.db<typeof schema>();
+const existing = await db.select({ id: schema.accounts.id}).from(schema.accounts).limit(1);
+if (existing.length > 0) return;
+const s = await loadSettings(ctx);
+await db.insert(schema.accounts).values({
+username: DEFAULT_ADMIN_USERNAME,
+name: "管理员",
+role: "admin",
+passwordHash: await hashAccountPassword(DEFAULT_ADMIN_PASSWORD),
+mustChangePassword: 1,
+enabled: 1,
+agentName: s.agents[0]?.name?? "管理员",
+// 沿用旧版账号安全里已绑定的手机号/邮箱（若有），不让用户重新绑定
+phone: s.accountPhone,
+email: s.accountEmail,
+});
+}
+async function findAccountByLogin(ctx: Ctx, login: string): Promise<AccountRow | null> {
+const db = ctx.db<typeof schema>();
+const value = login.trim();
+const rows = await db.select().from(schema.accounts).limit(500);
+const lower = value.toLowerCase();
+return rows.find((a) => a.username.toLowerCase() === lower || a.phone === value || a.email.toLowerCase() === lower)?? null;
+}
+async function createSession(ctx: Ctx, accountId: number, remember: boolean): Promise<string> {
+const db = ctx.db<typeof schema>();
+const token = randomToken();
+const days = remember? SESSION_DAYS_REMEMBER: SESSION_DAYS_DEFAULT;
+await db.insert(schema.sessions).values({
+id: await sha256Hex(token), accountId,
+expiresAt: new Date(Date.now() + days * 86400000),
+});
+return token;
+}
+async function deleteAccountSessions(ctx: Ctx, accountId: number, exceptToken = "") {
+const db = ctx.db<typeof schema>();
+const rows = await db.select().from(schema.sessions).where(eq(schema.sessions.accountId, accountId));
+const keepId = exceptToken? await sha256Hex(exceptToken): "";
+for (const row of rows) {
+if (row.id!== keepId) await db.delete(schema.sessions).where(eq(schema.sessions.id, row.id));
+}
+}
+async function logAccountEvent(ctx: Ctx, actor: string, target: string, action: string, detail = "") {
+  const db = ctx.db<typeof schema>();
+  await db.insert(schema.accountEvents).values({ actor, target, action, detail });
+}
+/* 校验会话并返回账号；未登录/会话过期/账号停用一律拒绝。
+mustChangePassword 时只放行改密码等少数动作（allowMustChange）。 */
+async function requireAuth(ctx: Ctx, sessionToken: string, opts: { admin?: boolean; allowMustChange?: boolean} = {}): Promise<AccountRow> {
+await ensureDefaultAdmin(ctx);
+if (!sessionToken) throw new Error("请先登录");
+const db = ctx.db<typeof schema>();
+const session = (await db.select().from(schema.sessions)
+.where(eq(schema.sessions.id, await sha256Hex(sessionToken))))[0];
+if (!session || session.expiresAt.getTime() <= Date.now()) {
+if (session) await db.delete(schema.sessions).where(eq(schema.sessions.id, session.id));
+throw new Error("登录已过期，请重新登录");
+}
+const account = (await db.select().from(schema.accounts)
+.where(eq(schema.accounts.id, session.accountId)))[0];
+if (!account) throw new Error("账号不存在，请重新登录");
+if (account.enabled!== 1) throw new Error("账号已被停用，请联系管理员");
+if (account.mustChangePassword === 1 &&!opts.allowMustChange) {
+throw new Error("首次登录请先修改初始密码");
+}
+if (opts.admin && account.role!== "admin") throw new Error("只有管理员可以进行此操作");
+await db.update(schema.sessions).set({ lastSeenAt: new Date()}).where(eq(schema.sessions.id, session.id));
+return account;
+}
+async function optionalAuth(ctx: Ctx, sessionToken: string): Promise<AccountRow | null> {
+if (!sessionToken) return null;
+try { return await requireAuth(ctx, sessionToken, { allowMustChange: true});}
+catch { return null;}
+}
+/* 登录坐席检查：坐席满时普通客服登不进去（明确提示坐席已满）；
+管理员可登录以便强制下线腾位，但坐席满时其坐席保持离线。
+有空位时登录即上线（presence=online）。 */
+async function applyLoginSeat(ctx: Ctx, account: AccountRow): Promise<{ seatFull: boolean; onlineSeats: number; seatLimit: number}> {
+const s = await loadSettings(ctx);
+const seat = s.agents.find((a) => a.name === account.agentName);
+const onlineSeats = s.agents.filter((a) => a.enabled && a.presence!== "offline").length;
+if (!seat ||!seat.enabled || seat.presence!== "offline") {
+return { seatFull: false, onlineSeats, seatLimit: s.seatLimit};
+}
+if (onlineSeats >= s.seatLimit) return { seatFull: true, onlineSeats, seatLimit: s.seatLimit};
+await persistSettings(ctx, {
+...s, avatarUrls: {},
+agents: s.agents.map((a) => a.name === account.agentName? {...a, presence: "online" as const, online: true}: a),
+});
+return { seatFull: false, onlineSeats: onlineSeats + 1, seatLimit: s.seatLimit};
+}
+async function setSeatPresence(ctx: Ctx, agentName: string, presence: "online" | "busy" | "offline") {
+const s = await loadSettings(ctx);
+if (!s.agents.some((a) => a.name === agentName)) return;
+await persistSettings(ctx, {
+...s, avatarUrls: {},
+agents: s.agents.map((a) => a.name === agentName
+? {...a, presence, online: a.enabled && presence!== "offline"}: a),
+});
+}
+/* 账号与坐席同步：新建账号时若坐席名单里没有同名坐席，自动补一个离线坐席；
+已有同名坐席则直接关联（老团队成员开账号即接上原坐席）。 */
+async function ensureSeatForAccount(ctx: Ctx, name: string, accountLabel: string) {
+const s = await loadSettings(ctx);
+if (s.agents.some((a) => a.name === name)) return;
+await persistSettings(ctx, {
+...s, avatarUrls: {},
+agents: [...s.agents, {
+name, group: "", online: false, account: accountLabel,
+presence: "offline" as const, enabled: true, capacity: 5,
+}],
+});
+}
+function assertLoginNotLocked(account: AccountRow) {
+if (account.lockedUntil && account.lockedUntil.getTime() > Date.now()) {
+const minutes = Math.max(1, Math.ceil((account.lockedUntil.getTime() - Date.now()) / 60000));
+throw new Error(`密码输错次数过多，账号已锁定，请 ${minutes} 分钟后再试`);
+}
+}
+async function recordFailedLogin(ctx: Ctx, account: AccountRow): Promise<string> {
+const db = ctx.db<typeof schema>();
+const attempts = account.failedAttempts + 1;
+if (attempts >= MAX_FAILED_ATTEMPTS) {
+await db.update(schema.accounts).set({
+failedAttempts: 0, lockedUntil: new Date(Date.now() + LOCK_MINUTES * 60000), updatedAt: new Date(),
+}).where(eq(schema.accounts.id, account.id));
+return `密码错误次数过多，账号已锁定 ${LOCK_MINUTES} 分钟，请稍后再试`;
+}
+await db.update(schema.accounts).set({ failedAttempts: attempts, updatedAt: new Date()})
+.where(eq(schema.accounts.id, account.id));
+return `账号或密码不正确，还可尝试 ${MAX_FAILED_ATTEMPTS - attempts} 次`;
+}
+/* 登录成功收尾：清失败计数、查坐席、发会话。坐席满且非管理员时不发会话。 */
+async function finishLogin(ctx: Ctx, account: AccountRow, remember: boolean) {
+const db = ctx.db<typeof schema>();
+await db.update(schema.accounts).set({
+failedAttempts: 0, lockedUntil: null, lastLoginAt: new Date(), updatedAt: new Date(),
+}).where(eq(schema.accounts.id, account.id));
+const seat = await applyLoginSeat(ctx, account);
+if (seat.seatFull && account.role!== "admin") {
+return {
+ok: false, sessionToken: "", user: accountToOut(account),
+message: `坐席已满（在线 ${seat.onlineSeats}/${seat.seatLimit}），暂时无法登录接待。请联系管理员将不在岗的客服强制下线后重试。`,
+seatFull: true,
+};
+}
+const sessionToken = await createSession(ctx, account.id, remember);
+ctx.invalidateQueries();
+return {
+ok: true, sessionToken, user: accountToOut(account),
+message: seat.seatFull
+? `坐席已满（在线 ${seat.onlineSeats}/${seat.seatLimit}）：你已以管理员身份登录，可在设置中强制下线不在岗的客服腾出坐席。`
+: "登录成功",
+seatFull: seat.seatFull,
+};
+}
+const loginResponse = z.object({
+ok: z.boolean(), sessionToken: z.string(), user: accountOut.nullable(),
+message: z.string(), seatFull: z.boolean(),
+});
+
+/* ---- 验证码：真实生成存库（哈希）、10 分钟过期、最多试 5 次；
+发送走设置里配置的短信/邮箱 HTTP 服务，未配置明确报错不假装成功 ---- */
+function isPhoneTarget(v: string): boolean { return /^1[3-9]\d{9}$/.test(v);}
+function isEmailTarget(v: string): boolean { return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);}
+function verifyChannelConfigured(s: Settings, target: string): boolean {
+if (isPhoneTarget(target)) return Boolean(s.verifySmsUrl.trim());
+if (s.verifyEmailProvider === "resend") return Boolean(s.verifyEmailToken && s.verifyEmailFrom.trim());
+return Boolean(s.verifyEmailUrl.trim());
+}
+async function deliverVerificationCode(s: Settings, target: string, code: string, purpose: string): Promise<void> {
+const text = `您的验证码是 ${code}，${CODE_TTL_MINUTES} 分钟内有效，请勿泄露。`;
+const post = async (url: string, headers: Record<string, string>, body: unknown) => {
+let parsed: URL;
+try { parsed = new URL(url);} catch { throw new Error("发送服务地址不合法，请管理员在设置中检查");}
+if (parsed.hostname === "169.254.169.254") throw new Error("发送服务地址不合法，请管理员在设置中检查");
+let res: Response;
+try {
+res = await fetch(parsed.toString(), {
+method: "POST",
+headers: { "Content-Type": "application/json",...headers},
+body: JSON.stringify(body),
+signal: AbortSignal.timeout(10000),
+});
+} catch {
+throw new Error("验证码发送失败：发送服务无法连接，请管理员检查服务配置后重试");
+}
+if (!res.ok) throw new Error(`验证码发送失败：发送服务返回 HTTP ${res.status}，请管理员检查服务配置`);
+};
+if (isPhoneTarget(target)) {
+await post(s.verifySmsUrl.trim(),
+s.verifySmsToken? { Authorization: `Bearer ${s.verifySmsToken}`}: {},
+{ phone: target, code, purpose, templateId: s.verifySmsTemplateId, signName: s.verifySmsSignName, content: text});
+return;
+}
+if (s.verifyEmailProvider === "resend") {
+await post("https://api.resend.com/emails",
+{ Authorization: `Bearer ${s.verifyEmailToken}`},
+{ from: s.verifyEmailFrom.trim(), to: [target], subject: `${s.brandName}验证码`, text});
+return;
+}
+await post(s.verifyEmailUrl.trim(),
+s.verifyEmailToken? { Authorization: `Bearer ${s.verifyEmailToken}`}: {},
+{ email: target, code, purpose, subject: `${s.brandName}验证码`, content: text});
+}
+/* 校验并消费验证码：过期/次数超限/已用过一律拒绝，错码计次。 */
+async function consumeVerificationCode(ctx: Ctx, target: string, purpose: "login" | "register" | "reset", code: string) {
+const db = ctx.db<typeof schema>();
+const rows = await db.select().from(schema.verificationCodes)
+.where(eq(schema.verificationCodes.target, target)).orderBy(desc(schema.verificationCodes.id)).limit(20);
+const row = rows.find((r) => r.purpose === purpose &&!r.consumedAt);
+if (!row) throw new Error("验证码不存在或已失效，请重新获取");
+if (row.expiresAt.getTime() <= Date.now()) {
+await db.update(schema.verificationCodes).set({ consumedAt: new Date()}).where(eq(schema.verificationCodes.id, row.id));
+throw new Error("验证码已过期，请重新获取");
+}
+if (row.attempts >= CODE_MAX_ATTEMPTS) {
+await db.update(schema.verificationCodes).set({ consumedAt: new Date()}).where(eq(schema.verificationCodes.id, row.id));
+throw new Error("验证码尝试次数过多，已失效，请重新获取");
+}
+if (!(await verifyAccountPasswordHash(code, row.codeHash))) {
+const attempts = row.attempts + 1;
+await db.update(schema.verificationCodes).set({
+attempts,...(attempts >= CODE_MAX_ATTEMPTS? { consumedAt: new Date()}: {}),
+}).where(eq(schema.verificationCodes.id, row.id));
+throw new Error(attempts >= CODE_MAX_ATTEMPTS
+? "验证码错误次数过多，已失效，请重新获取"
+: `验证码不正确，还可尝试 ${CODE_MAX_ATTEMPTS - attempts} 次`);
+}
+await db.update(schema.verificationCodes).set({ consumedAt: new Date()}).where(eq(schema.verificationCodes.id, row.id));
 }
 
 /* 转人工摘要「AI 已给答案」口径：开场白问候语（欢迎语、您好/有什么可以帮您等）、
@@ -538,9 +821,18 @@ function assertCanAccept(s: Settings) {
 }
 /* 系统内置版本清单（自有文案）：当前版本、更新时间与历史更新记录。
    在线更新未配置服务器时，检查更新只读这份清单并如实提示。 */
-const CURRENT_VERSION = "1.2.0";
+const CURRENT_VERSION = "1.3.0";
 const CURRENT_VERSION_DATE = "2026-12-10";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "1.3.0", date: "2026-12-10",
+    notes: [
+      "账号登录：账号密码登录、注册、验证码登录与忘记密码，输错多次锁定",
+      "成员管理：管理员添加/停用/删除成员、重置密码并踢下线，角色分管理员与普通客服",
+      "默认管理员 admin 首次登录强制改密码；登录检查坐席上限，坐席满明确提示",
+      "验证码发送服务可在设置中配置短信/邮箱接口，未配置时明确提示不可用",
+    ],
+  },
   {
     version: "1.2.0", date: "2026-12-10",
     notes: [
@@ -597,11 +889,527 @@ async function assertAssignable(ctx: Ctx, assignee: string, conversationId: numb
 const FAILURE_REASONS = { blocked: "内容被拦截", platform: "平台账号不可用" } as const;
 
 export const Actions = {
+  /* ---- 账号登录 / 注册 / 验证码 / 成员管理 ---- */
+  authStatus: defineAction({
+    description: "登录页状态：品牌名、默认管理员密码是否仍未修改、验证码与微信登录是否已配置",
+    request: z.object({}),
+    response: z.object({
+      brandName: z.string(), defaultPasswordActive: z.boolean(),
+      smsConfigured: z.boolean(), emailConfigured: z.boolean(),
+      wechatConfigured: z.boolean(), wechatAppId: z.string(), wechatRedirectUri: z.string(),
+    }),
+    async handler(ctx) {
+      await ensureDefaultAdmin(ctx);
+      const s = await loadSettings(ctx);
+      const db = ctx.db<typeof schema>();
+      const admin = (await db.select().from(schema.accounts)
+        .where(eq(schema.accounts.username, DEFAULT_ADMIN_USERNAME)))[0];
+      return {
+        brandName: s.brandName,
+        defaultPasswordActive: Boolean(admin && admin.mustChangePassword === 1),
+        smsConfigured: Boolean(s.verifySmsUrl.trim()),
+        emailConfigured: s.verifyEmailProvider === "resend"
+          ? Boolean(s.verifyEmailToken && s.verifyEmailFrom.trim())
+          : Boolean(s.verifyEmailUrl.trim()),
+        wechatConfigured: Boolean(s.wechatAppId && s.wechatAppSecret && s.wechatRedirectUri),
+        wechatAppId: s.wechatAppId, wechatRedirectUri: s.wechatRedirectUri,
+      };
+    },
+  }),
+
+  login: defineAction({
+    description: "账号密码登录（手机号/邮箱/用户名均可）；输错 5 次锁定 15 分钟，坐席满时普通客服无法登录",
+    request: z.object({
+      account: z.string().trim().min(1).max(120),
+      password: z.string().min(1).max(100),
+      remember: z.boolean().default(true),
+    }),
+    response: loginResponse,
+    async handler(ctx, args) {
+      await ensureDefaultAdmin(ctx);
+      const account = await findAccountByLogin(ctx, args.account);
+      if (!account) return { ok: false, sessionToken: "", user: null, message: "账号不存在，请检查后重试，或先注册", seatFull: false };
+      if (account.enabled !== 1) return { ok: false, sessionToken: "", user: null, message: "账号已被停用，请联系管理员", seatFull: false };
+      try { assertLoginNotLocked(account); }
+      catch (e) { return { ok: false, sessionToken: "", user: null, message: e instanceof Error ? e.message : "账号已锁定", seatFull: false }; }
+      if (!(await verifyAccountPasswordHash(args.password, account.passwordHash))) {
+        return { ok: false, sessionToken: "", user: null, message: await recordFailedLogin(ctx, account), seatFull: false };
+      }
+      return finishLogin(ctx, account, args.remember);
+    },
+  }),
+
+  register: defineAction({
+    description: "注册新账号（手机号或邮箱 + 密码），注册即开通为普通客服并自动登录；重复注册同一手机号/邮箱会被拒绝",
+    request: z.object({
+      account: z.string().trim().min(1).max(120),
+      name: z.string().trim().min(1).max(30),
+      password: z.string().min(8).max(100),
+      confirmPassword: z.string().min(1).max(100),
+      code: z.string().trim().max(10).default(""),
+    }),
+    response: loginResponse,
+    async handler(ctx, args) {
+      await ensureDefaultAdmin(ctx);
+      const target = args.account.trim();
+      if (!isPhoneTarget(target) && !isEmailTarget(target)) {
+        throw new Error("注册账号请填手机号或邮箱");
+      }
+      if (args.password !== args.confirmPassword) throw new Error("两次输入的密码不一致，请重新输入");
+      const existing = await findAccountByLogin(ctx, target);
+      if (existing) throw new Error("该手机号/邮箱已注册，请直接登录或找回密码");
+      const db = ctx.db<typeof schema>();
+      const sameName = (await db.select().from(schema.accounts).limit(500))
+        .some((a) => a.name === args.name.trim());
+      if (sameName) throw new Error("该姓名已被使用，请换一个姓名或加区分（如小王2）");
+      const s = await loadSettings(ctx);
+      // 发送服务已配置时注册必须验码；未配置时用密码开通并在界面明示
+      if (verifyChannelConfigured(s, target)) {
+        if (!args.code) throw new Error("请先获取并填写验证码");
+        await consumeVerificationCode(ctx, target, "register", args.code);
+      }
+      const inserted = await db.insert(schema.accounts).values({
+        username: target,
+        name: args.name.trim(),
+        phone: isPhoneTarget(target) ? target : "",
+        email: isEmailTarget(target) ? target : "",
+        role: "agent",
+        passwordHash: await hashAccountPassword(args.password),
+        mustChangePassword: 0,
+        enabled: 1,
+        agentName: args.name.trim(),
+      }).returning();
+      const account = inserted[0];
+      if (!account) throw new Error("注册失败，请重试");
+      await ensureSeatForAccount(ctx, account.name, target);
+      await logAccountEvent(ctx, account.name, account.name, "注册账号", target);
+      return finishLogin(ctx, account, true);
+    },
+  }),
+
+  sendVerificationCode: defineAction({
+    description: "发送验证码（登录/注册/找回密码）：真实生成存库、10 分钟过期；发送服务未配置时明确报错不假装成功",
+    request: z.object({
+      target: z.string().trim().min(1).max(120),
+      purpose: z.enum(["login", "register", "reset"]),
+    }),
+    response: z.object({ ok: z.boolean(), configured: z.boolean(), message: z.string() }),
+    async handler(ctx, args) {
+      await ensureDefaultAdmin(ctx);
+      const target = args.target.trim();
+      if (!isPhoneTarget(target) && !isEmailTarget(target)) {
+        throw new Error("请填写正确的手机号或邮箱");
+      }
+      const s = await loadSettings(ctx);
+      if (!verifyChannelConfigured(s, target)) {
+        return {
+          ok: false, configured: false,
+          message: isPhoneTarget(target)
+            ? "未配置短信发送服务，验证码暂不可用。请管理员在「设置 → 成员管理 → 验证码发送服务」中配置后使用，或改用账号密码登录。"
+            : "未配置邮箱发送服务，验证码暂不可用。请管理员在「设置 → 成员管理 → 验证码发送服务」中配置后使用，或改用账号密码登录。",
+        };
+      }
+      const existing = await findAccountByLogin(ctx, target);
+      if (args.purpose === "register" && existing) throw new Error("该手机号/邮箱已注册，请直接登录");
+      if (args.purpose !== "register" && !existing) throw new Error("未找到该手机号/邮箱绑定的账号");
+      if (existing && existing.enabled !== 1) throw new Error("账号已被停用，请联系管理员");
+      const db = ctx.db<typeof schema>();
+      const recent = (await db.select().from(schema.verificationCodes)
+        .where(eq(schema.verificationCodes.target, target)).orderBy(desc(schema.verificationCodes.id)).limit(20))
+        .filter((r) => r.purpose === args.purpose);
+      const last = recent[0];
+      if (last && Date.now() - last.createdAt.getTime() < 60000) {
+        throw new Error("验证码发送太频繁，请 60 秒后再试");
+      }
+      if (recent.filter((r) => Date.now() - r.createdAt.getTime() < 3600000).length >= 5) {
+        throw new Error("验证码发送次数过多，请 1 小时后再试");
+      }
+      // 新码作废旧码
+      for (const r of recent) {
+        if (!r.consumedAt) {
+          await db.update(schema.verificationCodes).set({ consumedAt: new Date() })
+            .where(eq(schema.verificationCodes.id, r.id));
+        }
+      }
+      const code = String(100000 + (crypto.getRandomValues(new Uint32Array(1))[0] ?? 0) % 900000);
+      const inserted = await db.insert(schema.verificationCodes).values({
+        target, purpose: args.purpose,
+        codeHash: await hashAccountPassword(code),
+        expiresAt: new Date(Date.now() + CODE_TTL_MINUTES * 60000),
+      }).returning({ id: schema.verificationCodes.id });
+      try {
+        await deliverVerificationCode(s, target, code, args.purpose);
+      } catch (e) {
+        // 发送失败则作废该码，不留可用验证码冒充已发送
+        const id = inserted[0]?.id;
+        if (id) await db.update(schema.verificationCodes).set({ consumedAt: new Date() })
+          .where(eq(schema.verificationCodes.id, id));
+        throw e;
+      }
+      return { ok: true, configured: true, message: `验证码已发送，${CODE_TTL_MINUTES} 分钟内有效` };
+    },
+  }),
+
+  loginWithCode: defineAction({
+    description: "手机号/邮箱验证码登录：真实比对存库验证码（过期/次数超限拒绝），坐席满时普通客服无法登录",
+    request: z.object({
+      target: z.string().trim().min(1).max(120),
+      code: z.string().trim().min(1).max(10),
+      remember: z.boolean().default(true),
+    }),
+    response: loginResponse,
+    async handler(ctx, args) {
+      await ensureDefaultAdmin(ctx);
+      const account = await findAccountByLogin(ctx, args.target.trim());
+      if (!account) return { ok: false, sessionToken: "", user: null, message: "未找到该手机号/邮箱绑定的账号", seatFull: false };
+      if (account.enabled !== 1) return { ok: false, sessionToken: "", user: null, message: "账号已被停用，请联系管理员", seatFull: false };
+      try { assertLoginNotLocked(account); }
+      catch (e) { return { ok: false, sessionToken: "", user: null, message: e instanceof Error ? e.message : "账号已锁定", seatFull: false }; }
+      await consumeVerificationCode(ctx, args.target.trim(), "login", args.code.trim());
+      return finishLogin(ctx, account, args.remember);
+    },
+  }),
+
+  resetPasswordWithCode: defineAction({
+    description: "忘记密码：用绑定手机号/邮箱的验证码重置新密码，重置后旧会话全部失效",
+    request: z.object({
+      target: z.string().trim().min(1).max(120),
+      code: z.string().trim().min(1).max(10),
+      newPassword: z.string().min(8).max(100),
+      confirmPassword: z.string().min(1).max(100),
+    }),
+    response: z.object({ ok: z.boolean(), message: z.string() }),
+    async handler(ctx, args) {
+      await ensureDefaultAdmin(ctx);
+      if (args.newPassword !== args.confirmPassword) throw new Error("两次输入的新密码不一致，请重新输入");
+      const account = await findAccountByLogin(ctx, args.target.trim());
+      if (!account) throw new Error("未找到该手机号/邮箱绑定的账号");
+      await consumeVerificationCode(ctx, args.target.trim(), "reset", args.code.trim());
+      const db = ctx.db<typeof schema>();
+      await db.update(schema.accounts).set({
+        passwordHash: await hashAccountPassword(args.newPassword),
+        mustChangePassword: 0, failedAttempts: 0, lockedUntil: null, updatedAt: new Date(),
+      }).where(eq(schema.accounts.id, account.id));
+      await deleteAccountSessions(ctx, account.id);
+      await setSeatPresence(ctx, account.agentName, "offline");
+      ctx.invalidateQueries();
+      return { ok: true, message: "密码已重置，请用新密码登录" };
+    },
+  }),
+
+  getSession: defineAction({
+    description: "校验当前登录会话并返回当前账号（刷新保持登录）",
+    request: z.object({ sessionToken: sessionTokenField }),
+    response: z.object({ user: accountOut.nullable() }),
+    async handler(ctx, args) {
+      const account = await optionalAuth(ctx, args.sessionToken);
+      return { user: account ? accountToOut(account) : null };
+    },
+  }),
+
+  logout: defineAction({
+    description: "退出登录：会话真实失效，坐席下线腾出位置",
+    request: z.object({ sessionToken: sessionTokenField }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const account = await optionalAuth(ctx, args.sessionToken);
+      if (args.sessionToken) {
+        const db = ctx.db<typeof schema>();
+        await db.delete(schema.sessions).where(eq(schema.sessions.id, await sha256Hex(args.sessionToken)));
+      }
+      if (account) await setSeatPresence(ctx, account.agentName, "offline");
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  setMyPresence: defineAction({
+    description: "切换自己的在线状态（在线/忙碌/离线）；坐席满时上线被拒绝并提示坐席已满",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      presence: z.enum(["online", "busy", "offline"]),
+    }),
+    response: z.object({ ok: z.boolean(), presence: z.enum(["online", "busy", "offline"]) }),
+    async handler(ctx, args) {
+      const account = await requireAuth(ctx, args.sessionToken);
+      const s = await loadSettings(ctx);
+      const seat = s.agents.find((a) => a.name === account.agentName);
+      if (args.presence !== "offline" && seat && seat.presence === "offline") {
+        const onlineSeats = s.agents.filter((a) => a.enabled && a.presence !== "offline").length;
+        if (onlineSeats >= s.seatLimit) {
+          throw new Error(`坐席已满（在线 ${onlineSeats}/${s.seatLimit}），请管理员强制下线不在岗的客服后重试`);
+        }
+      }
+      await setSeatPresence(ctx, account.agentName, args.presence);
+      ctx.invalidateQueries();
+      return { ok: true, presence: args.presence };
+    },
+  }),
+
+  listAccounts: defineAction({
+    description: "成员列表（管理员）：账号、角色、启停、在线状态与坐席占用",
+    request: z.object({ sessionToken: sessionTokenField }),
+    response: z.object({
+      items: z.array(accountOut.extend({
+        presence: z.enum(["online", "busy", "offline", "none"]),
+        loggedIn: z.boolean(), locked: z.boolean(),
+      })),
+      onlineSeats: z.number(), seatLimit: z.number(),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.accounts).orderBy(asc(schema.accounts.id)).limit(500);
+      const sessionRows = await db.select().from(schema.sessions).limit(2000);
+      const now = Date.now();
+      const loggedInIds = new Set(sessionRows.filter((x) => x.expiresAt.getTime() > now).map((x) => x.accountId));
+      const s = await loadSettings(ctx);
+      return {
+        items: rows.map((a) => ({
+          ...accountToOut(a),
+          presence: s.agents.find((x) => x.name === a.agentName)?.presence ?? "none" as const,
+          loggedIn: loggedInIds.has(a.id),
+          locked: Boolean(a.lockedUntil && a.lockedUntil.getTime() > now),
+        })),
+        onlineSeats: s.agents.filter((a) => a.enabled && a.presence !== "offline").length,
+        seatLimit: s.seatLimit,
+      };
+    },
+  }),
+
+  createAccount: defineAction({
+    description: "管理员添加成员：登录账号（手机号或邮箱）、姓名、角色、初始密码（至少 6 位），首次登录提示改密码",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      account: z.string().trim().min(1).max(120),
+      name: z.string().trim().min(1).max(30),
+      role: roleEnum.default("agent"),
+      password: z.string().min(6).max(100),
+    }),
+    response: z.object({ ok: z.boolean(), user: accountOut }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken, { admin: true });
+      const target = args.account.trim();
+      if (!isPhoneTarget(target) && !isEmailTarget(target)) {
+        throw new Error("登录账号请填手机号或邮箱");
+      }
+      if (await findAccountByLogin(ctx, target)) throw new Error("该登录账号已存在");
+      const db = ctx.db<typeof schema>();
+      const sameName = (await db.select().from(schema.accounts).limit(500))
+        .some((a) => a.name === args.name.trim());
+      if (sameName) throw new Error("该姓名已被使用，请换一个姓名或加区分（如小王2）");
+      const inserted = await db.insert(schema.accounts).values({
+        username: target,
+        name: args.name.trim(),
+        phone: isPhoneTarget(target) ? target : "",
+        email: isEmailTarget(target) ? target : "",
+        role: args.role,
+        passwordHash: await hashAccountPassword(args.password),
+        mustChangePassword: 1,
+        enabled: 1,
+        agentName: args.name.trim(),
+      }).returning();
+      const account = inserted[0];
+      if (!account) throw new Error("添加成员失败，请重试");
+      await ensureSeatForAccount(ctx, account.name, target);
+      await logAccountEvent(ctx, authUser.name, account.name, "添加成员",
+        `${target} · ${account.role === "admin" ? "管理员" : "普通客服"}`);
+      ctx.invalidateQueries();
+      return { ok: true, user: accountToOut(account) };
+    },
+  }),
+
+  updateAccount: defineAction({
+    description: "管理员修改成员姓名/角色/手机号/邮箱；至少保留一个启用的管理员",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      id: z.number().int().positive(),
+      name: z.string().trim().min(1).max(30),
+      role: roleEnum,
+      phone: z.string().trim().max(20).default(""),
+      email: z.string().trim().max(120).default(""),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const me = await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.accounts).limit(500);
+      const target = rows.find((a) => a.id === args.id);
+      if (!target) throw new Error("成员不存在");
+      if (args.phone && !isPhoneTarget(args.phone)) throw new Error("请输入正确的 11 位手机号");
+      if (args.email && !isEmailTarget(args.email)) throw new Error("请输入正确的邮箱地址");
+      if (rows.some((a) => a.id !== args.id && a.name === args.name.trim())) {
+        throw new Error("该姓名已被使用，请换一个姓名或加区分");
+      }
+      for (const value of [args.phone, args.email]) {
+        if (value && rows.some((a) => a.id !== args.id
+          && (a.username.toLowerCase() === value.toLowerCase() || a.phone === value || a.email.toLowerCase() === value.toLowerCase()))) {
+          throw new Error("该手机号/邮箱已被其他账号使用");
+        }
+      }
+      if (target.role === "admin" && args.role !== "admin"
+        && rows.filter((a) => a.role === "admin" && a.enabled === 1).length <= 1) {
+        throw new Error("至少保留一个管理员账号，不能把唯一的管理员改成普通客服");
+      }
+      if (target.id === me.id && args.role !== "admin") {
+        throw new Error("不能把自己的管理员角色改掉，请由其他管理员操作");
+      }
+      await db.update(schema.accounts).set({
+        name: args.name.trim(), role: args.role,
+        phone: args.phone, email: args.email, updatedAt: new Date(),
+      }).where(eq(schema.accounts.id, args.id));
+      await logAccountEvent(ctx, me.name, args.name.trim(),
+        target.role !== args.role ? "切换角色" : "修改成员",
+        target.role !== args.role
+          ? `${target.role === "admin" ? "管理员" : "普通客服"} → ${args.role === "admin" ? "管理员" : "普通客服"}`
+          : "姓名/联系方式已更新");
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  resetAccountPassword: defineAction({
+    description: "管理员重置成员密码（至少 6 位）：该成员全部会话立即失效被踢下线，首次登录提示改密码",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      id: z.number().int().positive(),
+      password: z.string().min(6).max(100),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db<typeof schema>();
+      const target = (await db.select().from(schema.accounts).where(eq(schema.accounts.id, args.id)))[0];
+      if (!target) throw new Error("成员不存在");
+      await db.update(schema.accounts).set({
+        passwordHash: await hashAccountPassword(args.password),
+        mustChangePassword: 1, failedAttempts: 0, lockedUntil: null, updatedAt: new Date(),
+      }).where(eq(schema.accounts.id, args.id));
+      await deleteAccountSessions(ctx, args.id);
+      await setSeatPresence(ctx, target.agentName, "offline");
+      await logAccountEvent(ctx, authUser.name, target.name, "重置密码", "旧会话已全部失效");
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  setAccountEnabled: defineAction({
+    description: "管理员停用/启用成员：停用后立即登不进去且现有会话失效；至少保留一个启用的管理员",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      id: z.number().int().positive(),
+      enabled: z.boolean(),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const me = await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.accounts).limit(500);
+      const target = rows.find((a) => a.id === args.id);
+      if (!target) throw new Error("成员不存在");
+      if (!args.enabled) {
+        if (target.id === me.id) throw new Error("不能停用自己的账号");
+        if (target.role === "admin"
+          && rows.filter((a) => a.role === "admin" && a.enabled === 1).length <= 1) {
+          throw new Error("至少保留一个启用的管理员账号，不能停用唯一的管理员");
+        }
+      }
+      await db.update(schema.accounts).set({ enabled: args.enabled ? 1 : 0, updatedAt: new Date() })
+        .where(eq(schema.accounts.id, args.id));
+      if (!args.enabled) {
+        await deleteAccountSessions(ctx, args.id);
+        await setSeatPresence(ctx, target.agentName, "offline");
+      }
+      await logAccountEvent(ctx, me.name, target.name, args.enabled ? "启用成员" : "停用成员",
+        args.enabled ? "" : "现有会话已失效");
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deleteAccount: defineAction({
+    description: "管理员移除成员：删除后登录不了且不可恢复；至少保留一个管理员，不能删自己",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      id: z.number().int().positive(),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const me = await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.accounts).limit(500);
+      const target = rows.find((a) => a.id === args.id);
+      if (!target) throw new Error("成员不存在");
+      if (target.id === me.id) throw new Error("不能删除自己的账号");
+      if (target.role === "admin" && rows.filter((a) => a.role === "admin").length <= 1) {
+        throw new Error("至少保留一个管理员账号，不能删光管理员");
+      }
+      await deleteAccountSessions(ctx, args.id);
+      await db.delete(schema.accounts).where(eq(schema.accounts.id, args.id));
+      await logAccountEvent(ctx, me.name, target.name, "移除成员", target.username);
+      // 同步移除坐席（保留至少一位坐席名单，避免工作台无接待人）
+      const s = await loadSettings(ctx);
+      if (s.agents.length > 1 && s.agents.some((a) => a.name === target.agentName)) {
+        await persistSettings(ctx, {
+          ...s, avatarUrls: {},
+          agents: s.agents.filter((a) => a.name !== target.agentName),
+        });
+      } else {
+        await setSeatPresence(ctx, target.agentName, "offline");
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  forceOfflineAccount: defineAction({
+    description: "管理员强制下线成员：会话失效、坐席离线腾出位置（不能强制下线自己）",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      id: z.number().int().positive(),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const me = await requireAuth(ctx, args.sessionToken, { admin: true });
+      if (args.id === me.id) throw new Error("不能强制下线自己");
+      const db = ctx.db<typeof schema>();
+      const target = (await db.select().from(schema.accounts).where(eq(schema.accounts.id, args.id)))[0];
+      if (!target) throw new Error("成员不存在");
+      await deleteAccountSessions(ctx, args.id);
+      await setSeatPresence(ctx, target.agentName, "offline");
+      await logAccountEvent(ctx, me.name, target.name, "强制下线", "会话已失效，坐席已腾出");
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  listAccountEvents: defineAction({
+    description: "成员操作记录（管理员）：添加/修改/切换角色/重置密码/停用启用/移除/强制下线，最新在前",
+    request: z.object({ sessionToken: sessionTokenField }),
+    response: z.object({
+      items: z.array(z.object({
+        id: z.number(), actor: z.string(), target: z.string(),
+        action: z.string(), detail: z.string(), createdAt: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.accountEvents)
+        .orderBy(desc(schema.accountEvents.id)).limit(100);
+      return { items: rows.map((r) => ({
+        id: r.id, actor: r.actor, target: r.target, action: r.action,
+        detail: r.detail, createdAt: r.createdAt.toISOString(),
+      })) };
+    },
+  }),
+
   getSettings: defineAction({
     description: "读取客服系统设置（品牌、欢迎语、AI 模式、渠道、客服成员、AI HTTP 工具）",
-    request: z.object({}),
+    request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({ settings: settingsSchema }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const s = await loadSettings(ctx);
       const avatarUrls: Record<string, string> = {};
       for (const [name, key] of Object.entries(s.avatarOverrides)) {
@@ -611,8 +1419,12 @@ export const Actions = {
         ...s,
         httpTools: s.httpTools.map((t) => ({ ...t, authValue: "", hasAuth: Boolean(t.authValue) })),
         wechatAppSecret: "", hasWechatSecret: Boolean(s.wechatAppSecret),
-        // 密码哈希绝不下发前端，只给「是否已设置」标记
-        accountPasswordHash: "", hasAccountPassword: Boolean(s.accountPasswordHash),
+        // 验证码发送服务 token 只存服务端，回读只给是否已配置标记
+        verifySmsToken: "", hasVerifySmsToken: Boolean(s.verifySmsToken),
+        verifyEmailToken: "", hasVerifyEmailToken: Boolean(s.verifyEmailToken),
+        // 账号安全区展示当前登录账号绑定的手机号/邮箱；密码哈希绝不下发
+        accountPhone: authUser.phone, accountEmail: authUser.email,
+        accountPasswordHash: "", hasAccountPassword: true,
         avatarUrls,
       } };
     },
@@ -620,9 +1432,11 @@ export const Actions = {
 
   saveSettings: defineAction({
     description: "保存客服系统设置",
-    request: z.object({ settings: settingsSchema }),
+    request: z.object({
+      sessionToken: sessionTokenField, settings: settingsSchema }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
       const prev = await loadSettings(ctx);
       const merged = {
@@ -636,6 +1450,10 @@ export const Actions = {
         accountPasswordHash: prev.accountPasswordHash,
         hasAccountPassword: false,
         twoFactorEnabled: prev.twoFactorEnabled,
+        verifySmsToken: args.settings.verifySmsToken || prev.verifySmsToken || "",
+        hasVerifySmsToken: false,
+        verifyEmailToken: args.settings.verifyEmailToken || prev.verifyEmailToken || "",
+        hasVerifyEmailToken: false,
         avatarOverrides: prev.avatarOverrides,
         avatarUrls: {},
         memberLevels: prev.memberLevels,
@@ -651,10 +1469,22 @@ export const Actions = {
         throw new Error(`坐席已满：当前在线 ${onlineSeats} 人，已超过坐席上限 ${merged.seatLimit} 个，请先将不在岗的客服强制离线再上线`);
       }
       merged.agents = merged.agents.map((a) => ({ ...a, online: a.enabled && a.presence !== "offline" }));
+      // 管理员在坐席名单里把某人切到离线 = 强制下线：其登录会话立即失效（不踢自己）
+      const forcedOffline = merged.agents
+        .filter((a) => a.presence === "offline"
+          && prev.agents.some((x) => x.name === a.name && x.presence !== "offline")
+          && a.name !== authUser.agentName)
+        .map((a) => a.name);
       const data = JSON.stringify(merged);
       const existing = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
       if (existing[0]) await db.update(schema.settings).set({ data }).where(eq(schema.settings.id, 1));
       else await db.insert(schema.settings).values({ id: 1, data });
+      if (forcedOffline.length) {
+        const accountRows = await db.select().from(schema.accounts).limit(500);
+        for (const row of accountRows) {
+          if (forcedOffline.includes(row.agentName)) await deleteAccountSessions(ctx, row.id);
+        }
+      }
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -663,42 +1493,34 @@ export const Actions = {
   /* ---- 账号安全：敏感操作先验证身份（当前密码，服务端校验） ---- */
   verifyAccountPassword: defineAction({
     description: "身份验证：核对当前登录密码是否正确（敏感操作前一步，不改变任何数据）",
-    request: z.object({ password: z.string().min(1).max(100) }),
+    request: z.object({
+      sessionToken: sessionTokenField, password: z.string().min(1).max(100) }),
     response: z.object({ ok: z.boolean(), hasPassword: z.boolean() }),
     async handler(ctx, args) {
-      const s = await loadSettings(ctx);
-      if (!s.accountPasswordHash) return { ok: false, hasPassword: false };
-      return { ok: await verifyAccountPasswordHash(args.password, s.accountPasswordHash), hasPassword: true };
-    },
-  }),
-
-  setInitialAccountPassword: defineAction({
-    description: "首次设置登录密码（二次确认，只存哈希）；已设置过密码时拒绝，改密走 changeAccountPassword",
-    request: z.object({
-      newPassword: z.string().min(8).max(100),
-      confirmPassword: z.string().min(1).max(100),
-    }),
-    response: z.object({ ok: z.boolean() }),
-    async handler(ctx, args) {
-      const s = await loadSettings(ctx);
-      if (s.accountPasswordHash) throw new Error("登录密码已设置，修改密码请先验证当前密码");
-      if (args.newPassword !== args.confirmPassword) throw new Error("两次输入的密码不一致，请重新输入");
-      await updateAccountSecurity(ctx, { accountPasswordHash: await hashAccountPassword(args.newPassword) });
-      return { ok: true };
+      const authUser = await requireAuth(ctx, args.sessionToken, { allowMustChange: true });
+      return { ok: await verifyAccountPasswordHash(args.password, authUser.passwordHash), hasPassword: true };
     },
   }),
 
   changeAccountPhone: defineAction({
     description: "修改账号手机号（必须先验证当前密码，服务端复验）",
     request: z.object({
+      sessionToken: sessionTokenField,
       currentPassword: z.string().min(1).max(100),
       phone: z.string().trim().regex(/^1[3-9]\d{9}$/, "请输入正确的 11 位手机号"),
     }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
-      const s = await loadSettings(ctx);
-      await requireVerifiedAccount(s, args.currentPassword);
-      await updateAccountSecurity(ctx, { accountPhone: args.phone });
+      const authUser = await requireAuth(ctx, args.sessionToken, { allowMustChange: true });
+      if (!(await verifyAccountPasswordHash(args.currentPassword, authUser.passwordHash))) {
+        throw new Error("密码错误，请重试");
+      }
+      const clash = await findAccountByLogin(ctx, args.phone);
+      if (clash && clash.id !== authUser.id) throw new Error("该手机号已被其他账号使用");
+      const db = ctx.db<typeof schema>();
+      await db.update(schema.accounts).set({ phone: args.phone, updatedAt: new Date() })
+        .where(eq(schema.accounts.id, authUser.id));
+      ctx.invalidateQueries();
       return { ok: true };
     },
   }),
@@ -706,14 +1528,22 @@ export const Actions = {
   changeAccountEmail: defineAction({
     description: "修改账号邮箱（必须先验证当前密码，服务端复验）",
     request: z.object({
+      sessionToken: sessionTokenField,
       currentPassword: z.string().min(1).max(100),
       email: z.string().trim().max(120).regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/, "请输入正确的邮箱地址"),
     }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
-      const s = await loadSettings(ctx);
-      await requireVerifiedAccount(s, args.currentPassword);
-      await updateAccountSecurity(ctx, { accountEmail: args.email });
+      const authUser = await requireAuth(ctx, args.sessionToken, { allowMustChange: true });
+      if (!(await verifyAccountPasswordHash(args.currentPassword, authUser.passwordHash))) {
+        throw new Error("密码错误，请重试");
+      }
+      const clash = await findAccountByLogin(ctx, args.email);
+      if (clash && clash.id !== authUser.id) throw new Error("该邮箱已被其他账号使用");
+      const db = ctx.db<typeof schema>();
+      await db.update(schema.accounts).set({ email: args.email, updatedAt: new Date() })
+        .where(eq(schema.accounts.id, authUser.id));
+      ctx.invalidateQueries();
       return { ok: true };
     },
   }),
@@ -721,16 +1551,27 @@ export const Actions = {
   changeAccountPassword: defineAction({
     description: "修改登录密码（必须先验证当前密码，新密码二次确认，只存哈希）",
     request: z.object({
+      sessionToken: sessionTokenField,
       currentPassword: z.string().min(1).max(100),
       newPassword: z.string().min(8).max(100),
       confirmPassword: z.string().min(1).max(100),
     }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
-      const s = await loadSettings(ctx);
-      await requireVerifiedAccount(s, args.currentPassword);
+      const authUser = await requireAuth(ctx, args.sessionToken, { allowMustChange: true });
+      if (!(await verifyAccountPasswordHash(args.currentPassword, authUser.passwordHash))) {
+        throw new Error("当前密码错误，请重试");
+      }
       if (args.newPassword !== args.confirmPassword) throw new Error("两次输入的新密码不一致，请重新输入");
-      await updateAccountSecurity(ctx, { accountPasswordHash: await hashAccountPassword(args.newPassword) });
+      if (args.newPassword === args.currentPassword) throw new Error("新密码不能与当前密码相同");
+      const db = ctx.db<typeof schema>();
+      await db.update(schema.accounts).set({
+        passwordHash: await hashAccountPassword(args.newPassword),
+        mustChangePassword: 0, failedAttempts: 0, lockedUntil: null, updatedAt: new Date(),
+      }).where(eq(schema.accounts.id, authUser.id));
+      // 改密码后其他设备会话失效，当前会话保留
+      await deleteAccountSessions(ctx, authUser.id, args.sessionToken);
+      ctx.invalidateQueries();
       return { ok: true };
     },
   }),
@@ -738,30 +1579,37 @@ export const Actions = {
   setTwoFactorEnabled: defineAction({
     description: "双重认证开关：验证码通道未配置时开启被拒绝并保持关闭；关闭必须先验证当前密码",
     request: z.object({
+      sessionToken: sessionTokenField,
       enabled: z.boolean(),
       currentPassword: z.string().max(100).default(""),
     }),
     response: z.object({ ok: z.boolean(), twoFactorEnabled: z.boolean(), message: z.string() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const s = await loadSettings(ctx);
       if (args.enabled) {
-        // 短信/邮箱验证码通道尚未配置：明确拒绝，开关保持原状态，绝不假装已开启
+        // 登录二次验证尚未开通：明确拒绝，开关保持原状态，绝不假装已开启
         return {
           ok: false, twoFactorEnabled: s.twoFactorEnabled,
-          message: "短信/邮箱验证码通道未配置，双重认证暂不可用，开关保持关闭",
+          message: "双重认证登录验证尚未开通，开关保持关闭",
         };
       }
-      await requireVerifiedAccount(s, args.currentPassword);
-      await updateAccountSecurity(ctx, { twoFactorEnabled: false });
+      if (!(await verifyAccountPasswordHash(args.currentPassword, authUser.passwordHash))) {
+        throw new Error("密码错误，请重试");
+      }
+      await persistSettings(ctx, { ...s, avatarUrls: {}, twoFactorEnabled: false });
+      ctx.invalidateQueries();
       return { ok: true, twoFactorEnabled: false, message: "双重认证已关闭" };
     },
   }),
 
   mySummary: defineAction({
     description: "「我的」页数字：今日接待（当天有客服发消息或接入记录的真实对话数）与待处理工单（未关闭的真实工单数），演示数据不计入",
-    request: z.object({ timeZone: z.string().max(64).default("Asia/Shanghai") }),
+    request: z.object({
+      sessionToken: sessionTokenField, timeZone: z.string().max(64).default("Asia/Shanghai") }),
     response: z.object({ todayHandled: z.number(), openTickets: z.number() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       let timeZone = args.timeZone;
       try { new Intl.DateTimeFormat("en-US", { timeZone }); } catch { timeZone = "Asia/Shanghai"; }
@@ -772,11 +1620,12 @@ export const Actions = {
         return Date.UTC(get("year"), get("month") - 1, get("day"));
       };
       const todayKey = dayKey(new Date());
-      const realConvIds = new Set(
-        (await db.select({ id: schema.conversations.id, isDemo: schema.conversations.isDemo })
-          .from(schema.conversations).limit(2000))
-          .filter((c) => c.isDemo !== 1).map((c) => c.id),
-      );
+      const realConvs = (await db.select({
+        id: schema.conversations.id, isDemo: schema.conversations.isDemo, assignee: schema.conversations.assignee,
+      }).from(schema.conversations).limit(2000)).filter((c) => c.isDemo !== 1);
+      const realConvIds = new Set(realConvs.map((c) => c.id));
+      const assigneeOf = new Map(realConvs.map((c) => [c.id, c.assignee]));
+      const ownOnly = authUser.role !== "admin";
       // 今日接待以实际接待记录为准：客服当日发送的消息，或当日接入的系统记录
       // （updateConversation 接入时落「客服 X 已接入」）；对话创建日期不影响，
       // 昨日创建、今日才接待的对话计入今日。AI/访客消息不算人工接待。
@@ -787,13 +1636,21 @@ export const Actions = {
       const handledToday = new Set<number>();
       for (const m of msgs) {
         if (!realConvIds.has(m.conversationId) || dayKey(m.createdAt) !== todayKey) continue;
-        if (m.sender === "agent" || (m.sender === "system" && /^客服 .+ 已接入$/.test(m.body))) {
+        if (ownOnly) {
+          // 普通客服只看自己的：自己接入记录，或自己接待对话里的客服消息
+          if ((m.sender === "system" && m.body === `客服 ${authUser.agentName} 已接入`)
+            || (m.sender === "agent" && assigneeOf.get(m.conversationId) === authUser.agentName)) {
+            handledToday.add(m.conversationId);
+          }
+        } else if (m.sender === "agent" || (m.sender === "system" && /^客服 .+ 已接入$/.test(m.body))) {
           handledToday.add(m.conversationId);
         }
       }
-      const openTickets = (await db.select({ status: schema.tickets.status, isDemo: schema.tickets.isDemo })
-        .from(schema.tickets).limit(1000))
-        .filter((t) => t.isDemo !== 1 && t.status !== "已关闭").length;
+      const openTickets = (await db.select({
+        status: schema.tickets.status, isDemo: schema.tickets.isDemo, owner: schema.tickets.owner,
+      }).from(schema.tickets).limit(1000))
+        .filter((t) => t.isDemo !== 1 && t.status !== "已关闭"
+          && (!ownOnly || t.owner === authUser.agentName || t.owner === "")).length;
       return { todayHandled: handledToday.size, openTickets };
     },
   }),
@@ -801,12 +1658,14 @@ export const Actions = {
   setAvatar: defineAction({
     description: "上传更换某人的头像（本地图片文件，存入 blobs 并记录覆盖关系）",
     request: z.object({
+      sessionToken: sessionTokenField,
       name: z.string().trim().min(1).max(80),
       dataBase64: z.string().min(1).max(3000000),
       mimeType: z.enum(["image/jpeg", "image/png", "image/webp", "image/gif"]),
     }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const binary = atob(args.dataBase64);
       if (binary.length > 2 * 1024 * 1024) throw new Error("头像图片不能超过 2MB，请换一张较小的图片");
       const bytes = new Uint8Array(binary.length);
@@ -828,9 +1687,11 @@ export const Actions = {
 
   removeAvatar: defineAction({
     description: "删除某人上传的头像，恢复默认照片头像",
-    request: z.object({ name: z.string().trim().min(1).max(80) }),
+    request: z.object({
+      sessionToken: sessionTokenField, name: z.string().trim().min(1).max(80) }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const s = await loadSettings(ctx);
       const oldKey = s.avatarOverrides[args.name];
       if (!oldKey) return { ok: true };
@@ -847,12 +1708,13 @@ export const Actions = {
      配置公网 https 版本清单地址后才真正查询最新版，绝不伪造下载/安装成功 ---- */
   getVersionInfo: defineAction({
     description: "读取当前版本号、更新时间、更新服务器配置状态与历史版本更新记录",
-    request: z.object({}),
+    request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
       currentVersion: z.string(), updatedAt: z.string(), updateServerConfigured: z.boolean(),
       history: z.array(z.object({ version: z.string(), date: z.string(), notes: z.array(z.string()) })),
     }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const s = await loadSettings(ctx);
       return {
         currentVersion: CURRENT_VERSION, updatedAt: CURRENT_VERSION_DATE,
@@ -864,13 +1726,14 @@ export const Actions = {
 
   checkUpdate: defineAction({
     description: "检查更新：未配置更新服务器时明确提示并返回内置版本；已配置时查询版本清单并比较版本号",
-    request: z.object({}),
+    request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
       status: z.enum(["not_configured", "up_to_date", "update_available", "error"]),
       currentVersion: z.string(), latestVersion: z.string(),
       notes: z.array(z.string()), message: z.string(),
     }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const s = await loadSettings(ctx);
       const urlText = s.updateServerUrl.trim();
       if (!urlText) {
@@ -912,9 +1775,11 @@ export const Actions = {
 
   applyUpdate: defineAction({
     description: "立即更新（接口层）：当前环境无法直接安装新版时明确说明，不伪造更新成功",
-    request: z.object({ version: z.string().max(30).default("") }),
+    request: z.object({
+      sessionToken: sessionTokenField, version: z.string().max(30).default("") }),
     response: z.object({ ok: z.boolean(), message: z.string() }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const s = await loadSettings(ctx);
       if (!s.updateServerUrl.trim()) {
         return { ok: false, message: "未配置更新服务，当前为内置版本，无法在线更新" };
@@ -926,11 +1791,13 @@ export const Actions = {
   setMemberLevel: defineAction({
     description: "手动设置客户会员等级（0 普通 / 1 银卡 / 2 金卡 / 3 钻石卡，等级名称可在设置中改）",
     request: z.object({
+      sessionToken: sessionTokenField,
       name: z.string().trim().min(1).max(80),
       level: z.number().int().min(0).max(3),
     }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const s = await loadSettings(ctx);
       const memberLevels = { ...s.memberLevels };
       if (args.level === 0) delete memberLevels[args.name];
@@ -943,9 +1810,10 @@ export const Actions = {
 
   listConversations: defineAction({
     description: "列出全部对话（含最后一条消息预览），按最近更新倒序",
-    request: z.object({}),
+    request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({ conversations: z.array(convOut) }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.conversations).orderBy(desc(schema.conversations.updatedAt)).limit(200);
       const msgs = await db.select().from(schema.messages).orderBy(desc(schema.messages.id)).limit(1000);
@@ -964,9 +1832,11 @@ export const Actions = {
 
   getConversation: defineAction({
     description: "读取单个对话及其全部消息",
-    request: z.object({ id: z.number().int().positive() }),
+    request: z.object({
+      sessionToken: sessionTokenField, id: z.number().int().positive() }),
     response: z.object({ conversation: convOut.nullable(), messages: z.array(msgOut) }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.conversations).where(eq(schema.conversations.id, args.id));
       const row = rows[0];
@@ -1150,18 +2020,22 @@ export const Actions = {
   agentSend: defineAction({
     description: "客服在工作台回复访客（自动接入对话）；已被他人接入时拒绝抢接，模拟失败时消息落库为未送达并写明原因",
     request: z.object({
+      sessionToken: sessionTokenField,
       conversationId: z.number().int().positive(), body: z.string().trim().min(1).max(2000),
       agentName: z.string().max(30).default("我"),
       simulateFailure: z.enum(["none", "blocked", "platform"]).default("none"),
     }),
     response: z.object({ ok: z.boolean(), delivered: z.boolean(), failureReason: z.string() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.conversations).where(eq(schema.conversations.id, args.conversationId));
       const conv = rows[0];
       if (!conv) throw new Error("对话不存在");
+      // 接待身份以登录账号为准，不信任前端传入的 agentName
+      const agentName = authUser.agentName;
       // 抢接保护：已被另一位客服接待时，回复不静默抢走
-      if (conv.status === "active" && conv.assignee && conv.assignee !== args.agentName) {
+      if (conv.status === "active" && conv.assignee && conv.assignee !== agentName) {
         throw new Error(`已被 ${conv.assignee} 接入`);
       }
       if (conv.status !== "active") assertCanAccept(await loadSettings(ctx));
@@ -1170,7 +2044,7 @@ export const Actions = {
         ? { deliveryStatus: "failed", failureReason }
         : { deliveryStatus: "sent", failureReason: "" });
       await db.update(schema.conversations).set({
-        status: "active", assignee: conv.assignee || args.agentName, unread: 0, updatedAt: new Date(),
+        status: "active", assignee: conv.assignee || agentName, unread: 0, updatedAt: new Date(),
       }).where(eq(schema.conversations.id, conv.id));
       ctx.invalidateQueries();
       return { ok: true, delivered: !failureReason, failureReason };
@@ -1180,11 +2054,13 @@ export const Actions = {
   retryMessage: defineAction({
     description: "重试发送一条未送达消息；模拟失败时仍未送达并更新原因，正常时标记已送达",
     request: z.object({
+      sessionToken: sessionTokenField,
       messageId: z.number().int().positive(),
       simulateFailure: z.enum(["none", "blocked", "platform"]).default("none"),
     }),
     response: z.object({ ok: z.boolean(), delivered: z.boolean(), failureReason: z.string() }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId));
       const msg = rows[0];
@@ -1201,9 +2077,11 @@ export const Actions = {
 
   autoAssign: defineAction({
     description: "按分配策略自动分配对话：轮流分配按最大接待数比例摊、优先分配按名单顺序；排队开启时接满不派单；回头客可优先派给上次客服",
-    request: z.object({ conversationId: z.number().int().positive() }),
+    request: z.object({
+      sessionToken: sessionTokenField, conversationId: z.number().int().positive() }),
     response: z.object({ assigned: z.string(), message: z.string() }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       const conv = (await db.select().from(schema.conversations)
         .where(eq(schema.conversations.id, args.conversationId)))[0];
@@ -1258,6 +2136,7 @@ export const Actions = {
   updateConversation: defineAction({
     description: "更新对话状态、接待客服、标签、备注或满意度评分（客服接入对话时清零未读，点开预览不清）",
     request: z.object({
+      sessionToken: sessionTokenField,
       id: z.number().int().positive(),
       status: statusEnum.optional(),
       assignee: z.string().max(30).optional(),
@@ -1269,7 +2148,10 @@ export const Actions = {
     }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
+      // 接入身份以登录账号为准：不能替别人接入
+      if (args.intent === "accept") args = { ...args, assignee: authUser.agentName };
       if (args.intent === "accept") {
         const existing = (await db.select().from(schema.conversations)
           .where(eq(schema.conversations.id, args.id)))[0];
@@ -1303,12 +2185,13 @@ export const Actions = {
 
   listKnowledge: defineAction({
     description: "列出知识库问答",
-    request: z.object({}),
+    request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({ items: z.array(z.object({
       id: z.number(), question: z.string(), answer: z.string(), category: z.string(),
       enabled: z.boolean(), hits: z.number(), isDemo: z.boolean(),
     })) }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.knowledge).orderBy(desc(schema.knowledge.updatedAt)).limit(500);
       return { items: rows.map((r) => ({ id: r.id, question: r.question, answer: r.answer, category: r.category, enabled: r.enabled === 1, hits: r.hits, isDemo: r.isDemo === 1 })) };
@@ -1318,6 +2201,7 @@ export const Actions = {
   saveKnowledge: defineAction({
     description: "新增或修改一条知识库问答",
     request: z.object({
+      sessionToken: sessionTokenField,
       id: z.number().int().positive().optional(),
       question: z.string().trim().min(1).max(300),
       answer: z.string().trim().min(1).max(3000),
@@ -1326,6 +2210,7 @@ export const Actions = {
     }),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
       if (args.id) {
         const existing = (await db.select().from(schema.knowledge).where(eq(schema.knowledge.id, args.id)))[0];
@@ -1349,9 +2234,11 @@ export const Actions = {
 
   deleteKnowledge: defineAction({
     description: "删除一条知识库问答",
-    request: z.object({ id: z.number().int().positive() }),
+    request: z.object({
+      sessionToken: sessionTokenField, id: z.number().int().positive() }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
       await db.delete(schema.knowledge).where(eq(schema.knowledge.id, args.id));
       ctx.invalidateQueries();
@@ -1362,6 +2249,7 @@ export const Actions = {
   previewKnowledgeImport: defineAction({
     description: "从公开网页 URL 或粘贴的文档文本生成知识库问答草稿，草稿不落库、不生效，须逐条确认后才加入知识库",
     request: z.object({
+      sessionToken: sessionTokenField,
       source: z.enum(["url", "text"]),
       url: z.string().trim().max(500).default(""),
       text: z.string().max(20000).default(""),
@@ -1372,6 +2260,7 @@ export const Actions = {
       drafts: z.array(z.object({ question: z.string(), answer: z.string(), category: z.string() })),
     }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       let content = "";
       let sourceLabel = "";
       if (args.source === "url") {
@@ -1398,14 +2287,15 @@ export const Actions = {
 
   listPhrases: defineAction({
     description: "列出当前客服可见的快捷话术（团队话术全员可见，个人话术仅本人可见）",
-    request: z.object({}),
+    request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({ items: z.array(z.object({
       id: z.number(), title: z.string(), body: z.string(), category: z.string(),
       scope: z.enum(["team", "personal"]), owner: z.string(), isDemo: z.boolean(),
     })) }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
-      const me = (await loadSettings(ctx)).agents[0]?.name ?? "我";
+      const me = authUser.agentName;
       const rows = await db.select().from(schema.phrases).orderBy(desc(schema.phrases.id)).limit(300);
       return {
         items: rows
@@ -1418,6 +2308,7 @@ export const Actions = {
   savePhrase: defineAction({
     description: "新增或修改一条快捷话术，可选团队话术（全员可见）或个人话术（仅本人可见）",
     request: z.object({
+      sessionToken: sessionTokenField,
       id: z.number().int().positive().optional(),
       title: z.string().trim().min(1).max(80),
       body: z.string().trim().min(1).max(2000),
@@ -1426,13 +2317,20 @@ export const Actions = {
     }),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
-      const me = (await loadSettings(ctx)).agents[0]?.name ?? "我";
+      const me = authUser.agentName;
+      if (args.scope === "team" && authUser.role !== "admin") {
+        throw new Error("团队话术只有管理员可以添加或修改，你可以管理自己的个人话术");
+      }
       const owner = args.scope === "personal" ? me : "";
       if (args.id) {
         const existing = (await db.select().from(schema.phrases).where(eq(schema.phrases.id, args.id)))[0];
         if (existing && existing.scope === "personal" && existing.owner !== me) {
           throw new Error("这是其他客服的个人话术，你无权修改");
+        }
+        if (existing && existing.scope === "team" && authUser.role !== "admin") {
+          throw new Error("团队话术只有管理员可以修改");
         }
         // 改过内容的模板话术视为用户自己的，不再算演示数据
         const adopted = existing && (existing.title !== args.title || existing.body !== args.body || existing.category !== args.category);
@@ -1452,14 +2350,19 @@ export const Actions = {
 
   deletePhrase: defineAction({
     description: "删除一条快捷话术（他人的个人话术不可删）",
-    request: z.object({ id: z.number().int().positive() }),
+    request: z.object({
+      sessionToken: sessionTokenField, id: z.number().int().positive() }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
-      const me = (await loadSettings(ctx)).agents[0]?.name ?? "我";
+      const me = authUser.agentName;
       const existing = (await db.select().from(schema.phrases).where(eq(schema.phrases.id, args.id)))[0];
       if (existing && existing.scope === "personal" && existing.owner !== me) {
         throw new Error("这是其他客服的个人话术，你无权删除");
+      }
+      if (existing && existing.scope === "team" && authUser.role !== "admin") {
+        throw new Error("团队话术只有管理员可以删除");
       }
       await db.delete(schema.phrases).where(eq(schema.phrases.id, args.id));
       ctx.invalidateQueries();
@@ -1469,7 +2372,7 @@ export const Actions = {
 
   listTickets: defineAction({
     description: "列出全部工单（含负责人、处理记录时间线与演示标记，前端默认隐藏演示工单）",
-    request: z.object({}),
+    request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({ items: z.array(z.object({
       id: z.number(), title: z.string(), description: z.string(), contact: z.string(),
       priority: z.enum(["低", "普通", "高", "紧急"]),
@@ -1482,7 +2385,8 @@ export const Actions = {
         operator: z.string(), detail: z.string(), createdAt: z.string(),
       })),
     })) }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.tickets).orderBy(desc(schema.tickets.updatedAt)).limit(300);
       const events = await db.select().from(schema.ticketEvents).orderBy(asc(schema.ticketEvents.id)).limit(3000);
@@ -1507,6 +2411,7 @@ export const Actions = {
   saveTicket: defineAction({
     description: "新建或更新工单（访客留言也可生成工单）；状态只能向前流转，变更会留处理记录",
     request: z.object({
+      sessionToken: sessionTokenField,
       id: z.number().int().positive().optional(),
       title: z.string().trim().min(1).max(200),
       description: z.string().max(3000).default(""),
@@ -1518,7 +2423,9 @@ export const Actions = {
     }),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
+      args = { ...args, agentName: authUser.agentName };
       if (args.id) {
         const existing = await getTicket(ctx, args.id);
         assertTicketStatusForward(existing.status, args.status);
@@ -1559,13 +2466,16 @@ export const Actions = {
   claimTicket: defineAction({
     description: "客服认领工单成为负责人（已被他人认领则拒绝）",
     request: z.object({
+      sessionToken: sessionTokenField,
       id: z.number().int().positive(),
       agentName: z.string().trim().min(1).max(30),
     }),
     response: z.object({ ok: z.boolean(), owner: z.string() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       const s = await loadSettings(ctx);
+      args = { ...args, agentName: authUser.agentName };
       if (!s.agents.some((a) => a.name === args.agentName)) throw new Error("认领人不在团队成员中");
       const ticket = await getTicket(ctx, args.id);
       if (ticket.owner === args.agentName) return { ok: true, owner: ticket.owner };
@@ -1582,14 +2492,17 @@ export const Actions = {
   transferTicket: defineAction({
     description: "负责人把工单转交给团队成员中的另一位客服",
     request: z.object({
+      sessionToken: sessionTokenField,
       id: z.number().int().positive(),
       agentName: z.string().trim().min(1).max(30),
       toAgent: z.string().trim().min(1).max(30),
     }),
     response: z.object({ ok: z.boolean(), owner: z.string() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       const s = await loadSettings(ctx);
+      args = { ...args, agentName: authUser.agentName };
       if (!s.agents.some((a) => a.name === args.toAgent)) throw new Error("转交对象不在团队成员中");
       const ticket = await getTicket(ctx, args.id);
       if (!ticket.owner) throw new Error("工单还没被认领，请先认领再转交");
@@ -1607,13 +2520,16 @@ export const Actions = {
   updateTicketStatus: defineAction({
     description: "变更工单状态（待处理→处理中→已解决→已关闭单向流转，不可回退），并留处理记录",
     request: z.object({
+      sessionToken: sessionTokenField,
       id: z.number().int().positive(),
       status: ticketStatusEnum,
       agentName: z.string().trim().min(1).max(30),
     }),
     response: z.object({ ok: z.boolean(), status: ticketStatusEnum }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
+      args = { ...args, agentName: authUser.agentName };
       const ticket = await getTicket(ctx, args.id);
       assertTicketStatusForward(ticket.status, args.status);
       if (args.status === ticket.status) return { ok: true, status: ticket.status };
@@ -1629,15 +2545,17 @@ export const Actions = {
   addTicketNote: defineAction({
     description: "给工单添加一条备注，记入处理记录时间线",
     request: z.object({
+      sessionToken: sessionTokenField,
       id: z.number().int().positive(),
       agentName: z.string().trim().min(1).max(30),
       body: z.string().trim().min(1).max(1000),
     }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       await getTicket(ctx, args.id);
-      await addTicketEvent(ctx, args.id, "note", args.agentName, args.body);
+      await addTicketEvent(ctx, args.id, "note", authUser.agentName, args.body);
       await db.update(schema.tickets).set({ updatedAt: new Date() }).where(eq(schema.tickets.id, args.id));
       ctx.invalidateQueries();
       return { ok: true };
@@ -1646,9 +2564,11 @@ export const Actions = {
 
   deleteTicket: defineAction({
     description: "删除工单（连同其处理记录）",
-    request: z.object({ id: z.number().int().positive() }),
+    request: z.object({
+      sessionToken: sessionTokenField, id: z.number().int().positive() }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
       await db.delete(schema.ticketEvents).where(eq(schema.ticketEvents.ticketId, args.id));
       await db.delete(schema.tickets).where(eq(schema.tickets.id, args.id));
@@ -1659,7 +2579,8 @@ export const Actions = {
 
   stats: defineAction({
     description: "客服数据统计：按时间范围（近7天/近30天/全部，按对话创建时间）统计总量、状态、渠道、满意度、AI 独立解决率、平均首次响应时长、转人工率与趋势，并给出核心指标与上一等长周期（今日对话与昨日）的环比：上期值、绝对差值、环比百分比与分母/样本数（演示数据不计入）",
-    request: z.object({ range: z.enum(["7d", "30d", "all"]).default("7d"), timeZone: z.string().max(64).default("Asia/Shanghai") }),
+    request: z.object({
+      sessionToken: sessionTokenField, range: z.enum(["7d", "30d", "all"]).default("7d"), timeZone: z.string().max(64).default("Asia/Shanghai") }),
     response: z.object({
       range: z.enum(["7d", "30d", "all"]),
       total: z.number(), todayCount: z.number(), bot: z.number(), waiting: z.number(), active: z.number(), closed: z.number(),
@@ -1690,6 +2611,7 @@ export const Actions = {
       }),
     }),
     async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       // 日期按查看者时区（客户端传入）分桶，服务器时区不影响「今日/近7天」口径
       let timeZone = args.timeZone;
@@ -1710,14 +2632,17 @@ export const Actions = {
       const inPrevRange = (d: Date) => prevStartKey != null && rangeStartKey != null
         && dayKey(d) >= prevStartKey && dayKey(d) < rangeStartKey;
       const allConvs = await db.select().from(schema.conversations).limit(2000);
-      const realConvs = allConvs.filter((c) => c.isDemo !== 1);
+      // 普通客服只看自己的数据（自己接待的对话）；管理员看全部
+      const realConvs = allConvs.filter((c) => c.isDemo !== 1
+        && (authUser.role === "admin" || c.assignee === authUser.agentName));
       const convs = realConvs.filter((c) => inRange(c.createdAt));
       const prevConvs = prevStartKey == null ? null : realConvs.filter((c) => inPrevRange(c.createdAt));
       const allMsgs = (await db.select({
         id: schema.messages.id, conversationId: schema.messages.conversationId,
         sender: schema.messages.sender, createdAt: schema.messages.createdAt,
       }).from(schema.messages).limit(10000)).sort((a, b) => a.id - b.id);
-      const realTickets = (await db.select().from(schema.tickets).limit(1000)).filter((t) => t.isDemo !== 1);
+      const realTickets = (await db.select().from(schema.tickets).limit(1000))
+        .filter((t) => t.isDemo !== 1 && (authUser.role === "admin" || t.owner === authUser.agentName));
       const tix = realTickets.filter((t) => inRange(t.createdAt));
       const prevTix = prevStartKey == null ? null : realTickets.filter((t) => inPrevRange(t.createdAt));
 
@@ -1969,6 +2894,7 @@ export const Actions = {
   testHttpTool: defineAction({
     description: "按 AI HTTP 工具规则测试调用用户配置的公网接口（13秒超时、1MB上限、3000字符截断）",
     request: z.object({
+      sessionToken: sessionTokenField,
       tool: httpTool,
       args: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.array(z.string())])).default({}),
       customer: z.object({
@@ -1978,6 +2904,7 @@ export const Actions = {
     }),
     response: z.object({ ok: z.boolean(), status: z.number(), body: z.string(), truncated: z.boolean(), error: z.string() }),
     async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       const stored = await loadSettings(ctx);
       const savedTool = stored.httpTools.find((x) => x.id === args.tool.id);
       // 已保存工具一律用服务端保存的 URL/方法/认证，客户端改地址不能带走凭据；
@@ -1989,9 +2916,10 @@ export const Actions = {
 
   loadStarter: defineAction({
     description: "载入常用问答与快捷话术模板（已有的不重复添加），供用户改成自己的内容",
-    request: z.object({}),
+    request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({ ok: z.boolean(), knowledgeAdded: z.number(), phrasesAdded: z.number() }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
       const existingKb = await db.select().from(schema.knowledge).limit(500);
       const existingPh = await db.select().from(schema.phrases).limit(500);
@@ -2013,9 +2941,10 @@ export const Actions = {
 
   loadDemo: defineAction({
     description: "载入演示数据（示例对话、知识库、话术、工单），仅在用户主动点击时执行",
-    request: z.object({}),
+    request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({ ok: z.boolean() }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
       const now = Date.now();
       const existingKb = await db.select().from(schema.knowledge).limit(500);
@@ -2071,11 +3000,12 @@ export const Actions = {
 
   demoSummary: defineAction({
     description: "统计当前演示数据条数（对话、工单、模板问答、模板话术），供一键清除前确认",
-    request: z.object({}),
+    request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
       conversations: z.number(), tickets: z.number(), knowledge: z.number(), phrases: z.number(), total: z.number(),
     }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
       const [convs, tix, kb, ph] = await Promise.all([
         db.select({ id: schema.conversations.id }).from(schema.conversations).where(eq(schema.conversations.isDemo, 1)),
@@ -2092,12 +3022,13 @@ export const Actions = {
 
   clearDemo: defineAction({
     description: "一键清除全部演示数据（演示对话及消息、演示工单及处理记录、模板问答与话术），不动真实数据",
-    request: z.object({}),
+    request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
       ok: z.boolean(), conversations: z.number(), messages: z.number(),
       tickets: z.number(), knowledge: z.number(), phrases: z.number(), total: z.number(),
     }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
       const demoConvs = await db.select({ id: schema.conversations.id }).from(schema.conversations)
         .where(eq(schema.conversations.isDemo, 1));

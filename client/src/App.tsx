@@ -20,7 +20,7 @@ import docsBannerImg from "./assets/docs-banner.jpg";
 import settingsPhotoImg from "./assets/settings-photo.jpg";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { api, type ApiResponse } from "./api";
+import { api, type ApiResponse, storedSessionToken, saveSessionToken, clearSessionToken } from "./api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { LanguageSwitch, LocaleContext, LOCALE_STORAGE_KEY, STRINGS, normalizeLocale, storedLocale, useLocale, type Locale } from "./i18n";
@@ -32,7 +32,8 @@ type Msg = ApiResponse<typeof api, "getConversation">["messages"][number];
 type Kb = ApiResponse<typeof api, "listKnowledge">["items"][number];
 type Phrase = ApiResponse<typeof api, "listPhrases">["items"][number];
 type Ticket = ApiResponse<typeof api, "listTickets">["items"][number];
-type View = "workbench" | "visitor" | "knowledge" | "tickets" | "customers" | "stats" | "docs" | "settings" | "mine" | "login";
+type View = "workbench" | "visitor" | "knowledge" | "tickets" | "customers" | "stats" | "docs" | "settings" | "mine" | "login" | "account";
+type CurrentUser = NonNullable<ApiResponse<typeof api, "getSession">["user"]>;
 
 const STATUS_COLOR: Record<string, string> = { bot: "#16a34a", waiting: "#f59e0b", active: "#2563eb", closed: "#94a3b8" };
 const CHANNELS = ["网站", "公众号", "小程序", "APP", "对话链接"] as const;
@@ -101,6 +102,39 @@ function persistSelectedConv(id: number | null) {
     if (id == null) localStorage.removeItem(SELECTED_CONV_STORAGE_KEY);
     else localStorage.setItem(SELECTED_CONV_STORAGE_KEY, String(id));
   } catch { /* 存储不可用时仅本次生效 */ }
+}
+
+/* 消息轮询自适应：当前对话可见时 3 秒轮询；页面切到后台（visibilityState
+   为 hidden）或对话不可见（不在工作台 / 访客聊天窗关闭）时放宽到 12 秒；
+   切回可见时立即拉取一次，之后恢复 3 秒。后台仍要轮询，所以消息查询需
+   refetchIntervalInBackground: true（默认后台会暂停，达不到 12 秒一拉）。
+   工单与数据页保持原 10 秒轮询，不走这里。 */
+const MESSAGE_POLL_VISIBLE_MS = 3000;
+const MESSAGE_POLL_BACKGROUND_MS = 12000;
+function usePageVisible(): boolean {
+  const [visible, setVisible] = useState(() => document.visibilityState === "visible");
+  useEffect(() => {
+    const onChange = () => setVisible(document.visibilityState === "visible");
+    document.addEventListener("visibilitychange", onChange);
+    onChange();
+    return () => document.removeEventListener("visibilitychange", onChange);
+  }, []);
+  return visible;
+}
+function messagePollInterval(pageVisible: boolean, conversationVisible: boolean): number {
+  return pageVisible && conversationVisible ? MESSAGE_POLL_VISIBLE_MS : MESSAGE_POLL_BACKGROUND_MS;
+}
+/* 从不可见切回可见时立即拉取一次（查询库默认切回不自动拉取）。
+   首次挂载不额外拉取，避免与首屏请求重复；回调里再挡正在进行的请求。 */
+function useRefetchOnVisible(visible: boolean, refetch: () => void) {
+  const refetchRef = useRef(refetch);
+  refetchRef.current = refetch;
+  const wasVisibleRef = useRef(visible);
+  useEffect(() => {
+    const wasVisible = wasVisibleRef.current;
+    wasVisibleRef.current = visible;
+    if (visible && !wasVisible) refetchRef.current();
+  }, [visible]);
 }
 
 function fmtTime(iso: string, locale: Locale = "zh-CN") {
@@ -385,6 +419,30 @@ type SdkState = {
 export function App() {
   const qc = useQueryClient();
   const [view, setView] = useState<View>("workbench");
+  // 登录会话：令牌存浏览器（记住登录=localStorage），刷新后用 getSession 恢复；
+  // 未登录只显示登录页，工作台任何页面都进不去；初始密码未改时先强制改密。
+  const [sessionToken, setSessionToken] = useState(storedSessionToken);
+  const authStatusQ = useQuery({ queryKey: ["authStatus"], queryFn: () => api.authStatus({}) });
+  const sessionQ = useQuery({
+    queryKey: ["session", sessionToken], enabled: sessionToken !== "",
+    queryFn: () => api.getSession({ sessionToken }), refetchInterval: 30000,
+  });
+  const currentUser: CurrentUser | null = sessionQ.data?.user ?? null;
+  const authed = Boolean(currentUser && !currentUser.mustChangePassword);
+  const isAdmin = currentUser?.role === "admin";
+  useEffect(() => {
+    if (sessionToken && sessionQ.isSuccess && !sessionQ.data.user) {
+      clearSessionToken();
+      setSessionToken("");
+    }
+  }, [sessionToken, sessionQ.isSuccess, sessionQ.data]);
+  // 普通客服打不开管理页面：误入时回到工作台
+  useEffect(() => {
+    if (currentUser?.role === "agent"
+      && ["visitor", "knowledge", "customers", "docs", "settings", "login"].includes(view)) {
+      setView("workbench");
+    }
+  }, [currentUser, view]);
   // 设置页未保存拦截：有未保存分组时切页先确认，避免修改静默丢失
   const [settingsDirty, setSettingsDirty] = useState(false);
   const [pendingNav, setPendingNav] = useState<View | null>(null);
@@ -399,10 +457,18 @@ export function App() {
   const [notifications, setNotificationsState] = useState<SysNotification[]>(storedNotifications);
   const setNotifications = (list: SysNotification[]) => { persistNotifications(list); setNotificationsState(list); };
   const unreadNotifications = notifications.filter((n) => !n.read).length;
-  const ticketsQ = useQuery({ queryKey: ["tickets"], queryFn: () => api.listTickets({}), refetchInterval: 10000 });
+  const ticketsQ = useQuery({ queryKey: ["tickets"], queryFn: () => api.listTickets({}), refetchInterval: 10000, enabled: authed });
   const openTicketCount = (ticketsQ.data?.items ?? []).filter((x) => !x.isDemo && (x.status === "待处理" || x.status === "处理中")).length;
-  const settingsQ = useQuery({ queryKey: ["settings"], queryFn: () => api.getSettings({}) });
-  const convsQ = useQuery({ queryKey: ["conversations"], queryFn: () => api.listConversations({}), refetchInterval: 3000 });
+  const settingsQ = useQuery({ queryKey: ["settings"], queryFn: () => api.getSettings({}), enabled: authed });
+  // 对话列表只在工作台可见：不在工作台或页面在后台时放宽轮询，切回立即拉取
+  const pageVisible = usePageVisible();
+  const convListVisible = pageVisible && view === "workbench";
+  const convsQ = useQuery({
+    queryKey: ["conversations"], queryFn: () => api.listConversations({}), enabled: authed,
+    refetchInterval: messagePollInterval(pageVisible, view === "workbench"),
+    refetchIntervalInBackground: true,
+  });
+  useRefetchOnVisible(convListVisible, () => { if (!convsQ.isFetching) void convsQ.refetch(); });
   const settings = settingsQ.data?.settings;
   const conversations = convsQ.data?.conversations ?? [];
   // 统一口径：待接入数与未读数都只算真实对话（演示数据不进角标/侧栏计数）
@@ -522,6 +588,23 @@ export function App() {
     toastTimer.current = setTimeout(() => setToast(""), 3000);
   };
   const invalidate = () => { void qc.invalidateQueries(); };
+  const handleLogin = (token: string, remember: boolean) => {
+    saveSessionToken(token, remember);
+    setSessionToken(token);
+    setView("workbench");
+    void qc.invalidateQueries();
+  };
+  const logout = useMutation({
+    mutationFn: () => api.logout({}),
+    onSettled: () => {
+      clearSessionToken();
+      setSessionToken("");
+      setSelectedConv(null);
+      setSettingsDirty(false);
+      setView("workbench");
+      qc.clear();
+    },
+  });
   // 头像操作：点击各处头像打开，上传更换（本地图片）或删除恢复默认照片
   const [avatarEditName, setAvatarEditName] = useState<string | null>(null);
   const avatarFileRef = useRef<HTMLInputElement>(null);
@@ -556,15 +639,54 @@ export function App() {
   ];
   // 手机底栏只放 5 个高频入口，其余收进「我的」，跟手机 App 一样
   // 未读提示统一小红点：对话 / 工单 / 我的同一式样，不再混用数字角标
-  const mobileNav: { key: View; label: string; icon: string; dot?: boolean }[] = [
+  const visibleNav = isAdmin ? nav : nav.filter((n) => ["workbench", "tickets", "stats"].includes(n.key));
+  const mobileNav: { key: View; label: string; icon: string; dot?: boolean }[] = isAdmin ? [
     { key: "workbench", label: t.navChats, icon: "chat", dot: chatBadge > 0 },
     { key: "tickets", label: t.navTickets, icon: "ticket", dot: openTicketCount > 0 },
     { key: "customers", label: t.navCustomers, icon: "users" },
     { key: "stats", label: t.navStats, icon: "chart" },
     { key: "mine", label: t.navMine, icon: "user", dot: unreadNotifications > 0 },
+  ] : [
+    { key: "workbench", label: t.navChats, icon: "chat", dot: chatBadge > 0 },
+    { key: "tickets", label: t.navTickets, icon: "ticket", dot: openTicketCount > 0 },
+    { key: "stats", label: t.navStats, icon: "chart" },
+    { key: "mine", label: t.navMine, icon: "user", dot: unreadNotifications > 0 },
   ];
-  const mobileActive: View = ["visitor", "knowledge", "docs", "settings", "login"].includes(view) ? "mine" : view;
+  const mobileActive: View = ["visitor", "knowledge", "docs", "settings", "login", "account"].includes(view) ? "mine" : view;
   const chatOpenMobile = view === "workbench" && selectedConv != null;
+
+  // 未登录：只显示登录页（注册/找回密码/验证码/微信扫码都在登录页内）
+  if (!sessionToken || (sessionQ.isSuccess && !currentUser)) {
+    return (
+      <LocaleContext.Provider value={{ locale, t, setLocale: applyLocale }}>
+        <LoginPage status={authStatusQ.data} statusLoading={authStatusQ.isLoading} onLogin={handleLogin} />
+      </LocaleContext.Provider>
+    );
+  }
+  if (!currentUser) {
+    return (
+      <LocaleContext.Provider value={{ locale, t, setLocale: applyLocale }}>
+        <div className="flex min-h-screen items-center justify-center bg-[var(--bg)] px-6 text-center text-sm text-[var(--dim)]">
+          {sessionQ.isError ? (
+            <span>
+              {t.loadFail}
+              <button className={`${btnCls} ml-3`} onClick={() => void sessionQ.refetch()}>{t.reload}</button>
+            </span>
+          ) : t.loading}
+        </div>
+      </LocaleContext.Provider>
+    );
+  }
+  // 初始密码未改：强制先改密码，改完才能进工作台
+  if (currentUser.mustChangePassword) {
+    return (
+      <LocaleContext.Provider value={{ locale, t, setLocale: applyLocale }}>
+        <ForceChangePassword user={currentUser} brandName={authStatusQ.data?.brandName ?? "聚众客服"}
+          onDone={() => { void sessionQ.refetch(); invalidate(); }}
+          onLogout={() => logout.mutate()} />
+      </LocaleContext.Provider>
+    );
+  }
 
   return (
     <LocaleContext.Provider value={{ locale, t, setLocale: applyLocale }}>
@@ -580,7 +702,7 @@ export function App() {
           </div>
         </div>
         <nav className="mt-4 flex-1 space-y-1 px-3" aria-label={t.mainNav}>
-          {nav.map((n) => (
+          {visibleNav.map((n) => (
             <button key={n.key} onClick={() => navigate(n.key)} aria-current={view === n.key}
               className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-sm ${view === n.key ? "bg-white/15 font-semibold" : "text-white/70 hover:bg-white/10"}`}>
               <Icon name={n.icon} size={19} />{n.label}
@@ -594,10 +716,26 @@ export function App() {
             <Icon name="user" size={19} />{t.sysNotifications}
             {unreadNotifications > 0 ? <span aria-hidden className="ml-auto h-2 w-2 shrink-0 rounded-full bg-red-500" /> : null}
           </button>
-          <button onClick={() => navigate("login")} aria-current={view === "login"}
-            className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-sm ${view === "login" ? "bg-white/15 font-semibold" : "text-white/70 hover:bg-white/10"}`}>
-            <Icon name="bolt" size={19} />{t.wechatLogin}
-          </button>
+          {isAdmin && (
+            <button onClick={() => navigate("login")} aria-current={view === "login"}
+              className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-sm ${view === "login" ? "bg-white/15 font-semibold" : "text-white/70 hover:bg-white/10"}`}>
+              <Icon name="bolt" size={19} />{t.wechatLogin}
+            </button>
+          )}
+          <div className="mt-2 flex items-center gap-2.5 rounded-lg bg-white/10 px-3 py-2.5">
+            <Avatar name={currentUser.agentName} size={32} />
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-sm font-semibold">{currentUser.name}</span>
+              <span className="block truncate text-[11px] text-white/60">
+                {currentUser.role === "admin" ? t.roleAdmin : t.roleAgent} · {currentUser.username}
+              </span>
+            </span>
+            <button aria-label={t.logout} title={t.logout} disabled={logout.isPending}
+              className="shrink-0 rounded-lg px-2 py-1.5 text-xs font-medium text-white/80 hover:bg-white/10"
+              onClick={() => logout.mutate()}>
+              {t.logout}
+            </button>
+          </div>
         </div>
         <div className="px-5 pb-5">
           <LanguageSwitch dark />
@@ -614,7 +752,7 @@ export function App() {
             </div>
           ) : <p className="px-6 py-16 text-center text-sm text-[var(--dim)]">{t.loading}</p>
         ) : view === "workbench" ? (
-          <Workbench conversations={conversations} settings={settings} selected={selectedConv} setSelected={setSelectedConv}
+          <Workbench conversations={conversations} settings={settings} currentUser={currentUser} selected={selectedConv} setSelected={setSelectedConv}
             goVisitor={() => navigate("visitor")} goSettings={() => navigate("settings")} goMine={() => navigate("mine")}
             notifications={notifications} setNotifications={setNotifications}
             liveAlert={liveAlert} setLiveAlert={setLiveAlert}
@@ -624,26 +762,28 @@ export function App() {
         ) : view === "knowledge" ? (
           <Knowledge toast={showToast} invalidate={invalidate} />
         ) : view === "tickets" ? (
-          <Tickets settings={settings} toast={showToast} invalidate={invalidate} />
+          <Tickets settings={settings} currentUser={currentUser} toast={showToast} invalidate={invalidate} />
         ) : view === "customers" ? (
           <Customers settings={settings} conversations={conversations} toast={showToast} invalidate={invalidate} open={(id) => { setSelectedConv(id); navigate("workbench"); }} />
         ) : view === "stats" ? (
-          <Stats />
+          <Stats currentUser={currentUser} />
         ) : view === "docs" ? (
           <Docs settings={settings} sdk={sdk} goVisitor={() => navigate("visitor")} toast={showToast} />
         ) : view === "login" ? (
           <WeChatLogin settings={settings} goSettings={() => navigate("settings")} toast={showToast} />
         ) : view === "mine" ? (
-          <Mine settings={settings} conversations={conversations} go={navigate} toast={showToast} invalidate={invalidate}
-            notifications={notifications} setNotifications={setNotifications} />
+          <Mine settings={settings} conversations={conversations} currentUser={currentUser} go={navigate} toast={showToast} invalidate={invalidate}
+            notifications={notifications} setNotifications={setNotifications} onLogout={() => logout.mutate()} />
+        ) : view === "account" ? (
+          <AccountSecurityPage settings={settings} currentUser={currentUser} toast={showToast} invalidate={invalidate} />
         ) : (
-          <SettingsView settings={settings} toast={showToast} invalidate={invalidate} onDirtyChange={setSettingsDirty} />
+          <SettingsView settings={settings} currentUser={currentUser} toast={showToast} invalidate={invalidate} onDirtyChange={setSettingsDirty} />
         )}
       </main>
 
       {/* 手机底栏：5 个入口；打开对话时隐藏，聊天全屏 */}
       {!chatOpenMobile && (
-        <nav aria-label={t.mainNav} className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-[var(--border)] bg-[var(--surface)] pb-safe md:hidden">
+        <nav aria-label={t.mainNav} className={`fixed inset-x-0 bottom-0 z-40 grid ${mobileNav.length === 5 ? "grid-cols-5" : "grid-cols-4"} border-t border-[var(--border)] bg-[var(--surface)] pb-safe md:hidden`}>
           {mobileNav.map((n) => (
             <button key={n.key} onClick={() => navigate(n.key)} aria-current={mobileActive === n.key}
               className={`relative flex min-w-0 flex-col items-center gap-0.5 py-1.5 text-[11px] transition-colors active:opacity-60 ${mobileActive === n.key ? "font-semibold text-[var(--accent)]" : "text-[var(--dim)]"}`}>
@@ -709,6 +849,435 @@ export function App() {
     </div>
     </AvatarContext.Provider>
     </LocaleContext.Provider>
+  );
+}
+
+/* ---------------- 登录 / 注册 / 找回密码 ----------------
+   账号密码、验证码、微信扫码三种登录方式；注册即开通普通客服；
+   验证码未配置发送服务时明确提示，不假装发送成功。 */
+type AuthStatus = ApiResponse<typeof api, "authStatus">;
+const authInputCls = "h-11 w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 text-sm max-md:text-base text-[var(--text)] outline-none transition focus:border-[var(--accent)] focus:ring-4 focus:ring-[var(--accent)]/15";
+function AuthField({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <label className="block">
+      <span className="mb-1.5 block text-[13px] font-medium text-[var(--text)]">{label}</span>
+      {children}
+    </label>
+  );
+}
+function LoginPage({ status, statusLoading, onLogin }: {
+  status: AuthStatus | undefined; statusLoading: boolean;
+  onLogin: (token: string, remember: boolean) => void;
+}) {
+  const { t } = useLocale();
+  const [mode, setMode] = useState<"login" | "register" | "forgot">("login");
+  const [tab, setTab] = useState<"password" | "code" | "wechat">("password");
+  const [account, setAccount] = useState("");
+  const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [remember, setRemember] = useState(true);
+  const [name, setName] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [code, setCode] = useState("");
+  const [wechatCode, setWechatCode] = useState("");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [countdown, setCountdown] = useState(0);
+  useEffect(() => {
+    if (countdown <= 0) return;
+    const timer = setTimeout(() => setCountdown(countdown - 1), 1000);
+    return () => clearTimeout(timer);
+  }, [countdown]);
+  const brandName = status?.brandName ?? "聚众客服";
+  const isPhone = /^1[3-9]\d{9}$/.test(account.trim());
+  const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(account.trim());
+  const channelConfigured = isPhone ? status?.smsConfigured : isEmail ? status?.emailConfigured : undefined;
+  const switchMode = (next: "login" | "register" | "forgot") => {
+    setMode(next); setError(""); setNotice(""); setCode("");
+  };
+  const fail = (e: unknown) => setError(e instanceof Error && e.message ? e.message : t.opFail);
+  const sendCode = async (purpose: "login" | "register" | "reset") => {
+    setError(""); setNotice("");
+    if (!isPhone && !isEmail) { setError(t.authErrTarget); return; }
+    setBusy(true);
+    try {
+      const r = await api.sendVerificationCode({ target: account.trim(), purpose });
+      if (!r.ok) { setError(r.message); return; }
+      setNotice(r.message);
+      setCountdown(60);
+    } catch (e) { fail(e); } finally { setBusy(false); }
+  };
+  const submitPassword = async () => {
+    setError(""); setNotice("");
+    if (!account.trim()) { setError(t.authErrAccount); return; }
+    if (!password) { setError(t.authErrPassword); return; }
+    setBusy(true);
+    try {
+      const r = await api.login({ account: account.trim(), password, remember });
+      if (!r.ok || !r.sessionToken) { setError(r.message); return; }
+      onLogin(r.sessionToken, remember);
+    } catch (e) { fail(e); } finally { setBusy(false); }
+  };
+  const submitCode = async () => {
+    setError(""); setNotice("");
+    if (!isPhone && !isEmail) { setError(t.authErrTarget); return; }
+    if (!code.trim()) { setError(t.authErrCode); return; }
+    setBusy(true);
+    try {
+      const r = await api.loginWithCode({ target: account.trim(), code: code.trim(), remember });
+      if (!r.ok || !r.sessionToken) { setError(r.message); return; }
+      onLogin(r.sessionToken, remember);
+    } catch (e) { fail(e); } finally { setBusy(false); }
+  };
+  const submitRegister = async () => {
+    setError(""); setNotice("");
+    if (!name.trim()) { setError(t.authErrName); return; }
+    if (!isPhone && !isEmail) { setError(t.authErrTarget); return; }
+    if (password.length < 8) { setError(t.authErrPasswordShort); return; }
+    if (password !== confirmPassword) { setError(t.authErrPasswordMismatch); return; }
+    if (channelConfigured && !code.trim()) { setError(t.authErrCode); return; }
+    setBusy(true);
+    try {
+      const r = await api.register({
+        account: account.trim(), name: name.trim(), password, confirmPassword, code: code.trim(),
+      });
+      if (!r.ok || !r.sessionToken) { setError(r.message); return; }
+      onLogin(r.sessionToken, true);
+    } catch (e) { fail(e); } finally { setBusy(false); }
+  };
+  const submitForgot = async () => {
+    setError(""); setNotice("");
+    if (!isPhone && !isEmail) { setError(t.authErrTarget); return; }
+    if (!code.trim()) { setError(t.authErrCode); return; }
+    if (password.length < 8) { setError(t.authErrPasswordShort); return; }
+    if (password !== confirmPassword) { setError(t.authErrPasswordMismatch); return; }
+    setBusy(true);
+    try {
+      const r = await api.resetPasswordWithCode({
+        target: account.trim(), code: code.trim(), newPassword: password, confirmPassword,
+      });
+      setNotice(r.message);
+      setMode("login"); setTab("password"); setPassword(""); setConfirmPassword(""); setCode("");
+    } catch (e) { fail(e); } finally { setBusy(false); }
+  };
+  const submitWechatExchange = async () => {
+    setError(""); setNotice("");
+    if (!wechatCode.trim()) { setError(t.wechatCodeLabel); return; }
+    setBusy(true);
+    try {
+      const r = await api.wechatLoginExchange({ code: wechatCode.trim(), state: "" });
+      if (!r.ok) { setError(r.error); return; }
+      setNotice(`已获取微信用户信息（${r.nickname || r.openid}）。微信扫码目前为接口层，工作台登录请用账号密码。`);
+    } catch (e) { fail(e); } finally { setBusy(false); }
+  };
+  const passwordInput = (label: string, value: string, setValue: (v: string) => void,
+    placeholder: string, autoComplete: string, onEnter?: () => void) => (
+    <AuthField label={label}>
+      <span className="relative block">
+        <input aria-label={label} type={showPassword ? "text" : "password"} autoComplete={autoComplete}
+          className={`${authInputCls} pr-16`} placeholder={placeholder} value={value}
+          onChange={(e) => setValue(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter" && onEnter) onEnter(); }} />
+        <button type="button" aria-label={showPassword ? t.loginHidePassword : t.loginShowPassword}
+          className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[var(--dim)] hover:bg-[var(--surface2)]"
+          onClick={() => setShowPassword(!showPassword)}>
+          {showPassword ? t.loginHidePassword : t.loginShowPassword}
+        </button>
+      </span>
+    </AuthField>
+  );
+  const codeRow = (purpose: "login" | "register" | "reset") => (
+    <AuthField label={t.loginCode}>
+      <span className="flex gap-2">
+        <input {...FIELDS.loginWithCode.code} aria-label={t.loginCode} inputMode="numeric" autoComplete="one-time-code"
+          className={authInputCls} placeholder={t.loginCodePh} value={code}
+          onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))} />
+        <button type="button" disabled={busy || countdown > 0}
+          className="h-11 shrink-0 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 text-sm font-medium text-[var(--accent)] disabled:opacity-50"
+          onClick={() => void sendCode(purpose)}>
+          {countdown > 0 ? t.loginResendCode(countdown) : t.loginSendCode}
+        </button>
+      </span>
+    </AuthField>
+  );
+  const title = mode === "register" ? t.registerTitle : mode === "forgot" ? t.forgotTitle : t.loginWelcome;
+  const subtitle = mode === "register" ? t.registerSubtitle : mode === "forgot" ? t.forgotSubtitle : t.loginSubtitle;
+  return (
+    <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
+      <div className="mx-auto grid min-h-screen w-full max-w-6xl items-center gap-8 px-4 py-6 sm:px-6 lg:grid-cols-[1.05fr_1fr] lg:py-10">
+        {/* 桌面品牌区 */}
+        <section aria-label={brandName} className="relative hidden h-[660px] overflow-hidden rounded-[28px] lg:block">
+          <img src={visitorHero} alt="客服人员佩戴耳机接待客户" className="absolute inset-0 h-full w-full object-cover" />
+          <div className="absolute inset-0 bg-[var(--navy)]/72" />
+          <div className="relative flex h-full flex-col justify-between p-9 text-white">
+            <div>
+              <p className="text-2xl font-bold">{brandName}</p>
+              <p className="mt-1 text-sm text-white/70">{t.tagline}</p>
+            </div>
+            <ul className="space-y-3.5 text-[15px] font-medium">
+              {[t.loginBrandLine1, t.loginBrandLine2, t.loginBrandLine3].map((line) => (
+                <li key={line} className="flex items-center gap-3">
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/15">
+                    <Icon name="bolt" size={15} />
+                  </span>{line}
+                </li>
+              ))}
+            </ul>
+          </div>
+        </section>
+
+        {/* 登录卡片 */}
+        <section aria-label={title} className="mx-auto w-full max-w-[460px] rounded-[24px] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-[0_18px_50px_rgba(22,35,63,0.12)] sm:p-8">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <p className="truncate text-lg font-bold lg:hidden">{brandName}</p>
+              <h1 className="mt-1 text-[26px] font-bold leading-tight">{title}</h1>
+              <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">{subtitle}</p>
+            </div>
+            <LanguageSwitch />
+          </div>
+          <img src={visitorHero} alt="客服人员佩戴耳机接待客户"
+            className="mt-5 h-28 w-full rounded-2xl object-cover lg:hidden" />
+
+          {mode === "login" && (
+            <div className="mt-6 grid grid-cols-3 rounded-full bg-[var(--surface2)] p-1" role="tablist" aria-label={t.loginSubmit}>
+              {([["password", t.loginTabPassword], ["code", t.loginTabCode], ["wechat", t.loginTabWechat]] as const).map(([k, label]) => (
+                <button key={k} role="tab" aria-selected={tab === k}
+                  className={`h-9 rounded-full text-sm transition ${tab === k ? "bg-[var(--surface)] font-semibold shadow-sm" : "text-[var(--dim)]"}`}
+                  onClick={() => { setTab(k); setError(""); setNotice(""); }}>
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {error && (
+            <p role="alert" className="mt-5 rounded-xl bg-red-500/10 px-3.5 py-2.5 text-sm font-medium leading-relaxed text-red-700 dark:text-red-300">{error}</p>
+          )}
+          {notice && (
+            <p role="status" className="mt-5 rounded-xl bg-emerald-500/10 px-3.5 py-2.5 text-sm font-medium leading-relaxed text-emerald-700 dark:text-emerald-300">{notice}</p>
+          )}
+          {mode === "login" && status?.defaultPasswordActive && (
+            <p role="alert" className="mt-5 rounded-xl bg-amber-500/12 px-3.5 py-2.5 text-sm leading-relaxed text-amber-800 dark:text-amber-200">
+              {t.loginDefaultHint}
+            </p>
+          )}
+
+          <div className="mt-6 space-y-4">
+            {mode === "register" && (
+              <AuthField label={t.registerName}>
+                <input {...FIELDS.register.name} aria-label={t.registerName} autoComplete="name"
+                  className={authInputCls} placeholder={t.registerNamePh} value={name}
+                  onChange={(e) => setName(e.target.value)} />
+              </AuthField>
+            )}
+            {!(mode === "login" && tab === "wechat") && (
+              <AuthField label={mode === "login" && tab === "password" ? t.loginAccount : t.loginCodeTarget}>
+                <input {...FIELDS.login.account} aria-label={mode === "login" && tab === "password" ? t.loginAccount : t.loginCodeTarget}
+                  autoComplete="username" className={authInputCls}
+                  placeholder={mode === "login" && tab === "password" ? t.loginAccountPh : t.loginCodeTargetPh}
+                  value={account} onChange={(e) => setAccount(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === "Enter" && mode === "login" && tab === "password") void submitPassword(); }} />
+              </AuthField>
+            )}
+
+            {mode === "login" && tab === "password" && (
+              <>
+                {passwordInput(t.loginPassword, password, setPassword, t.loginPasswordPh, "current-password", () => void submitPassword())}
+                <div className="flex items-center justify-between gap-3">
+                  <label className="flex cursor-pointer items-center gap-2 text-sm text-[var(--dim)]">
+                    <input type="checkbox" checked={remember} aria-label={t.loginRemember}
+                      className="h-4 w-4 accent-[var(--accent)]"
+                      onChange={(e) => setRemember(e.target.checked)} />
+                    {t.loginRemember}
+                  </label>
+                  <button type="button" className="text-sm font-medium text-[var(--accent)]"
+                    onClick={() => switchMode("forgot")}>{t.loginForgot}</button>
+                </div>
+                <button type="button" disabled={busy || statusLoading}
+                  className="h-11 w-full rounded-xl bg-[var(--accent)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
+                  onClick={() => void submitPassword()}>
+                  {busy ? t.loginSubmitting : t.loginSubmit}
+                </button>
+              </>
+            )}
+
+            {mode === "login" && tab === "code" && (
+              <>
+                {codeRow("login")}
+                {(isPhone || isEmail) && channelConfigured === false && (
+                  <p className="text-[13px] leading-relaxed text-amber-700 dark:text-amber-300">
+                    {isPhone ? "短信发送服务未配置，验证码暂不可用，请改用密码登录或联系管理员配置。" : "邮箱发送服务未配置，验证码暂不可用，请改用密码登录或联系管理员配置。"}
+                  </p>
+                )}
+                <label className="flex cursor-pointer items-center gap-2 text-sm text-[var(--dim)]">
+                  <input type="checkbox" checked={remember} aria-label={t.loginRemember}
+                    className="h-4 w-4 accent-[var(--accent)]"
+                    onChange={(e) => setRemember(e.target.checked)} />
+                  {t.loginRemember}
+                </label>
+                <button type="button" disabled={busy}
+                  className="h-11 w-full rounded-xl bg-[var(--accent)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
+                  onClick={() => void submitCode()}>
+                  {busy ? t.loginSubmitting : t.loginCodeSubmit}
+                </button>
+              </>
+            )}
+
+            {mode === "login" && tab === "wechat" && (
+              <>
+                <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-[var(--border)] bg-[var(--surface2)] px-4 py-8 text-center">
+                  <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-500/12 text-emerald-600">
+                    <Icon name="chat" size={28} />
+                  </span>
+                  <p className="text-sm font-medium">{status?.wechatConfigured ? t.wechatScanTip : t.wechatQrPlaceholder}</p>
+                  {!status?.wechatConfigured && (
+                    <p className="text-[13px] leading-relaxed text-[var(--dim)]">{t.wechatNotConfigured}</p>
+                  )}
+                </div>
+                <AuthField label={t.wechatCodeLabel}>
+                  <input {...FIELDS.wechatLoginExchange.code} aria-label={t.wechatCodeLabel} className={authInputCls} value={wechatCode}
+                    onChange={(e) => setWechatCode(e.target.value)} />
+                </AuthField>
+                <button type="button" disabled={busy}
+                  className="h-11 w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] text-[15px] font-semibold disabled:opacity-50"
+                  onClick={() => void submitWechatExchange()}>
+                  {t.wechatExchange}
+                </button>
+                <p className="text-xs leading-relaxed text-[var(--dim)]">{t.wechatExchangeHint}</p>
+              </>
+            )}
+
+            {mode === "register" && (
+              <>
+                {codeRow("register")}
+                {(isPhone || isEmail) && channelConfigured === false && (
+                  <p className="text-[13px] leading-relaxed text-[var(--dim)]">
+                    验证码发送服务未配置，本次注册用密码开通；配置后注册需验码。
+                  </p>
+                )}
+                {passwordInput(t.registerPassword, password, setPassword, t.loginPasswordPh, "new-password")}
+                {passwordInput(t.registerConfirm, confirmPassword, setConfirmPassword, t.loginPasswordPh, "new-password", () => void submitRegister())}
+                <button type="button" disabled={busy}
+                  className="h-11 w-full rounded-xl bg-[var(--accent)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
+                  onClick={() => void submitRegister()}>
+                  {busy ? t.registerSubmitting : t.registerSubmit}
+                </button>
+              </>
+            )}
+
+            {mode === "forgot" && (
+              <>
+                {codeRow("reset")}
+                {(isPhone || isEmail) && channelConfigured === false && (
+                  <p className="text-[13px] leading-relaxed text-amber-700 dark:text-amber-300">
+                    验证码发送服务未配置，暂时无法自助找回密码。请联系管理员在成员管理中重置密码，或配置发送服务后重试。
+                  </p>
+                )}
+                {passwordInput(t.forgotNewPassword, password, setPassword, t.loginPasswordPh, "new-password")}
+                {passwordInput(t.registerConfirm, confirmPassword, setConfirmPassword, t.loginPasswordPh, "new-password", () => void submitForgot())}
+                <button type="button" disabled={busy}
+                  className="h-11 w-full rounded-xl bg-[var(--accent)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
+                  onClick={() => void submitForgot()}>
+                  {busy ? t.forgotSubmitting : t.forgotSubmit}
+                </button>
+              </>
+            )}
+          </div>
+
+          <p className="mt-6 text-center text-sm text-[var(--dim)]">
+            {mode === "login" ? (
+              <>{t.loginNoAccount}
+                <button type="button" className="ml-1 font-semibold text-[var(--accent)]"
+                  onClick={() => switchMode("register")}>{t.loginRegister}</button>
+              </>
+            ) : (
+              <>{mode === "register" ? t.registerHasAccount : ""}
+                <button type="button" className="ml-1 font-semibold text-[var(--accent)]"
+                  onClick={() => switchMode("login")}>{t.registerBackLogin}</button>
+              </>
+            )}
+          </p>
+        </section>
+      </div>
+    </div>
+  );
+}
+
+/* 首次登录强制改密：初始密码不改，进不了工作台 */
+function ForceChangePassword({ user, brandName, onDone, onLogout }: {
+  user: CurrentUser; brandName: string; onDone: () => void; onLogout: () => void;
+}) {
+  const { t } = useLocale();
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const submit = async () => {
+    setError("");
+    if (!currentPassword) { setError(t.authErrPassword); return; }
+    if (newPassword.length < 8) { setError(t.authErrPasswordShort); return; }
+    if (newPassword !== confirmPassword) { setError(t.authErrPasswordMismatch); return; }
+    setBusy(true);
+    try {
+      await api.changeAccountPassword({ currentPassword, newPassword, confirmPassword });
+      onDone();
+    } catch (e) {
+      setError(e instanceof Error && e.message ? e.message : t.opFail);
+    } finally { setBusy(false); }
+  };
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-[var(--bg)] px-4 py-8 text-[var(--text)]">
+      <section aria-label={t.forceChangeTitle}
+        className="w-full max-w-[440px] rounded-[24px] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-[0_18px_50px_rgba(22,35,63,0.12)] sm:p-8">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <p className="text-sm font-semibold text-[var(--dim)]">{brandName}</p>
+            <h1 className="mt-1 text-2xl font-bold">{t.forceChangeTitle}</h1>
+          </div>
+          <LanguageSwitch />
+        </div>
+        <p className="mt-3 rounded-xl bg-amber-500/12 px-3.5 py-2.5 text-sm leading-relaxed text-amber-800 dark:text-amber-200">
+          {t.forceChangeBody}
+        </p>
+        <p className="mt-4 text-sm text-[var(--dim)]">
+          {user.name} · {user.username} · {user.role === "admin" ? t.roleAdmin : t.roleAgent}
+        </p>
+        {error && (
+          <p role="alert" className="mt-4 rounded-xl bg-red-500/10 px-3.5 py-2.5 text-sm font-medium text-red-700 dark:text-red-300">{error}</p>
+        )}
+        <div className="mt-5 space-y-4">
+          <AuthField label={t.forceChangeCurrent}>
+            <input {...FIELDS.changeAccountPassword.currentPassword} aria-label={t.forceChangeCurrent} type="password" autoComplete="current-password"
+              className={authInputCls} value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)} />
+          </AuthField>
+          <AuthField label={t.forgotNewPassword}>
+            <input {...FIELDS.changeAccountPassword.newPassword} aria-label={t.forgotNewPassword} type="password" autoComplete="new-password"
+              className={authInputCls} value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)} />
+          </AuthField>
+          <AuthField label={t.registerConfirm}>
+            <input {...FIELDS.changeAccountPassword.confirmPassword} aria-label={t.registerConfirm} type="password" autoComplete="new-password"
+              className={authInputCls} value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") void submit(); }} />
+          </AuthField>
+          <button type="button" disabled={busy}
+            className="h-11 w-full rounded-xl bg-[var(--accent)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
+            onClick={() => void submit()}>
+            {busy ? t.loginSubmitting : t.forceChangeSubmit}
+          </button>
+          <button type="button" disabled={busy}
+            className="h-11 w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] text-sm font-medium disabled:opacity-50"
+            onClick={onLogout}>
+            {t.logout}
+          </button>
+        </div>
+      </section>
+    </div>
   );
 }
 
@@ -924,15 +1493,16 @@ function UpdatePanel({ settings, toast, invalidate, showServerConfig = false }: 
 }
 
 /* ---------------- 手机「我的」 ---------------- */
-function Mine({ settings, go, toast, invalidate, notifications, setNotifications }: {
-  settings: Settings; conversations: Conv[]; go: (v: View) => void;
+function Mine({ settings, currentUser, go, toast, invalidate, notifications, setNotifications, onLogout }: {
+  settings: Settings; conversations: Conv[]; currentUser: CurrentUser; go: (v: View) => void;
   toast: (t: string) => void; invalidate: () => void;
   notifications: SysNotification[]; setNotifications: (list: SysNotification[]) => void;
+  onLogout: () => void;
 }) {
   const [showNotifications, setShowNotifications] = useState(false);
   const unreadNotifications = notifications.filter((n) => !n.read).length;
   const { t } = useLocale();
-  const me = settings.agents[0];
+  const me = settings.agents.find((a) => a.name === currentUser.agentName);
   // 今日接待/待处理工单按服务端真实记录计算（演示数据不计入），口径见卡片小字
   const summaryQ = useQuery({
     queryKey: ["mySummary"],
@@ -943,11 +1513,11 @@ function Mine({ settings, go, toast, invalidate, notifications, setNotifications
   const openTickets = summaryQ.data?.openTickets ?? 0;
   const [showUpdate, setShowUpdate] = useState(false);
   const toggleOnline = useMutation({
-    mutationFn: () => api.saveSettings({ settings: { ...settings, agents: settings.agents.map((a, i) => i === 0 ? { ...a, online: !a.online } : a) } }),
+    mutationFn: () => api.setMyPresence({ presence: me?.presence === "offline" || !me ? "online" : "offline" }),
     onSuccess: () => { toast(me?.online ? t.exitedToast : t.resumedToast); invalidate(); },
-    onError: () => toast(t.opFail),
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : t.opFail),
   });
-  const menu: { key: View; label: string; icon: string; hint: string }[] = [
+  const allMenu: { key: View; label: string; icon: string; hint: string }[] = [
     { key: "workbench", label: t.navChats, icon: "chat", hint: t.hintChats },
     { key: "tickets", label: t.navTickets, icon: "ticket", hint: t.hintTickets },
     { key: "customers", label: t.navCustomers, icon: "users", hint: t.hintCustomers },
@@ -956,19 +1526,23 @@ function Mine({ settings, go, toast, invalidate, notifications, setNotifications
     { key: "visitor", label: t.visitorPreview, icon: "window", hint: t.hintVisitor },
     { key: "docs", label: t.navDocs, icon: "code", hint: t.hintDocs },
     { key: "settings", label: t.navSettings, icon: "gear", hint: t.hintSettings },
+    { key: "account", label: t.accountSecurity, icon: "user", hint: "手机号 / 邮箱 / 登录密码" },
     { key: "login", label: t.wechatLogin, icon: "bolt", hint: t.wechatLoginHint },
   ];
+  const menu = currentUser.role === "admin" ? allMenu
+    : allMenu.filter((m) => ["workbench", "tickets", "stats", "account"].includes(m.key));
   return (
     <div className="mx-auto max-w-2xl px-4 pb-10 pt-safe">
       <div className="flex items-center gap-3.5 pt-6">
         <span className="relative">
-          <Avatar name={me?.name ?? t.me} size={56} className="max-md:rounded-[18px]" />
+          <Avatar name={currentUser.agentName} size={56} className="max-md:rounded-[18px]" />
           <span className={`absolute -bottom-0.5 -right-0.5 h-3.5 w-3.5 rounded-full border-2 border-[var(--bg)] ${me?.online ? "bg-green-500" : "bg-gray-400"}`} />
         </span>
         <div className="min-w-0">
-          <h1 className="truncate text-xl font-bold">{settings.brandName}</h1>
+          <h1 className="truncate text-xl font-bold">{currentUser.name}</h1>
           <p className="mt-0.5 text-sm text-[var(--dim)]">
-            {me?.name ?? t.me}{me?.group ? ` · ${me.group}` : ""} · {me?.online ? t.online : t.offline}
+            {currentUser.role === "admin" ? t.roleAdmin : t.roleAgent} · {currentUser.username}
+            {me?.group ? ` · ${me.group}` : ""} · {me?.online ? t.online : t.offline}
             {settings.aiMode === "off" ? ` · ${t.aiOff}` : ` · ${t.aiOnlineNamed(settings.aiName)}`}
           </p>
         </div>
@@ -1077,6 +1651,10 @@ function Mine({ settings, go, toast, invalidate, notifications, setNotifications
           <span className="text-[var(--dim)]"><Icon name="chevron" size={18} /></span>
         </button>
       </div>
+      <button onClick={onLogout}
+        className="mt-4 flex w-full items-center justify-center gap-2 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3.5 text-[15px] font-medium text-red-600 active:bg-[var(--surface2)]">
+        {t.logout}
+      </button>
       <div className="mt-5 flex justify-center"><LanguageSwitch /></div>
       <p className="mt-4 text-center text-xs text-[var(--dim)]">{t.tagline}</p>
     </div>
@@ -1223,8 +1801,8 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry }: {
 }
 
 /* ---------------- 工作台 ---------------- */
-function Workbench({ conversations, settings, selected, setSelected, goVisitor, goSettings, goMine, notifications, setNotifications, liveAlert, setLiveAlert, toast, invalidate }: {
-  conversations: Conv[]; settings: Settings; selected: number | null;
+function Workbench({ conversations, settings, currentUser, selected, setSelected, goVisitor, goSettings, goMine, notifications, setNotifications, liveAlert, setLiveAlert, toast, invalidate }: {
+  conversations: Conv[]; settings: Settings; currentUser: CurrentUser; selected: number | null;
   setSelected: (id: number | null) => void; goVisitor: () => void; goSettings: () => void; goMine: () => void;
   notifications: SysNotification[]; setNotifications: (list: SysNotification[]) => void;
   liveAlert: string; setLiveAlert: (v: string) => void;
@@ -1260,6 +1838,7 @@ function Workbench({ conversations, settings, selected, setSelected, goVisitor, 
   }, []);
   const [draft, setDraft] = useState("");
   const [showPhrases, setShowPhrases] = useState(false);
+  const [personalPhrase, setPersonalPhrase] = useState({ title: "", body: "" });
   const [phraseScope, setPhraseScope] = useState<PhraseScopeFilter>("all");
   const [showProfile, setShowProfile] = useState(false);
   const [showMenu, setShowMenu] = useState(false);
@@ -1392,16 +1971,18 @@ function Workbench({ conversations, settings, selected, setSelected, goVisitor, 
     if (selected != null && conversations.find((c) => c.id === selected)?.isDemo) setShowDemo(true);
   }, [selected, conversations]);
   const phrasesQ = useQuery({ queryKey: ["phrases"], queryFn: () => api.listPhrases({}) });
-  // 坐席当前接待量：接待中（active）的真实对话按接待客服计数
-  const seatConvsQ = useQuery({ queryKey: ["conversations"], queryFn: () => api.listConversations({}) });
-  const seatLoad = (name: string) => (seatConvsQ.data?.conversations ?? [])
-    .filter((c) => !c.isDemo && c.status === "active" && c.assignee === name).length;
   const allPhrases = phrasesQ.data?.items ?? [];
   const visiblePhrases = filterPhrasesByScope(allPhrases, phraseScope);
+  // 当前对话打开且页面在前台时 3 秒轮询，后台放宽到 12 秒，切回立即拉取
+  const pageVisible = usePageVisible();
+  const detailVisible = pageVisible && selected != null;
   const detailQ = useQuery({
     queryKey: ["conversation", selected], enabled: selected != null,
-    queryFn: () => api.getConversation({ id: selected ?? 0 }), refetchInterval: 3000,
+    queryFn: () => api.getConversation({ id: selected ?? 0 }),
+    refetchInterval: messagePollInterval(pageVisible, selected != null),
+    refetchIntervalInBackground: true,
   });
+  useRefetchOnVisible(detailVisible, () => { if (!detailQ.isFetching) void detailQ.refetch(); });
   const conv = detailQ.data?.conversation ?? conversations.find((c) => c.id === selected) ?? null;
   const messages = detailQ.data?.messages ?? [];
   // 刷新恢复的选中对话若已被删除（详情查不到），清除持久化选中，桌面端再走自动选中，
@@ -1413,7 +1994,7 @@ function Workbench({ conversations, settings, selected, setSelected, goVisitor, 
 
   const send = useMutation({
     mutationFn: (body: string) => api.agentSend({
-      conversationId: selected ?? 0, body, agentName: settings.agents[0]?.name ?? t.me, simulateFailure,
+      conversationId: selected ?? 0, body, agentName: currentUser.agentName, simulateFailure,
     }),
     onSuccess: (r) => {
       setDraft("");
@@ -1452,6 +2033,19 @@ function Workbench({ conversations, settings, selected, setSelected, goVisitor, 
     onSuccess: () => { toast(t.demoLoaded); invalidate(); },
     onError: () => toast(t.loadDemoFail),
   });
+  const addPersonalPhrase = useMutation({
+    mutationFn: () => api.savePhrase({
+      title: personalPhrase.title.trim(), body: personalPhrase.body.trim(),
+      category: "通用", scope: "personal",
+    }),
+    onSuccess: () => {
+      toast("个人话术已添加，仅你可见");
+      setPersonalPhrase({ title: "", body: "" });
+      setPhraseScope("personal");
+      invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : t.opFail),
+  });
   const toTicket = useMutation({
     mutationFn: (c: Conv) => api.saveTicket({
       title: t.ticketTitle(c.visitorName), description: c.lastMessage || t.ticketDescFallback,
@@ -1466,7 +2060,7 @@ function Workbench({ conversations, settings, selected, setSelected, goVisitor, 
     const onMsg = (e: MessageEvent) => {
       const d = e.data as { channel?: string; type?: string; conversationId?: number; text?: string } | null;
       if (d?.channel === "juzhong-extension" && d.type === "sendMessage" && d.text && d.conversationId) {
-        void api.agentSend({ conversationId: d.conversationId, body: d.text, agentName: t.me })
+        void api.agentSend({ conversationId: d.conversationId, body: d.text, agentName: currentUser.agentName })
           .then(() => { toast(t.extSent); invalidate(); });
       }
     };
@@ -1497,7 +2091,7 @@ function Workbench({ conversations, settings, selected, setSelected, goVisitor, 
     ["closed", t.fClosed(listCount("closed"))],
   ];
 
-  const me = settings.agents[0]?.name ?? t.me;
+  const me = currentUser.agentName;
   const memberLevelName = (c: Conv) =>
     settings.memberLevelNames[settings.memberLevels[c.visitorName] ?? 0] ?? settings.memberLevelNames[0] ?? "普通";
   const memberLevel = (c: Conv) => c.memberId
@@ -1515,7 +2109,8 @@ function Workbench({ conversations, settings, selected, setSelected, goVisitor, 
     return rank(x) - rank(y) || (x.load / x.agent.capacity) - (y.load / y.agent.capacity);
   });
   const onlineSeats = settings.agents.filter((a) => a.enabled && a.presence !== "offline").length;
-  const mySeatOffline = settings.agents[0]?.presence === "offline";
+  const mySeat = settings.agents.find((a) => a.name === me);
+  const mySeatOffline = !mySeat || mySeat.presence === "offline";
   const seatsFullNow = onlineSeats >= settings.seatLimit;
   const customerConvCount = (c: Conv) => conversations.filter((x) =>
     !x.isDemo && x.visitorName === c.visitorName && (c.contact ? x.contact === c.contact : true)).length;
@@ -1606,8 +2201,8 @@ function Workbench({ conversations, settings, selected, setSelected, goVisitor, 
       {/* 手机顶栏：品牌 + 在线状态，打开对话时隐藏（聊天自带顶栏） */}
       <header className={`items-center gap-2.5 border-b border-[var(--border)] bg-[var(--surface)] px-4 pb-2.5 pt-safe md:hidden ${selected != null ? "hidden" : "flex"}`}>
         <span className="relative mt-2.5">
-          <Avatar name={settings.agents[0]?.name ?? t.me} size={36} />
-          <span className={`absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full border border-[var(--surface)] ${settings.agents[0]?.online ? "bg-green-500" : "bg-gray-400"}`} />
+          <Avatar name={me} size={36} />
+          <span className={`absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full border border-[var(--surface)] ${mySeat?.online ? "bg-green-500" : "bg-gray-400"}`} />
         </span>
         <div className="mt-2.5 min-w-0 flex-1">
           <h1 className="truncate text-[17px] font-bold leading-tight">{settings.brandName}</h1>
@@ -1616,16 +2211,18 @@ function Workbench({ conversations, settings, selected, setSelected, goVisitor, 
           </p>
         </div>
         <span className="mt-2.5"><LanguageSwitch /></span>
-        <button aria-label={t.visitorPreview} className="mt-2.5 rounded-full bg-[var(--surface2)] p-2.5 text-[var(--dim)]" onClick={goVisitor}>
-          <Icon name="window" size={20} />
-        </button>
+        {currentUser.role === "admin" && (
+          <button aria-label={t.visitorPreview} className="mt-2.5 rounded-full bg-[var(--surface2)] p-2.5 text-[var(--dim)]" onClick={goVisitor}>
+            <Icon name="window" size={20} />
+          </button>
+        )}
       </header>
       <header className="hidden items-center gap-3 border-b border-[var(--border)] bg-[var(--surface)] px-4 pb-3 pt-safe md:flex">
         <div className="pt-3">
           <h1 className="text-lg font-bold leading-tight">{t.wbTitle}</h1>
           <p className="text-xs text-[var(--dim)]">{t.wbSubtitle(counts("waiting"), counts("bot"))}</p>
         </div>
-        <button className={`${ghostCls} ml-auto mt-3`} onClick={goVisitor}>{t.visitorPreview}</button>
+        {currentUser.role === "admin" && <button className={`${ghostCls} ml-auto mt-3`} onClick={goVisitor}>{t.visitorPreview}</button>}
       </header>
 
       {/* 重要系统通知横幅（未读时显示，知道了=标已读） */}
@@ -1713,7 +2310,7 @@ function Workbench({ conversations, settings, selected, setSelected, goVisitor, 
                 action={conversations.length === 0 ? (
                   <div className="flex gap-2">
                     <button className={btnCls} onClick={goVisitor}>{t.goVisitorTry}</button>
-                    <button className={ghostCls} disabled={demo.isPending} onClick={() => demo.mutate()}>{t.loadDemo}</button>
+                    {currentUser.role === "admin" && <button className={ghostCls} disabled={demo.isPending} onClick={() => demo.mutate()}>{t.loadDemo}</button>}
                   </div>) : undefined} />
             ) : filtered.map((c) => (
               <button key={c.id} onClick={() => setSelected(c.id)}
@@ -1916,12 +2513,23 @@ function Workbench({ conversations, settings, selected, setSelected, goVisitor, 
                         <PhraseScopeTabs value={phraseScope} onChange={setPhraseScope} items={allPhrases} ariaLabel={t.phraseScopeAria} />
                       </div>
                     )}
+                    <div className="mb-2 flex flex-wrap gap-2 border-b border-[var(--border)] pb-2">
+                      <input {...FIELDS.savePhrase.title} aria-label="个人话术标题" className={`${inputCls} w-32`} placeholder="话术标题"
+                        value={personalPhrase.title}
+                        onChange={(e) => setPersonalPhrase({ ...personalPhrase, title: e.target.value })} />
+                      <input {...FIELDS.savePhrase.body} aria-label="个人话术内容" className={`${inputCls} min-w-40 flex-1`} placeholder="话术内容（仅你可见）"
+                        value={personalPhrase.body}
+                        onChange={(e) => setPersonalPhrase({ ...personalPhrase, body: e.target.value })} />
+                      <button className={btnCls}
+                        disabled={!personalPhrase.title.trim() || !personalPhrase.body.trim() || addPersonalPhrase.isPending}
+                        onClick={() => addPersonalPhrase.mutate()}>添加个人话术</button>
+                    </div>
                     <div className="max-h-44 space-y-1 overflow-y-auto">
                       {allPhrases.length === 0
                         ? <div className="flex flex-wrap items-center gap-2 p-2">
                             <p className="text-sm text-[var(--dim)]">{t.noPhrases}</p>
-                            <StarterButton toast={toast} invalidate={invalidate} className={btnCls} />
-                            <button className={ghostCls} onClick={goSettings}>{t.goSettingsAdd}</button>
+                            {currentUser.role === "admin" && <StarterButton toast={toast} invalidate={invalidate} className={btnCls} />}
+                            {currentUser.role === "admin" && <button className={ghostCls} onClick={goSettings}>{t.goSettingsAdd}</button>}
                           </div>
                         : visiblePhrases.length === 0
                           ? <p className="p-2 text-sm text-[var(--dim)]">{t.noScopedPhrases(phraseScope)}</p>
@@ -1940,8 +2548,10 @@ function Workbench({ conversations, settings, selected, setSelected, goVisitor, 
                 {!phrasesQ.isLoading && allPhrases.length === 0 ? (
                   <div className="mb-2 flex flex-wrap items-center gap-2 md:hidden">
                     <p className="text-[13px] text-[var(--dim)]">{t.noPhrases}</p>
-                    <StarterButton toast={toast} invalidate={invalidate} label={t.loadPhraseTemplates} className={`${btnCls} min-h-11`} />
-                    <button className={`${ghostCls} min-h-11`} onClick={goSettings}>{t.goSettingsAdd}</button>
+                    {currentUser.role === "admin" && <StarterButton toast={toast} invalidate={invalidate} label={t.loadPhraseTemplates} className={`${btnCls} min-h-11`} />}
+                    {currentUser.role === "admin"
+                      ? <button className={`${ghostCls} min-h-11`} onClick={goSettings}>{t.goSettingsAdd}</button>
+                      : <span className="text-[13px] text-[var(--dim)]">可在下方添加个人话术</span>}
                   </div>
                 ) : allPhrases.length > 0 && (
                   <div className="mb-2 md:hidden">
@@ -2046,10 +2656,17 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
   const [leaveText, setLeaveText] = useState("");
   const [rated, setRated] = useState(false);
   const chatKb = useKeyboardInset();
+  // 聊天窗打开且页面在前台时 3 秒轮询；聊天窗关闭或页面在后台时放宽到
+  // 12 秒（仍轮询，未读提醒逻辑不变），切回可见立即拉取
+  const pageVisible = usePageVisible();
+  const detailVisible = pageVisible && sdk.open && convId != null;
   const detailQ = useQuery({
     queryKey: ["conversation", convId], enabled: convId != null,
-    queryFn: () => api.getConversation({ id: convId ?? 0 }), refetchInterval: 3000,
+    queryFn: () => api.getConversation({ id: convId ?? 0 }),
+    refetchInterval: messagePollInterval(pageVisible, sdk.open),
+    refetchIntervalInBackground: true,
   });
+  useRefetchOnVisible(detailVisible, () => { if (!detailQ.isFetching) void detailQ.refetch(); });
   const conv = detailQ.data?.conversation ?? null;
   const messages = detailQ.data?.messages ?? [];
   // 本地存的对话已被删除/不存在时回到开始咨询表单，不卡在空聊天里
@@ -2501,11 +3118,11 @@ const TICKET_FLOW: Ticket["status"][] = ["待处理", "处理中", "已解决", 
 const TICKET_EVENT_LABEL: Record<Ticket["events"][number]["type"], string> = {
   create: "创建", claim: "认领", transfer: "转交", status: "状态变更", note: "备注",
 };
-function Tickets({ settings, toast, invalidate }: { settings: Settings; toast: (t: string) => void; invalidate: () => void }) {
+function Tickets({ settings, currentUser, toast, invalidate }: { settings: Settings; currentUser: CurrentUser; toast: (t: string) => void; invalidate: () => void }) {
   const { t: str } = useLocale();
   const q = useQuery({ queryKey: ["tickets"], queryFn: () => api.listTickets({}) });
-  // 当前登录客服 = 团队成员第一位（与工作台接待口径一致）
-  const currentAgent = settings.agents[0]?.name ?? "我";
+  // 当前登录客服以会话账号为准（与工作台接待口径一致）
+  const currentAgent = currentUser.agentName;
   const [filter, setFilter] = useState("全部");
   const [showDemo, setShowDemo] = useState(false);
   const [search, setSearch] = useState("");
@@ -2631,7 +3248,7 @@ function Tickets({ settings, toast, invalidate }: { settings: Settings; toast: (
                     {expandedId === t.id ? "收起详情" : `详情${t.events.length ? ` · 处理记录 ${t.events.length}` : ""}`}
                   </button>
                   <button className={ghostCls} onClick={() => { setEditing(t); setForm({ title: t.title, description: t.description, contact: t.contact, priority: t.priority, status: t.status }); setShowForm(true); }}>编辑</button>
-                  <ConfirmDelete onConfirm={() => del.mutate(t.id)} />
+                  {currentUser.role === "admin" && <ConfirmDelete onConfirm={() => del.mutate(t.id)} />}
                 </span>
               </div>
               {t.description && <p className="mt-2 whitespace-pre-wrap text-sm text-[var(--dim)]">{t.description}</p>}
@@ -2792,7 +3409,7 @@ function fmtDuration(seconds: number | null, t: ReturnType<typeof useLocale>["t"
   }
   return t.durHours(Math.round((seconds / 3600) * 10) / 10);
 }
-function Stats() {
+function Stats({ currentUser }: { currentUser: CurrentUser }) {
   const { t } = useLocale();
   const STATS_RANGES: { key: StatsRange; label: string }[] = [
     { key: "7d", label: t.range7d }, { key: "30d", label: t.range30d }, { key: "all", label: t.rangeAll },
@@ -2822,7 +3439,7 @@ function Stats() {
       <div className="flex flex-wrap items-center gap-3 pt-5">
         <div>
           <h1 className="text-xl font-bold">{t.statsTitle}</h1>
-          <p className="mt-1 text-sm text-[var(--dim)]">{t.statsSubtitle}</p>
+          <p className="mt-1 text-sm text-[var(--dim)]">{t.statsSubtitle}{currentUser.role !== "admin" ? "（仅显示你的数据）" : ""}</p>
         </div>
         <div className="ml-auto">{rangeSwitch}</div>
       </div>
@@ -2868,7 +3485,7 @@ function Stats() {
       <div className="flex flex-wrap items-center gap-3 pt-5">
         <div>
           <h1 className="text-xl font-bold">{t.statsTitle}</h1>
-          <p className="mt-1 text-sm text-[var(--dim)]">{t.statsSubtitle}</p>
+          <p className="mt-1 text-sm text-[var(--dim)]">{t.statsSubtitle}{currentUser.role !== "admin" ? "（仅显示你的数据）" : ""}</p>
         </div>
         <div className="ml-auto flex flex-wrap items-center gap-2">
           {q.isFetching && <span role="status" className="text-xs text-[var(--dim)]">{t.statsLoading}</span>}
@@ -3128,12 +3745,13 @@ function Docs({ settings, sdk, goVisitor, toast }: { settings: Settings; sdk: Sd
 }
 
 /* ---------------- 设置 ---------------- */
-type SettingsGroupKey = "basic" | "security" | "channels" | "team" | "members" | "tools" | "phrases" | "demo" | "update";
+type SettingsGroupKey = "basic" | "security" | "channels" | "team" | "accounts" | "members" | "tools" | "phrases" | "demo" | "update";
 const SETTINGS_GROUPS: { key: SettingsGroupKey; label: string }[] = [
   { key: "basic", label: "基础与聊天窗口" },
-  { key: "security", label: "账号安全" },
+  { key: "security", label: "个人 · 账号与安全" },
   { key: "channels", label: "接入渠道" },
   { key: "team", label: "团队成员与技能组" },
+  { key: "accounts", label: "成员管理" },
   { key: "members", label: "会员等级" },
   { key: "tools", label: "AI HTTP 工具" },
   { key: "demo", label: "演示数据" },
@@ -3141,18 +3759,17 @@ const SETTINGS_GROUPS: { key: SettingsGroupKey; label: string }[] = [
   { key: "update", label: "检查更新" },
 ];
 
-/* 账号安全：修改手机号/邮箱/登录密码、关闭双重认证前必须先验证当前密码。
-   从未设置过密码时首次操作先引导设置密码并二次确认，之后以该密码为准。
-   密码只存服务端哈希；短信/邮箱验证码未配置，明确标注暂不可用，不伪造成功。 */
+/* 账号与安全（个人）：改手机号/邮箱/登录密码前先验证当前密码（服务端复验）。
+   密码只存哈希；改密码后其他设备会话失效。 */
 type SecurityOp = "phone" | "email" | "password" | "twoFactorOff";
 const SECURITY_OP_LABEL: Record<SecurityOp, string> = {
   phone: "修改手机号", email: "修改邮箱", password: "修改登录密码", twoFactorOff: "关闭双重认证",
 };
-function AccountSecurity({ settings, toast, invalidate }: {
-  settings: Settings; toast: (t: string) => void; invalidate: () => void;
+function AccountSecurity({ settings, currentUser, toast, invalidate }: {
+  settings: Settings; currentUser: CurrentUser; toast: (t: string) => void; invalidate: () => void;
 }) {
   const [op, setOp] = useState<SecurityOp | null>(null);
-  const [step, setStep] = useState<"verify" | "setup" | "edit">("verify");
+  const [step, setStep] = useState<"verify" | "edit">("verify");
   const [password, setPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -3161,7 +3778,6 @@ function AccountSecurity({ settings, toast, invalidate }: {
   const [emailValue, setEmailValue] = useState("");
   const [error, setError] = useState("");
   const [twoFactorNotice, setTwoFactorNotice] = useState("");
-
   const close = () => {
     setOp(null); setPassword(""); setNewPassword(""); setConfirmPassword("");
     setVerifiedPassword(""); setPhoneValue(""); setEmailValue(""); setError("");
@@ -3169,35 +3785,16 @@ function AccountSecurity({ settings, toast, invalidate }: {
   const openOp = (next: SecurityOp) => {
     setOp(next); setError(""); setPassword(""); setNewPassword(""); setConfirmPassword("");
     setPhoneValue(settings.accountPhone); setEmailValue(settings.accountEmail);
-    setStep(settings.hasAccountPassword ? "verify" : "setup");
+    setStep("verify");
   };
   const fail = (e: unknown) => setError(e instanceof Error && e.message ? e.message : "操作失败，请重试");
-
   const verify = useMutation({
     mutationFn: () => api.verifyAccountPassword({ password }),
     onSuccess: (r) => {
       if (!r.ok) { setError("密码错误，请重试"); return; }
       setError("");
-      if (op === "twoFactorOff") {
-        disableTwoFactor.mutate(password);
-      } else {
-        setVerifiedPassword(password);
-        setPassword("");
-        setStep("edit");
-      }
-    },
-    onError: fail,
-  });
-  const setup = useMutation({
-    mutationFn: () => api.setInitialAccountPassword({ newPassword, confirmPassword }),
-    onSuccess: () => {
-      invalidate();
-      if (op === "password") { toast("登录密码已设置"); close(); return; }
-      if (op === "twoFactorOff") { disableTwoFactor.mutate(newPassword); return; }
-      setVerifiedPassword(newPassword);
-      setNewPassword(""); setConfirmPassword(""); setError("");
-      setStep("edit");
-      toast("登录密码已设置，请继续完成本次修改");
+      if (op === "twoFactorOff") disableTwoFactor.mutate(password);
+      else { setVerifiedPassword(password); setPassword(""); setStep("edit"); }
     },
     onError: fail,
   });
@@ -3208,7 +3805,7 @@ function AccountSecurity({ settings, toast, invalidate }: {
       return api.changeAccountPassword({ currentPassword: verifiedPassword, newPassword, confirmPassword });
     },
     onSuccess: () => {
-      toast(op === "phone" ? "手机号已保存" : op === "email" ? "邮箱已保存" : "登录密码已修改");
+      toast(op === "phone" ? "手机号已保存" : op === "email" ? "邮箱已保存" : "登录密码已修改，其他设备已下线");
       close(); invalidate();
     },
     onError: fail,
@@ -3220,20 +3817,9 @@ function AccountSecurity({ settings, toast, invalidate }: {
   });
   const enableTwoFactor = useMutation({
     mutationFn: () => api.setTwoFactorEnabled({ enabled: true, currentPassword: "" }),
-    onSuccess: (r) => {
-      // 未配置验证码通道：明确提示暂不可用，开关保持关闭，不假装已开启
-      setTwoFactorNotice(r.message);
-      toast(r.message);
-      invalidate();
-    },
+    onSuccess: (r) => { setTwoFactorNotice(r.message); toast(r.message); invalidate(); },
     onError: (e) => setTwoFactorNotice(e instanceof Error && e.message ? e.message : "双重认证暂不可用"),
   });
-
-  const submitSetup = () => {
-    if (newPassword.length < 8) { setError("密码至少 8 位，请重新输入"); return; }
-    if (newPassword !== confirmPassword) { setError("两次输入的密码不一致，请重新输入"); return; }
-    setError(""); setup.mutate();
-  };
   const submitEdit = () => {
     if (op === "phone" && !/^1[3-9]\d{9}$/.test(phoneValue.trim())) { setError("请输入正确的 11 位手机号"); return; }
     if (op === "email" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailValue.trim())) { setError("请输入正确的邮箱地址"); return; }
@@ -3243,30 +3829,29 @@ function AccountSecurity({ settings, toast, invalidate }: {
     }
     setError(""); saveEdit.mutate();
   };
-  const busy = verify.isPending || setup.isPending || saveEdit.isPending || disableTwoFactor.isPending;
-
-  const row = (label: string, value: string, actionLabel: string, action: () => void) => (
-    <div className="flex flex-wrap items-center gap-2 rounded-xl bg-[var(--surface2)] px-3 py-2.5">
+  const busy = verify.isPending || saveEdit.isPending || disableTwoFactor.isPending;
+  const row = (label: string, value: string, actionLabel?: string, action?: () => void) => (
+    <div className="flex flex-wrap items-center gap-2 rounded-xl bg-[var(--surface2)] px-3.5 py-3">
       <span className="w-24 shrink-0 text-sm font-medium">{label}</span>
       <span className="min-w-0 flex-1 truncate text-sm text-[var(--dim)]">{value}</span>
-      <button className={ghostCls} onClick={action}>{actionLabel}</button>
+      {actionLabel && action && <button className={ghostCls} onClick={action}>{actionLabel}</button>}
     </div>
   );
-
   return (
-    <div className="space-y-2">
+    <div className="space-y-2.5">
       <p className="text-sm leading-relaxed text-[var(--dim)]">
-        修改手机号、邮箱、登录密码或关闭双重认证前，需先输入当前密码验证身份。
-        短信/邮箱验证码未配置，暂不可用；密码只以哈希形式存放在服务端。
+        修改手机号、邮箱或登录密码前，需先输入当前密码验证身份。密码只以哈希形式存放在服务端，
+        改密码后其他设备上的登录会失效。
       </p>
-      {row("手机号", settings.accountPhone || "未设置", settings.accountPhone ? "修改手机号" : "设置手机号", () => openOp("phone"))}
-      {row("邮箱", settings.accountEmail || "未设置", settings.accountEmail ? "修改邮箱" : "设置邮箱", () => openOp("email"))}
-      {row("登录密码", settings.hasAccountPassword ? "已设置" : "未设置",
-        settings.hasAccountPassword ? "修改密码" : "设置密码", () => openOp("password"))}
-      <div className="flex flex-wrap items-center gap-2 rounded-xl bg-[var(--surface2)] px-3 py-2.5">
+      {row("登录账号", currentUser.username)}
+      {row("姓名 / 角色", `${currentUser.name} · ${currentUser.role === "admin" ? "管理员" : "普通客服"}`)}
+      {row("手机号", settings.accountPhone || "未绑定", settings.accountPhone ? "修改手机号" : "绑定手机号", () => openOp("phone"))}
+      {row("邮箱", settings.accountEmail || "未绑定", settings.accountEmail ? "修改邮箱" : "绑定邮箱", () => openOp("email"))}
+      {row("登录密码", "已设置", "修改密码", () => openOp("password"))}
+      <div className="flex flex-wrap items-center gap-2 rounded-xl bg-[var(--surface2)] px-3.5 py-3">
         <span className="w-24 shrink-0 text-sm font-medium">双重认证</span>
         <span className="min-w-0 flex-1 text-sm text-[var(--dim)]">
-          {settings.twoFactorEnabled ? "已开启" : "已关闭"} · 短信/邮箱验证码未配置，暂不可用
+          {settings.twoFactorEnabled ? "已开启" : "已关闭"} · 登录二次验证尚未开通
         </span>
         <button role="switch" aria-checked={settings.twoFactorEnabled} aria-label="双重认证开关"
           disabled={enableTwoFactor.isPending}
@@ -3275,24 +3860,26 @@ function AccountSecurity({ settings, toast, invalidate }: {
           <span aria-hidden className={`absolute top-0.5 h-6 w-6 rounded-full bg-white shadow transition-all ${settings.twoFactorEnabled ? "left-[22px]" : "left-0.5"}`} />
         </button>
       </div>
-      {twoFactorNotice && <p role="alert" className="rounded-xl bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-200">{twoFactorNotice}</p>}
-
+      {twoFactorNotice && <p role="alert" className="rounded-xl bg-amber-500/10 px-3.5 py-2.5 text-sm text-amber-800 dark:text-amber-200">{twoFactorNotice}</p>}
       {op && (
         <div className="fixed inset-0 z-[85] flex items-end justify-center bg-black/40 p-4 sm:items-center"
           role="dialog" aria-modal="true" aria-label={step === "verify" ? "身份验证" : SECURITY_OP_LABEL[op]}>
-          <div className="w-full max-w-md space-y-3 rounded-2xl bg-[var(--surface)] p-5 shadow-2xl">
-            {step === "verify" && (
+          <div className="w-full max-w-md space-y-4 rounded-3xl bg-[var(--surface)] p-6 shadow-2xl">
+            {step === "verify" ? (
               <>
-                <h2 className="font-bold">身份验证</h2>
-                <p className="text-sm leading-relaxed text-[var(--dim)]">
-                  为确认是本人操作，{SECURITY_OP_LABEL[op]}前请输入当前密码。
-                </p>
-                <Field label="当前密码">
-                  <input {...FIELDS.verifyAccountPassword.password} aria-label="当前密码" type="password" autoComplete="current-password" className={inputCls}
-                    value={password} onChange={(e) => setPassword(e.target.value)}
+                <div>
+                  <h2 className="text-lg font-bold">身份验证</h2>
+                  <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+                    为确认是本人操作，{SECURITY_OP_LABEL[op]}前请输入当前密码。
+                  </p>
+                </div>
+                <AuthField label="当前密码">
+                  <input {...FIELDS.verifyAccountPassword.password} aria-label="当前密码" type="password"
+                    autoComplete="current-password" className={authInputCls} value={password}
+                    onChange={(e) => setPassword(e.target.value)}
                     onKeyDown={(e) => { if (e.key === "Enter" && password) verify.mutate(); }} />
-                </Field>
-                {error && <p role="alert" className="text-sm font-medium text-red-600">{error}</p>}
+                </AuthField>
+                {error && <p role="alert" className="rounded-xl bg-red-500/10 px-3.5 py-2.5 text-sm font-medium text-red-700 dark:text-red-300">{error}</p>}
                 <div className="flex flex-wrap justify-end gap-2">
                   <button className={ghostCls} disabled={busy} onClick={close}>取消</button>
                   <button className={btnCls} disabled={!password || busy} onClick={() => verify.mutate()}>
@@ -3300,60 +3887,42 @@ function AccountSecurity({ settings, toast, invalidate }: {
                   </button>
                 </div>
               </>
-            )}
-            {step === "setup" && (
+            ) : (
               <>
-                <h2 className="font-bold">设置登录密码</h2>
-                <p className="text-sm leading-relaxed text-[var(--dim)]">
-                  尚未设置登录密码。先设置密码并二次确认，之后修改手机号、邮箱、密码或关闭双重认证时，以该密码验证身份。
-                </p>
-                <Field label="新密码（至少 8 位）">
-                  <input {...FIELDS.setInitialAccountPassword.newPassword} aria-label="设置新密码" type="password" autoComplete="new-password" className={inputCls}
-                    value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
-                </Field>
-                <Field label="确认新密码">
-                  <input {...FIELDS.setInitialAccountPassword.confirmPassword} aria-label="确认新密码" type="password" autoComplete="new-password" className={inputCls}
-                    value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === "Enter") submitSetup(); }} />
-                </Field>
-                {error && <p role="alert" className="text-sm font-medium text-red-600">{error}</p>}
-                <div className="flex flex-wrap justify-end gap-2">
-                  <button className={ghostCls} disabled={busy} onClick={close}>取消</button>
-                  <button className={btnCls} disabled={!newPassword || !confirmPassword || busy} onClick={submitSetup}>
-                    {setup.isPending ? "设置中…" : "设置密码"}
-                  </button>
+                <div>
+                  <h2 className="text-lg font-bold">{SECURITY_OP_LABEL[op]}</h2>
+                  <p className="mt-1 text-sm text-[var(--dim)]">身份验证已通过，可以修改。</p>
                 </div>
-              </>
-            )}
-            {step === "edit" && (
-              <>
-                <h2 className="font-bold">{SECURITY_OP_LABEL[op]}</h2>
-                <p className="text-sm text-[var(--dim)]">身份验证已通过，可以修改。</p>
                 {op === "phone" && (
-                  <Field label="新手机号">
-                    <input {...FIELDS.changeAccountPhone.phone} aria-label="新手机号" inputMode="tel" autoComplete="tel" className={inputCls}
-                      value={phoneValue} onChange={(e) => setPhoneValue(e.target.value)} placeholder="11 位手机号" />
-                  </Field>
+                  <AuthField label="新手机号">
+                    <input {...FIELDS.changeAccountPhone.phone} aria-label="新手机号" inputMode="tel"
+                      autoComplete="tel" className={authInputCls} value={phoneValue}
+                      onChange={(e) => setPhoneValue(e.target.value)} placeholder="11 位手机号" />
+                  </AuthField>
                 )}
                 {op === "email" && (
-                  <Field label="新邮箱">
-                    <input {...FIELDS.changeAccountEmail.email} aria-label="新邮箱" type="email" autoComplete="email" className={inputCls}
-                      value={emailValue} onChange={(e) => setEmailValue(e.target.value)} placeholder="name@example.com" />
-                  </Field>
+                  <AuthField label="新邮箱">
+                    <input {...FIELDS.changeAccountEmail.email} aria-label="新邮箱" type="email"
+                      autoComplete="email" className={authInputCls} value={emailValue}
+                      onChange={(e) => setEmailValue(e.target.value)} placeholder="name@example.com" />
+                  </AuthField>
                 )}
                 {op === "password" && (
                   <>
-                    <Field label="新密码（至少 8 位）">
-                      <input {...FIELDS.changeAccountPassword.newPassword} aria-label="新密码" type="password" autoComplete="new-password" className={inputCls}
-                        value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
-                    </Field>
-                    <Field label="确认新密码">
-                      <input {...FIELDS.setInitialAccountPassword.confirmPassword} aria-label="确认新密码" type="password" autoComplete="new-password" className={inputCls}
-                        value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} />
-                    </Field>
+                    <AuthField label="新密码（至少 8 位）">
+                      <input {...FIELDS.changeAccountPassword.newPassword} aria-label="新密码" type="password"
+                        autoComplete="new-password" className={authInputCls} value={newPassword}
+                        onChange={(e) => setNewPassword(e.target.value)} />
+                    </AuthField>
+                    <AuthField label="确认新密码">
+                      <input {...FIELDS.changeAccountPassword.confirmPassword} aria-label="确认新密码" type="password"
+                        autoComplete="new-password" className={authInputCls} value={confirmPassword}
+                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        onKeyDown={(e) => { if (e.key === "Enter") submitEdit(); }} />
+                    </AuthField>
                   </>
                 )}
-                {error && <p role="alert" className="text-sm font-medium text-red-600">{error}</p>}
+                {error && <p role="alert" className="rounded-xl bg-red-500/10 px-3.5 py-2.5 text-sm font-medium text-red-700 dark:text-red-300">{error}</p>}
                 <div className="flex flex-wrap justify-end gap-2">
                   <button className={ghostCls} disabled={busy} onClick={close}>取消</button>
                   <button className={btnCls} disabled={busy} onClick={submitEdit}>
@@ -3369,8 +3938,428 @@ function AccountSecurity({ settings, toast, invalidate }: {
   );
 }
 
-function SettingsView({ settings, toast, invalidate, onDirtyChange }: {
+/* 普通客服的「账号与安全」独立页（设置页仅管理员可见，个人安全所有人可改） */
+function AccountSecurityPage({ settings, currentUser, toast, invalidate }: {
+  settings: Settings; currentUser: CurrentUser; toast: (t: string) => void; invalidate: () => void;
+}) {
+  return (
+    <div className="mx-auto max-w-2xl px-4 pb-12 pt-safe">
+      <div className="pt-5">
+        <h1 className="text-xl font-bold">账号与安全</h1>
+        <p className="mt-1 text-sm text-[var(--dim)]">绑定手机号/邮箱、修改登录密码都在这里，敏感操作先验证身份。</p>
+      </div>
+      <section aria-label="账号与安全" className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5">
+        <AccountSecurity settings={settings} currentUser={currentUser} toast={toast} invalidate={invalidate} />
+      </section>
+    </div>
+  );
+}
+
+/* ---------------- 成员管理（管理员） ----------------
+   添加成员、改角色、重置密码（踢下线）、停用/启用、移除、强制下线，
+   全部真实改库立即生效；操作记录真实落库。 */
+type AccountItem = ApiResponse<typeof api, "listAccounts">["items"][number];
+function randomPassword(): string {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+  const bytes = crypto.getRandomValues(new Uint8Array(12));
+  return [...bytes].map((b) => chars[b % chars.length]).join("");
+}
+const PRESENCE_LABEL: Record<AccountItem["presence"], string> = {
+  online: "在线", busy: "忙碌", offline: "离线", none: "无坐席",
+};
+function AccountManagement({ settings, currentUser, toast, invalidate }: {
+  settings: Settings; currentUser: CurrentUser; toast: (t: string) => void; invalidate: () => void;
+}) {
+  const accountsQ = useQuery({ queryKey: ["accounts"], queryFn: () => api.listAccounts({}) });
+  const eventsQ = useQuery({ queryKey: ["accountEvents"], queryFn: () => api.listAccountEvents({}) });
+  const [search, setSearch] = useState("");
+  const [modal, setModal] = useState<
+    | { kind: "add" } | { kind: "edit"; item: AccountItem }
+    | { kind: "reset"; item: AccountItem } | { kind: "remove"; item: AccountItem } | null
+  >(null);
+  const [form, setForm] = useState({ account: "", name: "", role: "agent" as "admin" | "agent", password: "", phone: "", email: "" });
+  const [modalError, setModalError] = useState("");
+  const items = accountsQ.data?.items ?? [];
+  const keyword = search.trim().toLowerCase();
+  const visible = items.filter((a) => !keyword
+    || [a.name, a.username, a.phone, a.email].some((f) => f.toLowerCase().includes(keyword)));
+  const defaultAdminPending = items.some((a) => a.username === "admin" && a.mustChangePassword);
+  const openModal = (next: typeof modal) => {
+    setModal(next); setModalError("");
+    if (next?.kind === "add") setForm({ account: "", name: "", role: "agent", password: randomPassword(), phone: "", email: "" });
+    if (next?.kind === "edit") setForm({
+      account: next.item.username, name: next.item.name, role: next.item.role,
+      password: "", phone: next.item.phone, email: next.item.email,
+    });
+    if (next?.kind === "reset") setForm({ account: "", name: next.item.name, role: next.item.role, password: randomPassword(), phone: "", email: "" });
+  };
+  const closeModal = () => { setModal(null); setModalError(""); };
+  const failModal = (e: unknown) => setModalError(e instanceof Error && e.message ? e.message : "操作失败，请重试");
+  const done = (message: string) => { toast(message); closeModal(); invalidate(); };
+  const create = useMutation({
+    mutationFn: () => api.createAccount({
+      account: form.account.trim(), name: form.name.trim(), role: form.role, password: form.password,
+    }),
+    onSuccess: () => done(`成员 ${form.name.trim()} 已添加，首次登录需修改初始密码`),
+    onError: failModal,
+  });
+  const update = useMutation({
+    mutationFn: (item: AccountItem) => api.updateAccount({
+      id: item.id, name: form.name.trim(), role: form.role, phone: form.phone.trim(), email: form.email.trim(),
+    }),
+    onSuccess: () => done("成员资料已保存"),
+    onError: failModal,
+  });
+  const reset = useMutation({
+    mutationFn: (item: AccountItem) => api.resetAccountPassword({ id: item.id, password: form.password }),
+    onSuccess: (_r, item) => done(`已重置 ${item.name} 的密码，该成员已被踢下线，需用新密码重新登录`),
+    onError: failModal,
+  });
+  const remove = useMutation({
+    mutationFn: (item: AccountItem) => api.deleteAccount({ id: item.id }),
+    onSuccess: (_r, item) => done(`成员 ${item.name} 已移除，该账号已无法登录`),
+    onError: failModal,
+  });
+  const setEnabled = useMutation({
+    mutationFn: (item: AccountItem) => api.setAccountEnabled({ id: item.id, enabled: !item.enabled }),
+    onSuccess: (_r, item) => { toast(item.enabled ? `已停用 ${item.name}，该账号立刻无法登录` : `已启用 ${item.name}`); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "操作失败，请重试"),
+  });
+  const forceOffline = useMutation({
+    mutationFn: (item: AccountItem) => api.forceOfflineAccount({ id: item.id }),
+    onSuccess: (_r, item) => { toast(`已强制下线 ${item.name}，坐席已腾出`); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "操作失败，请重试"),
+  });
+  const busy = create.isPending || update.isPending || reset.isPending || remove.isPending;
+  const submitModal = () => {
+    setModalError("");
+    if (!modal) return;
+    if (modal.kind === "add") {
+      if (!/^1[3-9]\d{9}$/.test(form.account.trim()) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.account.trim())) {
+        setModalError("登录账号请填手机号或邮箱"); return;
+      }
+      if (!form.name.trim()) { setModalError("请填写姓名"); return; }
+      if (form.password.length < 6) { setModalError("初始密码至少 6 位"); return; }
+      create.mutate();
+    } else if (modal.kind === "edit") {
+      if (!form.name.trim()) { setModalError("请填写姓名"); return; }
+      update.mutate(modal.item);
+    } else if (modal.kind === "reset") {
+      if (form.password.length < 6) { setModalError("新密码至少 6 位"); return; }
+      reset.mutate(modal.item);
+    } else if (modal.kind === "remove") {
+      remove.mutate(modal.item);
+    }
+  };
+  const copyPassword = () => {
+    void copyText(form.password).then((ok) => toast(ok ? "密码已复制" : "复制失败，请长按手动复制"));
+  };
+  const passwordField = (label: string) => (
+    <AuthField label={label}>
+      <span className="flex gap-2">
+        <input {...FIELDS.createAccount.password} aria-label={label} className={authInputCls} value={form.password}
+          onChange={(e) => setForm({ ...form, password: e.target.value })} />
+        <button type="button" className={`${ghostCls} shrink-0`}
+          onClick={() => setForm({ ...form, password: randomPassword() })}>生成随机密码</button>
+        <button type="button" className={`${ghostCls} shrink-0`} onClick={copyPassword}>复制</button>
+      </span>
+    </AuthField>
+  );
+  const badge = (text: string, cls: string) => (
+    <span className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium ${cls}`}>{text}</span>
+  );
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center gap-3">
+        <p className="min-w-0 flex-1 text-sm leading-relaxed text-[var(--dim)]">
+          管理员可添加成员、切换角色、重置密码、停用或移除成员；普通客服只能接待对话、处理工单、看自己的数据。
+          {accountsQ.data && (
+            <span className="mt-0.5 block">
+              成员 {items.length} 人 · 坐席已用 <span className="font-semibold text-[var(--text)] num">
+                {accountsQ.data.onlineSeats}/{accountsQ.data.seatLimit}</span>
+              {accountsQ.data.onlineSeats >= accountsQ.data.seatLimit
+                ? "，坐席已满，可强制下线不在岗成员腾位" : ""}
+            </span>
+          )}
+        </p>
+        <button className={`${btnCls} shrink-0`} onClick={() => openModal({ kind: "add" })}>添加成员</button>
+      </div>
+      {defaultAdminPending && (
+        <p role="alert" className="rounded-xl bg-red-500/10 px-3.5 py-2.5 text-sm font-medium leading-relaxed text-red-700 dark:text-red-300">
+          默认管理员 admin 的默认密码尚未修改。请用 admin 登录后立即修改默认密码，避免他人冒用。
+        </p>
+      )}
+      <input aria-label="搜索成员" className={`${authInputCls} max-w-sm`} placeholder="搜索姓名 / 登录账号 / 手机号"
+        value={search} onChange={(e) => setSearch(e.target.value)} />
+      {accountsQ.isLoading ? (
+        <p className="py-6 text-center text-sm text-[var(--dim)]">正在加载成员…</p>
+      ) : accountsQ.isError ? (
+        <p role="alert" className="rounded-xl bg-red-500/10 px-3.5 py-2.5 text-sm text-red-700 dark:text-red-300">
+          成员列表加载失败
+          <button className="ml-2 font-semibold underline" onClick={() => void accountsQ.refetch()}>重试</button>
+        </p>
+      ) : visible.length === 0 ? (
+        <p className="py-6 text-center text-sm text-[var(--dim)]">没有符合条件的成员</p>
+      ) : (
+        <ul className="space-y-2.5">
+          {visible.map((a) => {
+            const isSelf = a.id === currentUser.id;
+            return (
+              <li key={a.id} className={`rounded-2xl border border-[var(--border)] p-3.5 sm:p-4 ${a.enabled ? "" : "opacity-65"}`}>
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="relative shrink-0">
+                    <Avatar name={a.agentName} size={42} />
+                    <span aria-hidden className={`absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-[var(--surface)] ${
+                      a.presence === "online" ? "bg-green-500" : a.presence === "busy" ? "bg-amber-500" : "bg-gray-400"}`} />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="flex flex-wrap items-center gap-1.5 font-semibold">
+                      <span className="truncate">{a.name}</span>
+                      {badge(a.role === "admin" ? "管理员" : "普通客服",
+                        a.role === "admin" ? "bg-[var(--accent)]/12 text-[var(--accent)]" : "bg-[var(--surface2)] text-[var(--dim)]")}
+                      {badge(PRESENCE_LABEL[a.presence] + (a.loggedIn ? " · 已登录" : ""),
+                        a.presence === "online" ? "bg-green-500/12 text-green-700 dark:text-green-300"
+                          : a.presence === "busy" ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                          : "bg-gray-500/12 text-gray-500")}
+                      {!a.enabled && badge("已停用", "bg-red-500/12 text-red-600")}
+                      {a.mustChangePassword && badge("初始密码未改", "bg-amber-500/15 text-amber-700 dark:text-amber-300")}
+                      {a.locked && badge("已锁定", "bg-red-500/12 text-red-600")}
+                      {isSelf && badge("我", "bg-[var(--surface2)] text-[var(--dim)]")}
+                    </p>
+                    <p className="mt-0.5 truncate text-[13px] text-[var(--dim)]">
+                      {a.username}
+                      {a.phone && a.phone !== a.username ? ` · ${a.phone}` : ""}
+                      {a.email && a.email !== a.username ? ` · ${a.email}` : ""}
+                      {a.lastLoginAt ? ` · 最近登录 ${fmtTime(a.lastLoginAt)}` : " · 尚未登录"}
+                    </p>
+                  </div>
+                </div>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <button className={ghostCls} onClick={() => openModal({ kind: "edit", item: a })}>编辑 / 角色</button>
+                  <button className={ghostCls} onClick={() => openModal({ kind: "reset", item: a })}>重置密码</button>
+                  {(a.loggedIn || a.presence !== "offline") && (
+                    <button className={ghostCls} disabled={isSelf || forceOffline.isPending}
+                      title={isSelf ? "不能强制下线自己" : undefined}
+                      onClick={() => forceOffline.mutate(a)}>强制下线</button>
+                  )}
+                  <button className={ghostCls} disabled={isSelf || setEnabled.isPending}
+                    title={isSelf ? "不能停用自己的账号" : undefined}
+                    onClick={() => setEnabled.mutate(a)}>
+                    {a.enabled ? "停用" : "启用"}
+                  </button>
+                  <button className="rounded-lg border border-red-200 bg-[var(--surface)] px-3 py-2 text-sm font-medium text-red-600 disabled:opacity-50 dark:border-red-500/30"
+                    disabled={isSelf} title={isSelf ? "不能删除自己的账号" : undefined}
+                    onClick={() => openModal({ kind: "remove", item: a })}>移除成员</button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      <VerifyServiceConfig settings={settings} toast={toast} invalidate={invalidate} />
+
+      <div>
+        <h3 className="text-sm font-bold">操作记录</h3>
+        {eventsQ.isLoading ? (
+          <p className="mt-2 text-sm text-[var(--dim)]">正在加载操作记录…</p>
+        ) : (eventsQ.data?.items.length ?? 0) === 0 ? (
+          <p className="mt-2 text-sm text-[var(--dim)]">暂无成员操作记录，添加/重置/停用等操作会记在这里。</p>
+        ) : (
+          <ul className="mt-2 divide-y divide-[var(--border)] rounded-2xl border border-[var(--border)]">
+            {(eventsQ.data?.items ?? []).map((e) => (
+              <li key={e.id} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 px-3.5 py-2.5 text-sm">
+                <span className="font-semibold">{e.action}</span>
+                <span className="min-w-0 flex-1 text-[var(--dim)]">
+                  {e.actor} → {e.target}{e.detail ? ` · ${e.detail}` : ""}
+                </span>
+                <span className="shrink-0 text-xs text-[var(--dim)] num">{fmtTime(e.createdAt)}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      {modal && (
+        <div className="fixed inset-0 z-[85] flex items-end justify-center bg-black/40 p-4 sm:items-center"
+          role="dialog" aria-modal="true"
+          aria-label={modal.kind === "add" ? "添加成员" : modal.kind === "edit" ? "编辑成员" : modal.kind === "reset" ? "重置密码" : "移除成员"}>
+          <div className="max-h-[92dvh] w-full max-w-md space-y-4 overflow-y-auto rounded-3xl bg-[var(--surface)] p-6 shadow-2xl">
+            <div>
+              <h2 className="text-lg font-bold">
+                {modal.kind === "add" ? "添加成员"
+                  : modal.kind === "edit" ? `编辑成员 · ${modal.item.name}`
+                  : modal.kind === "reset" ? `重置密码 · ${modal.item.name}`
+                  : `移除成员 · ${modal.item.name}`}
+              </h2>
+              <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+                {modal.kind === "add" && "填登录账号（手机号或邮箱）、姓名、角色和初始密码。成员首次登录会被要求修改初始密码。"}
+                {modal.kind === "edit" && "可改姓名、角色与绑定的手机号/邮箱。至少保留一个启用的管理员。"}
+                {modal.kind === "reset" && "重置后该成员会被踢下线，需用新密码重新登录，并会被要求再次修改密码。"}
+                {modal.kind === "remove" && "移除后该账号立刻无法登录，坐席同步移除。此操作不可恢复，请确认。"}
+              </p>
+            </div>
+            {modal.kind === "add" && (
+              <>
+                <AuthField label="登录账号（手机号或邮箱）">
+                  <input {...FIELDS.createAccount.account} aria-label="登录账号" className={authInputCls} placeholder="手机号或邮箱"
+                    value={form.account} onChange={(e) => setForm({ ...form, account: e.target.value })} />
+                </AuthField>
+                <AuthField label="姓名">
+                  <input {...FIELDS.createAccount.name} aria-label="成员姓名" className={authInputCls} placeholder="接待时显示的姓名"
+                    value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+                </AuthField>
+                <AuthField label="角色">
+                  <select aria-label="成员角色" className={authInputCls} value={form.role}
+                    onChange={(e) => setForm({ ...form, role: e.target.value as "admin" | "agent" })}>
+                    <option value="agent">普通客服（接待对话、处理工单、看自己的数据）</option>
+                    <option value="admin">管理员（账号、知识库、设置、数据、工单全管）</option>
+                  </select>
+                </AuthField>
+                {passwordField("初始密码（至少 6 位）")}
+              </>
+            )}
+            {modal.kind === "edit" && (
+              <>
+                <AuthField label="姓名">
+                  <input {...FIELDS.updateAccount.name} aria-label="成员姓名" className={authInputCls} value={form.name}
+                    onChange={(e) => setForm({ ...form, name: e.target.value })} />
+                </AuthField>
+                <AuthField label="角色">
+                  <select aria-label="成员角色" className={authInputCls} value={form.role}
+                    onChange={(e) => setForm({ ...form, role: e.target.value as "admin" | "agent" })}>
+                    <option value="agent">普通客服</option>
+                    <option value="admin">管理员</option>
+                  </select>
+                </AuthField>
+                <AuthField label="绑定手机号">
+                  <input {...FIELDS.updateAccount.phone} aria-label="绑定手机号" inputMode="tel" className={authInputCls} placeholder="11 位手机号，可留空"
+                    value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} />
+                </AuthField>
+                <AuthField label="绑定邮箱">
+                  <input {...FIELDS.updateAccount.email} aria-label="绑定邮箱" type="email" className={authInputCls} placeholder="name@example.com，可留空"
+                    value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} />
+                </AuthField>
+              </>
+            )}
+            {modal.kind === "reset" && passwordField("新密码（至少 6 位）")}
+            {modalError && (
+              <p role="alert" className="rounded-xl bg-red-500/10 px-3.5 py-2.5 text-sm font-medium text-red-700 dark:text-red-300">{modalError}</p>
+            )}
+            <div className="flex flex-wrap justify-end gap-2">
+              <button className={ghostCls} disabled={busy} onClick={closeModal}>取消</button>
+              <button disabled={busy} onClick={submitModal}
+                className={modal.kind === "remove"
+                  ? "rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+                  : btnCls}>
+                {busy ? "处理中…"
+                  : modal.kind === "add" ? "添加成员"
+                  : modal.kind === "edit" ? "保存"
+                  : modal.kind === "reset" ? "重置并踢下线"
+                  : "确认移除，不可恢复"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* 验证码发送服务配置：短信/邮箱 HTTP 接口，配置后无需改代码即可真实发送；
+   未配置时登录页明确提示不可用。Token 只存服务端，回读不显示明文。 */
+function VerifyServiceConfig({ settings, toast, invalidate }: {
   settings: Settings; toast: (t: string) => void; invalidate: () => void;
+}) {
+  const [form, setForm] = useState({
+    verifySmsUrl: settings.verifySmsUrl, verifySmsToken: "",
+    verifySmsTemplateId: settings.verifySmsTemplateId, verifySmsSignName: settings.verifySmsSignName,
+    verifyEmailProvider: settings.verifyEmailProvider, verifyEmailUrl: settings.verifyEmailUrl,
+    verifyEmailToken: "", verifyEmailFrom: settings.verifyEmailFrom,
+  });
+  const save = useMutation({
+    mutationFn: () => api.saveSettings({ settings: { ...settings, ...form } }),
+    onSuccess: () => {
+      toast("验证码发送服务配置已保存");
+      setForm((f) => ({ ...f, verifySmsToken: "", verifyEmailToken: "" }));
+      invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "保存失败，请重试"),
+  });
+  const smsConfigured = Boolean(settings.verifySmsUrl.trim());
+  const emailConfigured = settings.verifyEmailProvider === "resend"
+    ? Boolean(settings.hasVerifyEmailToken && settings.verifyEmailFrom.trim())
+    : Boolean(settings.verifyEmailUrl.trim());
+  const statusBadge = (ok: boolean) => (
+    <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+      ok ? "bg-green-500/12 text-green-700 dark:text-green-300" : "bg-amber-500/15 text-amber-700 dark:text-amber-300"}`}>
+      {ok ? "已配置" : "未配置"}
+    </span>
+  );
+  return (
+    <div className="space-y-3 rounded-2xl bg-[var(--surface2)] p-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="text-sm font-bold">验证码发送服务</h3>
+        <span className="text-xs text-[var(--dim)]">短信</span>{statusBadge(smsConfigured)}
+        <span className="text-xs text-[var(--dim)]">邮箱</span>{statusBadge(emailConfigured)}
+      </div>
+      <p className="text-[13px] leading-relaxed text-[var(--dim)]">
+        验证码登录、注册验码、找回密码都走这里配置的发送接口：服务端生成 6 位验证码存库（10 分钟过期、最多试 5 次），
+        再调用你的短信/邮箱服务发送。未配置时明确提示不可用，不会假装发送成功。
+        短信接口收到 POST JSON：{"{ phone, code, purpose, templateId, signName, content }"}；
+        邮箱通用接口收到 {"{ email, code, purpose, subject, content }"}；填了 Token 会带 Authorization: Bearer。
+      </p>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <AuthField label="短信发送接口地址">
+          <input {...FIELDS.saveSettings.settings.verifySmsUrl} aria-label="短信发送接口地址" className={authInputCls} placeholder="https://your-sms-gateway.example/send"
+            value={form.verifySmsUrl} onChange={(e) => setForm({ ...form, verifySmsUrl: e.target.value })} />
+        </AuthField>
+        <AuthField label="短信接口 Token">
+          <input {...FIELDS.saveSettings.settings.verifySmsToken} aria-label="短信接口 Token" type="password" className={authInputCls}
+            placeholder={settings.hasVerifySmsToken ? "已保存，留空不修改" : "可选"}
+            value={form.verifySmsToken} onChange={(e) => setForm({ ...form, verifySmsToken: e.target.value })} />
+        </AuthField>
+        <AuthField label="短信模板 ID">
+          <input {...FIELDS.saveSettings.settings.verifySmsTemplateId} aria-label="短信模板 ID" className={authInputCls} placeholder="服务商模板编号，可留空"
+            value={form.verifySmsTemplateId} onChange={(e) => setForm({ ...form, verifySmsTemplateId: e.target.value })} />
+        </AuthField>
+        <AuthField label="短信签名">
+          <input {...FIELDS.saveSettings.settings.verifySmsSignName} aria-label="短信签名" className={authInputCls} placeholder="如：聚众客服，可留空"
+            value={form.verifySmsSignName} onChange={(e) => setForm({ ...form, verifySmsSignName: e.target.value })} />
+        </AuthField>
+        <AuthField label="邮箱发送方式">
+          <select aria-label="邮箱发送方式" className={authInputCls} value={form.verifyEmailProvider}
+            onChange={(e) => setForm({ ...form, verifyEmailProvider: e.target.value as Settings["verifyEmailProvider"] })}>
+            <option value="webhook">通用 HTTP 接口</option>
+            <option value="resend">Resend 官方接口</option>
+          </select>
+        </AuthField>
+        {form.verifyEmailProvider === "webhook" ? (
+          <AuthField label="邮箱发送接口地址">
+            <input {...FIELDS.saveSettings.settings.verifyEmailUrl} aria-label="邮箱发送接口地址" className={authInputCls} placeholder="https://your-mail-gateway.example/send"
+              value={form.verifyEmailUrl} onChange={(e) => setForm({ ...form, verifyEmailUrl: e.target.value })} />
+          </AuthField>
+        ) : (
+          <AuthField label="发件人邮箱（Resend 已验证域名）">
+            <input {...FIELDS.saveSettings.settings.verifyEmailFrom} aria-label="发件人邮箱" className={authInputCls} placeholder="no-reply@your-domain.com"
+              value={form.verifyEmailFrom} onChange={(e) => setForm({ ...form, verifyEmailFrom: e.target.value })} />
+          </AuthField>
+        )}
+        <AuthField label="邮箱接口 Token / API Key">
+          <input {...FIELDS.saveSettings.settings.verifyEmailToken} aria-label="邮箱接口 Token" type="password" className={authInputCls}
+            placeholder={settings.hasVerifyEmailToken ? "已保存，留空不修改" : "可选（Resend 必填）"}
+            value={form.verifyEmailToken} onChange={(e) => setForm({ ...form, verifyEmailToken: e.target.value })} />
+        </AuthField>
+      </div>
+      <button className={btnCls} disabled={save.isPending} onClick={() => save.mutate()}>
+        {save.isPending ? "保存中…" : "保存发送服务配置"}
+      </button>
+    </div>
+  );
+}
+
+function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange }: {
+  settings: Settings; currentUser: CurrentUser; toast: (t: string) => void; invalidate: () => void;
   onDirtyChange: (dirty: boolean) => void;
 }) {
   const { t: str } = useLocale();
@@ -3461,6 +4450,7 @@ function SettingsView({ settings, toast, invalidate, onDirtyChange }: {
     phrases: editingPhrase != null || Boolean(phraseForm.title.trim() || phraseForm.body.trim()),
     demo: false,
     security: false,
+    accounts: false,
     members: groupSnapshot(form, "members", "") !== groupSnapshot(baseline, "members", ""),
     update: false,
   };
@@ -3725,9 +4715,9 @@ function SettingsView({ settings, toast, invalidate, onDirtyChange }: {
         </div>
       </section>
 
-      <section id="settings-security" aria-label="账号安全" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
-        {groupHeader("security", "账号安全", false)}
-        <AccountSecurity settings={settings} toast={toast} invalidate={invalidate} />
+      <section id="settings-security" aria-label="个人账号与安全" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
+        {groupHeader("security", "个人 · 账号与安全", false)}
+        <AccountSecurity settings={settings} currentUser={currentUser} toast={toast} invalidate={invalidate} />
       </section>
 
       <section id="settings-channels" aria-label="接入渠道" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
@@ -3856,6 +4846,11 @@ function SettingsView({ settings, toast, invalidate, onDirtyChange }: {
         </p>
       </section>
 
+      <section id="settings-accounts" aria-label="成员管理" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
+        {groupHeader("accounts", "成员管理", false)}
+        <AccountManagement settings={settings} currentUser={currentUser} toast={toast} invalidate={invalidate} />
+      </section>
+
       <section id="settings-members" aria-label="会员等级" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
         {groupHeader("members", "会员等级")}
         <p className="text-sm text-[var(--dim)]">四个会员等级的名称可改；客户的等级在客户页或客户档案里手动设置，会员客户在对话列表与档案中有会员标识。</p>
@@ -3905,7 +4900,7 @@ function SettingsView({ settings, toast, invalidate, onDirtyChange }: {
 
       <section id="settings-phrases" aria-label="快捷话术管理" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
         {groupHeader("phrases", "快捷话术", false)}
-        <p className="text-xs text-[var(--dim)]">团队话术全员可见，个人话术仅你（{settings.agents[0]?.name ?? "我"}）可见；话术添加/编辑即时保存，不用点分组保存。</p>
+        <p className="text-xs text-[var(--dim)]">团队话术全员可见，个人话术仅你（{currentUser.agentName}）可见；话术添加/编辑即时保存，不用点分组保存。</p>
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-[130px_100px_170px_1fr_auto]">
           <input {...FIELDS.savePhrase.title} aria-label="话术标题" className={inputCls} placeholder="标题" value={phraseForm.title} onChange={(e) => setPhraseForm({ ...phraseForm, title: e.target.value })} />
           <input {...FIELDS.savePhrase.category} aria-label="话术分类" className={inputCls} placeholder="分类" value={phraseForm.category} onChange={(e) => setPhraseForm({ ...phraseForm, category: e.target.value })} />
