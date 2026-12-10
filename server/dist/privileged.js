@@ -5497,7 +5497,7 @@ import { inflateRawSync } from "zlib";
 import { Database } from "bun:sqlite";
 
 // server/src/update-core.ts
-var CURRENT_VERSION = "1.5.0";
+var CURRENT_VERSION = "1.6.0";
 var UPDATE_PUBLIC_KEY_PEM = [
   "-----BEGIN PUBLIC KEY-----",
   "MCowBQYDK2VwAyEAPRRiXHdl8LA+bchosWLatfpk/zwuo2v0ASodZB3Kdfk=",

@@ -1,13 +1,13 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { asc, desc, eq, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import { updateContracts } from "@space/privileged";
 import * as schema from "./schema";
 import {
-  CURRENT_VERSION, UPDATE_CHECK_FAILED, fetchUpdateCheck, validateUpdateUrl,
+CURRENT_VERSION, UPDATE_CHECK_FAILED, fetchUpdateCheck, validateUpdateUrl,
 } from "./update-core";
 
 const channelEnum = z.enum(["网站", "公众号", "小程序", "APP", "对话链接"]);
-const statusEnum = z.enum(["bot", "waiting", "active", "closed"]);
+const statusEnum = z.enum(["bot", "waiting", "active", "closed", "snoozed"]);
 
 const httpToolParam = z.object({
   name: z.string().trim().min(1).max(60),
@@ -118,6 +118,26 @@ const settingsSchema = z.object({
   verifyEmailToken: z.string().max(500).default(""),
   hasVerifyEmailToken: z.boolean().default(false),
   verifyEmailFrom: z.string().trim().max(120).default(""),
+  // 支付渠道（聊天转账/红包与售后打款）：none 未配置 / wechat 微信支付 / alipay 支付宝。
+  // 真实值存 settings 表 pay_provider/pay_merchant_id/pay_api_key 三列（迁移 0014），
+  // getSettings 只回渠道与打码商户号，密钥永远清空、只给 hasPayApiKey 标记；
+  // 只能经 getPayConfig/savePayConfig（管理员）修改，saveSettings 一律保留旧值。
+  payProvider: z.enum(["none", "wechat", "alipay"]).default("none"),
+  payMerchantId: z.string().trim().max(80).default(""),
+  payApiKey: z.string().max(4000).default(""),
+  hasPayApiKey: z.boolean().default(false),
+  // 工单 SLA 时限：按优先级配首次响应/解决小时数，创建工单时据此算到期时间
+  sla: z.object({
+    低: z.object({ firstResponseHours: z.number().min(0.1).max(720), resolveHours: z.number().min(0.1).max(2160) }),
+    普通: z.object({ firstResponseHours: z.number().min(0.1).max(720), resolveHours: z.number().min(0.1).max(2160) }),
+    高: z.object({ firstResponseHours: z.number().min(0.1).max(720), resolveHours: z.number().min(0.1).max(2160) }),
+    紧急: z.object({ firstResponseHours: z.number().min(0.1).max(720), resolveHours: z.number().min(0.1).max(2160) }),
+  }).default({
+    低: { firstResponseHours: 24, resolveHours: 72 },
+    普通: { firstResponseHours: 8, resolveHours: 24 },
+    高: { firstResponseHours: 4, resolveHours: 8 },
+    紧急: { firstResponseHours: 1, resolveHours: 4 },
+  }),
 });
 type Settings = z.infer<typeof settingsSchema>;
 
@@ -196,6 +216,16 @@ const defaultSettings: Settings = {
   verifyEmailToken: "",
   hasVerifyEmailToken: false,
   verifyEmailFrom: "",
+  payProvider: "none",
+  payMerchantId: "",
+  payApiKey: "",
+  hasPayApiKey: false,
+  sla: {
+    低: { firstResponseHours: 24, resolveHours: 72 },
+    普通: { firstResponseHours: 8, resolveHours: 24 },
+    高: { firstResponseHours: 4, resolveHours: 8 },
+    紧急: { firstResponseHours: 1, resolveHours: 4 },
+  },
 };
 
 async function loadSettings(ctx: Ctx): Promise<Settings> {
@@ -213,6 +243,11 @@ async function loadSettings(ctx: Ctx): Promise<Settings> {
     }
     const parsed = settingsSchema.safeParse({ ...defaultSettings, ...raw });
     if (!parsed.success) return defaultSettings;
+    // 支付配置以 settings 表三列为准（loadPayConfig），JSON 里不存密钥、也不作数
+    parsed.data.payProvider = "none";
+    parsed.data.payMerchantId = "";
+    parsed.data.payApiKey = "";
+    parsed.data.hasPayApiKey = false;
     // 旧默认名「在线客服」是占位名，统一显示为品牌名「聚众客服」；用户自设的其他名称不受影响
     return parsed.data.brandName === "在线客服" ? { ...parsed.data, brandName: "聚众客服" } : parsed.data;
   } catch {
@@ -222,7 +257,7 @@ async function loadSettings(ctx: Ctx): Promise<Settings> {
 
 async function persistSettings(ctx: Ctx, s: Settings) {
   const db = ctx.db<typeof schema>();
-  const data = JSON.stringify({ ...s, hasWechatSecret: false, hasQqAppKey: false, hasAccountPassword: false, hasVerifySmsToken: false, hasVerifyEmailToken: false });
+  const data = JSON.stringify({ ...s, hasWechatSecret: false, hasQqAppKey: false, hasAccountPassword: false, hasVerifySmsToken: false, hasVerifyEmailToken: false, payApiKey: "", hasPayApiKey: false });
   const existing = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
   if (existing[0]) await db.update(schema.settings).set({ data }).where(eq(schema.settings.id, 1));
   else await db.insert(schema.settings).values({ id: 1, data });
@@ -753,20 +788,25 @@ const convOut = z.object({
   id: z.number(), visitorName: z.string(), contact: z.string(), channel: z.string(),
   status: statusEnum, assignee: z.string(), unread: z.number(), tags: z.string(),
   note: z.string(), satisfaction: z.number().nullable(), sourcePage: z.string(),
-  routingGroup: z.string(), memberId: z.string(), isDemo: z.boolean(), handoffQuestion: z.string(), handoffAiAnswer: z.string(),
+  routingGroup: z.string(), memberId: z.string(), isDemo: z.boolean(), snoozedUntil: z.string().nullable(), handoffQuestion: z.string(), handoffAiAnswer: z.string(),
   handoffReason: z.string(), handoffAt: z.string().nullable(),
-  lastMessage: z.string(), searchText: z.string(), createdAt: z.string(), updatedAt: z.string(),
+  aiSummary: z.string(), aiSummaryUpdatedAt: z.string().nullable(),
+  lastMessage: z.string(), lastMessageSourceRef: z.string(), searchText: z.string(), createdAt: z.string(), updatedAt: z.string(),
 });
 type ConvRow = typeof schema.conversations.$inferSelect;
-function convToOut(r: ConvRow, lastMessage = "", openings: string[] = [], searchText = ""): z.infer<typeof convOut> {
+function convToOut(r: ConvRow, lastMessage = "", openings: string[] = [], searchText = "", lastMessageSourceRef = ""): z.infer<typeof convOut> {
   return {
     id: r.id, visitorName: r.visitorName, contact: r.contact, channel: r.channel,
     status: r.status, assignee: r.assignee, unread: r.unread, tags: r.tags, note: r.note,
     satisfaction: r.satisfaction, sourcePage: r.sourcePage,
-    routingGroup: r.routingGroup, memberId: r.memberId, isDemo: r.isDemo === 1, handoffQuestion: r.handoffQuestion,
+    routingGroup: r.routingGroup, memberId: r.memberId, isDemo: r.isDemo === 1,
+    snoozedUntil: r.snoozedUntil ? r.snoozedUntil.toISOString() : null, handoffQuestion: r.handoffQuestion,
     // 存量摘要里若把开场白问候语记成了答案，展示时归一化为「未给出答案」
     handoffAiAnswer: normalizeHandoffAnswer(r.handoffAiAnswer, openings), handoffReason: r.handoffReason,
-    handoffAt: r.handoffAt ? r.handoffAt.toISOString() : null, lastMessage, searchText,
+    handoffAt: r.handoffAt ? r.handoffAt.toISOString() : null,
+    aiSummary: r.aiSummary,
+    aiSummaryUpdatedAt: r.aiSummaryUpdatedAt ? r.aiSummaryUpdatedAt.toISOString() : null,
+    lastMessage, lastMessageSourceRef, searchText,
     createdAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString(),
   };
 }
@@ -774,14 +814,20 @@ function convToOut(r: ConvRow, lastMessage = "", openings: string[] = [], search
 const msgOut = z.object({
   id: z.number(), conversationId: z.number(),
   sender: z.enum(["visitor", "ai", "agent", "system"]), body: z.string(),
-  deliveryStatus: z.enum(["sent", "failed"]), failureReason: z.string(), createdAt: z.string(),
+  kind: z.enum(["text", "image"]), imageUrl: z.string(),
+  deliveryStatus: z.enum(["sent", "failed"]), failureReason: z.string(),
+  sourceRef: z.string(), createdAt: z.string(),
 });
 
 async function addMessage(ctx: Ctx, conversationId: number, sender: "visitor" | "ai" | "agent" | "system", body: string,
-  delivery?: { deliveryStatus: "sent" | "failed"; failureReason: string }) {
+  delivery?: { deliveryStatus: "sent" | "failed"; failureReason: string }, sourceRef = "",
+  image?: { kind: "image"; imageUrl: string }) {
   const db = ctx.db<typeof schema>();
-  await db.insert(schema.messages).values({ conversationId, sender, body, ...(delivery ?? {}) });
+  const inserted = await db.insert(schema.messages)
+    .values({ conversationId, sender, body, sourceRef, ...(delivery ?? {}), ...(image ?? {}) })
+    .returning({ id: schema.messages.id });
   await db.update(schema.conversations).set({ updatedAt: new Date() }).where(eq(schema.conversations.id, conversationId));
+  return inserted[0]?.id ?? 0;
 }
 
 /* 转人工摘要：原问题 + AI 已给过的答案 + 转接原因，随对话落库，刷新不丢。
@@ -816,6 +862,138 @@ async function buildHandoff(ctx: Ctx, conversationId: number, trigger: string, r
   };
 }
 
+
+/* ---- 知识库 RAG 检索：关键词重叠度打分，只取最相关的前 N 条进提示词 ----
+   分词：英文/数字按词，中文按相邻双字（单字成段时取单字）；问题命中权重最高，
+   其次分类、答案。整句包含（访客原话包含知识问题或反之）额外加分。
+   没有相关条目（得分 0）时不塞无关内容，模型按无资料转人工。 */
+type KnowledgeRow = typeof schema.knowledge.$inferSelect;
+function textTokens(text: string): Set<string> {
+  const tokens = new Set<string>();
+  const lower = text.toLowerCase();
+  for (const m of lower.matchAll(/[a-z0-9]+/g)) {
+    if (m[0].length >= 2) tokens.add(m[0]);
+  }
+  for (const m of lower.matchAll(/[\u4e00-\u9fff]+/g)) {
+    const run = m[0];
+    if (run.length === 1) tokens.add(run);
+    for (let i = 0; i + 1 < run.length; i++) tokens.add(run.slice(i, i + 2));
+  }
+  return tokens;
+}
+function overlapScore(queryTokens: Set<string>, text: string): number {
+  const target = textTokens(text);
+  let score = 0;
+  for (const t of queryTokens) if (target.has(t)) score++;
+  return score;
+}
+function rankKnowledge(kb: KnowledgeRow[], query: string, limit = 5): KnowledgeRow[] {
+  const queryTokens = textTokens(query);
+  if (queryTokens.size === 0) return [];
+  const bareQuery = query.replace(/[，。？?！!、\s]/g, "");
+  return kb
+    .map((k) => {
+      let score = overlapScore(queryTokens, k.question) * 3
+        + overlapScore(queryTokens, k.category) * 2
+        + overlapScore(queryTokens, k.answer);
+      const bareQuestion = k.question.replace(/[，。？?！!、\s]/g, "");
+      if (bareQuestion.length >= 2 && bareQuery.includes(bareQuestion)) score += 10;
+      else if (bareQuery.length >= 2 && bareQuestion.includes(bareQuery)) score += 6;
+      return { k, score };
+    })
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score || b.k.hits - a.k.hits || a.k.id - b.k.id)
+    .slice(0, limit)
+    .map((x) => x.k);
+}
+
+/* ---- AI 质检敏感词：内置辱骂/违规词表，关闭会话时检查全部消息 ---- */
+const SENSITIVE_WORDS = [
+  "傻逼", "他妈", "妈的", "滚蛋", "去死", "废物", "脑残", "贱人", "混蛋", "王八蛋",
+  "私下转账", "加私人微信", "刷单返利", "博彩", "fuck", "shit", "bitch", "bastard",
+];
+function findSensitiveHits(bodies: string[]): string[] {
+  const joined = bodies.join("\n").toLowerCase();
+  return SENSITIVE_WORDS.filter((w) => joined.includes(w.toLowerCase()));
+}
+
+/* ---- 会话关闭时尽力生成 AI 摘要与质检 ----
+   摘要固定三段（要点/待办/情绪）写 conversations.ai_summary；
+   质检写 ai_quality（是否解决/情绪/评分 1-5 + 敏感词命中）。
+   模型调用失败静默退化：摘要留空、质检只留敏感词检查，绝不阻塞关闭流程。 */
+const aiSummarySchema = z.object({
+  points: z.string().max(1000), todos: z.string().max(500), sentiment: z.string().max(100),
+});
+const aiQualitySchema = z.object({
+  resolved: z.boolean(),
+  sentiment: z.enum(["positive", "neutral", "negative"]),
+  qualityScore: z.number().min(1).max(5),
+});
+async function runCloseAi(ctx: Ctx, conversationId: number): Promise<void> {
+  try {
+    const db = ctx.db<typeof schema>();
+    const conv = (await db.select().from(schema.conversations)
+      .where(eq(schema.conversations.id, conversationId)))[0];
+    if (!conv) return;
+    const recent = await db.select().from(schema.messages)
+      .where(eq(schema.messages.conversationId, conversationId))
+      .orderBy(desc(schema.messages.id)).limit(20);
+    const msgs = recent.reverse().filter((m) => m.sender !== "system");
+    const sensitiveHits = findSensitiveHits(msgs.map((m) => m.body)).join("、");
+    const transcript = msgs
+      .map((m) => `${m.sender === "visitor" ? "访客" : m.sender === "ai" ? "AI" : "客服"}：${m.body.slice(0, 500)}`)
+      .join("\n");
+    let summary = "";
+    let quality: z.infer<typeof aiQualitySchema> | null = null;
+    if (transcript.trim()) {
+      const [summaryResult, qualityResult] = await Promise.allSettled([
+        ctx.inference.complete(
+          `为下面这段已结束的客服对话写摘要。只依据对话内容，不编造对话里没有的事实、承诺或结论。\n` +
+          `- points（要点）：访客诉求与处理结果，一两句话\n` +
+          `- todos（待办）：后续需要跟进的事项；没有就写「无」\n` +
+          `- sentiment（情绪）：访客整体情绪，如平稳、满意、不满、激动\n\n对话：\n${transcript}`,
+          { schema: aiSummarySchema },
+        ),
+        ctx.inference.complete(
+          `为下面这段已结束的客服对话做质检。只依据对话内容判断：\n` +
+          `- resolved：访客问题是否已解决\n` +
+          `- sentiment：访客情绪 positive（正面）/ neutral（中性）/ negative（负面）\n` +
+          `- qualityScore：服务评分 1-5 分（5 分最好），看响应是否切题、礼貌、有无答非所问\n\n对话：\n${transcript}`,
+          { schema: aiQualitySchema },
+        ),
+      ]);
+      if (summaryResult.status === "fulfilled") {
+        const r = summaryResult.value;
+        const points = r.points.trim();
+        if (points) {
+          summary = `要点：${points}\n待办：${r.todos.trim() || "无"}\n情绪：${r.sentiment.trim() || "平稳"}`;
+        }
+      }
+      if (qualityResult.status === "fulfilled") quality = qualityResult.value;
+    }
+    if (summary) {
+      await db.update(schema.conversations)
+        .set({ aiSummary: summary.slice(0, 3000), aiSummaryUpdatedAt: new Date() })
+        .where(eq(schema.conversations.id, conversationId));
+    }
+    const qualityValues = {
+      conversationId,
+      resolved: quality ? (quality.resolved ? 1 : 0) : null,
+      sentiment: quality ? quality.sentiment : null,
+      qualityScore: quality ? Math.min(5, Math.max(1, Math.round(quality.qualityScore))) : null,
+      sensitiveHits,
+      createdAt: new Date(),
+    };
+    const existing = (await db.select().from(schema.aiQuality)
+      .where(eq(schema.aiQuality.conversationId, conversationId)))[0];
+    if (existing) {
+      await db.update(schema.aiQuality).set(qualityValues)
+        .where(eq(schema.aiQuality.conversationId, conversationId));
+    } else {
+      await db.insert(schema.aiQuality).values(qualityValues);
+    }
+  } catch { /* AI 摘要/质检失败不阻塞关闭流程 */ }
+}
 
 type HttpToolT = z.infer<typeof httpTool>;
 type CustomerVars = { customer_id: string; customer_unique_id: string; customer_name: string; customer_tel: string; customer_email: string };
@@ -908,6 +1086,58 @@ async function getTicket(ctx: Ctx, id: number) {
 function assertTicketStatusForward(from: TicketStatus, to: TicketStatus) {
   if (TICKET_FLOW.indexOf(to) < TICKET_FLOW.indexOf(from)) {
     throw new Error(`工单状态只能向前流转（待处理→处理中→已解决→已关闭），不能从「${from}」回退到「${to}」`);
+  }
+}
+
+/* 工单 SLA：创建时按优先级与设置时限算首次响应/解决到期；
+   只有客服人工回复消息（关联对话里客服首次回复，含宏发送的回复）才记
+   sla_first_response_at，只记第一次。认领、转交、状态变更、备注都是内部动作，
+   不算首次响应。 */
+type TicketPriority = "低" | "普通" | "高" | "紧急";
+function slaDueDates(s: Settings, priority: TicketPriority, from = new Date()) {
+  const cfg = s.sla[priority];
+  return {
+    slaFirstResponseDueAt: new Date(from.getTime() + cfg.firstResponseHours * 3600000),
+    slaResolveDueAt: new Date(from.getTime() + cfg.resolveHours * 3600000),
+  };
+}
+async function markTicketFirstResponse(ctx: Ctx, ticketId: number) {
+  const db = ctx.db<typeof schema>();
+  const row = (await db.select().from(schema.tickets).where(eq(schema.tickets.id, ticketId)))[0];
+  if (row && !row.slaFirstResponseAt) {
+    await db.update(schema.tickets).set({ slaFirstResponseAt: new Date() })
+      .where(eq(schema.tickets.id, ticketId));
+  }
+}
+/* SLA 状态：已解决/已关闭看是否在解决到期前完成（逾期完成仍记 overdue）；
+   未解决按最近的未达成到期点判断：已过=overdue，24 小时内到期=soon，其余 normal。
+   无到期时间（旧工单未回填）为 normal。 */
+function ticketSlaState(t: typeof schema.tickets.$inferSelect, now = Date.now()): "normal" | "soon" | "overdue" {
+  const done = t.status === "已解决" || t.status === "已关闭";
+  if (done) {
+    return t.slaResolveDueAt && t.updatedAt.getTime() > t.slaResolveDueAt.getTime() ? "overdue" : "normal";
+  }
+  const deadlines: number[] = [];
+  if (!t.slaFirstResponseAt && t.slaFirstResponseDueAt) deadlines.push(t.slaFirstResponseDueAt.getTime());
+  if (t.slaResolveDueAt) deadlines.push(t.slaResolveDueAt.getTime());
+  if (!deadlines.length) return "normal";
+  const nearest = Math.min(...deadlines);
+  if (nearest <= now) return "overdue";
+  return nearest - now <= 24 * 3600000 ? "soon" : "normal";
+}
+
+/* 会话暂停懒回流：已暂停且到期时间已过的会话，读取列表时自动恢复等待中并清空到期时间 */
+async function reflowExpiredSnoozes(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.conversations)
+    .where(eq(schema.conversations.status, "snoozed")).limit(500);
+  const now = Date.now();
+  for (const r of rows) {
+    if (!r.snoozedUntil || r.snoozedUntil.getTime() <= now) {
+      await db.update(schema.conversations)
+        .set({ status: "waiting", snoozedUntil: null, updatedAt: new Date() })
+        .where(eq(schema.conversations.id, r.id));
+    }
   }
 }
 
@@ -1028,6 +1258,30 @@ function assertCanAccept(s: Settings) {
 const CURRENT_VERSION_DATE = "2026-12-10";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
   {
+    version: "1.6.0", date: "2026-12-10",
+    notes: [
+      "会话可暂停（snooze），到期自动回流等待中；对话列表支持按我负责的/等待中/已暂停/已关闭与标签筛选",
+      "工单 SLA：按优先级自动算首次响应与解决到期，列表标注临期/逾期，统计新增 SLA 达成率",
+      "AI 回答标注依据来源（命中的知识库条目），未命中不编造、照常转人工",
+      "新增宏（一键回复+标签+指派+改状态）与客户时间线接口",
+      "知识库检索升级：只把最相关的前 5 条知识给 AI 作答，无相关内容不硬凑、照常转人工",
+      "会话关闭自动生成 AI 摘要（要点/待办/情绪）与质检评分，摘要可手动编辑，建工单可自动带入要点",
+      "AI 辅助客服接口：智能回复建议与回复润色，模型不可用时退化为真实话术/知识答案或原样返回",
+      "AI 数据洞察接口：高频问题、知识缺口、AI 独立解决率、平均服务评分与情绪分布",
+      "音视频通话后端：WebRTC 信令经服务端轮询交换，发起/接听/拒绝/未接听/结束与通话记录、通话统计接口",
+      "聊天转账与红包后端：待领取/领取待打款/退回/24 小时过期，管理员执行渠道打款，未配置支付渠道明确报错不伪造到账",
+      "交易与售后资金后端：订单、售后退款/扣款（大额二次确认）、凭证确认完成、资金账本查询与 CSV 导出",
+      "支付渠道配置：微信支付/支付宝商户配置，商户号打码展示、密钥只存不回显",
+      "聊天对话框 UI 升级：左右气泡分区、头像换人时出现、时间分隔、系统消息居中，桌面工具栏常驻、移动端收进「+」面板",
+      "小聚表情包：原创卡通形象「小聚」12 张表情（打招呼/开心/OK/谢谢/抱歉/思考/疑惑/加油/再见/爱心/工作中/晚安），访客与客服两端都能发",
+      "图片消息：访客与客服都可发送图片（JPG/PNG/WebP/GIF，最大 5MB），聊天流圆角缩略图、点开放大",
+      "音视频通话界面：会话顶栏语音/视频入口、来电弹窗、通话中计时与静音/摄像头开关、挂断留系统消息",
+      "转账与红包界面：聊天内发转账/红包卡片，状态就地更新，未配置支付渠道明确提示不假装能转",
+      "交易资金页：交易记录、售后单（退款/扣款）、资金账本与 CSV 导出、微信支付/支付宝配置卡片",
+      "空状态与引导图更新：无会话/无工单/无客户/无数据使用小聚主题插画",
+    ],
+  },
+  {
     version: "1.5.0", date: "2026-12-10",
     notes: [
       "在线更新正式接通更新服务，设置里填好更新服务地址后可真实检查、下载并安装新版",
@@ -1115,7 +1369,19 @@ async function hostUpdateConfig(ctx: Ctx, s: Settings) {
 async function assertAssignable(ctx: Ctx, assignee: string, conversationId: number, selfAccept = false) {
   const s = await loadSettings(ctx);
   const agent = s.agents.find((a) => a.name === assignee);
-  if (!agent) return;
+  if (!agent) {
+    // 坐席名单里没有时再查登录账号（成员/账号任一处能找到才算存在）；
+    // 两处都查无此人直接抛错，绝不静默放过（转接给不存在的客服不得建单）。
+    const db = ctx.db<typeof schema>();
+    const accounts = await db.select({
+      agentName: schema.accounts.agentName, name: schema.accounts.name,
+      enabled: schema.accounts.enabled,
+    }).from(schema.accounts).limit(500);
+    const account = accounts.find((a) => a.agentName === assignee || a.name === assignee);
+    if (!account) throw new Error("目标客服不存在");
+    if (account.enabled !== 1) throw new Error(`坐席 ${assignee} 已停用，不能分配新对话`);
+    return;
+  }
   if (!agent.enabled) throw new Error(`坐席 ${assignee} 已停用，不能分配新对话`);
   if (!selfAccept && agent.presence === "offline") throw new Error(`坐席 ${assignee} 当前离线，不能分配新对话`);
   const db = ctx.db<typeof schema>();
@@ -1125,6 +1391,509 @@ async function assertAssignable(ctx: Ctx, assignee: string, conversationId: numb
   if (load >= agent.capacity) throw new Error(`坐席 ${assignee} 接待已满（当前接待 ${load}/${agent.capacity}），不能分配新对话`);
 }
 const FAILURE_REASONS = { blocked: "内容被拦截", platform: "平台账号不可用" } as const;
+
+/* ================= 技能组与分级转接 =================
+技能组按问题类型分工（售前/售后/技术/投诉等），管理员维护、全员只读；
+转接必须写明原因与一句话摘要，待接手期间会话回到等待队列，
+接手客服先看交接卡片（getConversation.latestTransfer）再接手；
+被拒绝时自动回落原客服继续处理，不让客户悬空。 */
+const skillGroupOut = z.object({
+  id: z.number(), name: z.string(), description: z.string(), questionTypes: z.string(),
+  members: z.array(z.string()), createdAt: z.string(),
+});
+type SkillGroupRow = typeof schema.skillGroups.$inferSelect;
+function skillGroupToOut(r: SkillGroupRow, members: string[]): z.infer<typeof skillGroupOut> {
+  return {
+    id: r.id, name: r.name, description: r.description, questionTypes: r.questionTypes,
+    members, createdAt: r.createdAt.toISOString(),
+  };
+}
+async function loadSkillGroupOut(ctx: Ctx, id: number): Promise<z.infer<typeof skillGroupOut>> {
+  const db = ctx.db<typeof schema>();
+  const group = (await db.select().from(schema.skillGroups).where(eq(schema.skillGroups.id, id)))[0];
+  if (!group) throw new Error("技能组不存在");
+  const members = await db.select().from(schema.groupMembers)
+    .where(eq(schema.groupMembers.groupId, id)).orderBy(asc(schema.groupMembers.id)).limit(200);
+  return skillGroupToOut(group, members.map((m) => m.agentName));
+}
+
+const transferStatusEnum = z.enum(["pending", "accepted", "rejected", "fallback"]);
+const transferOut = z.object({
+  id: z.number(), conversationId: z.number(),
+  fromAgent: z.string(), toGroup: z.string(), toAgent: z.string(),
+  reason: z.string(), summary: z.string(), todo: z.string(),
+  status: transferStatusEnum, rejectReason: z.string(), acceptedBy: z.string(),
+  createdAt: z.string(), resolvedAt: z.string().nullable(),
+});
+type TransferRow = typeof schema.transferRecords.$inferSelect;
+function transferToOut(r: TransferRow): z.infer<typeof transferOut> {
+  return {
+    id: r.id, conversationId: r.conversationId,
+    fromAgent: r.fromAgent, toGroup: r.toGroup, toAgent: r.toAgent,
+    reason: r.reason, summary: r.summary, todo: r.todo,
+    status: r.status, rejectReason: r.rejectReason, acceptedBy: r.acceptedBy,
+    createdAt: r.createdAt.toISOString(),
+    resolvedAt: r.resolvedAt ? r.resolvedAt.toISOString() : null,
+  };
+}
+/* 谁能处理一条待接手转接：指定了目标客服时只有该客服（或管理员）；
+   只指定技能组且组里有成员时只有组内成员（或管理员）；组为空/未建组时全员可接。 */
+async function assertCanHandleTransfer(ctx: Ctx, authUser: AccountRow, record: TransferRow) {
+  if (authUser.role === "admin") return;
+  if (record.toAgent) {
+    if (record.toAgent !== authUser.agentName) {
+      throw new Error(`该转接已指定由 ${record.toAgent} 接手`);
+    }
+    return;
+  }
+  if (record.toGroup) {
+    const db = ctx.db<typeof schema>();
+    const group = (await db.select().from(schema.skillGroups)
+      .where(eq(schema.skillGroups.name, record.toGroup)))[0];
+    if (!group) return;
+    const members = await db.select().from(schema.groupMembers)
+      .where(eq(schema.groupMembers.groupId, group.id)).limit(200);
+    if (members.length > 0 && !members.some((m) => m.agentName === authUser.agentName)) {
+      throw new Error(`该转接面向「${record.toGroup}」，只有组内客服可以接手`);
+    }
+  }
+}
+
+/* ---- 音视频通话与支付资金（v1.6.0 后端，迁移 0014）----
+   通话：WebRTC 信令经动作轮询交换（startCall/sendCallSignal/getCallSignals），
+   不引入 WebSocket。访客侧与 visitorSend 同口径（凭 conversationId 公开）；
+   客服侧（role=agent）必须登录，身份以登录账号为准。
+   资金：聊天转账/红包、订单、售后退款/扣款全部写账本；支付渠道未配置时
+   一律明确报错「未配置支付渠道，请先在后台配置」，绝不建假记录、绝不伪造到账。
+   打款走渠道商户接口真实签名请求：支付宝 alipay.fund.trans.uni.transfer
+   （merchantId=应用 AppID，apiKey=应用 RSA 私钥 PEM 或 base64）；
+   微信商家转账 v3 /v3/transfer/batches（merchantId=商户号 mchid，
+   apiKey 填 JSON：{"appId":"...","serialNo":"商户证书序列号","privateKey":"-----BEGIN PRIVATE KEY-----..."}）。
+   配置不全或渠道返回失败时如实置 failed 并写明原因。 */
+const PAY_NOT_CONFIGURED = "未配置支付渠道，请先在后台配置";
+type PayProvider = "none" | "wechat" | "alipay";
+interface PayConfig { provider: PayProvider; merchantId: string; apiKey: string }
+
+async function loadPayConfig(ctx: Ctx): Promise<PayConfig> {
+  const db = ctx.db<typeof schema>();
+  const row = (await db.select({
+    payProvider: schema.settings.payProvider,
+    payMerchantId: schema.settings.payMerchantId,
+    payApiKey: schema.settings.payApiKey,
+  }).from(schema.settings).where(eq(schema.settings.id, 1)))[0];
+  if (!row) return { provider: "none", merchantId: "", apiKey: "" };
+  return { provider: row.payProvider, merchantId: row.payMerchantId, apiKey: row.payApiKey };
+}
+function payConfigured(pay: PayConfig): boolean {
+  return pay.provider !== "none" && pay.merchantId.trim() !== "" && pay.apiKey.trim() !== "";
+}
+function maskMerchantId(id: string): string {
+  const v = id.trim();
+  if (!v) return "";
+  if (v.length <= 8) return "****";
+  return `${v.slice(0, 4)}****${v.slice(-4)}`;
+}
+const payConfigOut = z.object({
+  provider: z.enum(["none", "wechat", "alipay"]),
+  merchantIdMasked: z.string(),
+  configured: z.boolean(),
+  hasApiKey: z.boolean(),
+});
+function payConfigToOut(pay: PayConfig): z.infer<typeof payConfigOut> {
+  return {
+    provider: pay.provider,
+    merchantIdMasked: maskMerchantId(pay.merchantId),
+    configured: payConfigured(pay),
+    hasApiKey: Boolean(pay.apiKey),
+  };
+}
+function yuanText(cents: number): string {
+  return `¥${(cents / 100).toFixed(2)}`;
+}
+
+/* 账本：所有资金动作都写。refType 与金额以分计。 */
+async function addLedger(ctx: Ctx, entry: {
+  refType: "transfer" | "redpacket" | "refund" | "deduction";
+  refId: number; direction: "in" | "out"; amountCents: number;
+  reason: string; operator: string;
+  status: "pending" | "processing" | "completed" | "failed";
+}): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const inserted = await db.insert(schema.ledger).values(entry).returning({ id: schema.ledger.id });
+  return inserted[0]?.id ?? 0;
+}
+async function setLedgerStatus(
+  ctx: Ctx, id: number,
+  status: "pending" | "processing" | "completed" | "failed",
+  failureReason = "",
+) {
+  if (!id) return;
+  const db = ctx.db<typeof schema>();
+  if (status === "failed" && failureReason) {
+    // 失败原因写进账本记录的 reason（保留原事由，追加打款失败原因）
+    const row = (await db.select({ reason: schema.ledger.reason }).from(schema.ledger)
+      .where(eq(schema.ledger.id, id)))[0];
+    const base = (row?.reason ?? "").replace(/；打款失败：.*$/s, "");
+    const reason = base ? `${base}；打款失败：${failureReason}` : `打款失败：${failureReason}`;
+    await db.update(schema.ledger).set({ status, reason }).where(eq(schema.ledger.id, id));
+    return;
+  }
+  if (status === "completed") {
+    // 打款重试成功时清掉此前追加的失败原因，账本状态与事由保持一致
+    const row = (await db.select({ reason: schema.ledger.reason }).from(schema.ledger)
+      .where(eq(schema.ledger.id, id)))[0];
+    if (row && /；打款失败：/.test(row.reason)) {
+      await db.update(schema.ledger)
+        .set({ status, reason: row.reason.replace(/；打款失败：.*$/s, "") })
+        .where(eq(schema.ledger.id, id));
+      return;
+    }
+  }
+  await db.update(schema.ledger).set({ status }).where(eq(schema.ledger.id, id));
+}
+/* 找某笔资金最近一条指定方向的账本（打款完成/失败时回写状态） */
+async function latestLedger(ctx: Ctx, refType: string, refId: number, direction: "in" | "out") {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.ledger)
+    .where(and(eq(schema.ledger.refType, refType as "transfer"), eq(schema.ledger.refId, refId),
+      eq(schema.ledger.direction, direction)))
+    .orderBy(desc(schema.ledger.id)).limit(1);
+  return rows[0] ?? null;
+}
+
+/* ---- 支付渠道打款（真实签名请求，失败如实返回原因） ---- */
+function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64.replace(/\s+/g, ""));
+  const bytes = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+async function importRsaPrivateKey(pemOrBase64: string): Promise<CryptoKey> {
+  const body = pemOrBase64
+    .replace(/-----BEGIN [^-]+-----/g, "").replace(/-----END [^-]+-----/g, "").trim();
+  if (!body) throw new Error("私钥为空");
+  return crypto.subtle.importKey(
+    "pkcs8", base64ToBytes(body) as unknown as ArrayBuffer,
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
+}
+async function rsaSignBase64(key: CryptoKey, text: string): Promise<string> {
+  const sig = await crypto.subtle.sign(
+    "RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(text));
+  return bytesToBase64(new Uint8Array(sig));
+}
+async function fetchWithTimeout(url: string, init: RequestInit, ms = 15000): Promise<Response> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try { return await fetch(url, { ...init, signal: ctrl.signal }); }
+  finally { clearTimeout(timer); }
+}
+
+interface PayoutResult { ok: boolean; providerRef: string; failureReason: string }
+
+/* 支付宝单笔转账 alipay.fund.trans.uni.transfer（RSA2 签名）。
+   payeeAccount 为收款方支付宝登录账号（手机号/邮箱），payeeName 为收款方姓名（校验用）。 */
+async function alipayPayout(pay: PayConfig, args: {
+  outBizNo: string; amountCents: number; payeeAccount: string; payeeName: string; remark: string;
+}): Promise<PayoutResult> {
+  if (!args.payeeAccount.trim()) {
+    return { ok: false, providerRef: "", failureReason: "缺少收款方支付宝账号，无法打款（执行打款时请填写 payeeAccount）" };
+  }
+  let key: CryptoKey;
+  try { key = await importRsaPrivateKey(pay.apiKey); }
+  catch { return { ok: false, providerRef: "", failureReason: "支付宝应用私钥无效，请在后台重新配置 RSA 私钥（PKCS8 PEM 或 base64）" }; }
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const timestamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+  const params: Record<string, string> = {
+    app_id: pay.merchantId.trim(),
+    method: "alipay.fund.trans.uni.transfer",
+    format: "JSON",
+    charset: "utf-8",
+    sign_type: "RSA2",
+    timestamp,
+    version: "1.0",
+    biz_content: JSON.stringify({
+      out_biz_no: args.outBizNo,
+      trans_amount: (args.amountCents / 100).toFixed(2),
+      product_code: "TRANS_ACCOUNT_NO_PWD",
+      biz_scene: "DIRECT_TRANSFER",
+      order_title: args.remark.slice(0, 64) || "聚众客服打款",
+      payee_info: {
+        identity: args.payeeAccount.trim(),
+        identity_type: "ALIPAY_LOGON_ID",
+        ...(args.payeeName.trim() ? { name: args.payeeName.trim() } : {}),
+      },
+      remark: args.remark.slice(0, 200),
+    }),
+  };
+  const signText = Object.keys(params).sort().map((k) => `${k}=${params[k]}`).join("&");
+  let sign: string;
+  try { sign = await rsaSignBase64(key, signText); }
+  catch (e) { return { ok: false, providerRef: "", failureReason: `支付宝签名失败：${e instanceof Error ? e.message : "未知错误"}` }; }
+  const body = new URLSearchParams({ ...params, sign }).toString();
+  let resp: Response;
+  try {
+    resp = await fetchWithTimeout("https://openapi.alipay.com/gateway.do", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded;charset=utf-8" },
+      body,
+    });
+  } catch (e) {
+    return { ok: false, providerRef: "", failureReason: `支付宝打款接口请求失败：${e instanceof Error ? e.message : "网络错误"}` };
+  }
+  const text = await resp.text().catch(() => "");
+  let data: Record<string, unknown> = {};
+  try { data = JSON.parse(text) as Record<string, unknown>; } catch { /* 非 JSON 按失败处理 */ }
+  const node = (data.alipay_fund_trans_uni_transfer_response ?? data.error_response ?? {}) as Record<string, unknown>;
+  if (String(node.code ?? "") === "10000") {
+    return { ok: true, providerRef: String(node.order_id ?? node.pay_fund_order_id ?? args.outBizNo), failureReason: "" };
+  }
+  const reason = [node.sub_msg, node.msg, node.sub_code, node.code]
+    .filter((x) => typeof x === "string" && x).join(" / ");
+  return {
+    ok: false, providerRef: "",
+    failureReason: `支付宝打款失败${reason ? `：${reason}` : `（HTTP ${resp.status}）`}`,
+  };
+}
+
+/* 微信商家转账 v3 POST /v3/transfer/batches（WECHATPAY2-SHA256-RSA2048 签名）。
+   apiKey 须为 JSON 配置 {appId, serialNo, privateKey}；payeeAccount 为收款方 openid。 */
+async function wechatPayout(pay: PayConfig, args: {
+  outBizNo: string; amountCents: number; payeeAccount: string; payeeName: string; remark: string;
+}): Promise<PayoutResult> {
+  let cfg: { appId?: string; serialNo?: string; privateKey?: string } = {};
+  try { cfg = JSON.parse(pay.apiKey) as typeof cfg; } catch { /* 非 JSON 下面统一报错 */ }
+  if (!cfg.appId || !cfg.serialNo || !cfg.privateKey) {
+    return {
+      ok: false, providerRef: "",
+      failureReason: "微信支付配置不完整：密钥须填 JSON {\"appId\":\"应用ID\",\"serialNo\":\"商户证书序列号\",\"privateKey\":\"商户私钥PEM\"}，请在后台重新配置",
+    };
+  }
+  if (!args.payeeAccount.trim()) {
+    return { ok: false, providerRef: "", failureReason: "缺少收款方微信 openid，无法打款（执行打款时请填写 payeeAccount）" };
+  }
+  let key: CryptoKey;
+  try { key = await importRsaPrivateKey(cfg.privateKey); }
+  catch { return { ok: false, providerRef: "", failureReason: "微信商户私钥无效，请在后台重新配置" }; }
+  const path = "/v3/transfer/batches";
+  const body = JSON.stringify({
+    appid: cfg.appId,
+    out_batch_no: args.outBizNo,
+    batch_name: (args.remark || "聚众客服打款").slice(0, 32),
+    batch_remark: (args.remark || "聚众客服打款").slice(0, 32),
+    total_amount: args.amountCents,
+    total_num: 1,
+    transfer_detail_list: [{
+      out_detail_no: `${args.outBizNo}-1`,
+      transfer_amount: args.amountCents,
+      transfer_remark: (args.remark || "聚众客服打款").slice(0, 32),
+      openid: args.payeeAccount.trim(),
+      ...(args.payeeName.trim() ? { user_name: args.payeeName.trim() } : {}),
+    }],
+  });
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const nonce = crypto.randomUUID().replace(/-/g, "");
+  const signText = `POST\n${path}\n${timestamp}\n${nonce}\n${body}\n`;
+  let signature: string;
+  try { signature = await rsaSignBase64(key, signText); }
+  catch (e) { return { ok: false, providerRef: "", failureReason: `微信支付签名失败：${e instanceof Error ? e.message : "未知错误"}` }; }
+  const authorization = "WECHATPAY2-SHA256-RSA2048 "
+    + `mchid="${pay.merchantId.trim()}",nonce_str="${nonce}",timestamp="${timestamp}",`
+    + `serial_no="${cfg.serialNo}",signature="${signature}"`;
+  let resp: Response;
+  try {
+    resp = await fetchWithTimeout(`https://api.mch.weixin.qq.com${path}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json", Accept: "application/json",
+        Authorization: authorization,
+      },
+      body,
+    });
+  } catch (e) {
+    return { ok: false, providerRef: "", failureReason: `微信打款接口请求失败：${e instanceof Error ? e.message : "网络错误"}` };
+  }
+  const text = await resp.text().catch(() => "");
+  let data: Record<string, unknown> = {};
+  try { data = JSON.parse(text) as Record<string, unknown>; } catch { /* 非 JSON 按失败处理 */ }
+  if (resp.ok && typeof data.batch_id === "string" && data.batch_id) {
+    return { ok: true, providerRef: data.batch_id, failureReason: "" };
+  }
+  const reason = [data.message, data.code].filter((x) => typeof x === "string" && x).join(" / ");
+  return {
+    ok: false, providerRef: "",
+    failureReason: `微信打款失败${reason ? `：${reason}` : `（HTTP ${resp.status}）`}`,
+  };
+}
+
+async function providerPayout(pay: PayConfig, args: {
+  outBizNo: string; amountCents: number; payeeAccount: string; payeeName: string; remark: string;
+}): Promise<PayoutResult> {
+  if (!payConfigured(pay)) return { ok: false, providerRef: "", failureReason: PAY_NOT_CONFIGURED };
+  return pay.provider === "alipay" ? alipayPayout(pay, args) : wechatPayout(pay, args);
+}
+
+/* ---- 通话 ---- */
+const callOut = z.object({
+  id: z.number(), conversationId: z.number(),
+  type: z.enum(["voice", "video"]),
+  callerRole: z.enum(["visitor", "agent"]),
+  callerName: z.string(), calleeName: z.string(),
+  status: z.enum(["ringing", "accepted", "rejected", "missed", "ended"]),
+  startedAt: z.string().nullable(), endedAt: z.string().nullable(),
+  durationSeconds: z.number(), createdAt: z.string(),
+});
+type CallRow = typeof schema.callSessions.$inferSelect;
+function callToOut(r: CallRow): z.infer<typeof callOut> {
+  return {
+    id: r.id, conversationId: r.conversationId, type: r.type,
+    callerRole: r.callerRole, callerName: r.callerName, calleeName: r.calleeName,
+    status: r.status,
+    startedAt: r.startedAt ? r.startedAt.toISOString() : null,
+    endedAt: r.endedAt ? r.endedAt.toISOString() : null,
+    durationSeconds: r.durationSeconds, createdAt: r.createdAt.toISOString(),
+  };
+}
+async function getCallRow(ctx: Ctx, sessionId: number): Promise<CallRow> {
+  const db = ctx.db<typeof schema>();
+  const row = (await db.select().from(schema.callSessions)
+    .where(eq(schema.callSessions.id, sessionId)))[0];
+  if (!row) throw new Error("通话不存在");
+  return row;
+}
+/* 解析通话/转账的发起方身份：role=agent 必须登录（身份以账号为准）；
+   role=visitor 走访客口径；未传 role 时有有效登录会话按客服、否则按访客。 */
+async function resolvePartyRole(
+  ctx: Ctx, sessionToken: string, role: "visitor" | "agent" | undefined,
+): Promise<{ role: "visitor" | "agent"; authUser: AccountRow | null }> {
+  if (role === "agent") {
+    return { role, authUser: await requireAuth(ctx, sessionToken) };
+  }
+  if (role === "visitor") return { role, authUser: null };
+  const authUser = await optionalAuth(ctx, sessionToken);
+  return authUser ? { role: "agent", authUser } : { role: "visitor", authUser: null };
+}
+
+/* ---- 聊天转账/红包 ---- */
+const chatTransferOut = z.object({
+  id: z.number(), conversationId: z.number(),
+  senderRole: z.enum(["visitor", "agent"]),
+  senderName: z.string(), receiverName: z.string(),
+  kind: z.enum(["transfer", "redpacket"]),
+  amountCents: z.number(), message: z.string(),
+  status: z.enum(["pending", "claimed", "returned", "expired", "paid", "failed"]),
+  providerRef: z.string(), failureReason: z.string(),
+  createdAt: z.string(), claimedAt: z.string().nullable(),
+});
+type ChatTransferRow = typeof schema.chatTransfers.$inferSelect;
+function chatTransferToOut(r: ChatTransferRow): z.infer<typeof chatTransferOut> {
+  return {
+    id: r.id, conversationId: r.conversationId, senderRole: r.senderRole,
+    senderName: r.senderName, receiverName: r.receiverName, kind: r.kind,
+    amountCents: r.amountCents, message: r.message, status: r.status,
+    providerRef: r.providerRef, failureReason: r.failureReason,
+    createdAt: r.createdAt.toISOString(),
+    claimedAt: r.claimedAt ? r.claimedAt.toISOString() : null,
+  };
+}
+const TRANSFER_EXPIRE_MS = 24 * 3600 * 1000;
+/* 24 小时未领取懒过期：置 expired、追加系统消息、账本记退回发送方。返回是否刚过期。 */
+async function expireChatTransferIfNeeded(ctx: Ctx, row: ChatTransferRow): Promise<boolean> {
+  if (row.status !== "pending" || Date.now() - row.createdAt.getTime() < TRANSFER_EXPIRE_MS) return false;
+  const db = ctx.db<typeof schema>();
+  await db.update(schema.chatTransfers).set({ status: "expired" })
+    .where(eq(schema.chatTransfers.id, row.id));
+  const label = row.kind === "redpacket" ? "红包" : "转账";
+  await addMessage(ctx, row.conversationId, "system",
+    `${label} ${yuanText(row.amountCents)} 超过 24 小时未领取，已退回`);
+  const inLedger = await latestLedger(ctx, row.kind, row.id, "in");
+  if (inLedger && inLedger.status === "pending") await setLedgerStatus(ctx, inLedger.id, "completed");
+  await addLedger(ctx, {
+    refType: row.kind, refId: row.id, direction: "out", amountCents: row.amountCents,
+    reason: `${label}过期退回发送方`, operator: "系统", status: "completed",
+  });
+  return true;
+}
+
+/* ---- 订单 / 售后 / 账本 ---- */
+const transactionOut = z.object({
+  id: z.number(), orderNo: z.string(), sellerName: z.string(), buyerName: z.string(),
+  productName: z.string(), amountCents: z.number(),
+  status: z.enum(["paid", "refunded", "partially_refunded", "deducted"]),
+  createdAt: z.string(),
+});
+type TransactionRow = typeof schema.transactions.$inferSelect;
+function transactionToOut(r: TransactionRow): z.infer<typeof transactionOut> {
+  return {
+    id: r.id, orderNo: r.orderNo, sellerName: r.sellerName, buyerName: r.buyerName,
+    productName: r.productName, amountCents: r.amountCents, status: r.status,
+    createdAt: r.createdAt.toISOString(),
+  };
+}
+const afterSaleOut = z.object({
+  id: z.number(), transactionId: z.number(),
+  type: z.enum(["refund", "deduction"]), amountCents: z.number(), reason: z.string(),
+  status: z.enum(["pending", "processing", "completed", "failed"]),
+  operator: z.string(), voucherNo: z.string(), providerRef: z.string(), failureReason: z.string(),
+  createdAt: z.string(), updatedAt: z.string(),
+});
+type AfterSaleRow = typeof schema.afterSales.$inferSelect;
+function afterSaleToOut(r: AfterSaleRow): z.infer<typeof afterSaleOut> {
+  return {
+    id: r.id, transactionId: r.transactionId, type: r.type, amountCents: r.amountCents,
+    reason: r.reason, status: r.status, operator: r.operator, voucherNo: r.voucherNo,
+    providerRef: r.providerRef, failureReason: r.failureReason,
+    createdAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString(),
+  };
+}
+const ledgerOut = z.object({
+  id: z.number(),
+  refType: z.enum(["transfer", "redpacket", "refund", "deduction"]),
+  refId: z.number(), direction: z.enum(["in", "out"]), amountCents: z.number(),
+  reason: z.string(), operator: z.string(),
+  status: z.enum(["pending", "processing", "completed", "failed"]),
+  createdAt: z.string(),
+});
+type LedgerRow = typeof schema.ledger.$inferSelect;
+function ledgerToOut(r: LedgerRow): z.infer<typeof ledgerOut> {
+  return {
+    id: r.id, refType: r.refType, refId: r.refId, direction: r.direction,
+    amountCents: r.amountCents, reason: r.reason, operator: r.operator, status: r.status,
+    createdAt: r.createdAt.toISOString(),
+  };
+}
+/* 售后单完成后回写订单状态：已完成退款合计达订单金额→已退款，部分→部分退款；
+   有已完成扣款→已扣款（退款状态优先展示）。 */
+async function refreshTransactionStatus(ctx: Ctx, transactionId: number) {
+  const db = ctx.db<typeof schema>();
+  const tx = (await db.select().from(schema.transactions)
+    .where(eq(schema.transactions.id, transactionId)))[0];
+  if (!tx) return;
+  const rows = await db.select().from(schema.afterSales)
+    .where(eq(schema.afterSales.transactionId, transactionId)).limit(500);
+  const refunded = rows.filter((r) => r.type === "refund" && r.status === "completed")
+    .reduce((a, r) => a + r.amountCents, 0);
+  const deducted = rows.some((r) => r.type === "deduction" && r.status === "completed");
+  const status = refunded >= tx.amountCents && refunded > 0 ? "refunded"
+    : refunded > 0 ? "partially_refunded"
+    : deducted ? "deducted" : "paid";
+  if (status !== tx.status) {
+    await db.update(schema.transactions).set({ status })
+      .where(eq(schema.transactions.id, transactionId));
+  }
+}
+/* 时间筛选入参（ISO 字符串）解析；非法值明确报错，不静默忽略 */
+function parseTimeFilter(value: string, label: string): number | null {
+  if (!value) return null;
+  const t = Date.parse(value);
+  if (Number.isNaN(t)) throw new Error(`${label}时间格式不正确`);
+  return t;
+}
 
 export const Actions = {
   /* ---- 账号登录 / 注册 / 验证码 / 成员管理 ---- */
@@ -1749,6 +2518,15 @@ export const Actions = {
         // 账号安全区展示当前登录账号绑定的手机号/邮箱；密码哈希绝不下发
         accountPhone: authUser.phone, accountEmail: authUser.email,
         accountPasswordHash: "", hasAccountPassword: true,
+        // 支付配置：只回渠道与打码商户号，密钥永远不下发
+        ...(await (async () => {
+          const pay = await loadPayConfig(ctx);
+          return {
+            payProvider: pay.provider,
+            payMerchantId: maskMerchantId(pay.merchantId),
+            payApiKey: "", hasPayApiKey: Boolean(pay.apiKey),
+          };
+        })()),
         avatarUrls,
       } };
     },
@@ -1787,6 +2565,8 @@ export const Actions = {
         // 更新实例 id 与黑名单由服务端管理，普通保存一律保留旧值
         updateInstanceId: prev.updateInstanceId,
         updateBlacklist: prev.updateBlacklist,
+        // 支付配置只经 savePayConfig 修改，普通保存不写入 JSON、不动三列
+        payProvider: "none" as const, payMerchantId: "", payApiKey: "", hasPayApiKey: false,
         httpTools: args.settings.httpTools.map((t) => ({
         ...t, hasAuth: false,
         authValue: t.authValue || prev.httpTools.find((x) => x.id === t.id)?.authValue || "",
@@ -2195,47 +2975,81 @@ export const Actions = {
   }),
 
   listConversations: defineAction({
-    description: "列出全部对话（含最后一条消息预览），按最近更新倒序",
-    request: z.object({ sessionToken: sessionTokenField }),
+    description: "列出对话（含最后一条消息预览），按最近更新倒序；bucket 可筛 mine 我负责的/waiting 等待中/all 全部/snoozed 已暂停/closed 已关闭，tag 按标签筛选；已暂停到期的会话读取时自动回流等待中",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      bucket: z.enum(["mine", "waiting", "all", "snoozed", "closed"]).default("all"),
+      tag: z.string().trim().max(60).default(""),
+    }),
     response: z.object({ conversations: z.array(convOut) }),
     async handler(ctx, args) {
-      await requireAuth(ctx, args.sessionToken);
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      await reflowExpiredSnoozes(ctx);
       const db = ctx.db<typeof schema>();
-      const rows = await db.select().from(schema.conversations).orderBy(desc(schema.conversations.updatedAt)).limit(200);
-      const msgs = await db.select().from(schema.messages).orderBy(desc(schema.messages.id)).limit(1000);
+      let rows = await db.select().from(schema.conversations).orderBy(desc(schema.conversations.updatedAt)).limit(200);
+      if (args.bucket === "mine") rows = rows.filter((r) => r.assignee === authUser.agentName && r.status !== "closed");
+      else if (args.bucket === "waiting") rows = rows.filter((r) => r.status === "waiting");
+      else if (args.bucket === "snoozed") rows = rows.filter((r) => r.status === "snoozed");
+      else if (args.bucket === "closed") rows = rows.filter((r) => r.status === "closed");
+      if (args.tag) {
+        rows = rows.filter((r) => r.tags.split(/[,，、\s]+/).map((x) => x.trim()).includes(args.tag));
+      }
+      const rowIds = rows.map((r) => r.id);
+      const msgs = rowIds.length
+        ? await db.select().from(schema.messages)
+          .where(inArray(schema.messages.conversationId, rowIds))
+          .orderBy(desc(schema.messages.id)).limit(1000)
+        : [];
       const last = new Map<number, string>();
+      const lastSource = new Map<number, string>();
       const searchParts = new Map<number, string[]>();
       for (const m of msgs) {
-        if (!last.has(m.conversationId)) last.set(m.conversationId, m.body);
+        // 消息按 id 倒序，每条会话第一次遇到的就是最后一条，其 source_ref 即预览来源
+        if (!last.has(m.conversationId)) { last.set(m.conversationId, m.body); lastSource.set(m.conversationId, m.sourceRef); }
         const parts = searchParts.get(m.conversationId) ?? [];
         if (parts.join(" ").length < 4000) parts.push(m.body);
         searchParts.set(m.conversationId, parts);
       }
+      // 上面的批量查询有 1000 条上限：消息量大时个别会话的最后一条可能不在其中，
+      // 逐条补查这些会话的真实最后一条，保证预览正文与来源（lastMessageSourceRef）不丢
+      for (const r of rows) {
+        if (last.has(r.id)) continue;
+        const latest = (await db.select().from(schema.messages)
+          .where(eq(schema.messages.conversationId, r.id))
+          .orderBy(desc(schema.messages.id)).limit(1))[0];
+        if (latest) { last.set(r.id, latest.body); lastSource.set(r.id, latest.sourceRef); }
+      }
       const s = await loadSettings(ctx);
-      return { conversations: rows.map((r) => convToOut(r, last.get(r.id) ?? "", [s.welcome, s.offlineMessage], (searchParts.get(r.id) ?? []).join(" "))) };
+      return { conversations: rows.map((r) => convToOut(r, last.get(r.id) ?? "", [s.welcome, s.offlineMessage], (searchParts.get(r.id) ?? []).join(" "), lastSource.get(r.id) ?? "")) };
     },
   }),
 
   getConversation: defineAction({
-    description: "读取单个对话及其全部消息",
+    description: "读取单个对话及其全部消息；latestTransfer 为最近一条待接手转接的交接卡片（原因/摘要/待办/转出方/目标组或人/客户标签），无待接手转接时为 null",
     request: z.object({
       sessionToken: sessionTokenField, id: z.number().int().positive() }),
-    response: z.object({ conversation: convOut.nullable(), messages: z.array(msgOut) }),
+    response: z.object({ conversation: convOut.nullable(), messages: z.array(msgOut), latestTransfer: transferOut.extend({ customerTags: z.string() }).nullable() }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.conversations).where(eq(schema.conversations.id, args.id));
       const row = rows[0];
-      if (!row) return { conversation: null, messages: [] };
+      if (!row) return { conversation: null, messages: [], latestTransfer: null };
       const msgs = await db.select().from(schema.messages)
         .where(eq(schema.messages.conversationId, args.id)).orderBy(asc(schema.messages.id)).limit(500);
       const s = await loadSettings(ctx);
+      // 交接卡片：最近一条待接手的转接记录全文 + 客户标签，接手前先看卡片
+      const pending = (await db.select().from(schema.transferRecords)
+        .where(and(eq(schema.transferRecords.conversationId, args.id), eq(schema.transferRecords.status, "pending")))
+        .orderBy(desc(schema.transferRecords.id)).limit(1))[0];
       return {
-        conversation: convToOut(row, msgs[msgs.length - 1]?.body ?? "", [s.welcome, s.offlineMessage]),
+        latestTransfer: pending ? { ...transferToOut(pending), customerTags: row.tags } : null,
+        conversation: convToOut(row, msgs[msgs.length - 1]?.body ?? "", [s.welcome, s.offlineMessage], "", msgs[msgs.length - 1]?.sourceRef ?? ""),
         messages: msgs.map((m) => ({
           id: m.id, conversationId: m.conversationId, sender: m.sender, body: m.body,
+          kind: m.kind, imageUrl: m.imageUrl,
           deliveryStatus: m.deliveryStatus, failureReason: m.failureReason,
-          createdAt: m.createdAt.toISOString(),
+          sourceRef: m.sourceRef, createdAt: m.createdAt.toISOString(),
         })),
       };
     },
@@ -2307,16 +3121,20 @@ export const Actions = {
           handoffReason: conv.handoffReason || "直接转人工队列",
           handoffAt: conv.handoffAt ?? new Date(),
         } : {};
-        await db.update(schema.conversations).set({ unread: conv.unread + 1, updatedAt: new Date(), ...fillHandoff })
+        // 暂停中的对话访客又发消息：立即唤醒回等待中，不让消息被暂停埋住
+        const wake = conv.status === "snoozed" ? { status: "waiting" as const, snoozedUntil: null } : {};
+        await db.update(schema.conversations).set({ unread: conv.unread + 1, updatedAt: new Date(), ...fillHandoff, ...wake })
           .where(eq(schema.conversations.id, conv.id));
         ctx.invalidateQueries();
-        return { status: conv.status };
+        return { status: conv.status === "snoozed" ? "waiting" as const : conv.status };
       }
       // AI 接待
       const s = await loadSettings(ctx);
       const wantHuman = s.aiMode === "off" || /转人工|人工客服|找客服|真人/.test(args.body);
-      const kb = await db.select().from(schema.knowledge).where(eq(schema.knowledge.enabled, 1)).limit(100);
+      const kb = await db.select().from(schema.knowledge).where(eq(schema.knowledge.enabled, 1)).limit(500);
       let reply = "";
+      // AI 依据来源：命中知识条目且实际作答时写「知识库：{条目标题}」，否则留空不编造
+      let sourceRef = "";
       let transfer = wantHuman;
       let handoffReason = s.aiMode === "off" ? "AI 已关闭，转人工" : "访客要求转人工";
       const isComplaint = /投诉|举报|差评|维权|生气|愤怒|太差|垃圾|骗人|欺骗/.test(args.body);
@@ -2329,11 +3147,16 @@ export const Actions = {
           handoffReason = isComplaint ? "访客投诉或情绪激动" : "AI 答不上来（知识库为空）";
         }
       } else if (!wantHuman) {
+        // RAG 检索：只把与访客消息最相关的前 5 条知识进提示词；无相关条目不塞无关内容。
+        // 模型失败时退化为同一批相关条目的关键词匹配（取最相关一条的答案），仍无命中则转人工。
+        const relevant = rankKnowledge(kb, args.body, 5);
         try {
           const history = await db.select().from(schema.messages)
             .where(eq(schema.messages.conversationId, conv.id)).orderBy(desc(schema.messages.id)).limit(8);
           const histText = history.reverse().map((m) => `${m.sender === "visitor" ? "访客" : "客服"}：${m.body}`).join("\n");
-          const kbText = kb.map((k, i) => `[${i + 1}] 问：${k.question}\n答：${k.answer}`).join("\n");
+          const kbText = relevant.length
+            ? relevant.map((k, i) => `[${i + 1}] 问：${k.question}\n答：${k.answer}`).join("\n")
+            : "（无相关条目）";
           const enabledTools = s.httpTools.filter((t) => t.enabled && t.url.startsWith("https://"));
           let toolResultText = "";
           let toolFailureReason = "";
@@ -2374,13 +3197,18 @@ export const Actions = {
               || (isComplaint ? "访客投诉或情绪激动" : "AI 答不上来（知识库无相关内容）");
           }
           if (!transfer) {
-            const hit = kb.find((k) => k.question.split(/[，。？?\s]/).some((w) => w.length >= 2 && args.body.includes(w)));
-            if (hit) await db.update(schema.knowledge).set({ hits: hit.hits + 1 }).where(eq(schema.knowledge.id, hit.id));
+            // 来源只写实际检索命中的最相关条目；无相关条目时不编造来源
+            const hit = relevant[0];
+            if (hit) {
+              sourceRef = `知识库：${hit.question}`;
+              await db.update(schema.knowledge).set({ hits: hit.hits + 1 }).where(eq(schema.knowledge.id, hit.id));
+            }
           }
         } catch {
-          const hit = kb.find((k) => args.body.includes(k.question.replace(/[？?]/g, "")) || k.question.split(/[，。？?\s]/).some((w) => w.length >= 2 && args.body.includes(w)));
+          const hit = relevant[0];
           if (hit) {
             reply = hit.answer;
+            sourceRef = `知识库：${hit.question}`;
             await db.update(schema.knowledge).set({ hits: hit.hits + 1 }).where(eq(schema.knowledge.id, hit.id));
           } else {
             transfer = true;
@@ -2397,7 +3225,7 @@ export const Actions = {
         ctx.invalidateQueries();
         return { status: "waiting" as const };
       }
-      await addMessage(ctx, conv.id, "ai", reply || "好的，我来帮您看看。");
+      await addMessage(ctx, conv.id, "ai", reply || "好的，我来帮您看看。", undefined, sourceRef);
       ctx.invalidateQueries();
       return { status: "bot" as const };
     },
@@ -2430,8 +3258,12 @@ export const Actions = {
         ? { deliveryStatus: "failed", failureReason }
         : { deliveryStatus: "sent", failureReason: "" });
       await db.update(schema.conversations).set({
-        status: "active", assignee: conv.assignee || agentName, unread: 0, updatedAt: new Date(),
+        status: "active", assignee: conv.assignee || agentName, unread: 0, snoozedUntil: null, updatedAt: new Date(),
       }).where(eq(schema.conversations.id, conv.id));
+      // 关联工单的首次客服回复记 SLA 首次响应（只记第一次）
+      const linked = await db.select({ id: schema.tickets.id }).from(schema.tickets)
+        .where(eq(schema.tickets.conversationId, conv.id)).limit(20);
+      for (const t of linked) await markTicketFirstResponse(ctx, t.id);
       ctx.invalidateQueries();
       return { ok: true, delivered: !failureReason, failureReason };
     },
@@ -2520,11 +3352,12 @@ export const Actions = {
   }),
 
   updateConversation: defineAction({
-    description: "更新对话状态、接待客服、标签、备注或满意度评分（客服接入对话时清零未读，点开预览不清）",
+    description: "更新对话状态、接待客服、标签、备注或满意度评分（客服接入对话时清零未读，点开预览不清）；snoozeUntil 传 ISO 时间暂停会话、传 null 取消暂停恢复等待中",
     request: z.object({
       sessionToken: sessionTokenField,
       id: z.number().int().positive(),
       status: statusEnum.optional(),
+      snoozeUntil: z.string().max(40).nullable().optional(),
       assignee: z.string().max(30).optional(),
       tags: z.string().max(200).optional(),
       note: z.string().max(1000).optional(),
@@ -2554,6 +3387,20 @@ export const Actions = {
       }
       const patch: Partial<ConvRow> = { updatedAt: new Date() };
       if (args.status) patch.status = args.status;
+      // 暂停/取消暂停：传 ISO 时间置为已暂停；传 null 恢复等待中并清空到期时间
+      if (args.snoozeUntil !== undefined) {
+        if (args.snoozeUntil === null) {
+          patch.status = "waiting";
+          patch.snoozedUntil = null;
+        } else {
+          const until = new Date(args.snoozeUntil);
+          if (Number.isNaN(until.getTime())) throw new Error("暂停时间不合法，请传 ISO 时间");
+          patch.status = "snoozed";
+          patch.snoozedUntil = until;
+        }
+      } else if (args.status && args.status !== "snoozed") {
+        patch.snoozedUntil = null;
+      }
       if (args.assignee !== undefined) patch.assignee = args.assignee;
       if (args.tags !== undefined) patch.tags = args.tags;
       if (args.note !== undefined) patch.note = args.note;
@@ -2561,11 +3408,304 @@ export const Actions = {
       // 未读只在客服接入（转接待中并指派客服，含转交）时清零；回复清零在 agentSend。
       // 点开预览、改标签/备注、结束对话都不清未读。
       if (args.status === "active" && args.assignee) patch.unread = 0;
+      const prev = (await db.select().from(schema.conversations)
+        .where(eq(schema.conversations.id, args.id)))[0];
       await db.update(schema.conversations).set(patch).where(eq(schema.conversations.id, args.id));
       if (args.status === "closed") await addMessage(ctx, args.id, "system", "对话已结束，感谢您的咨询");
+      // 状态变为已关闭时尽力生成 AI 摘要与质检（失败不阻塞关闭）
+      if (patch.status === "closed" && prev && prev.status !== "closed") {
+        await runCloseAi(ctx, args.id);
+      }
       if (args.status === "active" && args.assignee) await addMessage(ctx, args.id, "system", `客服 ${args.assignee} 已接入`);
       ctx.invalidateQueries();
       return { ok: true };
+    },
+  }),
+
+  /* ---- 技能组管理（管理员增改删，普通客服只读） ---- */
+  listSkillGroups: defineAction({
+    description: "列出全部技能组及每组成员名单（全员可读）",
+    request: z.object({ sessionToken: sessionTokenField }),
+    response: z.object({ items: z.array(skillGroupOut) }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const groups = await db.select().from(schema.skillGroups)
+        .orderBy(asc(schema.skillGroups.id)).limit(200);
+      const members = await db.select().from(schema.groupMembers)
+        .orderBy(asc(schema.groupMembers.id)).limit(2000);
+      return {
+        items: groups.map((g) => skillGroupToOut(g,
+          members.filter((m) => m.groupId === g.id).map((m) => m.agentName))),
+      };
+    },
+  }),
+
+  createSkillGroup: defineAction({
+    description: "新建技能组（仅管理员）：组名必填且不能与已有组重名，可填说明与负责的问题类型",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      name: z.string().trim().min(1, "技能组名称不能为空").max(30),
+      description: z.string().trim().max(300).default(""),
+      questionTypes: z.string().trim().max(300).default(""),
+    }),
+    response: z.object({ item: skillGroupOut }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db<typeof schema>();
+      const dup = (await db.select({ id: schema.skillGroups.id }).from(schema.skillGroups)
+        .where(eq(schema.skillGroups.name, args.name)).limit(1))[0];
+      if (dup) throw new Error(`技能组「${args.name}」已存在`);
+      const inserted = await db.insert(schema.skillGroups).values({
+        name: args.name, description: args.description, questionTypes: args.questionTypes,
+      }).returning({ id: schema.skillGroups.id });
+      const id = inserted[0]?.id;
+      if (!id) throw new Error("创建技能组失败");
+      ctx.invalidateQueries();
+      return { item: await loadSkillGroupOut(ctx, id) };
+    },
+  }),
+
+  updateSkillGroup: defineAction({
+    description: "修改技能组（仅管理员）：组名必填且不能与其它组重名",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      id: z.number().int().positive(),
+      name: z.string().trim().min(1, "技能组名称不能为空").max(30),
+      description: z.string().trim().max(300).default(""),
+      questionTypes: z.string().trim().max(300).default(""),
+    }),
+    response: z.object({ item: skillGroupOut }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db<typeof schema>();
+      const existing = (await db.select().from(schema.skillGroups)
+        .where(eq(schema.skillGroups.id, args.id)))[0];
+      if (!existing) throw new Error("技能组不存在");
+      if (args.name !== existing.name) {
+        const dup = (await db.select({ id: schema.skillGroups.id }).from(schema.skillGroups)
+          .where(eq(schema.skillGroups.name, args.name)).limit(1))[0];
+        if (dup) throw new Error(`技能组「${args.name}」已存在`);
+      }
+      await db.update(schema.skillGroups).set({
+        name: args.name, description: args.description, questionTypes: args.questionTypes,
+      }).where(eq(schema.skillGroups.id, args.id));
+      ctx.invalidateQueries();
+      return { item: await loadSkillGroupOut(ctx, args.id) };
+    },
+  }),
+
+  deleteSkillGroup: defineAction({
+    description: "删除技能组（仅管理员）：同步删除其成员关系，不删除任何会话数据",
+    request: z.object({ sessionToken: sessionTokenField, id: z.number().int().positive() }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db<typeof schema>();
+      const existing = (await db.select({ id: schema.skillGroups.id }).from(schema.skillGroups)
+        .where(eq(schema.skillGroups.id, args.id)))[0];
+      if (!existing) throw new Error("技能组不存在");
+      await db.delete(schema.groupMembers).where(eq(schema.groupMembers.groupId, args.id));
+      await db.delete(schema.skillGroups).where(eq(schema.skillGroups.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  addGroupMember: defineAction({
+    description: "把客服划入技能组（仅管理员）；同一组内同一客服不能重复添加",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      groupId: z.number().int().positive(),
+      agentName: z.string().trim().min(1, "客服姓名不能为空").max(30),
+    }),
+    response: z.object({ item: skillGroupOut }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db<typeof schema>();
+      const group = (await db.select({ id: schema.skillGroups.id, name: schema.skillGroups.name })
+        .from(schema.skillGroups).where(eq(schema.skillGroups.id, args.groupId)))[0];
+      if (!group) throw new Error("技能组不存在");
+      const dup = (await db.select({ id: schema.groupMembers.id }).from(schema.groupMembers)
+        .where(and(eq(schema.groupMembers.groupId, args.groupId),
+          eq(schema.groupMembers.agentName, args.agentName))).limit(1))[0];
+      if (dup) throw new Error(`${args.agentName} 已在「${group.name}」中`);
+      await db.insert(schema.groupMembers).values({ groupId: args.groupId, agentName: args.agentName });
+      ctx.invalidateQueries();
+      return { item: await loadSkillGroupOut(ctx, args.groupId) };
+    },
+  }),
+
+  removeGroupMember: defineAction({
+    description: "把客服移出技能组（仅管理员）；客服本就不在组内时视为已移出",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      groupId: z.number().int().positive(),
+      agentName: z.string().trim().min(1, "客服姓名不能为空").max(30),
+    }),
+    response: z.object({ item: skillGroupOut }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db<typeof schema>();
+      const group = (await db.select({ id: schema.skillGroups.id }).from(schema.skillGroups)
+        .where(eq(schema.skillGroups.id, args.groupId)))[0];
+      if (!group) throw new Error("技能组不存在");
+      await db.delete(schema.groupMembers)
+        .where(and(eq(schema.groupMembers.groupId, args.groupId),
+          eq(schema.groupMembers.agentName, args.agentName)));
+      ctx.invalidateQueries();
+      return { item: await loadSkillGroupOut(ctx, args.groupId) };
+    },
+  }),
+
+  /* ---- 分级 / 跨组转接 ---- */
+  transferConversation: defineAction({
+    description: "把会话转接给目标技能组和/或目标客服：转接原因与一句话摘要必填，待办可选；会话回到等待中并向访客发系统消息说明，返回待接手的转接记录",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      conversationId: z.number().int().positive(),
+      toGroup: z.string().trim().max(30).default(""),
+      toAgent: z.string().trim().max(30).default(""),
+      reason: z.string().trim().min(1, "转接原因不能为空").max(200),
+      summary: z.string().trim().min(1, "转接摘要不能为空").max(500),
+      todo: z.string().trim().max(500).default(""),
+    }),
+    response: z.object({ record: transferOut }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      if (!args.toGroup && !args.toAgent) {
+        throw new Error("转接目标不能为空：请指定目标技能组或目标客服");
+      }
+      const db = ctx.db<typeof schema>();
+      const conv = (await db.select().from(schema.conversations)
+        .where(eq(schema.conversations.id, args.conversationId)))[0];
+      if (!conv) throw new Error("对话不存在");
+      if (conv.status === "closed") throw new Error("对话已结束，不能转接");
+      const pending = (await db.select({ id: schema.transferRecords.id }).from(schema.transferRecords)
+        .where(and(eq(schema.transferRecords.conversationId, conv.id),
+          eq(schema.transferRecords.status, "pending"))).limit(1))[0];
+      if (pending) throw new Error("该会话已有待接手的转接记录，请等待接手或拒绝后再转接");
+      // 目标技能组必须真实存在（skill_groups 表中能找到），不存在直接报错：
+      // 不建转接记录、不改会话状态、不向访客发系统消息
+      if (args.toGroup) {
+        const group = (await db.select({ id: schema.skillGroups.id }).from(schema.skillGroups)
+          .where(eq(schema.skillGroups.name, args.toGroup)).limit(1))[0];
+        if (!group) throw new Error("目标技能组不存在");
+      }
+      // 指定目标客服时沿用坐席分配校验：客服不存在/离线/停用/接待已满不转过去
+      if (args.toAgent) await assertAssignable(ctx, args.toAgent, conv.id);
+      const fromAgent = conv.assignee || authUser.agentName;
+      const inserted = await db.insert(schema.transferRecords).values({
+        conversationId: conv.id, fromAgent,
+        toGroup: args.toGroup, toAgent: args.toAgent,
+        reason: args.reason, summary: args.summary, todo: args.todo,
+        status: "pending",
+      }).returning({ id: schema.transferRecords.id });
+      const recordId = inserted[0]?.id;
+      if (!recordId) throw new Error("创建转接记录失败");
+      await db.update(schema.conversations).set({
+        ...(args.toGroup ? { routingGroup: args.toGroup } : {}),
+        assignee: "", status: "waiting", snoozedUntil: null, updatedAt: new Date(),
+      }).where(eq(schema.conversations.id, conv.id));
+      const target = args.toGroup && args.toAgent
+        ? `${args.toGroup}（指定客服：${args.toAgent}）`
+        : args.toGroup || `客服${args.toAgent}`;
+      await addMessage(ctx, conv.id, "system",
+        `已为您转接至${target}，原因：${args.reason}，请稍候`);
+      const record = (await db.select().from(schema.transferRecords)
+        .where(eq(schema.transferRecords.id, recordId)))[0];
+      if (!record) throw new Error("创建转接记录失败");
+      ctx.invalidateQueries();
+      return { record: transferToOut(record) };
+    },
+  }),
+
+  acceptTransfer: defineAction({
+    description: "接手一条待接手转接：当前登录客服成为接待客服，会话置为进行中并向访客发系统消息",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      recordId: z.number().int().positive(),
+    }),
+    response: z.object({ record: transferOut }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const record = (await db.select().from(schema.transferRecords)
+        .where(eq(schema.transferRecords.id, args.recordId)))[0];
+      if (!record) throw new Error("转接记录不存在");
+      if (record.status !== "pending") throw new Error("该转接已处理，不能重复接手");
+      await assertCanHandleTransfer(ctx, authUser, record);
+      const conv = (await db.select().from(schema.conversations)
+        .where(eq(schema.conversations.id, record.conversationId)))[0];
+      if (!conv) throw new Error("对话不存在");
+      if (conv.status === "closed") throw new Error("对话已结束，不能接手");
+      assertCanAccept(await loadSettings(ctx));
+      await assertAssignable(ctx, authUser.agentName, conv.id, true);
+      const now = new Date();
+      await db.update(schema.transferRecords)
+        .set({ status: "accepted", acceptedBy: authUser.agentName, resolvedAt: now })
+        .where(eq(schema.transferRecords.id, record.id));
+      await db.update(schema.conversations).set({
+        assignee: authUser.agentName, status: "active", unread: 0,
+        snoozedUntil: null, updatedAt: now,
+      }).where(eq(schema.conversations.id, conv.id));
+      await addMessage(ctx, conv.id, "system", `${authUser.agentName} 客服已接手`);
+      ctx.invalidateQueries();
+      return { record: transferToOut({ ...record, status: "accepted", acceptedBy: authUser.agentName, resolvedAt: now }) };
+    },
+  }),
+
+  rejectTransfer: defineAction({
+    description: "拒绝一条待接手转接（须写拒绝原因）：会话自动回落到原客服继续处理，并向访客发系统消息说明",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      recordId: z.number().int().positive(),
+      reason: z.string().trim().min(1, "拒绝原因不能为空").max(200),
+    }),
+    response: z.object({ record: transferOut }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const record = (await db.select().from(schema.transferRecords)
+        .where(eq(schema.transferRecords.id, args.recordId)))[0];
+      if (!record) throw new Error("转接记录不存在");
+      if (record.status !== "pending") throw new Error("该转接已处理，不能重复拒绝");
+      await assertCanHandleTransfer(ctx, authUser, record);
+      const conv = (await db.select().from(schema.conversations)
+        .where(eq(schema.conversations.id, record.conversationId)))[0];
+      if (!conv) throw new Error("对话不存在");
+      const now = new Date();
+      await db.update(schema.transferRecords)
+        .set({ status: "rejected", rejectReason: args.reason, resolvedAt: now })
+        .where(eq(schema.transferRecords.id, record.id));
+      // 回落原客服：原客服为空时回到等待队列，不让客户悬空
+      await db.update(schema.conversations).set({
+        assignee: record.fromAgent,
+        status: record.fromAgent ? "active" : "waiting",
+        snoozedUntil: null, updatedAt: now,
+      }).where(eq(schema.conversations.id, conv.id));
+      await addMessage(ctx, conv.id, "system", record.fromAgent
+        ? `对方暂时无法接手，已回落至原客服${record.fromAgent}继续处理，请稍候`
+        : "对方暂时无法接手，已回到等待队列，请稍候");
+      ctx.invalidateQueries();
+      return { record: transferToOut({ ...record, status: "rejected", rejectReason: args.reason, resolvedAt: now }) };
+    },
+  }),
+
+  listTransfers: defineAction({
+    description: "列出某会话的全部转接记录，按时间倒序",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      conversationId: z.number().int().positive(),
+    }),
+    response: z.object({ items: z.array(transferOut) }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.transferRecords)
+        .where(eq(schema.transferRecords.conversationId, args.conversationId))
+        .orderBy(desc(schema.transferRecords.id)).limit(200);
+      return { items: rows.map(transferToOut) };
     },
   }),
 
@@ -2764,6 +3904,9 @@ export const Actions = {
       priority: z.enum(["低", "普通", "高", "紧急"]),
       status: ticketStatusEnum,
       conversationId: z.number().nullable(), owner: z.string(), isDemo: z.boolean(),
+      sla: z.enum(["normal", "soon", "overdue"]),
+      slaFirstResponseDueAt: z.string().nullable(), slaResolveDueAt: z.string().nullable(),
+      slaFirstResponseAt: z.string().nullable(),
       createdAt: z.string(), updatedAt: z.string(),
       events: z.array(z.object({
         id: z.number(),
@@ -2785,6 +3928,10 @@ export const Actions = {
       return { items: rows.map((r) => ({
         id: r.id, title: r.title, description: r.description, contact: r.contact,
         priority: r.priority, status: r.status, conversationId: r.conversationId, owner: r.owner, isDemo: r.isDemo === 1,
+        sla: ticketSlaState(r),
+        slaFirstResponseDueAt: r.slaFirstResponseDueAt ? r.slaFirstResponseDueAt.toISOString() : null,
+        slaResolveDueAt: r.slaResolveDueAt ? r.slaResolveDueAt.toISOString() : null,
+        slaFirstResponseAt: r.slaFirstResponseAt ? r.slaFirstResponseAt.toISOString() : null,
         createdAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString(),
         events: (byTicket.get(r.id) ?? []).map((e) => ({
           id: e.id, type: e.type, operator: e.operator, detail: e.detail,
@@ -2827,20 +3974,33 @@ export const Actions = {
           await addTicketEvent(ctx, args.id, "status",
             args.agentName || existing.owner || "客服",
             `状态由「${existing.status}」变更为「${args.status}」`);
+          // 状态变更是内部动作，不记 SLA 首次响应
         }
         ctx.invalidateQueries();
         return { id: args.id };
       }
       // 由演示对话转出的工单同样是演示数据，不进列表默认视图与统计
       let isDemo = 0;
+      let description = args.description;
       if (args.conversationId) {
         const conv = (await db.select().from(schema.conversations)
           .where(eq(schema.conversations.id, args.conversationId)))[0];
         if (conv?.isDemo === 1) isDemo = 1;
+        // 从会话建工单且描述为空时，把 AI 摘要第一段（要点）填入描述并注明来源；无摘要不填
+        if (conv && !description.trim() && conv.aiSummary.trim()) {
+          const firstLine = conv.aiSummary.split("\n").map((l) => l.trim()).find(Boolean) ?? "";
+          if (firstLine) {
+            description = firstLine.startsWith("要点")
+              ? `（来自 AI 摘要）${firstLine}`
+              : `（来自 AI 摘要）要点：${firstLine}`;
+          }
+        }
       }
       const inserted = await db.insert(schema.tickets).values({
-        title: args.title, description: args.description, contact: args.contact,
+        title: args.title, description, contact: args.contact,
         priority: args.priority, status: args.status, conversationId: args.conversationId, isDemo,
+        // 创建即按优先级与 SLA 配置算首次响应/解决到期时间
+        ...slaDueDates(await loadSettings(ctx), args.priority),
       }).returning({ id: schema.tickets.id });
       const id = inserted[0]?.id ?? 0;
       if (id && args.agentName) await addTicketEvent(ctx, id, "create", args.agentName, "创建了工单");
@@ -2870,6 +4030,7 @@ export const Actions = {
       await db.update(schema.tickets).set({ owner: args.agentName, updatedAt: new Date() })
         .where(eq(schema.tickets.id, args.id));
       await addTicketEvent(ctx, args.id, "claim", args.agentName, "认领了工单，成为负责人");
+      // 认领是内部动作，不记 SLA 首次响应
       ctx.invalidateQueries();
       return { ok: true, owner: args.agentName };
     },
@@ -2898,6 +4059,7 @@ export const Actions = {
       await db.update(schema.tickets).set({ owner: args.toAgent, updatedAt: new Date() })
         .where(eq(schema.tickets.id, args.id));
       await addTicketEvent(ctx, args.id, "transfer", args.agentName, `将工单转交给 ${args.toAgent}`);
+      // 转交是内部动作，不记 SLA 首次响应
       ctx.invalidateQueries();
       return { ok: true, owner: args.toAgent };
     },
@@ -2923,6 +4085,7 @@ export const Actions = {
         .where(eq(schema.tickets.id, args.id));
       await addTicketEvent(ctx, args.id, "status", args.agentName,
         `状态由「${ticket.status}」变更为「${args.status}」`);
+      // 状态变更是内部动作，不记 SLA 首次响应
       ctx.invalidateQueries();
       return { ok: true, status: args.status };
     },
@@ -2963,6 +4126,447 @@ export const Actions = {
     },
   }),
 
+  /* ---- 宏：一键多步操作（回复 + 标签 + 指派 + 状态），管理员维护、全员执行 ---- */
+  listMacros: defineAction({
+    description: "列出全部宏（一键多步操作：回复内容、追加标签、指派给、改为状态）",
+    request: z.object({ sessionToken: sessionTokenField }),
+    response: z.object({ items: z.array(z.object({
+      id: z.number(), name: z.string(), replyBody: z.string(), addTags: z.string(),
+      assignee: z.string(), setStatus: z.string(), createdAt: z.string(),
+    })) }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.macros).orderBy(asc(schema.macros.id)).limit(200);
+      return { items: rows.map((r) => ({
+        id: r.id, name: r.name, replyBody: r.replyBody, addTags: r.addTags,
+        assignee: r.assignee, setStatus: r.setStatus, createdAt: r.createdAt.toISOString(),
+      })) };
+    },
+  }),
+
+  createMacro: defineAction({
+    description: "新建宏（仅管理员）：名称、回复内容、追加标签、指派给、改为状态，空字段表示不执行该步",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      name: z.string().trim().min(1).max(60),
+      replyBody: z.string().max(2000).default(""),
+      addTags: z.string().max(200).default(""),
+      assignee: z.string().trim().max(30).default(""),
+      setStatus: z.enum(["", "bot", "waiting", "active", "closed", "snoozed"]).default(""),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db<typeof schema>();
+      const inserted = await db.insert(schema.macros).values({
+        name: args.name, replyBody: args.replyBody, addTags: args.addTags,
+        assignee: args.assignee, setStatus: args.setStatus,
+      }).returning({ id: schema.macros.id });
+      ctx.invalidateQueries();
+      return { id: inserted[0]?.id ?? 0 };
+    },
+  }),
+
+  updateMacro: defineAction({
+    description: "修改宏（仅管理员）",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      id: z.number().int().positive(),
+      name: z.string().trim().min(1).max(60),
+      replyBody: z.string().max(2000).default(""),
+      addTags: z.string().max(200).default(""),
+      assignee: z.string().trim().max(30).default(""),
+      setStatus: z.enum(["", "bot", "waiting", "active", "closed", "snoozed"]).default(""),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db<typeof schema>();
+      const existing = (await db.select().from(schema.macros).where(eq(schema.macros.id, args.id)))[0];
+      if (!existing) throw new Error("宏不存在");
+      await db.update(schema.macros).set({
+        name: args.name, replyBody: args.replyBody, addTags: args.addTags,
+        assignee: args.assignee, setStatus: args.setStatus,
+      }).where(eq(schema.macros.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deleteMacro: defineAction({
+    description: "删除宏（仅管理员）",
+    request: z.object({ sessionToken: sessionTokenField, id: z.number().int().positive() }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.macros).where(eq(schema.macros.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  executeMacro: defineAction({
+    description: "对一条对话执行宏：依次发送回复、合并追加标签（去重）、指派客服、改状态，返回执行结果摘要",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      conversationId: z.number().int().positive(),
+      macroId: z.number().int().positive(),
+    }),
+    response: z.object({ ok: z.boolean(), summary: z.string(), applied: z.array(z.string()) }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const macro = (await db.select().from(schema.macros).where(eq(schema.macros.id, args.macroId)))[0];
+      if (!macro) throw new Error("宏不存在");
+      const conv = (await db.select().from(schema.conversations)
+        .where(eq(schema.conversations.id, args.conversationId)))[0];
+      if (!conv) throw new Error("对话不存在");
+      const applied: string[] = [];
+      const patch: Partial<ConvRow> = { updatedAt: new Date() };
+      // 1) 回复：以当前客服身份发送；已被他人接待时不抢接
+      if (macro.replyBody.trim()) {
+        if (conv.status === "active" && conv.assignee && conv.assignee !== authUser.agentName) {
+          throw new Error(`已被 ${conv.assignee} 接入`);
+        }
+        await addMessage(ctx, conv.id, "agent", macro.replyBody);
+        // 宏回复也是客服人工回复消息：关联工单记 SLA 首次响应（只记第一次）
+        const linked = await db.select({ id: schema.tickets.id }).from(schema.tickets)
+          .where(eq(schema.tickets.conversationId, conv.id)).limit(20);
+        for (const t of linked) await markTicketFirstResponse(ctx, t.id);
+        applied.push("已发送回复");
+        if (!macro.assignee && !macro.setStatus) {
+          patch.status = "active";
+          patch.assignee = conv.assignee || authUser.agentName;
+          patch.unread = 0;
+          patch.snoozedUntil = null;
+        }
+      }
+      // 2) 追加标签：与现有标签合并去重
+      const newTags = macro.addTags.split(/[,，、\s]+/).map((x) => x.trim()).filter(Boolean);
+      if (newTags.length) {
+        const merged = [...new Set([
+          ...conv.tags.split(/[,，、\s]+/).map((x) => x.trim()).filter(Boolean),
+          ...newTags,
+        ])];
+        patch.tags = merged.join(",");
+        applied.push(`已追加标签：${newTags.join("、")}`);
+      }
+      // 3) 指派
+      if (macro.assignee) {
+        patch.assignee = macro.assignee;
+        applied.push(`已指派给 ${macro.assignee}`);
+      }
+      // 4) 改状态
+      if (macro.setStatus) {
+        patch.status = macro.setStatus as ConvRow["status"];
+        if (macro.setStatus !== "snoozed") patch.snoozedUntil = null;
+        if (macro.setStatus === "active" && (patch.assignee ?? conv.assignee)) patch.unread = 0;
+        applied.push(`已改为状态 ${macro.setStatus}`);
+      }
+      await db.update(schema.conversations).set(patch).where(eq(schema.conversations.id, conv.id));
+      // 宏把会话改为已关闭时同样尽力生成 AI 摘要与质检（失败不阻塞）
+      if (patch.status === "closed" && conv.status !== "closed") {
+        await runCloseAi(ctx, conv.id);
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        summary: applied.length ? `宏「${macro.name}」执行完成：${applied.join("；")}` : `宏「${macro.name}」没有可执行的步骤`,
+        applied,
+      };
+    },
+  }),
+
+  getCustomerTimeline: defineAction({
+    description: "客户时间线：按客户标识（手机号/联系方式或会员 ID）汇总其全部会话与工单事件（会话创建/关闭/评价、工单创建/状态变更），按时间倒序返回",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      customerKey: z.string().trim().min(1).max(120),
+    }),
+    response: z.object({ events: z.array(z.object({
+      at: z.string(), type: z.string(), summary: z.string(),
+      conversationId: z.number().nullable(), ticketId: z.number().nullable(),
+    })) }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const key = args.customerKey;
+      const convs = (await db.select().from(schema.conversations).limit(2000))
+        .filter((c) => c.contact === key || c.memberId === key);
+      const convIds = new Set(convs.map((c) => c.id));
+      const tickets = (await db.select().from(schema.tickets).limit(1000))
+        .filter((t) => t.contact === key || (t.conversationId != null && convIds.has(t.conversationId)));
+      const ticketIds = new Set(tickets.map((t) => t.id));
+      const ticketEvents = (await db.select().from(schema.ticketEvents).limit(3000))
+        .filter((e) => ticketIds.has(e.ticketId));
+      type Ev = { at: string; type: string; summary: string; conversationId: number | null; ticketId: number | null };
+      const events: Ev[] = [];
+      for (const c of convs) {
+        events.push({
+          at: c.createdAt.toISOString(), type: "conversation_created",
+          summary: `发起对话（${c.channel}）`, conversationId: c.id, ticketId: null,
+        });
+        if (c.status === "closed") {
+          events.push({
+            at: c.updatedAt.toISOString(), type: "conversation_closed",
+            summary: "对话已结束", conversationId: c.id, ticketId: null,
+          });
+        }
+        if (c.satisfaction != null) {
+          events.push({
+            at: c.updatedAt.toISOString(), type: "conversation_rated",
+            summary: `给出满意度评价 ${c.satisfaction} 分`, conversationId: c.id, ticketId: null,
+          });
+        }
+      }
+      for (const t of tickets) {
+        events.push({
+          at: t.createdAt.toISOString(), type: "ticket_created",
+          summary: `创建工单「${t.title}」`, conversationId: t.conversationId, ticketId: t.id,
+        });
+      }
+      for (const e of ticketEvents) {
+        if (e.type === "create") continue; // 已由 ticket_created 表示，避免重复
+        events.push({
+          at: e.createdAt.toISOString(),
+          type: e.type === "status" ? "ticket_status" : `ticket_${e.type}`,
+          summary: e.detail || e.type,
+          conversationId: tickets.find((t) => t.id === e.ticketId)?.conversationId ?? null,
+          ticketId: e.ticketId,
+        });
+      }
+      events.sort((a, b) => b.at.localeCompare(a.at));
+      return { events: events.slice(0, 200) };
+    },
+  }),
+
+  /* ---- AI 辅助：会话摘要编辑 / 智能回复建议 / 回复润色 / 质检 / 数据洞察 ----
+     模型一律走 ctx.inference.complete；失败时静默退化为真实内容或原样返回并标记，
+     绝不编造、绝不假装 AI 在工作。 */
+  updateAiSummary: defineAction({
+    description: "客服手动编辑会话的 AI 摘要（可清空），保存后更新摘要时间",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      conversationId: z.number().int().positive(),
+      summary: z.string().max(3000),
+    }),
+    response: z.object({ ok: z.boolean(), aiSummary: z.string(), aiSummaryUpdatedAt: z.string() }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const conv = (await db.select().from(schema.conversations)
+        .where(eq(schema.conversations.id, args.conversationId)))[0];
+      if (!conv) throw new Error("对话不存在");
+      const now = new Date();
+      const aiSummary = args.summary.trim();
+      await db.update(schema.conversations)
+        .set({ aiSummary, aiSummaryUpdatedAt: now })
+        .where(eq(schema.conversations.id, args.conversationId));
+      ctx.invalidateQueries();
+      return { ok: true, aiSummary, aiSummaryUpdatedAt: now.toISOString() };
+    },
+  }),
+
+  suggestReply: defineAction({
+    description: "AI 辅助回复：结合最近对话与最相关知识条目生成 2-3 条候选回复（可带客服草稿）；模型失败时退化为匹配的话术/知识答案并标记 aiGenerated=false，无匹配返回空列表",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      conversationId: z.number().int().positive(),
+      draft: z.string().max(2000).default(""),
+    }),
+    response: z.object({
+      suggestions: z.array(z.object({ text: z.string(), sourceRef: z.string() })),
+      aiGenerated: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const conv = (await db.select().from(schema.conversations)
+        .where(eq(schema.conversations.id, args.conversationId)))[0];
+      if (!conv) throw new Error("对话不存在");
+      const recent = await db.select().from(schema.messages)
+        .where(eq(schema.messages.conversationId, args.conversationId))
+        .orderBy(desc(schema.messages.id)).limit(10);
+      const msgs = recent.reverse().filter((m) => m.sender !== "system");
+      const lastVisitor = [...msgs].reverse().find((m) => m.sender === "visitor")?.body ?? "";
+      const query = [lastVisitor, args.draft].filter(Boolean).join(" ");
+      const kb = await db.select().from(schema.knowledge)
+        .where(eq(schema.knowledge.enabled, 1)).limit(500);
+      const relevant = query ? rankKnowledge(kb, query, 5) : [];
+      try {
+        const transcript = msgs
+          .map((m) => `${m.sender === "visitor" ? "访客" : m.sender === "ai" ? "AI" : "客服"}：${m.body.slice(0, 500)}`)
+          .join("\n");
+        const kbText = relevant.length
+          ? relevant.map((k, i) => `[${i + 1}] 问：${k.question}\n答：${k.answer}`).join("\n")
+          : "（无相关条目）";
+        const result = await ctx.inference.complete(
+          `你是客服辅助助手，为客服生成 2-3 条可以直接发送给访客的候选回复。要求：\n` +
+          `- 只依据下面知识库与对话内容，不编造政策、价格、订单、时效等没有依据的信息；知识库没有依据时只写核实/转接类稳妥说法\n` +
+          `- 每条一两句话，礼貌简洁，候选之间说法有区别${args.draft.trim() ? "\n- 客服已有草稿，候选在草稿基础上完善或给出替代说法" : ""}\n\n` +
+          `知识库（最相关条目）：\n${kbText}\n\n最近对话：\n${transcript || "（暂无消息）"}` +
+          (args.draft.trim() ? `\n\n客服草稿：${args.draft.trim()}` : ""),
+          { schema: z.object({ suggestions: z.array(z.string().max(800)).max(3) }) },
+        );
+        const seen = new Set<string>();
+        const suggestions = result.suggestions
+          .map((t) => t.trim())
+          .filter((t) => t && !seen.has(t) && seen.add(t))
+          .slice(0, 3)
+          .map((text) => ({ text, sourceRef: "AI 生成" }));
+        if (suggestions.length) return { suggestions, aiGenerated: true };
+        throw new Error("模型未返回候选回复");
+      } catch {
+        // 退化：返回真实匹配的话术（团队+本人个人）与知识答案，不编造
+        const phraseRows = await db.select().from(schema.phrases).limit(300);
+        const visiblePhrases = phraseRows.filter(
+          (p) => p.scope === "team" || p.owner === authUser.agentName);
+        const queryTokens = textTokens(query);
+        const phraseHits = queryTokens.size
+          ? visiblePhrases
+            .map((p) => ({
+              p,
+              score: overlapScore(queryTokens, p.title) * 3 + overlapScore(queryTokens, p.body),
+            }))
+            .filter((x) => x.score > 0)
+            .sort((a, b) => b.score - a.score)
+            .map((x) => ({ text: x.p.body, sourceRef: `话术：${x.p.title}` }))
+          : [];
+        const kbHits = relevant.map((k) => ({ text: k.answer, sourceRef: `知识库：${k.question}` }));
+        const merged: { text: string; sourceRef: string }[] = [];
+        const seen = new Set<string>();
+        for (let i = 0; merged.length < 3 && (i < phraseHits.length || i < kbHits.length); i++) {
+          for (const cand of [phraseHits[i], kbHits[i]]) {
+            if (cand && !seen.has(cand.text) && merged.length < 3) {
+              seen.add(cand.text);
+              merged.push(cand);
+            }
+          }
+        }
+        return { suggestions: merged, aiGenerated: false };
+      }
+    },
+  }),
+
+  polishReply: defineAction({
+    description: "AI 润色客服回复草稿：保持原意改得更礼貌通顺，不添加新事实或承诺；模型失败时原样返回并标记 polished=false",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      text: z.string().trim().min(1).max(2000),
+    }),
+    response: z.object({ text: z.string(), polished: z.boolean() }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      try {
+        const result = await ctx.inference.complete(
+          `润色下面这条客服回复：保持原意与全部事实，改得更礼貌、通顺、简洁。不要添加原文没有的政策、价格、时效或承诺，不要改变数字与专有名词。只输出润色后的回复正文。\n\n原文：${args.text}`,
+          { schema: z.object({ text: z.string().max(2000) }) },
+        );
+        const text = result.text.trim();
+        if (!text) throw new Error("模型未返回润色结果");
+        return { text, polished: true };
+      } catch {
+        return { text: args.text, polished: false };
+      }
+    },
+  }),
+
+  getAiQuality: defineAction({
+    description: "读取会话的 AI 质检结果（是否解决、情绪、服务评分、敏感词命中）；没有质检记录时返回空",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      conversationId: z.number().int().positive(),
+    }),
+    response: z.object({
+      quality: z.object({
+        id: z.number(), conversationId: z.number(),
+        resolved: z.boolean().nullable(),
+        sentiment: z.enum(["positive", "neutral", "negative"]).nullable(),
+        qualityScore: z.number().nullable(),
+        sensitiveHits: z.string(), createdAt: z.string(),
+      }).nullable(),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const row = (await db.select().from(schema.aiQuality)
+        .where(eq(schema.aiQuality.conversationId, args.conversationId)))[0];
+      if (!row) return { quality: null };
+      return {
+        quality: {
+          id: row.id, conversationId: row.conversationId,
+          resolved: row.resolved == null ? null : row.resolved === 1,
+          sentiment: row.sentiment, qualityScore: row.qualityScore,
+          sensitiveHits: row.sensitiveHits, createdAt: row.createdAt.toISOString(),
+        },
+      };
+    },
+  }),
+
+  getAiInsights: defineAction({
+    description: "AI 数据洞察（全部按真实数据计算，无数据返回空列表与 0）：高频问题排行（知识命中）、知识缺口（AI 答不上来转人工的问题）、AI 独立解决率、平均服务评分、情绪分布；演示数据不计入，普通客服只看自己的对话",
+    request: z.object({ sessionToken: sessionTokenField }),
+    response: z.object({
+      topQuestions: z.array(z.object({
+        id: z.number(), question: z.string(), category: z.string(), hits: z.number(),
+      })),
+      knowledgeGaps: z.array(z.object({ question: z.string(), count: z.number() })),
+      aiResolvedRate: z.number(), aiResolvedCount: z.number(), closedCount: z.number(),
+      avgQualityScore: z.number(), qualityCount: z.number(),
+      sentimentDistribution: z.object({
+        positive: z.number(), neutral: z.number(), negative: z.number(),
+      }),
+    }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const kb = await db.select().from(schema.knowledge).limit(500);
+      // 高频问题按 hits 排行：模板问答被真实访客命中同样是真实使用量，不按演示标记排除
+      const topQuestions = kb
+        .filter((k) => k.hits > 0)
+        .sort((a, b) => b.hits - a.hits || a.id - b.id)
+        .slice(0, 10)
+        .map((k) => ({ id: k.id, question: k.question, category: k.category, hits: k.hits }));
+      const convs = (await db.select().from(schema.conversations).limit(2000))
+        .filter((c) => c.isDemo !== 1
+          && (authUser.role === "admin" || c.assignee === authUser.agentName));
+      const gapCounts = new Map<string, number>();
+      for (const c of convs) {
+        if (!c.handoffReason.includes("AI 答不上来")) continue;
+        const q = c.handoffQuestion.trim();
+        if (q) gapCounts.set(q, (gapCounts.get(q) ?? 0) + 1);
+      }
+      const knowledgeGaps = [...gapCounts.entries()]
+        .map(([question, count]) => ({ question, count }))
+        .sort((a, b) => b.count - a.count || a.question.localeCompare(b.question))
+        .slice(0, 10);
+      const closed = convs.filter((c) => c.status === "closed");
+      const aiResolvedCount = closed.filter((c) => !c.assignee).length;
+      const convIds = new Set(convs.map((c) => c.id));
+      const qualityRows = (await db.select().from(schema.aiQuality).limit(2000))
+        .filter((q) => convIds.has(q.conversationId));
+      const scored = qualityRows.filter((q) => q.qualityScore != null);
+      const sentimentDistribution = { positive: 0, neutral: 0, negative: 0 };
+      for (const q of qualityRows) {
+        if (q.sentiment) sentimentDistribution[q.sentiment]++;
+      }
+      return {
+        topQuestions,
+        knowledgeGaps,
+        aiResolvedRate: closed.length ? Math.round((aiResolvedCount / closed.length) * 100) : 0,
+        aiResolvedCount,
+        closedCount: closed.length,
+        avgQualityScore: scored.length
+          ? Math.round((scored.reduce((a, q) => a + (q.qualityScore ?? 0), 0) / scored.length) * 10) / 10
+          : 0,
+        qualityCount: scored.length,
+        sentimentDistribution,
+      };
+    },
+  }),
+
   stats: defineAction({
     description: "客服数据统计：按时间范围（近7天/近30天/全部，按对话创建时间）统计总量、状态、渠道、满意度、AI 独立解决率、平均首次响应时长、转人工率与趋势，并给出核心指标与上一等长周期（今日对话与昨日）的环比：上期值、绝对差值、环比百分比与分母/样本数（演示数据不计入）",
     request: z.object({
@@ -2976,6 +4580,10 @@ export const Actions = {
       // 转人工率 = 转人工对话数 ÷ 对话总数（百分比，保留一位小数）
       handoffCount: z.number(), handoffRate: z.number(),
       messageTotal: z.number(), ticketOpen: z.number(),
+      // 通话统计（本期范围、与对话同口径）：通话总数与未接听数（missed）
+      callsTotal: z.number(), callsMissed: z.number(),
+      // SLA：已解决工单在解决到期前完成的占比（无样本为 null）、样本数、逾期未解决数
+      slaResolveRate: z.number().nullable(), slaResolvedCount: z.number(), slaOverdueOpen: z.number(),
       // 会员统计：会员总数（等级>普通）、各等级人数、会员对话占比（本期范围）
       memberStats: z.object({
         totalMembers: z.number(),
@@ -3212,6 +4820,24 @@ export const Actions = {
         handoffRate: cur.handoffRate,
         messageTotal: cur.messageTotal,
         ticketOpen: cur.ticketOpen,
+        ...await (async () => {
+          const convIds = new Set(convs.map((c) => c.id));
+          const calls = (await db.select().from(schema.callSessions).limit(5000))
+            .filter((c) => convIds.has(c.conversationId) && inRange(c.createdAt));
+          return {
+            callsTotal: calls.length,
+            callsMissed: calls.filter((c) => c.status === "missed").length,
+          };
+        })(),
+        ...(() => {
+          const resolved = tix.filter((t) => (t.status === "已解决" || t.status === "已关闭") && t.slaResolveDueAt);
+          const onTime = resolved.filter((t) => t.slaResolveDueAt && t.updatedAt.getTime() <= t.slaResolveDueAt.getTime()).length;
+          return {
+            slaResolveRate: resolved.length ? Math.round((onTime / resolved.length) * 1000) / 10 : null,
+            slaResolvedCount: resolved.length,
+            slaOverdueOpen: tix.filter((t) => t.status !== "已解决" && t.status !== "已关闭" && ticketSlaState(t) === "overdue").length,
+          };
+        })(),
         memberStats,
         byChannel: [...channelMap.entries()].map(([name, value]) => ({ name, value })),
         trend,
@@ -3423,4 +5049,866 @@ export const Actions = {
       };
     },
   }),
+/* ---- 图片消息与小聚表情（v1.6.0 前端第二批） ---- */
+sendImageMessage: defineAction({
+  description: "发送图片消息：访客与客服都可发（senderRole=agent 须登录且受抢接保护，访客凭 conversationId）；上传图片存入 blobs（JPG/PNG/WebP/GIF，最大 5MB），或传 sticker 发小聚表情；消息 kind=image、body 为「[图片]」/「[表情]」",
+  request: z.object({
+    sessionToken: sessionTokenField,
+    conversationId: z.number().int().positive(),
+    senderRole: z.enum(["visitor", "agent"]).optional(),
+    sticker: z.enum(["hello", "happy", "ok", "thanks", "sorry", "thinking", "confused", "cheering", "bye", "love", "working", "goodnight"]).optional(),
+    dataBase64: z.string().max(7200000).default(""),
+    mimeType: z.enum(["image/jpeg", "image/png", "image/webp", "image/gif"]).default("image/png"),
+  }),
+  response: z.object({ ok: z.boolean(), messageId: z.number(), imageUrl: z.string() }),
+  async handler(ctx, args) {
+    const db = ctx.db<typeof schema>();
+    const conv = (await db.select().from(schema.conversations)
+      .where(eq(schema.conversations.id, args.conversationId)))[0];
+    if (!conv) throw new Error("对话不存在");
+    const { role, authUser } = await resolvePartyRole(ctx, args.sessionToken, args.senderRole);
+    let imageUrl = "";
+    let body = "[图片]";
+    if (args.sticker) {
+      imageUrl = `sticker:${args.sticker}`;
+      body = "[表情]";
+    } else {
+      if (!args.dataBase64) throw new Error("请选择要发送的图片");
+      let binary: string;
+      try { binary = atob(args.dataBase64); }
+      catch { throw new Error("图片数据无效，请重新选择图片"); }
+      if (binary.length > 5 * 1024 * 1024) throw new Error("图片不能超过 5MB，请换一张较小的图片");
+      if (binary.length === 0) throw new Error("图片为空，请重新选择图片");
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const ext = args.mimeType === "image/png" ? "png" : args.mimeType === "image/webp" ? "webp" : args.mimeType === "image/gif" ? "gif" : "jpg";
+      const key = `chat-images/${args.conversationId}/${Date.now()}-${bytesToHex(crypto.getRandomValues(new Uint8Array(6)))}.${ext}`;
+      await ctx.blobs.put(key, bytes, { contentType: args.mimeType });
+      imageUrl = await ctx.blobs.getUrl(key);
+    }
+    if (role === "agent") {
+      const agentName = authUser?.agentName ?? "客服";
+      if (conv.status === "active" && conv.assignee && conv.assignee !== agentName) {
+        throw new Error(`已被 ${conv.assignee} 接入`);
+      }
+      if (conv.status !== "active") assertCanAccept(await loadSettings(ctx));
+      const messageId = await addMessage(ctx, conv.id, "agent", body, undefined, "", { kind: "image", imageUrl });
+      await db.update(schema.conversations).set({
+        status: "active", assignee: conv.assignee || agentName, unread: 0, snoozedUntil: null, updatedAt: new Date(),
+      }).where(eq(schema.conversations.id, conv.id));
+      ctx.invalidateQueries();
+      return { ok: true, messageId, imageUrl };
+    }
+    const messageId = await addMessage(ctx, conv.id, "visitor", body, undefined, "", { kind: "image", imageUrl });
+    if (conv.status === "closed") {
+      const handoff = await buildHandoff(ctx, conv.id, body, "访客在已结束对话中继续留言，重新转人工");
+      await db.update(schema.conversations).set({ status: "waiting", unread: conv.unread + 1, updatedAt: new Date(), ...handoff })
+        .where(eq(schema.conversations.id, conv.id));
+      await addMessage(ctx, conv.id, "system", "对话已重新开启，等待客服接入");
+    } else {
+      const wake = conv.status === "snoozed" ? { status: "waiting" as const, snoozedUntil: null } : {};
+      await db.update(schema.conversations).set({ unread: conv.unread + 1, updatedAt: new Date(), ...wake })
+        .where(eq(schema.conversations.id, conv.id));
+    }
+    ctx.invalidateQueries();
+    return { ok: true, messageId, imageUrl };
+  },
+}),
+
+getPayStatus: defineAction({
+  description: "读取支付渠道是否已配置（访客端转账/红包入口置灰判断用，只回是否配置与渠道名，不回商户号与密钥）",
+  request: z.object({ sessionToken: sessionTokenField }),
+  response: z.object({ configured: z.boolean(), provider: z.enum(["none", "wechat", "alipay"]) }),
+  async handler(ctx) {
+    const pay = await loadPayConfig(ctx);
+    return { configured: payConfigured(pay), provider: pay.provider };
+  },
+}),
+
+/* ---- 音视频通话（WebRTC 信令轮询） ---- */
+startCall: defineAction({
+description: "发起语音/视频通话：建 ringing 会话并追加系统消息；同一会话已有响铃中或进行中的通话时拒绝新建。callerRole=agent 须登录，访客侧凭 conversationId 发起",
+request: z.object({
+sessionToken: sessionTokenField,
+conversationId: z.number().int().positive(),
+type: z.enum(["voice", "video"]),
+callerRole: z.enum(["visitor", "agent"]).optional(),
+}),
+response: z.object({ call: callOut}),
+async handler(ctx, args) {
+const db = ctx.db<typeof schema>();
+const conv = (await db.select().from(schema.conversations)
+.where(eq(schema.conversations.id, args.conversationId)))[0];
+if (!conv) throw new Error("对话不存在");
+if (conv.status === "closed") throw new Error("对话已结束，无法发起通话");
+const { role, authUser} = await resolvePartyRole(ctx, args.sessionToken, args.callerRole);
+const ongoing = (await db.select().from(schema.callSessions)
+.where(eq(schema.callSessions.conversationId, args.conversationId))
+.orderBy(desc(schema.callSessions.id)).limit(20))
+.find((c) => c.status === "ringing" || c.status === "accepted");
+if (ongoing) {
+throw new Error(ongoing.status === "ringing"
+? "已有通话响铃中，请先处理后再发起": "已有通话进行中，请先结束后再发起");
+}
+const callerName = role === "agent"? (authUser?.agentName?? "客服"): conv.visitorName;
+const calleeName = role === "agent"? conv.visitorName: (conv.assignee || "客服");
+const inserted = await db.insert(schema.callSessions).values({
+conversationId: args.conversationId, type: args.type, callerRole: role,
+callerName, calleeName, status: "ringing",
+}).returning();
+const row = inserted[0];
+if (!row) throw new Error("发起通话失败");
+await addMessage(ctx, args.conversationId, "system",
+`${callerName} 发起了${args.type === "video"? "视频": "语音"}通话`);
+ctx.invalidateQueries();
+return { call: callToOut(row)};
+},
+}),
+
+sendCallSignal: defineAction({
+description: "发送 WebRTC 信令（offer/answer/ice-candidate/bye，payload 为文本 JSON）；sender=agent 须登录",
+request: z.object({
+sessionToken: sessionTokenField,
+sessionId: z.number().int().positive(),
+sender: z.enum(["visitor", "agent"]),
+kind: z.enum(["offer", "answer", "ice-candidate", "bye"]),
+payload: z.string().max(30000).default(""),
+}),
+response: z.object({
+signal: z.object({
+id: z.number(), sessionId: z.number(),
+sender: z.enum(["visitor", "agent"]),
+kind: z.enum(["offer", "answer", "ice-candidate", "bye"]),
+payload: z.string(), createdAt: z.string(),
+}),
+}),
+async handler(ctx, args) {
+if (args.sender === "agent") await requireAuth(ctx, args.sessionToken);
+const call = await getCallRow(ctx, args.sessionId);
+if (call.status!== "ringing" && call.status!== "accepted" && args.kind!== "bye") {
+throw new Error("通话已结束，无法发送信令");
+}
+if (args.payload) {
+try { JSON.parse(args.payload);}
+catch { throw new Error("信令 payload 必须是 JSON 文本");}
+}
+const db = ctx.db<typeof schema>();
+const inserted = await db.insert(schema.callSignals).values({
+sessionId: args.sessionId, sender: args.sender, kind: args.kind, payload: args.payload,
+}).returning();
+const row = inserted[0];
+if (!row) throw new Error("发送信令失败");
+return {
+signal: {
+id: row.id, sessionId: row.sessionId, sender: row.sender, kind: row.kind,
+payload: row.payload, createdAt: row.createdAt.toISOString(),
+},
+};
+},
+}),
+
+getCallSignals: defineAction({
+description: "增量拉取 WebRTC 信令（afterId 之后，fromRole 可只取对方信令），同时返回通话当前状态供轮询接听/拒绝/结束",
+request: z.object({
+sessionToken: sessionTokenField,
+sessionId: z.number().int().positive(),
+afterId: z.number().int().min(0).default(0),
+fromRole: z.enum(["visitor", "agent"]).optional(),
+}),
+response: z.object({
+call: callOut,
+signals: z.array(z.object({
+id: z.number(), sessionId: z.number(),
+sender: z.enum(["visitor", "agent"]),
+kind: z.enum(["offer", "answer", "ice-candidate", "bye"]),
+payload: z.string(), createdAt: z.string(),
+})),
+}),
+async handler(ctx, args) {
+const call = await getCallRow(ctx, args.sessionId);
+const db = ctx.db<typeof schema>();
+const rows = await db.select().from(schema.callSignals)
+.where(eq(schema.callSignals.sessionId, args.sessionId))
+.orderBy(asc(schema.callSignals.id)).limit(500);
+const signals = rows
+.filter((r) => r.id > args.afterId && (!args.fromRole || r.sender === args.fromRole))
+.slice(0, 200)
+.map((r) => ({
+id: r.id, sessionId: r.sessionId, sender: r.sender, kind: r.kind,
+payload: r.payload, createdAt: r.createdAt.toISOString(),
+}));
+return { call: callToOut(call), signals};
+},
+}),
+
+acceptCall: defineAction({
+description: "接听通话：ringing 置 accepted 并记录接听时刻；已接听时幂等返回",
+request: z.object({
+sessionToken: sessionTokenField,
+sessionId: z.number().int().positive(),
+}),
+response: z.object({ call: callOut}),
+async handler(ctx, args) {
+const call = await getCallRow(ctx, args.sessionId);
+if (call.status === "accepted") return { call: callToOut(call)};
+if (call.status!== "ringing") throw new Error("通话状态已变化，无法接听");
+const db = ctx.db<typeof schema>();
+const updated = await db.update(schema.callSessions)
+.set({ status: "accepted", startedAt: new Date()})
+.where(eq(schema.callSessions.id, args.sessionId)).returning();
+ctx.invalidateQueries();
+return { call: callToOut(updated[0]?? call)};
+},
+}),
+
+rejectCall: defineAction({
+description: "拒绝通话：ringing 置 rejected 并追加系统消息「对方未接听」；已拒绝时幂等返回",
+request: z.object({
+sessionToken: sessionTokenField,
+sessionId: z.number().int().positive(),
+}),
+response: z.object({ call: callOut}),
+async handler(ctx, args) {
+const call = await getCallRow(ctx, args.sessionId);
+if (call.status === "rejected") return { call: callToOut(call)};
+if (call.status!== "ringing") throw new Error("通话状态已变化，无法拒绝");
+const db = ctx.db<typeof schema>();
+const updated = await db.update(schema.callSessions)
+.set({ status: "rejected", endedAt: new Date(), durationSeconds: 0})
+.where(eq(schema.callSessions.id, args.sessionId)).returning();
+await addMessage(ctx, call.conversationId, "system", "对方未接听");
+ctx.invalidateQueries();
+return { call: callToOut(updated[0]?? call)};
+},
+}),
+
+endCall: defineAction({
+description: "结束通话：已接听置 ended 并按接听时长追加系统消息「通话结束，时长 X 分 X 秒」；响铃中结束（60 秒无应答由调用方触发）置 missed 并追加「对方未接听」；已结束时幂等返回",
+request: z.object({
+sessionToken: sessionTokenField,
+sessionId: z.number().int().positive(),
+}),
+response: z.object({ call: callOut}),
+async handler(ctx, args) {
+const call = await getCallRow(ctx, args.sessionId);
+if (call.status === "ended" || call.status === "rejected" || call.status === "missed") {
+return { call: callToOut(call)};
+}
+const db = ctx.db<typeof schema>();
+const now = new Date();
+if (call.status === "ringing") {
+const updated = await db.update(schema.callSessions)
+.set({ status: "missed", endedAt: now, durationSeconds: 0})
+.where(eq(schema.callSessions.id, args.sessionId)).returning();
+await addMessage(ctx, call.conversationId, "system", "对方未接听");
+ctx.invalidateQueries();
+return { call: callToOut(updated[0]?? call)};
+}
+const startedMs = (call.startedAt?? call.createdAt).getTime();
+const durationSeconds = Math.max(0, Math.round((now.getTime() - startedMs) / 1000));
+const updated = await db.update(schema.callSessions)
+.set({ status: "ended", endedAt: now, durationSeconds})
+.where(eq(schema.callSessions.id, args.sessionId)).returning();
+await addMessage(ctx, call.conversationId, "system",
+`通话结束，时长 ${Math.floor(durationSeconds / 60)} 分 ${durationSeconds % 60} 秒`);
+ctx.invalidateQueries();
+return { call: callToOut(updated[0]?? call)};
+},
+}),
+
+listCallHistory: defineAction({
+description: "按会话返回通话记录（倒序，含响铃中的通话，供被叫方轮询来电）",
+request: z.object({
+sessionToken: sessionTokenField,
+conversationId: z.number().int().positive(),
+}),
+response: z.object({ items: z.array(callOut)}),
+async handler(ctx, args) {
+const db = ctx.db<typeof schema>();
+const rows = await db.select().from(schema.callSessions)
+.where(eq(schema.callSessions.conversationId, args.conversationId))
+.orderBy(desc(schema.callSessions.id)).limit(100);
+return { items: rows.map(callToOut)};
+},
+}),
+
+/* ---- 聊天内转账与红包 ---- */
+createChatTransfer: defineAction({
+description: "聊天内发转账/红包（amount 为元，红包单笔上限 200 元、转账单笔上限 5000 元）：支付渠道未配置时直接报错且不建任何记录；已配置时建待领取记录、写账本并追加会话消息卡片",
+request: z.object({
+sessionToken: sessionTokenField,
+conversationId: z.number().int().positive(),
+kind: z.enum(["transfer", "redpacket"]),
+amount: z.number().positive(),
+message: z.string().trim().max(100).default(""),
+senderRole: z.enum(["visitor", "agent"]).optional(),
+}),
+response: z.object({ transfer: chatTransferOut}),
+async handler(ctx, args) {
+const pay = await loadPayConfig(ctx);
+if (!payConfigured(pay)) throw new Error(PAY_NOT_CONFIGURED);
+const amountCents = Math.round(args.amount * 100);
+if (Math.abs(args.amount * 100 - amountCents) > 1e-6) {
+throw new Error("金额最多保留两位小数");
+}
+const limitCents = args.kind === "redpacket"? 20000: 500000;
+if (amountCents > limitCents) {
+throw new Error(args.kind === "redpacket"
+? "红包单笔上限 200 元": "转账单笔上限 5000 元");
+}
+const db = ctx.db<typeof schema>();
+const conv = (await db.select().from(schema.conversations)
+.where(eq(schema.conversations.id, args.conversationId)))[0];
+if (!conv) throw new Error("对话不存在");
+const { role, authUser} = await resolvePartyRole(ctx, args.sessionToken, args.senderRole);
+const senderName = role === "agent"? (authUser?.agentName?? "客服"): conv.visitorName;
+const receiverName = role === "agent"? conv.visitorName: (conv.assignee || "客服");
+const inserted = await db.insert(schema.chatTransfers).values({
+conversationId: args.conversationId, senderRole: role, senderName, receiverName,
+kind: args.kind, amountCents, message: args.message, status: "pending",
+}).returning();
+const row = inserted[0];
+if (!row) throw new Error("创建转账失败");
+const label = args.kind === "redpacket"? "红包": "转账";
+await addLedger(ctx, {
+refType: args.kind, refId: row.id, direction: "in", amountCents,
+reason: `聊天${label}待领取`, operator: senderName, status: "pending",
+});
+await addMessage(ctx, args.conversationId, role,
+`${label} ${yuanText(amountCents)} 待领取${args.message? `：${args.message}`: ""}`);
+ctx.invalidateQueries();
+return { transfer: chatTransferToOut(row)};
+},
+}),
+
+listChatTransfers: defineAction({
+description: "按会话返回转账/红包记录（倒序）；读取时把超过 24 小时未领取的置为已过期并追加退回系统消息",
+request: z.object({
+sessionToken: sessionTokenField,
+conversationId: z.number().int().positive(),
+}),
+response: z.object({ items: z.array(chatTransferOut)}),
+async handler(ctx, args) {
+const db = ctx.db<typeof schema>();
+let rows = await db.select().from(schema.chatTransfers)
+.where(eq(schema.chatTransfers.conversationId, args.conversationId))
+.orderBy(desc(schema.chatTransfers.id)).limit(100);
+let changed = false;
+for (const row of rows) {
+if (await expireChatTransferIfNeeded(ctx, row)) changed = true;
+}
+if (changed) {
+rows = await db.select().from(schema.chatTransfers)
+.where(eq(schema.chatTransfers.conversationId, args.conversationId))
+.orderBy(desc(schema.chatTransfers.id)).limit(100);
+ctx.invalidateQueries();
+}
+return { items: rows.map(chatTransferToOut)};
+},
+}),
+
+claimChatTransfer: defineAction({
+description: "领取转账/红包：置 claimed（已领取待打款）并写账本待处理记录；发起人不能领取自己的，客服领取须登录；超过 24 小时未领取自动过期退回",
+request: z.object({
+sessionToken: sessionTokenField,
+transferId: z.number().int().positive(),
+claimerRole: z.enum(["visitor", "agent"]).optional(),
+}),
+response: z.object({ transfer: chatTransferOut}),
+async handler(ctx, args) {
+const db = ctx.db<typeof schema>();
+const row = (await db.select().from(schema.chatTransfers)
+.where(eq(schema.chatTransfers.id, args.transferId)))[0];
+if (!row) throw new Error("转账记录不存在");
+const label = row.kind === "redpacket"? "红包": "转账";
+if (await expireChatTransferIfNeeded(ctx, row)) {
+throw new Error(`${label}超过 24 小时未领取，已过期退回`);
+}
+if (row.status!== "pending") {
+throw new Error(row.status === "claimed" || row.status === "paid"
+? `${label}已被领取`: `${label}状态已变化，无法领取`);
+}
+const claimerRole = args.claimerRole
+?? (row.senderRole === "visitor"? "agent": "visitor");
+if (claimerRole === row.senderRole) {
+throw new Error(`不能领取自己发送的${label}`);
+}
+let claimerName = row.receiverName;
+if (claimerRole === "agent") {
+const authUser = await requireAuth(ctx, args.sessionToken);
+if (row.receiverName!== "客服" && authUser.role!== "admin"
+&& authUser.agentName!== row.receiverName) {
+throw new Error(`该${label}指定由 ${row.receiverName} 领取`);
+}
+claimerName = authUser.agentName;
+}
+const updated = await db.update(schema.chatTransfers)
+.set({ status: "claimed", claimedAt: new Date()})
+.where(eq(schema.chatTransfers.id, row.id)).returning();
+await addLedger(ctx, {
+refType: row.kind, refId: row.id, direction: "out", amountCents: row.amountCents,
+reason: `聊天${label}已领取待打款`, operator: claimerName, status: "pending",
+});
+await addMessage(ctx, row.conversationId, "system",
+`${label} ${yuanText(row.amountCents)} 已被领取，待打款`);
+ctx.invalidateQueries();
+return { transfer: chatTransferToOut(updated[0]?? row)};
+},
+}),
+
+returnChatTransfer: defineAction({
+description: "发起人退回未领取的转账/红包：置 returned、写账本并追加系统消息；已被领取后不能退回",
+request: z.object({
+sessionToken: sessionTokenField,
+transferId: z.number().int().positive(),
+role: z.enum(["visitor", "agent"]).optional(),
+}),
+response: z.object({ transfer: chatTransferOut}),
+async handler(ctx, args) {
+const db = ctx.db<typeof schema>();
+const row = (await db.select().from(schema.chatTransfers)
+.where(eq(schema.chatTransfers.id, args.transferId)))[0];
+if (!row) throw new Error("转账记录不存在");
+const label = row.kind === "redpacket"? "红包": "转账";
+if (await expireChatTransferIfNeeded(ctx, row)) {
+throw new Error(`${label}超过 24 小时未领取，已自动过期退回`);
+}
+if (row.status!== "pending") throw new Error(`${label}已被领取或状态已变化，无法退回`);
+const role = args.role?? row.senderRole;
+if (role!== row.senderRole) throw new Error(`只有发起人可以退回${label}`);
+if (role === "agent") {
+const authUser = await requireAuth(ctx, args.sessionToken);
+if (authUser.role!== "admin" && authUser.agentName!== row.senderName) {
+throw new Error(`只有发起人 ${row.senderName} 可以退回${label}`);
+}
+}
+const updated = await db.update(schema.chatTransfers)
+.set({ status: "returned"})
+.where(eq(schema.chatTransfers.id, row.id)).returning();
+const inLedger = await latestLedger(ctx, row.kind, row.id, "in");
+if (inLedger && inLedger.status === "pending") await setLedgerStatus(ctx, inLedger.id, "completed");
+await addLedger(ctx, {
+refType: row.kind, refId: row.id, direction: "out", amountCents: row.amountCents,
+reason: `聊天${label}退回发送方`, operator: row.senderName, status: "completed",
+});
+await addMessage(ctx, row.conversationId, "system",
+`${label} ${yuanText(row.amountCents)} 已退回`);
+ctx.invalidateQueries();
+return { transfer: chatTransferToOut(updated[0]?? row)};
+},
+}),
+
+executeTransferPayout: defineAction({
+description: "管理员对已领取的转账/红包执行渠道打款（支付宝填收款方支付宝账号、微信填收款方 openid 于 payeeAccount）：成功置 paid 写渠道交易号与账本已完成，失败置 failed 写明原因；未配置渠道明确报错不伪造到账",
+request: z.object({
+sessionToken: sessionTokenField,
+transferId: z.number().int().positive(),
+payeeAccount: z.string().trim().max(120).default(""),
+}),
+response: z.object({ ok: z.boolean(), transfer: chatTransferOut, message: z.string()}),
+async handler(ctx, args) {
+const authUser = await requireAuth(ctx, args.sessionToken, { admin: true});
+const pay = await loadPayConfig(ctx);
+if (!payConfigured(pay)) throw new Error(PAY_NOT_CONFIGURED);
+const db = ctx.db<typeof schema>();
+const row = (await db.select().from(schema.chatTransfers)
+.where(eq(schema.chatTransfers.id, args.transferId)))[0];
+if (!row) throw new Error("转账记录不存在");
+const label = row.kind === "redpacket"? "红包": "转账";
+if (row.status!== "claimed" && row.status!== "failed") {
+throw new Error(row.status === "paid"
+? `${label}已打款完成`: `${label}尚未被领取，无法打款`);
+}
+const outLedger = await latestLedger(ctx, row.kind, row.id, "out");
+const ledgerId = outLedger && outLedger.status!== "completed"
+? outLedger.id
+: await addLedger(ctx, {
+refType: row.kind, refId: row.id, direction: "out", amountCents: row.amountCents,
+reason: `聊天${label}打款`, operator: authUser.agentName, status: "processing",
+});
+await setLedgerStatus(ctx, ledgerId, "processing");
+const result = await providerPayout(pay, {
+outBizNo: `juzhong-transfer-${row.id}`,
+amountCents: row.amountCents,
+payeeAccount: args.payeeAccount,
+payeeName: row.receiverName === "客服"? "": row.receiverName,
+remark: `聊天${label}打款`,
+});
+if (result.ok) {
+const updated = await db.update(schema.chatTransfers)
+.set({ status: "paid", providerRef: result.providerRef, failureReason: ""})
+.where(eq(schema.chatTransfers.id, row.id)).returning();
+await setLedgerStatus(ctx, ledgerId, "completed");
+const inLedger = await latestLedger(ctx, row.kind, row.id, "in");
+if (inLedger && inLedger.status!== "completed") await setLedgerStatus(ctx, inLedger.id, "completed");
+await addMessage(ctx, row.conversationId, "system",
+`${label} ${yuanText(row.amountCents)} 打款完成`);
+ctx.invalidateQueries();
+return { ok: true, transfer: chatTransferToOut(updated[0]?? row), message: "打款完成"};
+}
+const updated = await db.update(schema.chatTransfers)
+.set({ status: "failed", failureReason: result.failureReason})
+.where(eq(schema.chatTransfers.id, row.id)).returning();
+// 打款失败同步相关账本：出账与入账记录一并置 failed，失败原因写进账本
+await setLedgerStatus(ctx, ledgerId, "failed", result.failureReason);
+const failedInLedger = await latestLedger(ctx, row.kind, row.id, "in");
+if (failedInLedger && failedInLedger.status!== "completed") {
+await setLedgerStatus(ctx, failedInLedger.id, "failed", result.failureReason);
+}
+ctx.invalidateQueries();
+return { ok: false, transfer: chatTransferToOut(updated[0]?? row), message: result.failureReason};
+},
+}),
+
+/* ---- 管理端交易与售后资金 ---- */
+listTransactions: defineAction({
+description: "查询订单/交易记录（管理员与普通客服均可只读查看，可按状态与关键词筛选）",
+request: z.object({
+sessionToken: sessionTokenField,
+status: z.enum(["paid", "refunded", "partially_refunded", "deducted"]).optional(),
+search: z.string().trim().max(80).default(""),
+}),
+response: z.object({ items: z.array(transactionOut)}),
+async handler(ctx, args) {
+await requireAuth(ctx, args.sessionToken);
+const db = ctx.db<typeof schema>();
+const rows = await db.select().from(schema.transactions)
+.orderBy(desc(schema.transactions.id)).limit(500);
+const kw = args.search.toLowerCase();
+const items = rows.filter((r) =>
+(!args.status || r.status === args.status)
+&& (!kw || [r.orderNo, r.sellerName, r.buyerName, r.productName]
+.some((v) => v.toLowerCase().includes(kw))));
+return { items: items.map(transactionToOut)};
+},
+}),
+
+createTransaction: defineAction({
+description: "管理员新增订单/交易记录（出售方、购买方、商品、金额必填，amountCents 为整数分；订单号可空自动生成）",
+request: z.object({
+sessionToken: sessionTokenField,
+orderNo: z.string().trim().max(64).default(""),
+sellerName: z.string().trim().min(1, "出售方不能为空").max(60),
+buyerName: z.string().trim().min(1, "购买方不能为空").max(60),
+productName: z.string().trim().min(1, "商品不能为空").max(120),
+amountCents: z.number().int().positive("金额必须大于 0"),
+status: z.enum(["paid", "refunded", "partially_refunded", "deducted"]).default("paid"),
+}),
+response: z.object({ transaction: transactionOut}),
+async handler(ctx, args) {
+await requireAuth(ctx, args.sessionToken, { admin: true});
+const db = ctx.db<typeof schema>();
+const orderNo = args.orderNo
+|| `JZ${Date.now().toString(36).toUpperCase()}${Math.floor(Math.random() * 10000).toString().padStart(4, "0")}`;
+const dup = (await db.select({ id: schema.transactions.id}).from(schema.transactions)
+.where(eq(schema.transactions.orderNo, orderNo)))[0];
+if (dup) throw new Error(`订单号 ${orderNo} 已存在`);
+const inserted = await db.insert(schema.transactions).values({
+orderNo, sellerName: args.sellerName, buyerName: args.buyerName,
+productName: args.productName, amountCents: args.amountCents, status: args.status,
+}).returning();
+const row = inserted[0];
+if (!row) throw new Error("创建订单失败");
+ctx.invalidateQueries();
+return { transaction: transactionToOut(row)};
+},
+}),
+
+createAfterSale: defineAction({
+description: "创建售后单（退款/扣款，reason 必填，amountCents 为整数分；管理员与普通客服均可提交申请，执行打款/凭证确认仅管理员）：金额不得超过订单剩余可退/可扣金额，单笔超过 1000 元需 confirmed=true 二次确认；建单 pending 并写账本待处理记录",
+request: z.object({
+sessionToken: sessionTokenField,
+transactionId: z.number().int().positive(),
+type: z.enum(["refund", "deduction"]),
+amountCents: z.number().int().positive("金额必须大于 0"),
+reason: z.string().trim().min(1, "售后原因不能为空").max(300),
+confirmed: z.boolean().default(false),
+}),
+response: z.object({
+ok: z.boolean(), needConfirm: z.boolean(),
+afterSale: afterSaleOut.nullable(), message: z.string(),
+}),
+async handler(ctx, args) {
+const authUser = await requireAuth(ctx, args.sessionToken);
+const db = ctx.db<typeof schema>();
+const tx = (await db.select().from(schema.transactions)
+.where(eq(schema.transactions.id, args.transactionId)))[0];
+if (!tx) throw new Error("订单不存在");
+const label = args.type === "refund"? "退款": "扣款";
+const existing = await db.select().from(schema.afterSales)
+.where(eq(schema.afterSales.transactionId, args.transactionId)).limit(500);
+const used = existing
+.filter((r) => r.type === args.type && r.status!== "failed")
+.reduce((a, r) => a + r.amountCents, 0);
+const remaining = tx.amountCents - used;
+if (args.amountCents > remaining) {
+throw new Error(`${label}金额超过订单剩余可${args.type === "refund"? "退": "扣"}金额 ${yuanText(Math.max(0, remaining))}`);
+}
+if (args.amountCents > 100000 &&!args.confirmed) {
+return {
+ok: false, needConfirm: true, afterSale: null,
+message: `单笔${label} ${yuanText(args.amountCents)} 超过 1000 元，请二次确认后重试`,
+};
+}
+const inserted = await db.insert(schema.afterSales).values({
+transactionId: args.transactionId, type: args.type, amountCents: args.amountCents,
+reason: args.reason, status: "pending", operator: authUser.agentName,
+}).returning();
+const row = inserted[0];
+if (!row) throw new Error("创建售后单失败");
+await addLedger(ctx, {
+refType: args.type, refId: row.id, direction: "out", amountCents: args.amountCents,
+reason: `${label}：${args.reason}`, operator: authUser.agentName, status: "pending",
+});
+ctx.invalidateQueries();
+return { ok: true, needConfirm: false, afterSale: afterSaleToOut(row), message: "售后单已创建，待处理"};
+},
+}),
+
+executeAfterSalePayout: defineAction({
+description: "管理员按售后单执行渠道打款（支付宝填收款方支付宝账号、微信填收款方 openid 于 payeeAccount，收款方为购买方）：成功置 completed 写渠道交易号并回写订单状态，失败置 failed 写明原因；未配置渠道明确报错",
+request: z.object({
+sessionToken: sessionTokenField,
+afterSaleId: z.number().int().positive(),
+payeeAccount: z.string().trim().max(120).default(""),
+}),
+response: z.object({ ok: z.boolean(), afterSale: afterSaleOut, message: z.string()}),
+async handler(ctx, args) {
+const authUser = await requireAuth(ctx, args.sessionToken, { admin: true});
+const pay = await loadPayConfig(ctx);
+if (!payConfigured(pay)) throw new Error(PAY_NOT_CONFIGURED);
+const db = ctx.db<typeof schema>();
+const row = (await db.select().from(schema.afterSales)
+.where(eq(schema.afterSales.id, args.afterSaleId)))[0];
+if (!row) throw new Error("售后单不存在");
+if (row.status === "completed") throw new Error("售后单已完成，不能重复打款");
+if (row.status === "processing") throw new Error("售后单处理中，请稍后再试");
+const tx = (await db.select().from(schema.transactions)
+.where(eq(schema.transactions.id, row.transactionId)))[0];
+const label = row.type === "refund"? "退款": "扣款";
+const outLedger = await latestLedger(ctx, row.type, row.id, "out");
+const ledgerId = outLedger && outLedger.status!== "completed"
+? outLedger.id
+: await addLedger(ctx, {
+refType: row.type, refId: row.id, direction: "out", amountCents: row.amountCents,
+reason: `${label}：${row.reason}`, operator: authUser.agentName, status: "processing",
+});
+await db.update(schema.afterSales)
+.set({ status: "processing", updatedAt: new Date()})
+.where(eq(schema.afterSales.id, row.id));
+await setLedgerStatus(ctx, ledgerId, "processing");
+const result = await providerPayout(pay, {
+outBizNo: `juzhong-aftersale-${row.id}`,
+amountCents: row.amountCents,
+payeeAccount: args.payeeAccount,
+payeeName: tx?.buyerName?? "",
+remark: `售后${label}：${row.reason}`,
+});
+if (result.ok) {
+const updated = await db.update(schema.afterSales)
+.set({
+status: "completed", providerRef: result.providerRef,
+failureReason: "", updatedAt: new Date(),
+})
+.where(eq(schema.afterSales.id, row.id)).returning();
+await setLedgerStatus(ctx, ledgerId, "completed");
+await refreshTransactionStatus(ctx, row.transactionId);
+ctx.invalidateQueries();
+return { ok: true, afterSale: afterSaleToOut(updated[0]?? row), message: "打款完成"};
+}
+const updated = await db.update(schema.afterSales)
+.set({ status: "failed", failureReason: result.failureReason, updatedAt: new Date()})
+.where(eq(schema.afterSales.id, row.id)).returning();
+// 打款失败同步账本：置 failed 并把失败原因写进账本记录
+await setLedgerStatus(ctx, ledgerId, "failed", result.failureReason);
+ctx.invalidateQueries();
+return { ok: false, afterSale: afterSaleToOut(updated[0]?? row), message: result.failureReason};
+},
+}),
+
+confirmAfterSaleVoucher: defineAction({
+description: "管理员凭打款凭证号确认售后单完成（已在支付渠道后台手动打款后使用，voucherNo 必填）：置 completed 记录凭证号、账本置已完成并回写订单状态",
+request: z.object({
+sessionToken: sessionTokenField,
+afterSaleId: z.number().int().positive(),
+voucherNo: z.string().trim().min(1, "打款凭证号不能为空").max(120),
+}),
+response: z.object({ afterSale: afterSaleOut}),
+async handler(ctx, args) {
+const authUser = await requireAuth(ctx, args.sessionToken, { admin: true});
+const db = ctx.db<typeof schema>();
+const row = (await db.select().from(schema.afterSales)
+.where(eq(schema.afterSales.id, args.afterSaleId)))[0];
+if (!row) throw new Error("售后单不存在");
+if (row.status === "completed") throw new Error("售后单已完成，不能重复确认");
+const updated = await db.update(schema.afterSales)
+.set({
+status: "completed", voucherNo: args.voucherNo,
+failureReason: "", updatedAt: new Date(),
+})
+.where(eq(schema.afterSales.id, row.id)).returning();
+const outLedger = await latestLedger(ctx, row.type, row.id, "out");
+if (outLedger) await setLedgerStatus(ctx, outLedger.id, "completed");
+else {
+await addLedger(ctx, {
+refType: row.type, refId: row.id, direction: "out", amountCents: row.amountCents,
+reason: `${row.type === "refund"? "退款": "扣款"}：${row.reason}（凭证 ${args.voucherNo}）`,
+operator: authUser.agentName, status: "completed",
+});
+}
+await refreshTransactionStatus(ctx, row.transactionId);
+ctx.invalidateQueries();
+return { afterSale: afterSaleToOut(updated[0]?? row)};
+},
+}),
+
+listAfterSales: defineAction({
+description: "查询售后单（管理员与普通客服均可只读查看，可按状态、订单与创建时间筛选，from/to 为 ISO 时间）",
+request: z.object({
+sessionToken: sessionTokenField,
+status: z.enum(["pending", "processing", "completed", "failed"]).optional(),
+transactionId: z.number().int().positive().optional(),
+from: z.string().max(40).default(""),
+to: z.string().max(40).default(""),
+}),
+response: z.object({ items: z.array(afterSaleOut)}),
+async handler(ctx, args) {
+await requireAuth(ctx, args.sessionToken);
+const fromMs = parseTimeFilter(args.from, "开始");
+const toMs = parseTimeFilter(args.to, "结束");
+const db = ctx.db<typeof schema>();
+const rows = await db.select().from(schema.afterSales)
+.orderBy(desc(schema.afterSales.id)).limit(500);
+const items = rows.filter((r) =>
+(!args.status || r.status === args.status)
+&& (!args.transactionId || r.transactionId === args.transactionId)
+&& (fromMs == null || r.createdAt.getTime() >= fromMs)
+&& (toMs == null || r.createdAt.getTime() <= toMs));
+return { items: items.map(afterSaleToOut)};
+},
+}),
+
+listLedger: defineAction({
+description: "查询资金账本（管理员与普通客服均可只读查看，可按状态、类型与创建时间筛选，from/to 为 ISO 时间）",
+request: z.object({
+sessionToken: sessionTokenField,
+status: z.enum(["pending", "processing", "completed", "failed"]).optional(),
+refType: z.enum(["transfer", "redpacket", "refund", "deduction"]).optional(),
+from: z.string().max(40).default(""),
+to: z.string().max(40).default(""),
+}),
+response: z.object({ items: z.array(ledgerOut)}),
+async handler(ctx, args) {
+await requireAuth(ctx, args.sessionToken);
+const fromMs = parseTimeFilter(args.from, "开始");
+const toMs = parseTimeFilter(args.to, "结束");
+const db = ctx.db<typeof schema>();
+const rows = await db.select().from(schema.ledger)
+.orderBy(desc(schema.ledger.id)).limit(1000);
+const items = rows.filter((r) =>
+(!args.status || r.status === args.status)
+&& (!args.refType || r.refType === args.refType)
+&& (fromMs == null || r.createdAt.getTime() >= fromMs)
+&& (toMs == null || r.createdAt.getTime() <= toMs));
+return { items: items.map(ledgerToOut)};
+},
+}),
+
+exportLedgerCsv: defineAction({
+description: "管理员导出资金账本 CSV 文本（可按状态、类型与创建时间筛选）",
+request: z.object({
+sessionToken: sessionTokenField,
+status: z.enum(["pending", "processing", "completed", "failed"]).optional(),
+refType: z.enum(["transfer", "redpacket", "refund", "deduction"]).optional(),
+from: z.string().max(40).default(""),
+to: z.string().max(40).default(""),
+}),
+response: z.object({ csv: z.string(), filename: z.string(), count: z.number()}),
+async handler(ctx, args) {
+await requireAuth(ctx, args.sessionToken, { admin: true});
+const fromMs = parseTimeFilter(args.from, "开始");
+const toMs = parseTimeFilter(args.to, "结束");
+const db = ctx.db<typeof schema>();
+const rows = await db.select().from(schema.ledger)
+.orderBy(asc(schema.ledger.id)).limit(5000);
+const items = rows.filter((r) =>
+(!args.status || r.status === args.status)
+&& (!args.refType || r.refType === args.refType)
+&& (fromMs == null || r.createdAt.getTime() >= fromMs)
+&& (toMs == null || r.createdAt.getTime() <= toMs));
+const typeLabel = { transfer: "转账", redpacket: "红包", refund: "退款", deduction: "扣款"};
+const statusLabel = { pending: "待处理", processing: "处理中", completed: "已完成", failed: "失败"};
+const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
+const lines = ["账本ID,类型,关联ID,方向,金额(元),原因,操作人,状态,创建时间"];
+for (const r of items) {
+lines.push([
+String(r.id), typeLabel[r.refType], String(r.refId),
+r.direction === "in"? "入账": "出账",
+(r.amountCents / 100).toFixed(2),
+esc(r.reason), esc(r.operator), statusLabel[r.status],
+r.createdAt.toISOString(),
+].join(","));
+}
+return {
+csv: `\uFEFF${lines.join("\r\n")}`,
+filename: `juzhong-ledger-${new Date().toISOString().slice(0, 10)}.csv`,
+count: items.length,
+};
+},
+}),
+
+getPayConfig: defineAction({
+description: "读取支付渠道配置：渠道与打码商户号，密钥永远不返回",
+request: z.object({ sessionToken: sessionTokenField}),
+response: payConfigOut,
+async handler(ctx, args) {
+await requireAuth(ctx, args.sessionToken);
+return payConfigToOut(await loadPayConfig(ctx));
+},
+}),
+
+savePayConfig: defineAction({
+description: "管理员保存支付渠道配置（渠道/商户号/密钥，密钥只存不回显；apiKey 留空保留原密钥，切换渠道须重新填写；provider=none 清除配置）",
+request: z.object({
+sessionToken: sessionTokenField,
+provider: z.enum(["none", "wechat", "alipay"]),
+merchantId: z.string().trim().max(80).default(""),
+apiKey: z.string().max(4000).default(""),
+}),
+response: payConfigOut,
+async handler(ctx, args) {
+await requireAuth(ctx, args.sessionToken, { admin: true});
+const prev = await loadPayConfig(ctx);
+let next: PayConfig;
+if (args.provider === "none") {
+next = { provider: "none", merchantId: "", apiKey: ""};
+} else {
+if (!args.merchantId) {
+throw new Error(args.provider === "wechat"? "请填写微信支付商户号": "请填写支付宝应用 AppID");
+}
+const apiKey = args.apiKey || (prev.provider === args.provider? prev.apiKey: "");
+if (!apiKey) {
+throw new Error(args.provider === "wechat"
+? "请填写微信支付密钥配置（JSON：appId/serialNo/privateKey）"
+: "请填写支付宝应用私钥");
+}
+next = { provider: args.provider, merchantId: args.merchantId, apiKey};
+}
+const db = ctx.db<typeof schema>();
+const existing = await db.select({ id: schema.settings.id}).from(schema.settings)
+.where(eq(schema.settings.id, 1));
+if (existing[0]) {
+await db.update(schema.settings).set({
+payProvider: next.provider, payMerchantId: next.merchantId, payApiKey: next.apiKey,
+}).where(eq(schema.settings.id, 1));
+} else {
+await db.insert(schema.settings).values({
+id: 1, data: JSON.stringify(defaultSettings),
+payProvider: next.provider, payMerchantId: next.merchantId, payApiKey: next.apiKey,
+});
+}
+ctx.invalidateQueries();
+return payConfigToOut(next);
+},
+}),
 } satisfies ActionsModule;

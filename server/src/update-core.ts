@@ -1,6 +1,6 @@
 /* 在线更新共享核心（纯逻辑，无宿主能力）：版本、地址校验、向更新服务查新版。
    动作层与宿主层共用同一份，避免版本号与校验规则两处漂移。 */
-export const CURRENT_VERSION = "1.5.0";
+export const CURRENT_VERSION = "1.6.0";
 
 /* 验签公钥为内置信任锚，绝不从网络取；部署方可用环境变量覆盖（宿主层读取） */
 export const UPDATE_PUBLIC_KEY_PEM = [

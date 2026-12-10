@@ -71,6 +71,41 @@
       "when": 1796883389113,
       "tag": "0010_third_party_login_identities",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1796892750259,
+      "tag": "0011_v160_snooze_sla_macros",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1796893166197,
+      "tag": "0012_ai_summary_quality",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1796893411837,
+      "tag": "0013_skill_groups_transfer",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1796893693319,
+      "tag": "0014_calls_payments",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1796894644981,
+      "tag": "0015_message_image_kind",
+      "breakpoints": true
     }
   ]
 }

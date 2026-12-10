@@ -5188,6 +5188,20 @@ function bindIfParam(value, column) {
 var eq = (left, right) => {
   return sql`${left} = ${bindIfParam(right, left)}`;
 };
+function and(...unfilteredConditions) {
+  const conditions = unfilteredConditions.filter((c) => c !== undefined);
+  if (conditions.length === 0) {
+    return;
+  }
+  if (conditions.length === 1) {
+    return new SQL(conditions);
+  }
+  return new SQL([
+    new StringChunk("("),
+    sql.join(conditions, new StringChunk(" and ")),
+    new StringChunk(")")
+  ]);
+}
 function inArray(column, values) {
   if (Array.isArray(values)) {
     if (values.length === 0) {
@@ -6130,14 +6144,18 @@ var sqliteTable = (name, columns, extraConfig) => {
 // src/schema.ts
 var settings = sqliteTable("settings", {
   id: integer2("id").primaryKey(),
-  data: text("data").notNull()
+  data: text("data").notNull(),
+  payProvider: text("pay_provider", { enum: ["none", "wechat", "alipay"] }).notNull().default("none"),
+  payMerchantId: text("pay_merchant_id").notNull().default(""),
+  payApiKey: text("pay_api_key").notNull().default("")
 });
 var conversations = sqliteTable("conversations", {
   id: integer2("id").primaryKey({ autoIncrement: true }),
   visitorName: text("visitor_name").notNull(),
   contact: text("contact").notNull().default(""),
   channel: text("channel").notNull().default("\u7F51\u7AD9"),
-  status: text("status", { enum: ["bot", "waiting", "active", "closed"] }).notNull().default("bot"),
+  status: text("status", { enum: ["bot", "waiting", "active", "closed", "snoozed"] }).notNull().default("bot"),
+  snoozedUntil: integer2("snoozed_until", { mode: "timestamp_ms" }),
   assignee: text("assignee").notNull().default(""),
   unread: integer2("unread").notNull().default(0),
   tags: text("tags").notNull().default(""),
@@ -6151,6 +6169,8 @@ var conversations = sqliteTable("conversations", {
   handoffAiAnswer: text("handoff_ai_answer").notNull().default(""),
   handoffReason: text("handoff_reason").notNull().default(""),
   handoffAt: integer2("handoff_at", { mode: "timestamp_ms" }),
+  aiSummary: text("ai_summary").notNull().default(""),
+  aiSummaryUpdatedAt: integer2("ai_summary_updated_at", { mode: "timestamp_ms" }),
   createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date),
   updatedAt: integer2("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
 });
@@ -6159,8 +6179,11 @@ var messages = sqliteTable("messages", {
   conversationId: integer2("conversation_id").notNull(),
   sender: text("sender", { enum: ["visitor", "ai", "agent", "system"] }).notNull(),
   body: text("body").notNull(),
+  kind: text("kind", { enum: ["text", "image"] }).notNull().default("text"),
+  imageUrl: text("image_url").notNull().default(""),
   deliveryStatus: text("delivery_status", { enum: ["sent", "failed"] }).notNull().default("sent"),
   failureReason: text("failure_reason").notNull().default(""),
+  sourceRef: text("source_ref").notNull().default(""),
   createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
 });
 var knowledge = sqliteTable("knowledge", {
@@ -6194,8 +6217,29 @@ var tickets = sqliteTable("tickets", {
   conversationId: integer2("conversation_id"),
   owner: text("owner").notNull().default(""),
   isDemo: integer2("is_demo").notNull().default(0),
+  slaFirstResponseDueAt: integer2("sla_first_response_due_at", { mode: "timestamp_ms" }),
+  slaResolveDueAt: integer2("sla_resolve_due_at", { mode: "timestamp_ms" }),
+  slaFirstResponseAt: integer2("sla_first_response_at", { mode: "timestamp_ms" }),
   createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date),
   updatedAt: integer2("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
+});
+var macros = sqliteTable("macros", {
+  id: integer2("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull(),
+  replyBody: text("reply_body").notNull().default(""),
+  addTags: text("add_tags").notNull().default(""),
+  assignee: text("assignee").notNull().default(""),
+  setStatus: text("set_status").notNull().default(""),
+  createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
+});
+var aiQuality = sqliteTable("ai_quality", {
+  id: integer2("id").primaryKey({ autoIncrement: true }),
+  conversationId: integer2("conversation_id").notNull().unique(),
+  resolved: integer2("resolved"),
+  sentiment: text("sentiment", { enum: ["positive", "neutral", "negative"] }),
+  qualityScore: integer2("quality_score"),
+  sensitiveHits: text("sensitive_hits").notNull().default(""),
+  createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
 });
 var ticketEvents = sqliteTable("ticket_events", {
   id: integer2("id").primaryKey({ autoIncrement: true }),
@@ -6249,9 +6293,108 @@ var accountEvents = sqliteTable("account_events", {
   detail: text("detail").notNull().default(""),
   createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
 });
+var skillGroups = sqliteTable("skill_groups", {
+  id: integer2("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull(),
+  description: text("description").notNull().default(""),
+  questionTypes: text("question_types").notNull().default(""),
+  createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
+});
+var groupMembers = sqliteTable("group_members", {
+  id: integer2("id").primaryKey({ autoIncrement: true }),
+  groupId: integer2("group_id").notNull(),
+  agentName: text("agent_name").notNull(),
+  createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
+});
+var transferRecords = sqliteTable("transfer_records", {
+  id: integer2("id").primaryKey({ autoIncrement: true }),
+  conversationId: integer2("conversation_id").notNull(),
+  fromAgent: text("from_agent").notNull().default(""),
+  toGroup: text("to_group").notNull().default(""),
+  toAgent: text("to_agent").notNull().default(""),
+  reason: text("reason").notNull(),
+  summary: text("summary").notNull().default(""),
+  todo: text("todo").notNull().default(""),
+  status: text("status", { enum: ["pending", "accepted", "rejected", "fallback"] }).notNull().default("pending"),
+  rejectReason: text("reject_reason").notNull().default(""),
+  acceptedBy: text("accepted_by").notNull().default(""),
+  createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date),
+  resolvedAt: integer2("resolved_at", { mode: "timestamp_ms" })
+});
+var callSessions = sqliteTable("call_sessions", {
+  id: integer2("id").primaryKey({ autoIncrement: true }),
+  conversationId: integer2("conversation_id").notNull(),
+  type: text("type", { enum: ["voice", "video"] }).notNull().default("voice"),
+  callerRole: text("caller_role", { enum: ["visitor", "agent"] }).notNull().default("visitor"),
+  callerName: text("caller_name").notNull().default(""),
+  calleeName: text("callee_name").notNull().default(""),
+  status: text("status", { enum: ["ringing", "accepted", "rejected", "missed", "ended"] }).notNull().default("ringing"),
+  startedAt: integer2("started_at", { mode: "timestamp_ms" }),
+  endedAt: integer2("ended_at", { mode: "timestamp_ms" }),
+  durationSeconds: integer2("duration_seconds").notNull().default(0),
+  createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
+});
+var callSignals = sqliteTable("call_signals", {
+  id: integer2("id").primaryKey({ autoIncrement: true }),
+  sessionId: integer2("session_id").notNull(),
+  sender: text("sender", { enum: ["visitor", "agent"] }).notNull(),
+  kind: text("kind", { enum: ["offer", "answer", "ice-candidate", "bye"] }).notNull(),
+  payload: text("payload").notNull().default(""),
+  createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
+});
+var chatTransfers = sqliteTable("chat_transfers", {
+  id: integer2("id").primaryKey({ autoIncrement: true }),
+  conversationId: integer2("conversation_id").notNull(),
+  senderRole: text("sender_role", { enum: ["visitor", "agent"] }).notNull().default("visitor"),
+  senderName: text("sender_name").notNull().default(""),
+  receiverName: text("receiver_name").notNull().default(""),
+  kind: text("kind", { enum: ["transfer", "redpacket"] }).notNull().default("transfer"),
+  amountCents: integer2("amount_cents").notNull(),
+  message: text("message").notNull().default(""),
+  status: text("status", { enum: ["pending", "claimed", "returned", "expired", "paid", "failed"] }).notNull().default("pending"),
+  providerRef: text("provider_ref").notNull().default(""),
+  failureReason: text("failure_reason").notNull().default(""),
+  createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date),
+  claimedAt: integer2("claimed_at", { mode: "timestamp_ms" })
+});
+var transactions = sqliteTable("transactions", {
+  id: integer2("id").primaryKey({ autoIncrement: true }),
+  orderNo: text("order_no").notNull(),
+  sellerName: text("seller_name").notNull(),
+  buyerName: text("buyer_name").notNull(),
+  productName: text("product_name").notNull(),
+  amountCents: integer2("amount_cents").notNull(),
+  status: text("status", { enum: ["paid", "refunded", "partially_refunded", "deducted"] }).notNull().default("paid"),
+  createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
+});
+var afterSales = sqliteTable("after_sales", {
+  id: integer2("id").primaryKey({ autoIncrement: true }),
+  transactionId: integer2("transaction_id").notNull(),
+  type: text("type", { enum: ["refund", "deduction"] }).notNull().default("refund"),
+  amountCents: integer2("amount_cents").notNull(),
+  reason: text("reason").notNull(),
+  status: text("status", { enum: ["pending", "processing", "completed", "failed"] }).notNull().default("pending"),
+  operator: text("operator").notNull().default(""),
+  voucherNo: text("voucher_no").notNull().default(""),
+  providerRef: text("provider_ref").notNull().default(""),
+  failureReason: text("failure_reason").notNull().default(""),
+  createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date),
+  updatedAt: integer2("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
+});
+var ledger = sqliteTable("ledger", {
+  id: integer2("id").primaryKey({ autoIncrement: true }),
+  refType: text("ref_type", { enum: ["transfer", "redpacket", "refund", "deduction"] }).notNull(),
+  refId: integer2("ref_id").notNull(),
+  direction: text("direction", { enum: ["in", "out"] }).notNull().default("out"),
+  amountCents: integer2("amount_cents").notNull(),
+  reason: text("reason").notNull().default(""),
+  operator: text("operator").notNull().default(""),
+  status: text("status", { enum: ["pending", "processing", "completed", "failed"] }).notNull().default("pending"),
+  createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
+});
 
 // src/update-core.ts
-var CURRENT_VERSION = "1.5.0";
+var CURRENT_VERSION = "1.6.0";
 var UPDATE_PUBLIC_KEY_PEM = [
   "-----BEGIN PUBLIC KEY-----",
   "MCowBQYDK2VwAyEAPRRiXHdl8LA+bchosWLatfpk/zwuo2v0ASodZB3Kdfk=",
@@ -6357,7 +6500,7 @@ async function fetchUpdateCheck(config, instanceId) {
 
 // src/actions.ts
 var channelEnum = _enum(["\u7F51\u7AD9", "\u516C\u4F17\u53F7", "\u5C0F\u7A0B\u5E8F", "APP", "\u5BF9\u8BDD\u94FE\u63A5"]);
-var statusEnum = _enum(["bot", "waiting", "active", "closed"]);
+var statusEnum = _enum(["bot", "waiting", "active", "closed", "snoozed"]);
 var httpToolParam = object({
   name: string2().trim().min(1).max(60),
   type: _enum(["string", "number", "boolean", "array"]),
@@ -6439,7 +6582,22 @@ var settingsSchema = object({
   verifyEmailUrl: string2().trim().max(500).default(""),
   verifyEmailToken: string2().max(500).default(""),
   hasVerifyEmailToken: boolean2().default(false),
-  verifyEmailFrom: string2().trim().max(120).default("")
+  verifyEmailFrom: string2().trim().max(120).default(""),
+  payProvider: _enum(["none", "wechat", "alipay"]).default("none"),
+  payMerchantId: string2().trim().max(80).default(""),
+  payApiKey: string2().max(4000).default(""),
+  hasPayApiKey: boolean2().default(false),
+  sla: object({
+    \u{4f4e}: object({ firstResponseHours: number2().min(0.1).max(720), resolveHours: number2().min(0.1).max(2160) }),
+    \u{666e}\u{901a}: object({ firstResponseHours: number2().min(0.1).max(720), resolveHours: number2().min(0.1).max(2160) }),
+    \u{9ad8}: object({ firstResponseHours: number2().min(0.1).max(720), resolveHours: number2().min(0.1).max(2160) }),
+    \u{7d27}\u{6025}: object({ firstResponseHours: number2().min(0.1).max(720), resolveHours: number2().min(0.1).max(2160) })
+  }).default({
+    \u{4f4e}: { firstResponseHours: 24, resolveHours: 72 },
+    \u{666e}\u{901a}: { firstResponseHours: 8, resolveHours: 24 },
+    \u{9ad8}: { firstResponseHours: 4, resolveHours: 8 },
+    \u{7d27}\u{6025}: { firstResponseHours: 1, resolveHours: 4 }
+  })
 });
 var metricComparison = object({
   current: number2().nullable(),
@@ -6513,7 +6671,17 @@ var defaultSettings = {
   verifyEmailUrl: "",
   verifyEmailToken: "",
   hasVerifyEmailToken: false,
-  verifyEmailFrom: ""
+  verifyEmailFrom: "",
+  payProvider: "none",
+  payMerchantId: "",
+  payApiKey: "",
+  hasPayApiKey: false,
+  sla: {
+    \u{4f4e}: { firstResponseHours: 24, resolveHours: 72 },
+    \u{666e}\u{901a}: { firstResponseHours: 8, resolveHours: 24 },
+    \u{9ad8}: { firstResponseHours: 4, resolveHours: 8 },
+    \u{7d27}\u{6025}: { firstResponseHours: 1, resolveHours: 4 }
+  }
 };
 async function loadSettings(ctx) {
   const db = ctx.db();
@@ -6532,6 +6700,10 @@ async function loadSettings(ctx) {
     const parsed = settingsSchema.safeParse({ ...defaultSettings, ...raw });
     if (!parsed.success)
       return defaultSettings;
+    parsed.data.payProvider = "none";
+    parsed.data.payMerchantId = "";
+    parsed.data.payApiKey = "";
+    parsed.data.hasPayApiKey = false;
     return parsed.data.brandName === "\u5728\u7EBF\u5BA2\u670D" ? { ...parsed.data, brandName: "\u805A\u4F17\u5BA2\u670D" } : parsed.data;
   } catch {
     return defaultSettings;
@@ -6539,7 +6711,7 @@ async function loadSettings(ctx) {
 }
 async function persistSettings(ctx, s) {
   const db = ctx.db();
-  const data = JSON.stringify({ ...s, hasWechatSecret: false, hasQqAppKey: false, hasAccountPassword: false, hasVerifySmsToken: false, hasVerifyEmailToken: false });
+  const data = JSON.stringify({ ...s, hasWechatSecret: false, hasQqAppKey: false, hasAccountPassword: false, hasVerifySmsToken: false, hasVerifyEmailToken: false, payApiKey: "", hasPayApiKey: false });
   const existing = await db.select().from(settings).where(eq(settings.id, 1));
   if (existing[0])
     await db.update(settings).set({ data }).where(eq(settings.id, 1));
@@ -7065,16 +7237,20 @@ var convOut = object({
   routingGroup: string2(),
   memberId: string2(),
   isDemo: boolean2(),
+  snoozedUntil: string2().nullable(),
   handoffQuestion: string2(),
   handoffAiAnswer: string2(),
   handoffReason: string2(),
   handoffAt: string2().nullable(),
+  aiSummary: string2(),
+  aiSummaryUpdatedAt: string2().nullable(),
   lastMessage: string2(),
+  lastMessageSourceRef: string2(),
   searchText: string2(),
   createdAt: string2(),
   updatedAt: string2()
 });
-function convToOut(r, lastMessage = "", openings = [], searchText = "") {
+function convToOut(r, lastMessage = "", openings = [], searchText = "", lastMessageSourceRef = "") {
   return {
     id: r.id,
     visitorName: r.visitorName,
@@ -7090,11 +7266,15 @@ function convToOut(r, lastMessage = "", openings = [], searchText = "") {
     routingGroup: r.routingGroup,
     memberId: r.memberId,
     isDemo: r.isDemo === 1,
+    snoozedUntil: r.snoozedUntil ? r.snoozedUntil.toISOString() : null,
     handoffQuestion: r.handoffQuestion,
     handoffAiAnswer: normalizeHandoffAnswer(r.handoffAiAnswer, openings),
     handoffReason: r.handoffReason,
     handoffAt: r.handoffAt ? r.handoffAt.toISOString() : null,
+    aiSummary: r.aiSummary,
+    aiSummaryUpdatedAt: r.aiSummaryUpdatedAt ? r.aiSummaryUpdatedAt.toISOString() : null,
     lastMessage,
+    lastMessageSourceRef,
     searchText,
     createdAt: r.createdAt.toISOString(),
     updatedAt: r.updatedAt.toISOString()
@@ -7105,14 +7285,18 @@ var msgOut = object({
   conversationId: number2(),
   sender: _enum(["visitor", "ai", "agent", "system"]),
   body: string2(),
+  kind: _enum(["text", "image"]),
+  imageUrl: string2(),
   deliveryStatus: _enum(["sent", "failed"]),
   failureReason: string2(),
+  sourceRef: string2(),
   createdAt: string2()
 });
-async function addMessage(ctx, conversationId, sender, body, delivery) {
+async function addMessage(ctx, conversationId, sender, body, delivery, sourceRef = "", image) {
   const db = ctx.db();
-  await db.insert(messages).values({ conversationId, sender, body, ...delivery ?? {} });
+  const inserted = await db.insert(messages).values({ conversationId, sender, body, sourceRef, ...delivery ?? {}, ...image ?? {} }).returning({ id: messages.id });
   await db.update(conversations).set({ updatedAt: new Date }).where(eq(conversations.id, conversationId));
+  return inserted[0]?.id ?? 0;
 }
 async function buildHandoff(ctx, conversationId, trigger, reason, currentAiReply = "") {
   const db = ctx.db();
@@ -7134,6 +7318,141 @@ async function buildHandoff(ctx, conversationId, trigger, reason, currentAiReply
     handoffReason: reason,
     handoffAt: new Date
   };
+}
+function textTokens(text) {
+  const tokens = new Set;
+  const lower = text.toLowerCase();
+  for (const m of lower.matchAll(/[a-z0-9]+/g)) {
+    if (m[0].length >= 2)
+      tokens.add(m[0]);
+  }
+  for (const m of lower.matchAll(/[\u4e00-\u9fff]+/g)) {
+    const run = m[0];
+    if (run.length === 1)
+      tokens.add(run);
+    for (let i = 0;i + 1 < run.length; i++)
+      tokens.add(run.slice(i, i + 2));
+  }
+  return tokens;
+}
+function overlapScore(queryTokens, text) {
+  const target = textTokens(text);
+  let score = 0;
+  for (const t of queryTokens)
+    if (target.has(t))
+      score++;
+  return score;
+}
+function rankKnowledge(kb, query, limit = 5) {
+  const queryTokens = textTokens(query);
+  if (queryTokens.size === 0)
+    return [];
+  const bareQuery = query.replace(/[\uFF0C\u3002\uFF1F?\uFF01!\u3001\s]/g, "");
+  return kb.map((k) => {
+    let score = overlapScore(queryTokens, k.question) * 3 + overlapScore(queryTokens, k.category) * 2 + overlapScore(queryTokens, k.answer);
+    const bareQuestion = k.question.replace(/[\uFF0C\u3002\uFF1F?\uFF01!\u3001\s]/g, "");
+    if (bareQuestion.length >= 2 && bareQuery.includes(bareQuestion))
+      score += 10;
+    else if (bareQuery.length >= 2 && bareQuestion.includes(bareQuery))
+      score += 6;
+    return { k, score };
+  }).filter((x) => x.score > 0).sort((a, b) => b.score - a.score || b.k.hits - a.k.hits || a.k.id - b.k.id).slice(0, limit).map((x) => x.k);
+}
+var SENSITIVE_WORDS = [
+  "\u50BB\u903C",
+  "\u4ED6\u5988",
+  "\u5988\u7684",
+  "\u6EDA\u86CB",
+  "\u53BB\u6B7B",
+  "\u5E9F\u7269",
+  "\u8111\u6B8B",
+  "\u8D31\u4EBA",
+  "\u6DF7\u86CB",
+  "\u738B\u516B\u86CB",
+  "\u79C1\u4E0B\u8F6C\u8D26",
+  "\u52A0\u79C1\u4EBA\u5FAE\u4FE1",
+  "\u5237\u5355\u8FD4\u5229",
+  "\u535A\u5F69",
+  "fuck",
+  "shit",
+  "bitch",
+  "bastard"
+];
+function findSensitiveHits(bodies) {
+  const joined = bodies.join(`
+`).toLowerCase();
+  return SENSITIVE_WORDS.filter((w) => joined.includes(w.toLowerCase()));
+}
+var aiSummarySchema = object({
+  points: string2().max(1000),
+  todos: string2().max(500),
+  sentiment: string2().max(100)
+});
+var aiQualitySchema = object({
+  resolved: boolean2(),
+  sentiment: _enum(["positive", "neutral", "negative"]),
+  qualityScore: number2().min(1).max(5)
+});
+async function runCloseAi(ctx, conversationId) {
+  try {
+    const db = ctx.db();
+    const conv = (await db.select().from(conversations).where(eq(conversations.id, conversationId)))[0];
+    if (!conv)
+      return;
+    const recent = await db.select().from(messages).where(eq(messages.conversationId, conversationId)).orderBy(desc(messages.id)).limit(20);
+    const msgs = recent.reverse().filter((m) => m.sender !== "system");
+    const sensitiveHits = findSensitiveHits(msgs.map((m) => m.body)).join("\u3001");
+    const transcript = msgs.map((m) => `${m.sender === "visitor" ? "\u8BBF\u5BA2" : m.sender === "ai" ? "AI" : "\u5BA2\u670D"}\uFF1A${m.body.slice(0, 500)}`).join(`
+`);
+    let summary = "";
+    let quality = null;
+    if (transcript.trim()) {
+      const [summaryResult, qualityResult] = await Promise.allSettled([
+        ctx.inference.complete(`\u4E3A\u4E0B\u9762\u8FD9\u6BB5\u5DF2\u7ED3\u675F\u7684\u5BA2\u670D\u5BF9\u8BDD\u5199\u6458\u8981\u3002\u53EA\u4F9D\u636E\u5BF9\u8BDD\u5185\u5BB9\uFF0C\u4E0D\u7F16\u9020\u5BF9\u8BDD\u91CC\u6CA1\u6709\u7684\u4E8B\u5B9E\u3001\u627F\u8BFA\u6216\u7ED3\u8BBA\u3002
+` + `- points\uFF08\u8981\u70B9\uFF09\uFF1A\u8BBF\u5BA2\u8BC9\u6C42\u4E0E\u5904\u7406\u7ED3\u679C\uFF0C\u4E00\u4E24\u53E5\u8BDD
+` + `- todos\uFF08\u5F85\u529E\uFF09\uFF1A\u540E\u7EED\u9700\u8981\u8DDF\u8FDB\u7684\u4E8B\u9879\uFF1B\u6CA1\u6709\u5C31\u5199\u300C\u65E0\u300D
+` + `- sentiment\uFF08\u60C5\u7EEA\uFF09\uFF1A\u8BBF\u5BA2\u6574\u4F53\u60C5\u7EEA\uFF0C\u5982\u5E73\u7A33\u3001\u6EE1\u610F\u3001\u4E0D\u6EE1\u3001\u6FC0\u52A8
+
+\u5BF9\u8BDD\uFF1A
+${transcript}`, { schema: aiSummarySchema }),
+        ctx.inference.complete(`\u4E3A\u4E0B\u9762\u8FD9\u6BB5\u5DF2\u7ED3\u675F\u7684\u5BA2\u670D\u5BF9\u8BDD\u505A\u8D28\u68C0\u3002\u53EA\u4F9D\u636E\u5BF9\u8BDD\u5185\u5BB9\u5224\u65AD\uFF1A
+` + `- resolved\uFF1A\u8BBF\u5BA2\u95EE\u9898\u662F\u5426\u5DF2\u89E3\u51B3
+` + `- sentiment\uFF1A\u8BBF\u5BA2\u60C5\u7EEA positive\uFF08\u6B63\u9762\uFF09/ neutral\uFF08\u4E2D\u6027\uFF09/ negative\uFF08\u8D1F\u9762\uFF09
+` + `- qualityScore\uFF1A\u670D\u52A1\u8BC4\u5206 1-5 \u5206\uFF085 \u5206\u6700\u597D\uFF09\uFF0C\u770B\u54CD\u5E94\u662F\u5426\u5207\u9898\u3001\u793C\u8C8C\u3001\u6709\u65E0\u7B54\u975E\u6240\u95EE
+
+\u5BF9\u8BDD\uFF1A
+${transcript}`, { schema: aiQualitySchema })
+      ]);
+      if (summaryResult.status === "fulfilled") {
+        const r = summaryResult.value;
+        const points = r.points.trim();
+        if (points) {
+          summary = `\u8981\u70B9\uFF1A${points}
+\u5F85\u529E\uFF1A${r.todos.trim() || "\u65E0"}
+\u60C5\u7EEA\uFF1A${r.sentiment.trim() || "\u5E73\u7A33"}`;
+        }
+      }
+      if (qualityResult.status === "fulfilled")
+        quality = qualityResult.value;
+    }
+    if (summary) {
+      await db.update(conversations).set({ aiSummary: summary.slice(0, 3000), aiSummaryUpdatedAt: new Date }).where(eq(conversations.id, conversationId));
+    }
+    const qualityValues = {
+      conversationId,
+      resolved: quality ? quality.resolved ? 1 : 0 : null,
+      sentiment: quality ? quality.sentiment : null,
+      qualityScore: quality ? Math.min(5, Math.max(1, Math.round(quality.qualityScore))) : null,
+      sensitiveHits,
+      createdAt: new Date
+    };
+    const existing = (await db.select().from(aiQuality).where(eq(aiQuality.conversationId, conversationId)))[0];
+    if (existing) {
+      await db.update(aiQuality).set(qualityValues).where(eq(aiQuality.conversationId, conversationId));
+    } else {
+      await db.insert(aiQuality).values(qualityValues);
+    }
+  } catch {}
 }
 async function executeHttpTool(t, args, customer) {
   let url;
@@ -7226,6 +7545,47 @@ async function getTicket(ctx, id) {
 function assertTicketStatusForward(from, to) {
   if (TICKET_FLOW.indexOf(to) < TICKET_FLOW.indexOf(from)) {
     throw new Error(`\u5DE5\u5355\u72B6\u6001\u53EA\u80FD\u5411\u524D\u6D41\u8F6C\uFF08\u5F85\u5904\u7406\u2192\u5904\u7406\u4E2D\u2192\u5DF2\u89E3\u51B3\u2192\u5DF2\u5173\u95ED\uFF09\uFF0C\u4E0D\u80FD\u4ECE\u300C${from}\u300D\u56DE\u9000\u5230\u300C${to}\u300D`);
+  }
+}
+function slaDueDates(s, priority, from = new Date) {
+  const cfg = s.sla[priority];
+  return {
+    slaFirstResponseDueAt: new Date(from.getTime() + cfg.firstResponseHours * 3600000),
+    slaResolveDueAt: new Date(from.getTime() + cfg.resolveHours * 3600000)
+  };
+}
+async function markTicketFirstResponse(ctx, ticketId) {
+  const db = ctx.db();
+  const row = (await db.select().from(tickets).where(eq(tickets.id, ticketId)))[0];
+  if (row && !row.slaFirstResponseAt) {
+    await db.update(tickets).set({ slaFirstResponseAt: new Date }).where(eq(tickets.id, ticketId));
+  }
+}
+function ticketSlaState(t, now = Date.now()) {
+  const done = t.status === "\u5DF2\u89E3\u51B3" || t.status === "\u5DF2\u5173\u95ED";
+  if (done) {
+    return t.slaResolveDueAt && t.updatedAt.getTime() > t.slaResolveDueAt.getTime() ? "overdue" : "normal";
+  }
+  const deadlines = [];
+  if (!t.slaFirstResponseAt && t.slaFirstResponseDueAt)
+    deadlines.push(t.slaFirstResponseDueAt.getTime());
+  if (t.slaResolveDueAt)
+    deadlines.push(t.slaResolveDueAt.getTime());
+  if (!deadlines.length)
+    return "normal";
+  const nearest = Math.min(...deadlines);
+  if (nearest <= now)
+    return "overdue";
+  return nearest - now <= 24 * 3600000 ? "soon" : "normal";
+}
+async function reflowExpiredSnoozes(ctx) {
+  const db = ctx.db();
+  const rows = await db.select().from(conversations).where(eq(conversations.status, "snoozed")).limit(500);
+  const now = Date.now();
+  for (const r of rows) {
+    if (!r.snoozedUntil || r.snoozedUntil.getTime() <= now) {
+      await db.update(conversations).set({ status: "waiting", snoozedUntil: null, updatedAt: new Date }).where(eq(conversations.id, r.id));
+    }
   }
 }
 function assertPublicWebUrl(url) {
@@ -7339,6 +7699,31 @@ function assertCanAccept(s) {
 var CURRENT_VERSION_DATE = "2026-12-10";
 var VERSION_HISTORY = [
   {
+    version: "1.6.0",
+    date: "2026-12-10",
+    notes: [
+      "\u4F1A\u8BDD\u53EF\u6682\u505C\uFF08snooze\uFF09\uFF0C\u5230\u671F\u81EA\u52A8\u56DE\u6D41\u7B49\u5F85\u4E2D\uFF1B\u5BF9\u8BDD\u5217\u8868\u652F\u6301\u6309\u6211\u8D1F\u8D23\u7684/\u7B49\u5F85\u4E2D/\u5DF2\u6682\u505C/\u5DF2\u5173\u95ED\u4E0E\u6807\u7B7E\u7B5B\u9009",
+      "\u5DE5\u5355 SLA\uFF1A\u6309\u4F18\u5148\u7EA7\u81EA\u52A8\u7B97\u9996\u6B21\u54CD\u5E94\u4E0E\u89E3\u51B3\u5230\u671F\uFF0C\u5217\u8868\u6807\u6CE8\u4E34\u671F/\u903E\u671F\uFF0C\u7EDF\u8BA1\u65B0\u589E SLA \u8FBE\u6210\u7387",
+      "AI \u56DE\u7B54\u6807\u6CE8\u4F9D\u636E\u6765\u6E90\uFF08\u547D\u4E2D\u7684\u77E5\u8BC6\u5E93\u6761\u76EE\uFF09\uFF0C\u672A\u547D\u4E2D\u4E0D\u7F16\u9020\u3001\u7167\u5E38\u8F6C\u4EBA\u5DE5",
+      "\u65B0\u589E\u5B8F\uFF08\u4E00\u952E\u56DE\u590D+\u6807\u7B7E+\u6307\u6D3E+\u6539\u72B6\u6001\uFF09\u4E0E\u5BA2\u6237\u65F6\u95F4\u7EBF\u63A5\u53E3",
+      "\u77E5\u8BC6\u5E93\u68C0\u7D22\u5347\u7EA7\uFF1A\u53EA\u628A\u6700\u76F8\u5173\u7684\u524D 5 \u6761\u77E5\u8BC6\u7ED9 AI \u4F5C\u7B54\uFF0C\u65E0\u76F8\u5173\u5185\u5BB9\u4E0D\u786C\u51D1\u3001\u7167\u5E38\u8F6C\u4EBA\u5DE5",
+      "\u4F1A\u8BDD\u5173\u95ED\u81EA\u52A8\u751F\u6210 AI \u6458\u8981\uFF08\u8981\u70B9/\u5F85\u529E/\u60C5\u7EEA\uFF09\u4E0E\u8D28\u68C0\u8BC4\u5206\uFF0C\u6458\u8981\u53EF\u624B\u52A8\u7F16\u8F91\uFF0C\u5EFA\u5DE5\u5355\u53EF\u81EA\u52A8\u5E26\u5165\u8981\u70B9",
+      "AI \u8F85\u52A9\u5BA2\u670D\u63A5\u53E3\uFF1A\u667A\u80FD\u56DE\u590D\u5EFA\u8BAE\u4E0E\u56DE\u590D\u6DA6\u8272\uFF0C\u6A21\u578B\u4E0D\u53EF\u7528\u65F6\u9000\u5316\u4E3A\u771F\u5B9E\u8BDD\u672F/\u77E5\u8BC6\u7B54\u6848\u6216\u539F\u6837\u8FD4\u56DE",
+      "AI \u6570\u636E\u6D1E\u5BDF\u63A5\u53E3\uFF1A\u9AD8\u9891\u95EE\u9898\u3001\u77E5\u8BC6\u7F3A\u53E3\u3001AI \u72EC\u7ACB\u89E3\u51B3\u7387\u3001\u5E73\u5747\u670D\u52A1\u8BC4\u5206\u4E0E\u60C5\u7EEA\u5206\u5E03",
+      "\u97F3\u89C6\u9891\u901A\u8BDD\u540E\u7AEF\uFF1AWebRTC \u4FE1\u4EE4\u7ECF\u670D\u52A1\u7AEF\u8F6E\u8BE2\u4EA4\u6362\uFF0C\u53D1\u8D77/\u63A5\u542C/\u62D2\u7EDD/\u672A\u63A5\u542C/\u7ED3\u675F\u4E0E\u901A\u8BDD\u8BB0\u5F55\u3001\u901A\u8BDD\u7EDF\u8BA1\u63A5\u53E3",
+      "\u804A\u5929\u8F6C\u8D26\u4E0E\u7EA2\u5305\u540E\u7AEF\uFF1A\u5F85\u9886\u53D6/\u9886\u53D6\u5F85\u6253\u6B3E/\u9000\u56DE/24 \u5C0F\u65F6\u8FC7\u671F\uFF0C\u7BA1\u7406\u5458\u6267\u884C\u6E20\u9053\u6253\u6B3E\uFF0C\u672A\u914D\u7F6E\u652F\u4ED8\u6E20\u9053\u660E\u786E\u62A5\u9519\u4E0D\u4F2A\u9020\u5230\u8D26",
+      "\u4EA4\u6613\u4E0E\u552E\u540E\u8D44\u91D1\u540E\u7AEF\uFF1A\u8BA2\u5355\u3001\u552E\u540E\u9000\u6B3E/\u6263\u6B3E\uFF08\u5927\u989D\u4E8C\u6B21\u786E\u8BA4\uFF09\u3001\u51ED\u8BC1\u786E\u8BA4\u5B8C\u6210\u3001\u8D44\u91D1\u8D26\u672C\u67E5\u8BE2\u4E0E CSV \u5BFC\u51FA",
+      "\u652F\u4ED8\u6E20\u9053\u914D\u7F6E\uFF1A\u5FAE\u4FE1\u652F\u4ED8/\u652F\u4ED8\u5B9D\u5546\u6237\u914D\u7F6E\uFF0C\u5546\u6237\u53F7\u6253\u7801\u5C55\u793A\u3001\u5BC6\u94A5\u53EA\u5B58\u4E0D\u56DE\u663E",
+      "\u804A\u5929\u5BF9\u8BDD\u6846 UI \u5347\u7EA7\uFF1A\u5DE6\u53F3\u6C14\u6CE1\u5206\u533A\u3001\u5934\u50CF\u6362\u4EBA\u65F6\u51FA\u73B0\u3001\u65F6\u95F4\u5206\u9694\u3001\u7CFB\u7EDF\u6D88\u606F\u5C45\u4E2D\uFF0C\u684C\u9762\u5DE5\u5177\u680F\u5E38\u9A7B\u3001\u79FB\u52A8\u7AEF\u6536\u8FDB\u300C+\u300D\u9762\u677F",
+      "\u5C0F\u805A\u8868\u60C5\u5305\uFF1A\u539F\u521B\u5361\u901A\u5F62\u8C61\u300C\u5C0F\u805A\u300D12 \u5F20\u8868\u60C5\uFF08\u6253\u62DB\u547C/\u5F00\u5FC3/OK/\u8C22\u8C22/\u62B1\u6B49/\u601D\u8003/\u7591\u60D1/\u52A0\u6CB9/\u518D\u89C1/\u7231\u5FC3/\u5DE5\u4F5C\u4E2D/\u665A\u5B89\uFF09\uFF0C\u8BBF\u5BA2\u4E0E\u5BA2\u670D\u4E24\u7AEF\u90FD\u80FD\u53D1",
+      "\u56FE\u7247\u6D88\u606F\uFF1A\u8BBF\u5BA2\u4E0E\u5BA2\u670D\u90FD\u53EF\u53D1\u9001\u56FE\u7247\uFF08JPG/PNG/WebP/GIF\uFF0C\u6700\u5927 5MB\uFF09\uFF0C\u804A\u5929\u6D41\u5706\u89D2\u7F29\u7565\u56FE\u3001\u70B9\u5F00\u653E\u5927",
+      "\u97F3\u89C6\u9891\u901A\u8BDD\u754C\u9762\uFF1A\u4F1A\u8BDD\u9876\u680F\u8BED\u97F3/\u89C6\u9891\u5165\u53E3\u3001\u6765\u7535\u5F39\u7A97\u3001\u901A\u8BDD\u4E2D\u8BA1\u65F6\u4E0E\u9759\u97F3/\u6444\u50CF\u5934\u5F00\u5173\u3001\u6302\u65AD\u7559\u7CFB\u7EDF\u6D88\u606F",
+      "\u8F6C\u8D26\u4E0E\u7EA2\u5305\u754C\u9762\uFF1A\u804A\u5929\u5185\u53D1\u8F6C\u8D26/\u7EA2\u5305\u5361\u7247\uFF0C\u72B6\u6001\u5C31\u5730\u66F4\u65B0\uFF0C\u672A\u914D\u7F6E\u652F\u4ED8\u6E20\u9053\u660E\u786E\u63D0\u793A\u4E0D\u5047\u88C5\u80FD\u8F6C",
+      "\u4EA4\u6613\u8D44\u91D1\u9875\uFF1A\u4EA4\u6613\u8BB0\u5F55\u3001\u552E\u540E\u5355\uFF08\u9000\u6B3E/\u6263\u6B3E\uFF09\u3001\u8D44\u91D1\u8D26\u672C\u4E0E CSV \u5BFC\u51FA\u3001\u5FAE\u4FE1\u652F\u4ED8/\u652F\u4ED8\u5B9D\u914D\u7F6E\u5361\u7247",
+      "\u7A7A\u72B6\u6001\u4E0E\u5F15\u5BFC\u56FE\u66F4\u65B0\uFF1A\u65E0\u4F1A\u8BDD/\u65E0\u5DE5\u5355/\u65E0\u5BA2\u6237/\u65E0\u6570\u636E\u4F7F\u7528\u5C0F\u805A\u4E3B\u9898\u63D2\u753B"
+    ]
+  },
+  {
     version: "1.5.0",
     date: "2026-12-10",
     notes: [
@@ -7424,8 +7809,20 @@ async function hostUpdateConfig(ctx, s) {
 async function assertAssignable(ctx, assignee, conversationId, selfAccept = false) {
   const s = await loadSettings(ctx);
   const agent = s.agents.find((a) => a.name === assignee);
-  if (!agent)
+  if (!agent) {
+    const db = ctx.db();
+    const accounts2 = await db.select({
+      agentName: accounts.agentName,
+      name: accounts.name,
+      enabled: accounts.enabled
+    }).from(accounts).limit(500);
+    const account = accounts2.find((a) => a.agentName === assignee || a.name === assignee);
+    if (!account)
+      throw new Error("\u76EE\u6807\u5BA2\u670D\u4E0D\u5B58\u5728");
+    if (account.enabled !== 1)
+      throw new Error(`\u5750\u5E2D ${assignee} \u5DF2\u505C\u7528\uFF0C\u4E0D\u80FD\u5206\u914D\u65B0\u5BF9\u8BDD`);
     return;
+  }
   if (!agent.enabled)
     throw new Error(`\u5750\u5E2D ${assignee} \u5DF2\u505C\u7528\uFF0C\u4E0D\u80FD\u5206\u914D\u65B0\u5BF9\u8BDD`);
   if (!selfAccept && agent.presence === "offline")
@@ -7436,6 +7833,537 @@ async function assertAssignable(ctx, assignee, conversationId, selfAccept = fals
     throw new Error(`\u5750\u5E2D ${assignee} \u63A5\u5F85\u5DF2\u6EE1\uFF08\u5F53\u524D\u63A5\u5F85 ${load}/${agent.capacity}\uFF09\uFF0C\u4E0D\u80FD\u5206\u914D\u65B0\u5BF9\u8BDD`);
 }
 var FAILURE_REASONS = { blocked: "\u5185\u5BB9\u88AB\u62E6\u622A", platform: "\u5E73\u53F0\u8D26\u53F7\u4E0D\u53EF\u7528" };
+var skillGroupOut = object({
+  id: number2(),
+  name: string2(),
+  description: string2(),
+  questionTypes: string2(),
+  members: array(string2()),
+  createdAt: string2()
+});
+function skillGroupToOut(r, members) {
+  return {
+    id: r.id,
+    name: r.name,
+    description: r.description,
+    questionTypes: r.questionTypes,
+    members,
+    createdAt: r.createdAt.toISOString()
+  };
+}
+async function loadSkillGroupOut(ctx, id) {
+  const db = ctx.db();
+  const group = (await db.select().from(skillGroups).where(eq(skillGroups.id, id)))[0];
+  if (!group)
+    throw new Error("\u6280\u80FD\u7EC4\u4E0D\u5B58\u5728");
+  const members = await db.select().from(groupMembers).where(eq(groupMembers.groupId, id)).orderBy(asc(groupMembers.id)).limit(200);
+  return skillGroupToOut(group, members.map((m) => m.agentName));
+}
+var transferStatusEnum = _enum(["pending", "accepted", "rejected", "fallback"]);
+var transferOut = object({
+  id: number2(),
+  conversationId: number2(),
+  fromAgent: string2(),
+  toGroup: string2(),
+  toAgent: string2(),
+  reason: string2(),
+  summary: string2(),
+  todo: string2(),
+  status: transferStatusEnum,
+  rejectReason: string2(),
+  acceptedBy: string2(),
+  createdAt: string2(),
+  resolvedAt: string2().nullable()
+});
+function transferToOut(r) {
+  return {
+    id: r.id,
+    conversationId: r.conversationId,
+    fromAgent: r.fromAgent,
+    toGroup: r.toGroup,
+    toAgent: r.toAgent,
+    reason: r.reason,
+    summary: r.summary,
+    todo: r.todo,
+    status: r.status,
+    rejectReason: r.rejectReason,
+    acceptedBy: r.acceptedBy,
+    createdAt: r.createdAt.toISOString(),
+    resolvedAt: r.resolvedAt ? r.resolvedAt.toISOString() : null
+  };
+}
+async function assertCanHandleTransfer(ctx, authUser, record2) {
+  if (authUser.role === "admin")
+    return;
+  if (record2.toAgent) {
+    if (record2.toAgent !== authUser.agentName) {
+      throw new Error(`\u8BE5\u8F6C\u63A5\u5DF2\u6307\u5B9A\u7531 ${record2.toAgent} \u63A5\u624B`);
+    }
+    return;
+  }
+  if (record2.toGroup) {
+    const db = ctx.db();
+    const group = (await db.select().from(skillGroups).where(eq(skillGroups.name, record2.toGroup)))[0];
+    if (!group)
+      return;
+    const members = await db.select().from(groupMembers).where(eq(groupMembers.groupId, group.id)).limit(200);
+    if (members.length > 0 && !members.some((m) => m.agentName === authUser.agentName)) {
+      throw new Error(`\u8BE5\u8F6C\u63A5\u9762\u5411\u300C${record2.toGroup}\u300D\uFF0C\u53EA\u6709\u7EC4\u5185\u5BA2\u670D\u53EF\u4EE5\u63A5\u624B`);
+    }
+  }
+}
+var PAY_NOT_CONFIGURED = "\u672A\u914D\u7F6E\u652F\u4ED8\u6E20\u9053\uFF0C\u8BF7\u5148\u5728\u540E\u53F0\u914D\u7F6E";
+async function loadPayConfig(ctx) {
+  const db = ctx.db();
+  const row = (await db.select({
+    payProvider: settings.payProvider,
+    payMerchantId: settings.payMerchantId,
+    payApiKey: settings.payApiKey
+  }).from(settings).where(eq(settings.id, 1)))[0];
+  if (!row)
+    return { provider: "none", merchantId: "", apiKey: "" };
+  return { provider: row.payProvider, merchantId: row.payMerchantId, apiKey: row.payApiKey };
+}
+function payConfigured(pay) {
+  return pay.provider !== "none" && pay.merchantId.trim() !== "" && pay.apiKey.trim() !== "";
+}
+function maskMerchantId(id) {
+  const v = id.trim();
+  if (!v)
+    return "";
+  if (v.length <= 8)
+    return "****";
+  return `${v.slice(0, 4)}****${v.slice(-4)}`;
+}
+var payConfigOut = object({
+  provider: _enum(["none", "wechat", "alipay"]),
+  merchantIdMasked: string2(),
+  configured: boolean2(),
+  hasApiKey: boolean2()
+});
+function payConfigToOut(pay) {
+  return {
+    provider: pay.provider,
+    merchantIdMasked: maskMerchantId(pay.merchantId),
+    configured: payConfigured(pay),
+    hasApiKey: Boolean(pay.apiKey)
+  };
+}
+function yuanText(cents) {
+  return `\xA5${(cents / 100).toFixed(2)}`;
+}
+async function addLedger(ctx, entry) {
+  const db = ctx.db();
+  const inserted = await db.insert(ledger).values(entry).returning({ id: ledger.id });
+  return inserted[0]?.id ?? 0;
+}
+async function setLedgerStatus(ctx, id, status, failureReason = "") {
+  if (!id)
+    return;
+  const db = ctx.db();
+  if (status === "failed" && failureReason) {
+    const row = (await db.select({ reason: ledger.reason }).from(ledger).where(eq(ledger.id, id)))[0];
+    const base = (row?.reason ?? "").replace(/\uFF1B\u6253\u6B3E\u5931\u8D25\uFF1A.*$/s, "");
+    const reason = base ? `${base}\uFF1B\u6253\u6B3E\u5931\u8D25\uFF1A${failureReason}` : `\u6253\u6B3E\u5931\u8D25\uFF1A${failureReason}`;
+    await db.update(ledger).set({ status, reason }).where(eq(ledger.id, id));
+    return;
+  }
+  if (status === "completed") {
+    const row = (await db.select({ reason: ledger.reason }).from(ledger).where(eq(ledger.id, id)))[0];
+    if (row && /\uFF1B\u6253\u6B3E\u5931\u8D25\uFF1A/.test(row.reason)) {
+      await db.update(ledger).set({ status, reason: row.reason.replace(/\uFF1B\u6253\u6B3E\u5931\u8D25\uFF1A.*$/s, "") }).where(eq(ledger.id, id));
+      return;
+    }
+  }
+  await db.update(ledger).set({ status }).where(eq(ledger.id, id));
+}
+async function latestLedger(ctx, refType, refId, direction) {
+  const db = ctx.db();
+  const rows = await db.select().from(ledger).where(and(eq(ledger.refType, refType), eq(ledger.refId, refId), eq(ledger.direction, direction))).orderBy(desc(ledger.id)).limit(1);
+  return rows[0] ?? null;
+}
+function base64ToBytes(b64) {
+  const bin = atob(b64.replace(/\s+/g, ""));
+  const bytes = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0;i < bin.length; i++)
+    bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+function bytesToBase64(bytes) {
+  let bin = "";
+  for (const b of bytes)
+    bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+async function importRsaPrivateKey(pemOrBase64) {
+  const body = pemOrBase64.replace(/-----BEGIN [^-]+-----/g, "").replace(/-----END [^-]+-----/g, "").trim();
+  if (!body)
+    throw new Error("\u79C1\u94A5\u4E3A\u7A7A");
+  return crypto.subtle.importKey("pkcs8", base64ToBytes(body), { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
+}
+async function rsaSignBase64(key, text) {
+  const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(text));
+  return bytesToBase64(new Uint8Array(sig));
+}
+async function fetchWithTimeout(url, init, ms = 15000) {
+  const ctrl = new AbortController;
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function alipayPayout(pay, args) {
+  if (!args.payeeAccount.trim()) {
+    return { ok: false, providerRef: "", failureReason: "\u7F3A\u5C11\u6536\u6B3E\u65B9\u652F\u4ED8\u5B9D\u8D26\u53F7\uFF0C\u65E0\u6CD5\u6253\u6B3E\uFF08\u6267\u884C\u6253\u6B3E\u65F6\u8BF7\u586B\u5199 payeeAccount\uFF09" };
+  }
+  let key;
+  try {
+    key = await importRsaPrivateKey(pay.apiKey);
+  } catch {
+    return { ok: false, providerRef: "", failureReason: "\u652F\u4ED8\u5B9D\u5E94\u7528\u79C1\u94A5\u65E0\u6548\uFF0C\u8BF7\u5728\u540E\u53F0\u91CD\u65B0\u914D\u7F6E RSA \u79C1\u94A5\uFF08PKCS8 PEM \u6216 base64\uFF09" };
+  }
+  const now = new Date;
+  const pad = (n) => String(n).padStart(2, "0");
+  const timestamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+  const params = {
+    app_id: pay.merchantId.trim(),
+    method: "alipay.fund.trans.uni.transfer",
+    format: "JSON",
+    charset: "utf-8",
+    sign_type: "RSA2",
+    timestamp,
+    version: "1.0",
+    biz_content: JSON.stringify({
+      out_biz_no: args.outBizNo,
+      trans_amount: (args.amountCents / 100).toFixed(2),
+      product_code: "TRANS_ACCOUNT_NO_PWD",
+      biz_scene: "DIRECT_TRANSFER",
+      order_title: args.remark.slice(0, 64) || "\u805A\u4F17\u5BA2\u670D\u6253\u6B3E",
+      payee_info: {
+        identity: args.payeeAccount.trim(),
+        identity_type: "ALIPAY_LOGON_ID",
+        ...args.payeeName.trim() ? { name: args.payeeName.trim() } : {}
+      },
+      remark: args.remark.slice(0, 200)
+    })
+  };
+  const signText = Object.keys(params).sort().map((k) => `${k}=${params[k]}`).join("&");
+  let sign;
+  try {
+    sign = await rsaSignBase64(key, signText);
+  } catch (e) {
+    return { ok: false, providerRef: "", failureReason: `\u652F\u4ED8\u5B9D\u7B7E\u540D\u5931\u8D25\uFF1A${e instanceof Error ? e.message : "\u672A\u77E5\u9519\u8BEF"}` };
+  }
+  const body = new URLSearchParams({ ...params, sign }).toString();
+  let resp;
+  try {
+    resp = await fetchWithTimeout("https://openapi.alipay.com/gateway.do", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded;charset=utf-8" },
+      body
+    });
+  } catch (e) {
+    return { ok: false, providerRef: "", failureReason: `\u652F\u4ED8\u5B9D\u6253\u6B3E\u63A5\u53E3\u8BF7\u6C42\u5931\u8D25\uFF1A${e instanceof Error ? e.message : "\u7F51\u7EDC\u9519\u8BEF"}` };
+  }
+  const text = await resp.text().catch(() => "");
+  let data = {};
+  try {
+    data = JSON.parse(text);
+  } catch {}
+  const node = data.alipay_fund_trans_uni_transfer_response ?? data.error_response ?? {};
+  if (String(node.code ?? "") === "10000") {
+    return { ok: true, providerRef: String(node.order_id ?? node.pay_fund_order_id ?? args.outBizNo), failureReason: "" };
+  }
+  const reason = [node.sub_msg, node.msg, node.sub_code, node.code].filter((x) => typeof x === "string" && x).join(" / ");
+  return {
+    ok: false,
+    providerRef: "",
+    failureReason: `\u652F\u4ED8\u5B9D\u6253\u6B3E\u5931\u8D25${reason ? `\uFF1A${reason}` : `\uFF08HTTP ${resp.status}\uFF09`}`
+  };
+}
+async function wechatPayout(pay, args) {
+  let cfg = {};
+  try {
+    cfg = JSON.parse(pay.apiKey);
+  } catch {}
+  if (!cfg.appId || !cfg.serialNo || !cfg.privateKey) {
+    return {
+      ok: false,
+      providerRef: "",
+      failureReason: '\u5FAE\u4FE1\u652F\u4ED8\u914D\u7F6E\u4E0D\u5B8C\u6574\uFF1A\u5BC6\u94A5\u987B\u586B JSON {"appId":"\u5E94\u7528ID","serialNo":"\u5546\u6237\u8BC1\u4E66\u5E8F\u5217\u53F7","privateKey":"\u5546\u6237\u79C1\u94A5PEM"}\uFF0C\u8BF7\u5728\u540E\u53F0\u91CD\u65B0\u914D\u7F6E'
+    };
+  }
+  if (!args.payeeAccount.trim()) {
+    return { ok: false, providerRef: "", failureReason: "\u7F3A\u5C11\u6536\u6B3E\u65B9\u5FAE\u4FE1 openid\uFF0C\u65E0\u6CD5\u6253\u6B3E\uFF08\u6267\u884C\u6253\u6B3E\u65F6\u8BF7\u586B\u5199 payeeAccount\uFF09" };
+  }
+  let key;
+  try {
+    key = await importRsaPrivateKey(cfg.privateKey);
+  } catch {
+    return { ok: false, providerRef: "", failureReason: "\u5FAE\u4FE1\u5546\u6237\u79C1\u94A5\u65E0\u6548\uFF0C\u8BF7\u5728\u540E\u53F0\u91CD\u65B0\u914D\u7F6E" };
+  }
+  const path = "/v3/transfer/batches";
+  const body = JSON.stringify({
+    appid: cfg.appId,
+    out_batch_no: args.outBizNo,
+    batch_name: (args.remark || "\u805A\u4F17\u5BA2\u670D\u6253\u6B3E").slice(0, 32),
+    batch_remark: (args.remark || "\u805A\u4F17\u5BA2\u670D\u6253\u6B3E").slice(0, 32),
+    total_amount: args.amountCents,
+    total_num: 1,
+    transfer_detail_list: [{
+      out_detail_no: `${args.outBizNo}-1`,
+      transfer_amount: args.amountCents,
+      transfer_remark: (args.remark || "\u805A\u4F17\u5BA2\u670D\u6253\u6B3E").slice(0, 32),
+      openid: args.payeeAccount.trim(),
+      ...args.payeeName.trim() ? { user_name: args.payeeName.trim() } : {}
+    }]
+  });
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const nonce = crypto.randomUUID().replace(/-/g, "");
+  const signText = `POST
+${path}
+${timestamp}
+${nonce}
+${body}
+`;
+  let signature;
+  try {
+    signature = await rsaSignBase64(key, signText);
+  } catch (e) {
+    return { ok: false, providerRef: "", failureReason: `\u5FAE\u4FE1\u652F\u4ED8\u7B7E\u540D\u5931\u8D25\uFF1A${e instanceof Error ? e.message : "\u672A\u77E5\u9519\u8BEF"}` };
+  }
+  const authorization = "WECHATPAY2-SHA256-RSA2048 " + `mchid="${pay.merchantId.trim()}",nonce_str="${nonce}",timestamp="${timestamp}",` + `serial_no="${cfg.serialNo}",signature="${signature}"`;
+  let resp;
+  try {
+    resp = await fetchWithTimeout(`https://api.mch.weixin.qq.com${path}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        Authorization: authorization
+      },
+      body
+    });
+  } catch (e) {
+    return { ok: false, providerRef: "", failureReason: `\u5FAE\u4FE1\u6253\u6B3E\u63A5\u53E3\u8BF7\u6C42\u5931\u8D25\uFF1A${e instanceof Error ? e.message : "\u7F51\u7EDC\u9519\u8BEF"}` };
+  }
+  const text = await resp.text().catch(() => "");
+  let data = {};
+  try {
+    data = JSON.parse(text);
+  } catch {}
+  if (resp.ok && typeof data.batch_id === "string" && data.batch_id) {
+    return { ok: true, providerRef: data.batch_id, failureReason: "" };
+  }
+  const reason = [data.message, data.code].filter((x) => typeof x === "string" && x).join(" / ");
+  return {
+    ok: false,
+    providerRef: "",
+    failureReason: `\u5FAE\u4FE1\u6253\u6B3E\u5931\u8D25${reason ? `\uFF1A${reason}` : `\uFF08HTTP ${resp.status}\uFF09`}`
+  };
+}
+async function providerPayout(pay, args) {
+  if (!payConfigured(pay))
+    return { ok: false, providerRef: "", failureReason: PAY_NOT_CONFIGURED };
+  return pay.provider === "alipay" ? alipayPayout(pay, args) : wechatPayout(pay, args);
+}
+var callOut = object({
+  id: number2(),
+  conversationId: number2(),
+  type: _enum(["voice", "video"]),
+  callerRole: _enum(["visitor", "agent"]),
+  callerName: string2(),
+  calleeName: string2(),
+  status: _enum(["ringing", "accepted", "rejected", "missed", "ended"]),
+  startedAt: string2().nullable(),
+  endedAt: string2().nullable(),
+  durationSeconds: number2(),
+  createdAt: string2()
+});
+function callToOut(r) {
+  return {
+    id: r.id,
+    conversationId: r.conversationId,
+    type: r.type,
+    callerRole: r.callerRole,
+    callerName: r.callerName,
+    calleeName: r.calleeName,
+    status: r.status,
+    startedAt: r.startedAt ? r.startedAt.toISOString() : null,
+    endedAt: r.endedAt ? r.endedAt.toISOString() : null,
+    durationSeconds: r.durationSeconds,
+    createdAt: r.createdAt.toISOString()
+  };
+}
+async function getCallRow(ctx, sessionId) {
+  const db = ctx.db();
+  const row = (await db.select().from(callSessions).where(eq(callSessions.id, sessionId)))[0];
+  if (!row)
+    throw new Error("\u901A\u8BDD\u4E0D\u5B58\u5728");
+  return row;
+}
+async function resolvePartyRole(ctx, sessionToken, role) {
+  if (role === "agent") {
+    return { role, authUser: await requireAuth(ctx, sessionToken) };
+  }
+  if (role === "visitor")
+    return { role, authUser: null };
+  const authUser = await optionalAuth(ctx, sessionToken);
+  return authUser ? { role: "agent", authUser } : { role: "visitor", authUser: null };
+}
+var chatTransferOut = object({
+  id: number2(),
+  conversationId: number2(),
+  senderRole: _enum(["visitor", "agent"]),
+  senderName: string2(),
+  receiverName: string2(),
+  kind: _enum(["transfer", "redpacket"]),
+  amountCents: number2(),
+  message: string2(),
+  status: _enum(["pending", "claimed", "returned", "expired", "paid", "failed"]),
+  providerRef: string2(),
+  failureReason: string2(),
+  createdAt: string2(),
+  claimedAt: string2().nullable()
+});
+function chatTransferToOut(r) {
+  return {
+    id: r.id,
+    conversationId: r.conversationId,
+    senderRole: r.senderRole,
+    senderName: r.senderName,
+    receiverName: r.receiverName,
+    kind: r.kind,
+    amountCents: r.amountCents,
+    message: r.message,
+    status: r.status,
+    providerRef: r.providerRef,
+    failureReason: r.failureReason,
+    createdAt: r.createdAt.toISOString(),
+    claimedAt: r.claimedAt ? r.claimedAt.toISOString() : null
+  };
+}
+var TRANSFER_EXPIRE_MS = 24 * 3600 * 1000;
+async function expireChatTransferIfNeeded(ctx, row) {
+  if (row.status !== "pending" || Date.now() - row.createdAt.getTime() < TRANSFER_EXPIRE_MS)
+    return false;
+  const db = ctx.db();
+  await db.update(chatTransfers).set({ status: "expired" }).where(eq(chatTransfers.id, row.id));
+  const label = row.kind === "redpacket" ? "\u7EA2\u5305" : "\u8F6C\u8D26";
+  await addMessage(ctx, row.conversationId, "system", `${label} ${yuanText(row.amountCents)} \u8D85\u8FC7 24 \u5C0F\u65F6\u672A\u9886\u53D6\uFF0C\u5DF2\u9000\u56DE`);
+  const inLedger = await latestLedger(ctx, row.kind, row.id, "in");
+  if (inLedger && inLedger.status === "pending")
+    await setLedgerStatus(ctx, inLedger.id, "completed");
+  await addLedger(ctx, {
+    refType: row.kind,
+    refId: row.id,
+    direction: "out",
+    amountCents: row.amountCents,
+    reason: `${label}\u8FC7\u671F\u9000\u56DE\u53D1\u9001\u65B9`,
+    operator: "\u7CFB\u7EDF",
+    status: "completed"
+  });
+  return true;
+}
+var transactionOut = object({
+  id: number2(),
+  orderNo: string2(),
+  sellerName: string2(),
+  buyerName: string2(),
+  productName: string2(),
+  amountCents: number2(),
+  status: _enum(["paid", "refunded", "partially_refunded", "deducted"]),
+  createdAt: string2()
+});
+function transactionToOut(r) {
+  return {
+    id: r.id,
+    orderNo: r.orderNo,
+    sellerName: r.sellerName,
+    buyerName: r.buyerName,
+    productName: r.productName,
+    amountCents: r.amountCents,
+    status: r.status,
+    createdAt: r.createdAt.toISOString()
+  };
+}
+var afterSaleOut = object({
+  id: number2(),
+  transactionId: number2(),
+  type: _enum(["refund", "deduction"]),
+  amountCents: number2(),
+  reason: string2(),
+  status: _enum(["pending", "processing", "completed", "failed"]),
+  operator: string2(),
+  voucherNo: string2(),
+  providerRef: string2(),
+  failureReason: string2(),
+  createdAt: string2(),
+  updatedAt: string2()
+});
+function afterSaleToOut(r) {
+  return {
+    id: r.id,
+    transactionId: r.transactionId,
+    type: r.type,
+    amountCents: r.amountCents,
+    reason: r.reason,
+    status: r.status,
+    operator: r.operator,
+    voucherNo: r.voucherNo,
+    providerRef: r.providerRef,
+    failureReason: r.failureReason,
+    createdAt: r.createdAt.toISOString(),
+    updatedAt: r.updatedAt.toISOString()
+  };
+}
+var ledgerOut = object({
+  id: number2(),
+  refType: _enum(["transfer", "redpacket", "refund", "deduction"]),
+  refId: number2(),
+  direction: _enum(["in", "out"]),
+  amountCents: number2(),
+  reason: string2(),
+  operator: string2(),
+  status: _enum(["pending", "processing", "completed", "failed"]),
+  createdAt: string2()
+});
+function ledgerToOut(r) {
+  return {
+    id: r.id,
+    refType: r.refType,
+    refId: r.refId,
+    direction: r.direction,
+    amountCents: r.amountCents,
+    reason: r.reason,
+    operator: r.operator,
+    status: r.status,
+    createdAt: r.createdAt.toISOString()
+  };
+}
+async function refreshTransactionStatus(ctx, transactionId) {
+  const db = ctx.db();
+  const tx = (await db.select().from(transactions).where(eq(transactions.id, transactionId)))[0];
+  if (!tx)
+    return;
+  const rows = await db.select().from(afterSales).where(eq(afterSales.transactionId, transactionId)).limit(500);
+  const refunded = rows.filter((r) => r.type === "refund" && r.status === "completed").reduce((a, r) => a + r.amountCents, 0);
+  const deducted = rows.some((r) => r.type === "deduction" && r.status === "completed");
+  const status = refunded >= tx.amountCents && refunded > 0 ? "refunded" : refunded > 0 ? "partially_refunded" : deducted ? "deducted" : "paid";
+  if (status !== tx.status) {
+    await db.update(transactions).set({ status }).where(eq(transactions.id, transactionId));
+  }
+}
+function parseTimeFilter(value, label) {
+  if (!value)
+    return null;
+  const t = Date.parse(value);
+  if (Number.isNaN(t))
+    throw new Error(`${label}\u65F6\u95F4\u683C\u5F0F\u4E0D\u6B63\u786E`);
+  return t;
+}
 var Actions = {
   authStatus: defineAction({
     description: "\u767B\u5F55\u9875\u72B6\u6001\uFF1A\u54C1\u724C\u540D\u3001\u9ED8\u8BA4\u7BA1\u7406\u5458\u5BC6\u7801\u662F\u5426\u4ECD\u672A\u4FEE\u6539\u3001\u9A8C\u8BC1\u7801\u4E0E\u5FAE\u4FE1/QQ \u5FEB\u6377\u767B\u5F55\u5F00\u5173\u548C\u914D\u7F6E\u72B6\u6001",
@@ -8100,6 +9028,15 @@ var Actions = {
         accountEmail: authUser.email,
         accountPasswordHash: "",
         hasAccountPassword: true,
+        ...await (async () => {
+          const pay = await loadPayConfig(ctx);
+          return {
+            payProvider: pay.provider,
+            payMerchantId: maskMerchantId(pay.merchantId),
+            payApiKey: "",
+            hasPayApiKey: Boolean(pay.apiKey)
+          };
+        })(),
         avatarUrls
       } };
     }
@@ -8136,6 +9073,10 @@ var Actions = {
         lastAssignedAgent: prev.lastAssignedAgent,
         updateInstanceId: prev.updateInstanceId,
         updateBlacklist: prev.updateBlacklist,
+        payProvider: "none",
+        payMerchantId: "",
+        payApiKey: "",
+        hasPayApiKey: false,
         httpTools: args.settings.httpTools.map((t) => ({
           ...t,
           hasAuth: false,
@@ -8578,53 +9519,87 @@ var Actions = {
     }
   }),
   listConversations: defineAction({
-    description: "\u5217\u51FA\u5168\u90E8\u5BF9\u8BDD\uFF08\u542B\u6700\u540E\u4E00\u6761\u6D88\u606F\u9884\u89C8\uFF09\uFF0C\u6309\u6700\u8FD1\u66F4\u65B0\u5012\u5E8F",
-    request: object({ sessionToken: sessionTokenField }),
+    description: "\u5217\u51FA\u5BF9\u8BDD\uFF08\u542B\u6700\u540E\u4E00\u6761\u6D88\u606F\u9884\u89C8\uFF09\uFF0C\u6309\u6700\u8FD1\u66F4\u65B0\u5012\u5E8F\uFF1Bbucket \u53EF\u7B5B mine \u6211\u8D1F\u8D23\u7684/waiting \u7B49\u5F85\u4E2D/all \u5168\u90E8/snoozed \u5DF2\u6682\u505C/closed \u5DF2\u5173\u95ED\uFF0Ctag \u6309\u6807\u7B7E\u7B5B\u9009\uFF1B\u5DF2\u6682\u505C\u5230\u671F\u7684\u4F1A\u8BDD\u8BFB\u53D6\u65F6\u81EA\u52A8\u56DE\u6D41\u7B49\u5F85\u4E2D",
+    request: object({
+      sessionToken: sessionTokenField,
+      bucket: _enum(["mine", "waiting", "all", "snoozed", "closed"]).default("all"),
+      tag: string2().trim().max(60).default("")
+    }),
     response: object({ conversations: array(convOut) }),
     async handler(ctx, args) {
-      await requireAuth(ctx, args.sessionToken);
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      await reflowExpiredSnoozes(ctx);
       const db = ctx.db();
-      const rows = await db.select().from(conversations).orderBy(desc(conversations.updatedAt)).limit(200);
-      const msgs = await db.select().from(messages).orderBy(desc(messages.id)).limit(1000);
+      let rows = await db.select().from(conversations).orderBy(desc(conversations.updatedAt)).limit(200);
+      if (args.bucket === "mine")
+        rows = rows.filter((r) => r.assignee === authUser.agentName && r.status !== "closed");
+      else if (args.bucket === "waiting")
+        rows = rows.filter((r) => r.status === "waiting");
+      else if (args.bucket === "snoozed")
+        rows = rows.filter((r) => r.status === "snoozed");
+      else if (args.bucket === "closed")
+        rows = rows.filter((r) => r.status === "closed");
+      if (args.tag) {
+        rows = rows.filter((r) => r.tags.split(/[,\uFF0C\u3001\s]+/).map((x) => x.trim()).includes(args.tag));
+      }
+      const rowIds = rows.map((r) => r.id);
+      const msgs = rowIds.length ? await db.select().from(messages).where(inArray(messages.conversationId, rowIds)).orderBy(desc(messages.id)).limit(1000) : [];
       const last = new Map;
+      const lastSource = new Map;
       const searchParts = new Map;
       for (const m of msgs) {
-        if (!last.has(m.conversationId))
+        if (!last.has(m.conversationId)) {
           last.set(m.conversationId, m.body);
+          lastSource.set(m.conversationId, m.sourceRef);
+        }
         const parts = searchParts.get(m.conversationId) ?? [];
         if (parts.join(" ").length < 4000)
           parts.push(m.body);
         searchParts.set(m.conversationId, parts);
       }
+      for (const r of rows) {
+        if (last.has(r.id))
+          continue;
+        const latest = (await db.select().from(messages).where(eq(messages.conversationId, r.id)).orderBy(desc(messages.id)).limit(1))[0];
+        if (latest) {
+          last.set(r.id, latest.body);
+          lastSource.set(r.id, latest.sourceRef);
+        }
+      }
       const s = await loadSettings(ctx);
-      return { conversations: rows.map((r) => convToOut(r, last.get(r.id) ?? "", [s.welcome, s.offlineMessage], (searchParts.get(r.id) ?? []).join(" "))) };
+      return { conversations: rows.map((r) => convToOut(r, last.get(r.id) ?? "", [s.welcome, s.offlineMessage], (searchParts.get(r.id) ?? []).join(" "), lastSource.get(r.id) ?? "")) };
     }
   }),
   getConversation: defineAction({
-    description: "\u8BFB\u53D6\u5355\u4E2A\u5BF9\u8BDD\u53CA\u5176\u5168\u90E8\u6D88\u606F",
+    description: "\u8BFB\u53D6\u5355\u4E2A\u5BF9\u8BDD\u53CA\u5176\u5168\u90E8\u6D88\u606F\uFF1BlatestTransfer \u4E3A\u6700\u8FD1\u4E00\u6761\u5F85\u63A5\u624B\u8F6C\u63A5\u7684\u4EA4\u63A5\u5361\u7247\uFF08\u539F\u56E0/\u6458\u8981/\u5F85\u529E/\u8F6C\u51FA\u65B9/\u76EE\u6807\u7EC4\u6216\u4EBA/\u5BA2\u6237\u6807\u7B7E\uFF09\uFF0C\u65E0\u5F85\u63A5\u624B\u8F6C\u63A5\u65F6\u4E3A null",
     request: object({
       sessionToken: sessionTokenField,
       id: number2().int().positive()
     }),
-    response: object({ conversation: convOut.nullable(), messages: array(msgOut) }),
+    response: object({ conversation: convOut.nullable(), messages: array(msgOut), latestTransfer: transferOut.extend({ customerTags: string2() }).nullable() }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
       const db = ctx.db();
       const rows = await db.select().from(conversations).where(eq(conversations.id, args.id));
       const row = rows[0];
       if (!row)
-        return { conversation: null, messages: [] };
+        return { conversation: null, messages: [], latestTransfer: null };
       const msgs = await db.select().from(messages).where(eq(messages.conversationId, args.id)).orderBy(asc(messages.id)).limit(500);
       const s = await loadSettings(ctx);
+      const pending = (await db.select().from(transferRecords).where(and(eq(transferRecords.conversationId, args.id), eq(transferRecords.status, "pending"))).orderBy(desc(transferRecords.id)).limit(1))[0];
       return {
-        conversation: convToOut(row, msgs[msgs.length - 1]?.body ?? "", [s.welcome, s.offlineMessage]),
+        latestTransfer: pending ? { ...transferToOut(pending), customerTags: row.tags } : null,
+        conversation: convToOut(row, msgs[msgs.length - 1]?.body ?? "", [s.welcome, s.offlineMessage], "", msgs[msgs.length - 1]?.sourceRef ?? ""),
         messages: msgs.map((m) => ({
           id: m.id,
           conversationId: m.conversationId,
           sender: m.sender,
           body: m.body,
+          kind: m.kind,
+          imageUrl: m.imageUrl,
           deliveryStatus: m.deliveryStatus,
           failureReason: m.failureReason,
+          sourceRef: m.sourceRef,
           createdAt: m.createdAt.toISOString()
         }))
       };
@@ -8693,14 +9668,16 @@ var Actions = {
           handoffReason: conv.handoffReason || "\u76F4\u63A5\u8F6C\u4EBA\u5DE5\u961F\u5217",
           handoffAt: conv.handoffAt ?? new Date
         } : {};
-        await db.update(conversations).set({ unread: conv.unread + 1, updatedAt: new Date, ...fillHandoff }).where(eq(conversations.id, conv.id));
+        const wake = conv.status === "snoozed" ? { status: "waiting", snoozedUntil: null } : {};
+        await db.update(conversations).set({ unread: conv.unread + 1, updatedAt: new Date, ...fillHandoff, ...wake }).where(eq(conversations.id, conv.id));
         ctx.invalidateQueries();
-        return { status: conv.status };
+        return { status: conv.status === "snoozed" ? "waiting" : conv.status };
       }
       const s = await loadSettings(ctx);
       const wantHuman = s.aiMode === "off" || /\u8F6C\u4EBA\u5DE5|\u4EBA\u5DE5\u5BA2\u670D|\u627E\u5BA2\u670D|\u771F\u4EBA/.test(args.body);
-      const kb = await db.select().from(knowledge).where(eq(knowledge.enabled, 1)).limit(100);
+      const kb = await db.select().from(knowledge).where(eq(knowledge.enabled, 1)).limit(500);
       let reply = "";
+      let sourceRef = "";
       let transfer = wantHuman;
       let handoffReason = s.aiMode === "off" ? "AI \u5DF2\u5173\u95ED\uFF0C\u8F6C\u4EBA\u5DE5" : "\u8BBF\u5BA2\u8981\u6C42\u8F6C\u4EBA\u5DE5";
       const isComplaint = /\u6295\u8BC9|\u4E3E\u62A5|\u5DEE\u8BC4|\u7EF4\u6743|\u751F\u6C14|\u6124\u6012|\u592A\u5DEE|\u5783\u573E|\u9A97\u4EBA|\u6B3A\u9A97/.test(args.body);
@@ -8711,13 +9688,14 @@ var Actions = {
           handoffReason = isComplaint ? "\u8BBF\u5BA2\u6295\u8BC9\u6216\u60C5\u7EEA\u6FC0\u52A8" : "AI \u7B54\u4E0D\u4E0A\u6765\uFF08\u77E5\u8BC6\u5E93\u4E3A\u7A7A\uFF09";
         }
       } else if (!wantHuman) {
+        const relevant = rankKnowledge(kb, args.body, 5);
         try {
           const history = await db.select().from(messages).where(eq(messages.conversationId, conv.id)).orderBy(desc(messages.id)).limit(8);
           const histText = history.reverse().map((m) => `${m.sender === "visitor" ? "\u8BBF\u5BA2" : "\u5BA2\u670D"}\uFF1A${m.body}`).join(`
 `);
-          const kbText = kb.map((k, i) => `[${i + 1}] \u95EE\uFF1A${k.question}
+          const kbText = relevant.length ? relevant.map((k, i) => `[${i + 1}] \u95EE\uFF1A${k.question}
 \u7B54\uFF1A${k.answer}`).join(`
-`);
+`) : "\uFF08\u65E0\u76F8\u5173\u6761\u76EE\uFF09";
           const enabledTools = s.httpTools.filter((t) => t.enabled && t.url.startsWith("https://"));
           let toolResultText = "";
           let toolFailureReason = "";
@@ -8767,14 +9745,17 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
             handoffReason = toolFailureReason || (isComplaint ? "\u8BBF\u5BA2\u6295\u8BC9\u6216\u60C5\u7EEA\u6FC0\u52A8" : "AI \u7B54\u4E0D\u4E0A\u6765\uFF08\u77E5\u8BC6\u5E93\u65E0\u76F8\u5173\u5185\u5BB9\uFF09");
           }
           if (!transfer) {
-            const hit = kb.find((k) => k.question.split(/[\uFF0C\u3002\uFF1F?\s]/).some((w) => w.length >= 2 && args.body.includes(w)));
-            if (hit)
+            const hit = relevant[0];
+            if (hit) {
+              sourceRef = `\u77E5\u8BC6\u5E93\uFF1A${hit.question}`;
               await db.update(knowledge).set({ hits: hit.hits + 1 }).where(eq(knowledge.id, hit.id));
+            }
           }
         } catch {
-          const hit = kb.find((k) => args.body.includes(k.question.replace(/[\uFF1F?]/g, "")) || k.question.split(/[\uFF0C\u3002\uFF1F?\s]/).some((w) => w.length >= 2 && args.body.includes(w)));
+          const hit = relevant[0];
           if (hit) {
             reply = hit.answer;
+            sourceRef = `\u77E5\u8BC6\u5E93\uFF1A${hit.question}`;
             await db.update(knowledge).set({ hits: hit.hits + 1 }).where(eq(knowledge.id, hit.id));
           } else {
             transfer = true;
@@ -8790,7 +9771,7 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
         ctx.invalidateQueries();
         return { status: "waiting" };
       }
-      await addMessage(ctx, conv.id, "ai", reply || "\u597D\u7684\uFF0C\u6211\u6765\u5E2E\u60A8\u770B\u770B\u3002");
+      await addMessage(ctx, conv.id, "ai", reply || "\u597D\u7684\uFF0C\u6211\u6765\u5E2E\u60A8\u770B\u770B\u3002", undefined, sourceRef);
       ctx.invalidateQueries();
       return { status: "bot" };
     }
@@ -8824,8 +9805,12 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
         status: "active",
         assignee: conv.assignee || agentName,
         unread: 0,
+        snoozedUntil: null,
         updatedAt: new Date
       }).where(eq(conversations.id, conv.id));
+      const linked = await db.select({ id: tickets.id }).from(tickets).where(eq(tickets.conversationId, conv.id)).limit(20);
+      for (const t of linked)
+        await markTicketFirstResponse(ctx, t.id);
       ctx.invalidateQueries();
       return { ok: true, delivered: !failureReason, failureReason };
     }
@@ -8900,11 +9885,12 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
     }
   }),
   updateConversation: defineAction({
-    description: "\u66F4\u65B0\u5BF9\u8BDD\u72B6\u6001\u3001\u63A5\u5F85\u5BA2\u670D\u3001\u6807\u7B7E\u3001\u5907\u6CE8\u6216\u6EE1\u610F\u5EA6\u8BC4\u5206\uFF08\u5BA2\u670D\u63A5\u5165\u5BF9\u8BDD\u65F6\u6E05\u96F6\u672A\u8BFB\uFF0C\u70B9\u5F00\u9884\u89C8\u4E0D\u6E05\uFF09",
+    description: "\u66F4\u65B0\u5BF9\u8BDD\u72B6\u6001\u3001\u63A5\u5F85\u5BA2\u670D\u3001\u6807\u7B7E\u3001\u5907\u6CE8\u6216\u6EE1\u610F\u5EA6\u8BC4\u5206\uFF08\u5BA2\u670D\u63A5\u5165\u5BF9\u8BDD\u65F6\u6E05\u96F6\u672A\u8BFB\uFF0C\u70B9\u5F00\u9884\u89C8\u4E0D\u6E05\uFF09\uFF1BsnoozeUntil \u4F20 ISO \u65F6\u95F4\u6682\u505C\u4F1A\u8BDD\u3001\u4F20 null \u53D6\u6D88\u6682\u505C\u6062\u590D\u7B49\u5F85\u4E2D",
     request: object({
       sessionToken: sessionTokenField,
       id: number2().int().positive(),
       status: statusEnum.optional(),
+      snoozeUntil: string2().max(40).nullable().optional(),
       assignee: string2().max(30).optional(),
       tags: string2().max(200).optional(),
       note: string2().max(1000).optional(),
@@ -8934,6 +9920,20 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
       const patch = { updatedAt: new Date };
       if (args.status)
         patch.status = args.status;
+      if (args.snoozeUntil !== undefined) {
+        if (args.snoozeUntil === null) {
+          patch.status = "waiting";
+          patch.snoozedUntil = null;
+        } else {
+          const until = new Date(args.snoozeUntil);
+          if (Number.isNaN(until.getTime()))
+            throw new Error("\u6682\u505C\u65F6\u95F4\u4E0D\u5408\u6CD5\uFF0C\u8BF7\u4F20 ISO \u65F6\u95F4");
+          patch.status = "snoozed";
+          patch.snoozedUntil = until;
+        }
+      } else if (args.status && args.status !== "snoozed") {
+        patch.snoozedUntil = null;
+      }
       if (args.assignee !== undefined)
         patch.assignee = args.assignee;
       if (args.tags !== undefined)
@@ -8944,13 +9944,292 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
         patch.satisfaction = args.satisfaction;
       if (args.status === "active" && args.assignee)
         patch.unread = 0;
+      const prev = (await db.select().from(conversations).where(eq(conversations.id, args.id)))[0];
       await db.update(conversations).set(patch).where(eq(conversations.id, args.id));
       if (args.status === "closed")
         await addMessage(ctx, args.id, "system", "\u5BF9\u8BDD\u5DF2\u7ED3\u675F\uFF0C\u611F\u8C22\u60A8\u7684\u54A8\u8BE2");
+      if (patch.status === "closed" && prev && prev.status !== "closed") {
+        await runCloseAi(ctx, args.id);
+      }
       if (args.status === "active" && args.assignee)
         await addMessage(ctx, args.id, "system", `\u5BA2\u670D ${args.assignee} \u5DF2\u63A5\u5165`);
       ctx.invalidateQueries();
       return { ok: true };
+    }
+  }),
+  listSkillGroups: defineAction({
+    description: "\u5217\u51FA\u5168\u90E8\u6280\u80FD\u7EC4\u53CA\u6BCF\u7EC4\u6210\u5458\u540D\u5355\uFF08\u5168\u5458\u53EF\u8BFB\uFF09",
+    request: object({ sessionToken: sessionTokenField }),
+    response: object({ items: array(skillGroupOut) }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db();
+      const groups = await db.select().from(skillGroups).orderBy(asc(skillGroups.id)).limit(200);
+      const members = await db.select().from(groupMembers).orderBy(asc(groupMembers.id)).limit(2000);
+      return {
+        items: groups.map((g) => skillGroupToOut(g, members.filter((m) => m.groupId === g.id).map((m) => m.agentName)))
+      };
+    }
+  }),
+  createSkillGroup: defineAction({
+    description: "\u65B0\u5EFA\u6280\u80FD\u7EC4\uFF08\u4EC5\u7BA1\u7406\u5458\uFF09\uFF1A\u7EC4\u540D\u5FC5\u586B\u4E14\u4E0D\u80FD\u4E0E\u5DF2\u6709\u7EC4\u91CD\u540D\uFF0C\u53EF\u586B\u8BF4\u660E\u4E0E\u8D1F\u8D23\u7684\u95EE\u9898\u7C7B\u578B",
+    request: object({
+      sessionToken: sessionTokenField,
+      name: string2().trim().min(1, "\u6280\u80FD\u7EC4\u540D\u79F0\u4E0D\u80FD\u4E3A\u7A7A").max(30),
+      description: string2().trim().max(300).default(""),
+      questionTypes: string2().trim().max(300).default("")
+    }),
+    response: object({ item: skillGroupOut }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db();
+      const dup = (await db.select({ id: skillGroups.id }).from(skillGroups).where(eq(skillGroups.name, args.name)).limit(1))[0];
+      if (dup)
+        throw new Error(`\u6280\u80FD\u7EC4\u300C${args.name}\u300D\u5DF2\u5B58\u5728`);
+      const inserted = await db.insert(skillGroups).values({
+        name: args.name,
+        description: args.description,
+        questionTypes: args.questionTypes
+      }).returning({ id: skillGroups.id });
+      const id = inserted[0]?.id;
+      if (!id)
+        throw new Error("\u521B\u5EFA\u6280\u80FD\u7EC4\u5931\u8D25");
+      ctx.invalidateQueries();
+      return { item: await loadSkillGroupOut(ctx, id) };
+    }
+  }),
+  updateSkillGroup: defineAction({
+    description: "\u4FEE\u6539\u6280\u80FD\u7EC4\uFF08\u4EC5\u7BA1\u7406\u5458\uFF09\uFF1A\u7EC4\u540D\u5FC5\u586B\u4E14\u4E0D\u80FD\u4E0E\u5176\u5B83\u7EC4\u91CD\u540D",
+    request: object({
+      sessionToken: sessionTokenField,
+      id: number2().int().positive(),
+      name: string2().trim().min(1, "\u6280\u80FD\u7EC4\u540D\u79F0\u4E0D\u80FD\u4E3A\u7A7A").max(30),
+      description: string2().trim().max(300).default(""),
+      questionTypes: string2().trim().max(300).default("")
+    }),
+    response: object({ item: skillGroupOut }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db();
+      const existing = (await db.select().from(skillGroups).where(eq(skillGroups.id, args.id)))[0];
+      if (!existing)
+        throw new Error("\u6280\u80FD\u7EC4\u4E0D\u5B58\u5728");
+      if (args.name !== existing.name) {
+        const dup = (await db.select({ id: skillGroups.id }).from(skillGroups).where(eq(skillGroups.name, args.name)).limit(1))[0];
+        if (dup)
+          throw new Error(`\u6280\u80FD\u7EC4\u300C${args.name}\u300D\u5DF2\u5B58\u5728`);
+      }
+      await db.update(skillGroups).set({
+        name: args.name,
+        description: args.description,
+        questionTypes: args.questionTypes
+      }).where(eq(skillGroups.id, args.id));
+      ctx.invalidateQueries();
+      return { item: await loadSkillGroupOut(ctx, args.id) };
+    }
+  }),
+  deleteSkillGroup: defineAction({
+    description: "\u5220\u9664\u6280\u80FD\u7EC4\uFF08\u4EC5\u7BA1\u7406\u5458\uFF09\uFF1A\u540C\u6B65\u5220\u9664\u5176\u6210\u5458\u5173\u7CFB\uFF0C\u4E0D\u5220\u9664\u4EFB\u4F55\u4F1A\u8BDD\u6570\u636E",
+    request: object({ sessionToken: sessionTokenField, id: number2().int().positive() }),
+    response: object({ ok: boolean2() }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db();
+      const existing = (await db.select({ id: skillGroups.id }).from(skillGroups).where(eq(skillGroups.id, args.id)))[0];
+      if (!existing)
+        throw new Error("\u6280\u80FD\u7EC4\u4E0D\u5B58\u5728");
+      await db.delete(groupMembers).where(eq(groupMembers.groupId, args.id));
+      await db.delete(skillGroups).where(eq(skillGroups.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  addGroupMember: defineAction({
+    description: "\u628A\u5BA2\u670D\u5212\u5165\u6280\u80FD\u7EC4\uFF08\u4EC5\u7BA1\u7406\u5458\uFF09\uFF1B\u540C\u4E00\u7EC4\u5185\u540C\u4E00\u5BA2\u670D\u4E0D\u80FD\u91CD\u590D\u6DFB\u52A0",
+    request: object({
+      sessionToken: sessionTokenField,
+      groupId: number2().int().positive(),
+      agentName: string2().trim().min(1, "\u5BA2\u670D\u59D3\u540D\u4E0D\u80FD\u4E3A\u7A7A").max(30)
+    }),
+    response: object({ item: skillGroupOut }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db();
+      const group = (await db.select({ id: skillGroups.id, name: skillGroups.name }).from(skillGroups).where(eq(skillGroups.id, args.groupId)))[0];
+      if (!group)
+        throw new Error("\u6280\u80FD\u7EC4\u4E0D\u5B58\u5728");
+      const dup = (await db.select({ id: groupMembers.id }).from(groupMembers).where(and(eq(groupMembers.groupId, args.groupId), eq(groupMembers.agentName, args.agentName))).limit(1))[0];
+      if (dup)
+        throw new Error(`${args.agentName} \u5DF2\u5728\u300C${group.name}\u300D\u4E2D`);
+      await db.insert(groupMembers).values({ groupId: args.groupId, agentName: args.agentName });
+      ctx.invalidateQueries();
+      return { item: await loadSkillGroupOut(ctx, args.groupId) };
+    }
+  }),
+  removeGroupMember: defineAction({
+    description: "\u628A\u5BA2\u670D\u79FB\u51FA\u6280\u80FD\u7EC4\uFF08\u4EC5\u7BA1\u7406\u5458\uFF09\uFF1B\u5BA2\u670D\u672C\u5C31\u4E0D\u5728\u7EC4\u5185\u65F6\u89C6\u4E3A\u5DF2\u79FB\u51FA",
+    request: object({
+      sessionToken: sessionTokenField,
+      groupId: number2().int().positive(),
+      agentName: string2().trim().min(1, "\u5BA2\u670D\u59D3\u540D\u4E0D\u80FD\u4E3A\u7A7A").max(30)
+    }),
+    response: object({ item: skillGroupOut }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db();
+      const group = (await db.select({ id: skillGroups.id }).from(skillGroups).where(eq(skillGroups.id, args.groupId)))[0];
+      if (!group)
+        throw new Error("\u6280\u80FD\u7EC4\u4E0D\u5B58\u5728");
+      await db.delete(groupMembers).where(and(eq(groupMembers.groupId, args.groupId), eq(groupMembers.agentName, args.agentName)));
+      ctx.invalidateQueries();
+      return { item: await loadSkillGroupOut(ctx, args.groupId) };
+    }
+  }),
+  transferConversation: defineAction({
+    description: "\u628A\u4F1A\u8BDD\u8F6C\u63A5\u7ED9\u76EE\u6807\u6280\u80FD\u7EC4\u548C/\u6216\u76EE\u6807\u5BA2\u670D\uFF1A\u8F6C\u63A5\u539F\u56E0\u4E0E\u4E00\u53E5\u8BDD\u6458\u8981\u5FC5\u586B\uFF0C\u5F85\u529E\u53EF\u9009\uFF1B\u4F1A\u8BDD\u56DE\u5230\u7B49\u5F85\u4E2D\u5E76\u5411\u8BBF\u5BA2\u53D1\u7CFB\u7EDF\u6D88\u606F\u8BF4\u660E\uFF0C\u8FD4\u56DE\u5F85\u63A5\u624B\u7684\u8F6C\u63A5\u8BB0\u5F55",
+    request: object({
+      sessionToken: sessionTokenField,
+      conversationId: number2().int().positive(),
+      toGroup: string2().trim().max(30).default(""),
+      toAgent: string2().trim().max(30).default(""),
+      reason: string2().trim().min(1, "\u8F6C\u63A5\u539F\u56E0\u4E0D\u80FD\u4E3A\u7A7A").max(200),
+      summary: string2().trim().min(1, "\u8F6C\u63A5\u6458\u8981\u4E0D\u80FD\u4E3A\u7A7A").max(500),
+      todo: string2().trim().max(500).default("")
+    }),
+    response: object({ record: transferOut }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      if (!args.toGroup && !args.toAgent) {
+        throw new Error("\u8F6C\u63A5\u76EE\u6807\u4E0D\u80FD\u4E3A\u7A7A\uFF1A\u8BF7\u6307\u5B9A\u76EE\u6807\u6280\u80FD\u7EC4\u6216\u76EE\u6807\u5BA2\u670D");
+      }
+      const db = ctx.db();
+      const conv = (await db.select().from(conversations).where(eq(conversations.id, args.conversationId)))[0];
+      if (!conv)
+        throw new Error("\u5BF9\u8BDD\u4E0D\u5B58\u5728");
+      if (conv.status === "closed")
+        throw new Error("\u5BF9\u8BDD\u5DF2\u7ED3\u675F\uFF0C\u4E0D\u80FD\u8F6C\u63A5");
+      const pending = (await db.select({ id: transferRecords.id }).from(transferRecords).where(and(eq(transferRecords.conversationId, conv.id), eq(transferRecords.status, "pending"))).limit(1))[0];
+      if (pending)
+        throw new Error("\u8BE5\u4F1A\u8BDD\u5DF2\u6709\u5F85\u63A5\u624B\u7684\u8F6C\u63A5\u8BB0\u5F55\uFF0C\u8BF7\u7B49\u5F85\u63A5\u624B\u6216\u62D2\u7EDD\u540E\u518D\u8F6C\u63A5");
+      if (args.toGroup) {
+        const group = (await db.select({ id: skillGroups.id }).from(skillGroups).where(eq(skillGroups.name, args.toGroup)).limit(1))[0];
+        if (!group)
+          throw new Error("\u76EE\u6807\u6280\u80FD\u7EC4\u4E0D\u5B58\u5728");
+      }
+      if (args.toAgent)
+        await assertAssignable(ctx, args.toAgent, conv.id);
+      const fromAgent = conv.assignee || authUser.agentName;
+      const inserted = await db.insert(transferRecords).values({
+        conversationId: conv.id,
+        fromAgent,
+        toGroup: args.toGroup,
+        toAgent: args.toAgent,
+        reason: args.reason,
+        summary: args.summary,
+        todo: args.todo,
+        status: "pending"
+      }).returning({ id: transferRecords.id });
+      const recordId = inserted[0]?.id;
+      if (!recordId)
+        throw new Error("\u521B\u5EFA\u8F6C\u63A5\u8BB0\u5F55\u5931\u8D25");
+      await db.update(conversations).set({
+        ...args.toGroup ? { routingGroup: args.toGroup } : {},
+        assignee: "",
+        status: "waiting",
+        snoozedUntil: null,
+        updatedAt: new Date
+      }).where(eq(conversations.id, conv.id));
+      const target = args.toGroup && args.toAgent ? `${args.toGroup}\uFF08\u6307\u5B9A\u5BA2\u670D\uFF1A${args.toAgent}\uFF09` : args.toGroup || `\u5BA2\u670D${args.toAgent}`;
+      await addMessage(ctx, conv.id, "system", `\u5DF2\u4E3A\u60A8\u8F6C\u63A5\u81F3${target}\uFF0C\u539F\u56E0\uFF1A${args.reason}\uFF0C\u8BF7\u7A0D\u5019`);
+      const record2 = (await db.select().from(transferRecords).where(eq(transferRecords.id, recordId)))[0];
+      if (!record2)
+        throw new Error("\u521B\u5EFA\u8F6C\u63A5\u8BB0\u5F55\u5931\u8D25");
+      ctx.invalidateQueries();
+      return { record: transferToOut(record2) };
+    }
+  }),
+  acceptTransfer: defineAction({
+    description: "\u63A5\u624B\u4E00\u6761\u5F85\u63A5\u624B\u8F6C\u63A5\uFF1A\u5F53\u524D\u767B\u5F55\u5BA2\u670D\u6210\u4E3A\u63A5\u5F85\u5BA2\u670D\uFF0C\u4F1A\u8BDD\u7F6E\u4E3A\u8FDB\u884C\u4E2D\u5E76\u5411\u8BBF\u5BA2\u53D1\u7CFB\u7EDF\u6D88\u606F",
+    request: object({
+      sessionToken: sessionTokenField,
+      recordId: number2().int().positive()
+    }),
+    response: object({ record: transferOut }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db();
+      const record2 = (await db.select().from(transferRecords).where(eq(transferRecords.id, args.recordId)))[0];
+      if (!record2)
+        throw new Error("\u8F6C\u63A5\u8BB0\u5F55\u4E0D\u5B58\u5728");
+      if (record2.status !== "pending")
+        throw new Error("\u8BE5\u8F6C\u63A5\u5DF2\u5904\u7406\uFF0C\u4E0D\u80FD\u91CD\u590D\u63A5\u624B");
+      await assertCanHandleTransfer(ctx, authUser, record2);
+      const conv = (await db.select().from(conversations).where(eq(conversations.id, record2.conversationId)))[0];
+      if (!conv)
+        throw new Error("\u5BF9\u8BDD\u4E0D\u5B58\u5728");
+      if (conv.status === "closed")
+        throw new Error("\u5BF9\u8BDD\u5DF2\u7ED3\u675F\uFF0C\u4E0D\u80FD\u63A5\u624B");
+      assertCanAccept(await loadSettings(ctx));
+      await assertAssignable(ctx, authUser.agentName, conv.id, true);
+      const now = new Date;
+      await db.update(transferRecords).set({ status: "accepted", acceptedBy: authUser.agentName, resolvedAt: now }).where(eq(transferRecords.id, record2.id));
+      await db.update(conversations).set({
+        assignee: authUser.agentName,
+        status: "active",
+        unread: 0,
+        snoozedUntil: null,
+        updatedAt: now
+      }).where(eq(conversations.id, conv.id));
+      await addMessage(ctx, conv.id, "system", `${authUser.agentName} \u5BA2\u670D\u5DF2\u63A5\u624B`);
+      ctx.invalidateQueries();
+      return { record: transferToOut({ ...record2, status: "accepted", acceptedBy: authUser.agentName, resolvedAt: now }) };
+    }
+  }),
+  rejectTransfer: defineAction({
+    description: "\u62D2\u7EDD\u4E00\u6761\u5F85\u63A5\u624B\u8F6C\u63A5\uFF08\u987B\u5199\u62D2\u7EDD\u539F\u56E0\uFF09\uFF1A\u4F1A\u8BDD\u81EA\u52A8\u56DE\u843D\u5230\u539F\u5BA2\u670D\u7EE7\u7EED\u5904\u7406\uFF0C\u5E76\u5411\u8BBF\u5BA2\u53D1\u7CFB\u7EDF\u6D88\u606F\u8BF4\u660E",
+    request: object({
+      sessionToken: sessionTokenField,
+      recordId: number2().int().positive(),
+      reason: string2().trim().min(1, "\u62D2\u7EDD\u539F\u56E0\u4E0D\u80FD\u4E3A\u7A7A").max(200)
+    }),
+    response: object({ record: transferOut }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db();
+      const record2 = (await db.select().from(transferRecords).where(eq(transferRecords.id, args.recordId)))[0];
+      if (!record2)
+        throw new Error("\u8F6C\u63A5\u8BB0\u5F55\u4E0D\u5B58\u5728");
+      if (record2.status !== "pending")
+        throw new Error("\u8BE5\u8F6C\u63A5\u5DF2\u5904\u7406\uFF0C\u4E0D\u80FD\u91CD\u590D\u62D2\u7EDD");
+      await assertCanHandleTransfer(ctx, authUser, record2);
+      const conv = (await db.select().from(conversations).where(eq(conversations.id, record2.conversationId)))[0];
+      if (!conv)
+        throw new Error("\u5BF9\u8BDD\u4E0D\u5B58\u5728");
+      const now = new Date;
+      await db.update(transferRecords).set({ status: "rejected", rejectReason: args.reason, resolvedAt: now }).where(eq(transferRecords.id, record2.id));
+      await db.update(conversations).set({
+        assignee: record2.fromAgent,
+        status: record2.fromAgent ? "active" : "waiting",
+        snoozedUntil: null,
+        updatedAt: now
+      }).where(eq(conversations.id, conv.id));
+      await addMessage(ctx, conv.id, "system", record2.fromAgent ? `\u5BF9\u65B9\u6682\u65F6\u65E0\u6CD5\u63A5\u624B\uFF0C\u5DF2\u56DE\u843D\u81F3\u539F\u5BA2\u670D${record2.fromAgent}\u7EE7\u7EED\u5904\u7406\uFF0C\u8BF7\u7A0D\u5019` : "\u5BF9\u65B9\u6682\u65F6\u65E0\u6CD5\u63A5\u624B\uFF0C\u5DF2\u56DE\u5230\u7B49\u5F85\u961F\u5217\uFF0C\u8BF7\u7A0D\u5019");
+      ctx.invalidateQueries();
+      return { record: transferToOut({ ...record2, status: "rejected", rejectReason: args.reason, resolvedAt: now }) };
+    }
+  }),
+  listTransfers: defineAction({
+    description: "\u5217\u51FA\u67D0\u4F1A\u8BDD\u7684\u5168\u90E8\u8F6C\u63A5\u8BB0\u5F55\uFF0C\u6309\u65F6\u95F4\u5012\u5E8F",
+    request: object({
+      sessionToken: sessionTokenField,
+      conversationId: number2().int().positive()
+    }),
+    response: object({ items: array(transferOut) }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db();
+      const rows = await db.select().from(transferRecords).where(eq(transferRecords.conversationId, args.conversationId)).orderBy(desc(transferRecords.id)).limit(200);
+      return { items: rows.map(transferToOut) };
     }
   }),
   listKnowledge: defineAction({
@@ -9161,6 +10440,10 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
       conversationId: number2().nullable(),
       owner: string2(),
       isDemo: boolean2(),
+      sla: _enum(["normal", "soon", "overdue"]),
+      slaFirstResponseDueAt: string2().nullable(),
+      slaResolveDueAt: string2().nullable(),
+      slaFirstResponseAt: string2().nullable(),
       createdAt: string2(),
       updatedAt: string2(),
       events: array(object({
@@ -9192,6 +10475,10 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
         conversationId: r.conversationId,
         owner: r.owner,
         isDemo: r.isDemo === 1,
+        sla: ticketSlaState(r),
+        slaFirstResponseDueAt: r.slaFirstResponseDueAt ? r.slaFirstResponseDueAt.toISOString() : null,
+        slaResolveDueAt: r.slaResolveDueAt ? r.slaResolveDueAt.toISOString() : null,
+        slaFirstResponseAt: r.slaFirstResponseAt ? r.slaFirstResponseAt.toISOString() : null,
         createdAt: r.createdAt.toISOString(),
         updatedAt: r.updatedAt.toISOString(),
         events: (byTicket.get(r.id) ?? []).map((e) => ({
@@ -9242,19 +10529,28 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
         return { id: args.id };
       }
       let isDemo = 0;
+      let description = args.description;
       if (args.conversationId) {
         const conv = (await db.select().from(conversations).where(eq(conversations.id, args.conversationId)))[0];
         if (conv?.isDemo === 1)
           isDemo = 1;
+        if (conv && !description.trim() && conv.aiSummary.trim()) {
+          const firstLine = conv.aiSummary.split(`
+`).map((l) => l.trim()).find(Boolean) ?? "";
+          if (firstLine) {
+            description = firstLine.startsWith("\u8981\u70B9") ? `\uFF08\u6765\u81EA AI \u6458\u8981\uFF09${firstLine}` : `\uFF08\u6765\u81EA AI \u6458\u8981\uFF09\u8981\u70B9\uFF1A${firstLine}`;
+          }
+        }
       }
       const inserted = await db.insert(tickets).values({
         title: args.title,
-        description: args.description,
+        description,
         contact: args.contact,
         priority: args.priority,
         status: args.status,
         conversationId: args.conversationId,
-        isDemo
+        isDemo,
+        ...slaDueDates(await loadSettings(ctx), args.priority)
       }).returning({ id: tickets.id });
       const id = inserted[0]?.id ?? 0;
       if (id && args.agentName)
@@ -9380,6 +10676,448 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
       return { ok: true };
     }
   }),
+  listMacros: defineAction({
+    description: "\u5217\u51FA\u5168\u90E8\u5B8F\uFF08\u4E00\u952E\u591A\u6B65\u64CD\u4F5C\uFF1A\u56DE\u590D\u5185\u5BB9\u3001\u8FFD\u52A0\u6807\u7B7E\u3001\u6307\u6D3E\u7ED9\u3001\u6539\u4E3A\u72B6\u6001\uFF09",
+    request: object({ sessionToken: sessionTokenField }),
+    response: object({ items: array(object({
+      id: number2(),
+      name: string2(),
+      replyBody: string2(),
+      addTags: string2(),
+      assignee: string2(),
+      setStatus: string2(),
+      createdAt: string2()
+    })) }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db();
+      const rows = await db.select().from(macros).orderBy(asc(macros.id)).limit(200);
+      return { items: rows.map((r) => ({
+        id: r.id,
+        name: r.name,
+        replyBody: r.replyBody,
+        addTags: r.addTags,
+        assignee: r.assignee,
+        setStatus: r.setStatus,
+        createdAt: r.createdAt.toISOString()
+      })) };
+    }
+  }),
+  createMacro: defineAction({
+    description: "\u65B0\u5EFA\u5B8F\uFF08\u4EC5\u7BA1\u7406\u5458\uFF09\uFF1A\u540D\u79F0\u3001\u56DE\u590D\u5185\u5BB9\u3001\u8FFD\u52A0\u6807\u7B7E\u3001\u6307\u6D3E\u7ED9\u3001\u6539\u4E3A\u72B6\u6001\uFF0C\u7A7A\u5B57\u6BB5\u8868\u793A\u4E0D\u6267\u884C\u8BE5\u6B65",
+    request: object({
+      sessionToken: sessionTokenField,
+      name: string2().trim().min(1).max(60),
+      replyBody: string2().max(2000).default(""),
+      addTags: string2().max(200).default(""),
+      assignee: string2().trim().max(30).default(""),
+      setStatus: _enum(["", "bot", "waiting", "active", "closed", "snoozed"]).default("")
+    }),
+    response: object({ id: number2() }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db();
+      const inserted = await db.insert(macros).values({
+        name: args.name,
+        replyBody: args.replyBody,
+        addTags: args.addTags,
+        assignee: args.assignee,
+        setStatus: args.setStatus
+      }).returning({ id: macros.id });
+      ctx.invalidateQueries();
+      return { id: inserted[0]?.id ?? 0 };
+    }
+  }),
+  updateMacro: defineAction({
+    description: "\u4FEE\u6539\u5B8F\uFF08\u4EC5\u7BA1\u7406\u5458\uFF09",
+    request: object({
+      sessionToken: sessionTokenField,
+      id: number2().int().positive(),
+      name: string2().trim().min(1).max(60),
+      replyBody: string2().max(2000).default(""),
+      addTags: string2().max(200).default(""),
+      assignee: string2().trim().max(30).default(""),
+      setStatus: _enum(["", "bot", "waiting", "active", "closed", "snoozed"]).default("")
+    }),
+    response: object({ ok: boolean2() }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db();
+      const existing = (await db.select().from(macros).where(eq(macros.id, args.id)))[0];
+      if (!existing)
+        throw new Error("\u5B8F\u4E0D\u5B58\u5728");
+      await db.update(macros).set({
+        name: args.name,
+        replyBody: args.replyBody,
+        addTags: args.addTags,
+        assignee: args.assignee,
+        setStatus: args.setStatus
+      }).where(eq(macros.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  deleteMacro: defineAction({
+    description: "\u5220\u9664\u5B8F\uFF08\u4EC5\u7BA1\u7406\u5458\uFF09",
+    request: object({ sessionToken: sessionTokenField, id: number2().int().positive() }),
+    response: object({ ok: boolean2() }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db();
+      await db.delete(macros).where(eq(macros.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  executeMacro: defineAction({
+    description: "\u5BF9\u4E00\u6761\u5BF9\u8BDD\u6267\u884C\u5B8F\uFF1A\u4F9D\u6B21\u53D1\u9001\u56DE\u590D\u3001\u5408\u5E76\u8FFD\u52A0\u6807\u7B7E\uFF08\u53BB\u91CD\uFF09\u3001\u6307\u6D3E\u5BA2\u670D\u3001\u6539\u72B6\u6001\uFF0C\u8FD4\u56DE\u6267\u884C\u7ED3\u679C\u6458\u8981",
+    request: object({
+      sessionToken: sessionTokenField,
+      conversationId: number2().int().positive(),
+      macroId: number2().int().positive()
+    }),
+    response: object({ ok: boolean2(), summary: string2(), applied: array(string2()) }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db();
+      const macro = (await db.select().from(macros).where(eq(macros.id, args.macroId)))[0];
+      if (!macro)
+        throw new Error("\u5B8F\u4E0D\u5B58\u5728");
+      const conv = (await db.select().from(conversations).where(eq(conversations.id, args.conversationId)))[0];
+      if (!conv)
+        throw new Error("\u5BF9\u8BDD\u4E0D\u5B58\u5728");
+      const applied = [];
+      const patch = { updatedAt: new Date };
+      if (macro.replyBody.trim()) {
+        if (conv.status === "active" && conv.assignee && conv.assignee !== authUser.agentName) {
+          throw new Error(`\u5DF2\u88AB ${conv.assignee} \u63A5\u5165`);
+        }
+        await addMessage(ctx, conv.id, "agent", macro.replyBody);
+        const linked = await db.select({ id: tickets.id }).from(tickets).where(eq(tickets.conversationId, conv.id)).limit(20);
+        for (const t of linked)
+          await markTicketFirstResponse(ctx, t.id);
+        applied.push("\u5DF2\u53D1\u9001\u56DE\u590D");
+        if (!macro.assignee && !macro.setStatus) {
+          patch.status = "active";
+          patch.assignee = conv.assignee || authUser.agentName;
+          patch.unread = 0;
+          patch.snoozedUntil = null;
+        }
+      }
+      const newTags = macro.addTags.split(/[,\uFF0C\u3001\s]+/).map((x) => x.trim()).filter(Boolean);
+      if (newTags.length) {
+        const merged = [...new Set([
+          ...conv.tags.split(/[,\uFF0C\u3001\s]+/).map((x) => x.trim()).filter(Boolean),
+          ...newTags
+        ])];
+        patch.tags = merged.join(",");
+        applied.push(`\u5DF2\u8FFD\u52A0\u6807\u7B7E\uFF1A${newTags.join("\u3001")}`);
+      }
+      if (macro.assignee) {
+        patch.assignee = macro.assignee;
+        applied.push(`\u5DF2\u6307\u6D3E\u7ED9 ${macro.assignee}`);
+      }
+      if (macro.setStatus) {
+        patch.status = macro.setStatus;
+        if (macro.setStatus !== "snoozed")
+          patch.snoozedUntil = null;
+        if (macro.setStatus === "active" && (patch.assignee ?? conv.assignee))
+          patch.unread = 0;
+        applied.push(`\u5DF2\u6539\u4E3A\u72B6\u6001 ${macro.setStatus}`);
+      }
+      await db.update(conversations).set(patch).where(eq(conversations.id, conv.id));
+      if (patch.status === "closed" && conv.status !== "closed") {
+        await runCloseAi(ctx, conv.id);
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        summary: applied.length ? `\u5B8F\u300C${macro.name}\u300D\u6267\u884C\u5B8C\u6210\uFF1A${applied.join("\uFF1B")}` : `\u5B8F\u300C${macro.name}\u300D\u6CA1\u6709\u53EF\u6267\u884C\u7684\u6B65\u9AA4`,
+        applied
+      };
+    }
+  }),
+  getCustomerTimeline: defineAction({
+    description: "\u5BA2\u6237\u65F6\u95F4\u7EBF\uFF1A\u6309\u5BA2\u6237\u6807\u8BC6\uFF08\u624B\u673A\u53F7/\u8054\u7CFB\u65B9\u5F0F\u6216\u4F1A\u5458 ID\uFF09\u6C47\u603B\u5176\u5168\u90E8\u4F1A\u8BDD\u4E0E\u5DE5\u5355\u4E8B\u4EF6\uFF08\u4F1A\u8BDD\u521B\u5EFA/\u5173\u95ED/\u8BC4\u4EF7\u3001\u5DE5\u5355\u521B\u5EFA/\u72B6\u6001\u53D8\u66F4\uFF09\uFF0C\u6309\u65F6\u95F4\u5012\u5E8F\u8FD4\u56DE",
+    request: object({
+      sessionToken: sessionTokenField,
+      customerKey: string2().trim().min(1).max(120)
+    }),
+    response: object({ events: array(object({
+      at: string2(),
+      type: string2(),
+      summary: string2(),
+      conversationId: number2().nullable(),
+      ticketId: number2().nullable()
+    })) }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db();
+      const key = args.customerKey;
+      const convs = (await db.select().from(conversations).limit(2000)).filter((c) => c.contact === key || c.memberId === key);
+      const convIds = new Set(convs.map((c) => c.id));
+      const tickets2 = (await db.select().from(tickets).limit(1000)).filter((t) => t.contact === key || t.conversationId != null && convIds.has(t.conversationId));
+      const ticketIds = new Set(tickets2.map((t) => t.id));
+      const ticketEvents2 = (await db.select().from(ticketEvents).limit(3000)).filter((e) => ticketIds.has(e.ticketId));
+      const events = [];
+      for (const c of convs) {
+        events.push({
+          at: c.createdAt.toISOString(),
+          type: "conversation_created",
+          summary: `\u53D1\u8D77\u5BF9\u8BDD\uFF08${c.channel}\uFF09`,
+          conversationId: c.id,
+          ticketId: null
+        });
+        if (c.status === "closed") {
+          events.push({
+            at: c.updatedAt.toISOString(),
+            type: "conversation_closed",
+            summary: "\u5BF9\u8BDD\u5DF2\u7ED3\u675F",
+            conversationId: c.id,
+            ticketId: null
+          });
+        }
+        if (c.satisfaction != null) {
+          events.push({
+            at: c.updatedAt.toISOString(),
+            type: "conversation_rated",
+            summary: `\u7ED9\u51FA\u6EE1\u610F\u5EA6\u8BC4\u4EF7 ${c.satisfaction} \u5206`,
+            conversationId: c.id,
+            ticketId: null
+          });
+        }
+      }
+      for (const t of tickets2) {
+        events.push({
+          at: t.createdAt.toISOString(),
+          type: "ticket_created",
+          summary: `\u521B\u5EFA\u5DE5\u5355\u300C${t.title}\u300D`,
+          conversationId: t.conversationId,
+          ticketId: t.id
+        });
+      }
+      for (const e of ticketEvents2) {
+        if (e.type === "create")
+          continue;
+        events.push({
+          at: e.createdAt.toISOString(),
+          type: e.type === "status" ? "ticket_status" : `ticket_${e.type}`,
+          summary: e.detail || e.type,
+          conversationId: tickets2.find((t) => t.id === e.ticketId)?.conversationId ?? null,
+          ticketId: e.ticketId
+        });
+      }
+      events.sort((a, b) => b.at.localeCompare(a.at));
+      return { events: events.slice(0, 200) };
+    }
+  }),
+  updateAiSummary: defineAction({
+    description: "\u5BA2\u670D\u624B\u52A8\u7F16\u8F91\u4F1A\u8BDD\u7684 AI \u6458\u8981\uFF08\u53EF\u6E05\u7A7A\uFF09\uFF0C\u4FDD\u5B58\u540E\u66F4\u65B0\u6458\u8981\u65F6\u95F4",
+    request: object({
+      sessionToken: sessionTokenField,
+      conversationId: number2().int().positive(),
+      summary: string2().max(3000)
+    }),
+    response: object({ ok: boolean2(), aiSummary: string2(), aiSummaryUpdatedAt: string2() }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db();
+      const conv = (await db.select().from(conversations).where(eq(conversations.id, args.conversationId)))[0];
+      if (!conv)
+        throw new Error("\u5BF9\u8BDD\u4E0D\u5B58\u5728");
+      const now = new Date;
+      const aiSummary = args.summary.trim();
+      await db.update(conversations).set({ aiSummary, aiSummaryUpdatedAt: now }).where(eq(conversations.id, args.conversationId));
+      ctx.invalidateQueries();
+      return { ok: true, aiSummary, aiSummaryUpdatedAt: now.toISOString() };
+    }
+  }),
+  suggestReply: defineAction({
+    description: "AI \u8F85\u52A9\u56DE\u590D\uFF1A\u7ED3\u5408\u6700\u8FD1\u5BF9\u8BDD\u4E0E\u6700\u76F8\u5173\u77E5\u8BC6\u6761\u76EE\u751F\u6210 2-3 \u6761\u5019\u9009\u56DE\u590D\uFF08\u53EF\u5E26\u5BA2\u670D\u8349\u7A3F\uFF09\uFF1B\u6A21\u578B\u5931\u8D25\u65F6\u9000\u5316\u4E3A\u5339\u914D\u7684\u8BDD\u672F/\u77E5\u8BC6\u7B54\u6848\u5E76\u6807\u8BB0 aiGenerated=false\uFF0C\u65E0\u5339\u914D\u8FD4\u56DE\u7A7A\u5217\u8868",
+    request: object({
+      sessionToken: sessionTokenField,
+      conversationId: number2().int().positive(),
+      draft: string2().max(2000).default("")
+    }),
+    response: object({
+      suggestions: array(object({ text: string2(), sourceRef: string2() })),
+      aiGenerated: boolean2()
+    }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db();
+      const conv = (await db.select().from(conversations).where(eq(conversations.id, args.conversationId)))[0];
+      if (!conv)
+        throw new Error("\u5BF9\u8BDD\u4E0D\u5B58\u5728");
+      const recent = await db.select().from(messages).where(eq(messages.conversationId, args.conversationId)).orderBy(desc(messages.id)).limit(10);
+      const msgs = recent.reverse().filter((m) => m.sender !== "system");
+      const lastVisitor = [...msgs].reverse().find((m) => m.sender === "visitor")?.body ?? "";
+      const query = [lastVisitor, args.draft].filter(Boolean).join(" ");
+      const kb = await db.select().from(knowledge).where(eq(knowledge.enabled, 1)).limit(500);
+      const relevant = query ? rankKnowledge(kb, query, 5) : [];
+      try {
+        const transcript = msgs.map((m) => `${m.sender === "visitor" ? "\u8BBF\u5BA2" : m.sender === "ai" ? "AI" : "\u5BA2\u670D"}\uFF1A${m.body.slice(0, 500)}`).join(`
+`);
+        const kbText = relevant.length ? relevant.map((k, i) => `[${i + 1}] \u95EE\uFF1A${k.question}
+\u7B54\uFF1A${k.answer}`).join(`
+`) : "\uFF08\u65E0\u76F8\u5173\u6761\u76EE\uFF09";
+        const result = await ctx.inference.complete(`\u4F60\u662F\u5BA2\u670D\u8F85\u52A9\u52A9\u624B\uFF0C\u4E3A\u5BA2\u670D\u751F\u6210 2-3 \u6761\u53EF\u4EE5\u76F4\u63A5\u53D1\u9001\u7ED9\u8BBF\u5BA2\u7684\u5019\u9009\u56DE\u590D\u3002\u8981\u6C42\uFF1A
+` + `- \u53EA\u4F9D\u636E\u4E0B\u9762\u77E5\u8BC6\u5E93\u4E0E\u5BF9\u8BDD\u5185\u5BB9\uFF0C\u4E0D\u7F16\u9020\u653F\u7B56\u3001\u4EF7\u683C\u3001\u8BA2\u5355\u3001\u65F6\u6548\u7B49\u6CA1\u6709\u4F9D\u636E\u7684\u4FE1\u606F\uFF1B\u77E5\u8BC6\u5E93\u6CA1\u6709\u4F9D\u636E\u65F6\u53EA\u5199\u6838\u5B9E/\u8F6C\u63A5\u7C7B\u7A33\u59A5\u8BF4\u6CD5
+` + `- \u6BCF\u6761\u4E00\u4E24\u53E5\u8BDD\uFF0C\u793C\u8C8C\u7B80\u6D01\uFF0C\u5019\u9009\u4E4B\u95F4\u8BF4\u6CD5\u6709\u533A\u522B${args.draft.trim() ? `
+- \u5BA2\u670D\u5DF2\u6709\u8349\u7A3F\uFF0C\u5019\u9009\u5728\u8349\u7A3F\u57FA\u7840\u4E0A\u5B8C\u5584\u6216\u7ED9\u51FA\u66FF\u4EE3\u8BF4\u6CD5` : ""}
+
+` + `\u77E5\u8BC6\u5E93\uFF08\u6700\u76F8\u5173\u6761\u76EE\uFF09\uFF1A
+${kbText}
+
+\u6700\u8FD1\u5BF9\u8BDD\uFF1A
+${transcript || "\uFF08\u6682\u65E0\u6D88\u606F\uFF09"}` + (args.draft.trim() ? `
+
+\u5BA2\u670D\u8349\u7A3F\uFF1A${args.draft.trim()}` : ""), { schema: object({ suggestions: array(string2().max(800)).max(3) }) });
+        const seen = new Set;
+        const suggestions = result.suggestions.map((t) => t.trim()).filter((t) => t && !seen.has(t) && seen.add(t)).slice(0, 3).map((text) => ({ text, sourceRef: "AI \u751F\u6210" }));
+        if (suggestions.length)
+          return { suggestions, aiGenerated: true };
+        throw new Error("\u6A21\u578B\u672A\u8FD4\u56DE\u5019\u9009\u56DE\u590D");
+      } catch {
+        const phraseRows = await db.select().from(phrases).limit(300);
+        const visiblePhrases = phraseRows.filter((p) => p.scope === "team" || p.owner === authUser.agentName);
+        const queryTokens = textTokens(query);
+        const phraseHits = queryTokens.size ? visiblePhrases.map((p) => ({
+          p,
+          score: overlapScore(queryTokens, p.title) * 3 + overlapScore(queryTokens, p.body)
+        })).filter((x) => x.score > 0).sort((a, b) => b.score - a.score).map((x) => ({ text: x.p.body, sourceRef: `\u8BDD\u672F\uFF1A${x.p.title}` })) : [];
+        const kbHits = relevant.map((k) => ({ text: k.answer, sourceRef: `\u77E5\u8BC6\u5E93\uFF1A${k.question}` }));
+        const merged = [];
+        const seen = new Set;
+        for (let i = 0;merged.length < 3 && (i < phraseHits.length || i < kbHits.length); i++) {
+          for (const cand of [phraseHits[i], kbHits[i]]) {
+            if (cand && !seen.has(cand.text) && merged.length < 3) {
+              seen.add(cand.text);
+              merged.push(cand);
+            }
+          }
+        }
+        return { suggestions: merged, aiGenerated: false };
+      }
+    }
+  }),
+  polishReply: defineAction({
+    description: "AI \u6DA6\u8272\u5BA2\u670D\u56DE\u590D\u8349\u7A3F\uFF1A\u4FDD\u6301\u539F\u610F\u6539\u5F97\u66F4\u793C\u8C8C\u901A\u987A\uFF0C\u4E0D\u6DFB\u52A0\u65B0\u4E8B\u5B9E\u6216\u627F\u8BFA\uFF1B\u6A21\u578B\u5931\u8D25\u65F6\u539F\u6837\u8FD4\u56DE\u5E76\u6807\u8BB0 polished=false",
+    request: object({
+      sessionToken: sessionTokenField,
+      text: string2().trim().min(1).max(2000)
+    }),
+    response: object({ text: string2(), polished: boolean2() }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      try {
+        const result = await ctx.inference.complete(`\u6DA6\u8272\u4E0B\u9762\u8FD9\u6761\u5BA2\u670D\u56DE\u590D\uFF1A\u4FDD\u6301\u539F\u610F\u4E0E\u5168\u90E8\u4E8B\u5B9E\uFF0C\u6539\u5F97\u66F4\u793C\u8C8C\u3001\u901A\u987A\u3001\u7B80\u6D01\u3002\u4E0D\u8981\u6DFB\u52A0\u539F\u6587\u6CA1\u6709\u7684\u653F\u7B56\u3001\u4EF7\u683C\u3001\u65F6\u6548\u6216\u627F\u8BFA\uFF0C\u4E0D\u8981\u6539\u53D8\u6570\u5B57\u4E0E\u4E13\u6709\u540D\u8BCD\u3002\u53EA\u8F93\u51FA\u6DA6\u8272\u540E\u7684\u56DE\u590D\u6B63\u6587\u3002
+
+\u539F\u6587\uFF1A${args.text}`, { schema: object({ text: string2().max(2000) }) });
+        const text = result.text.trim();
+        if (!text)
+          throw new Error("\u6A21\u578B\u672A\u8FD4\u56DE\u6DA6\u8272\u7ED3\u679C");
+        return { text, polished: true };
+      } catch {
+        return { text: args.text, polished: false };
+      }
+    }
+  }),
+  getAiQuality: defineAction({
+    description: "\u8BFB\u53D6\u4F1A\u8BDD\u7684 AI \u8D28\u68C0\u7ED3\u679C\uFF08\u662F\u5426\u89E3\u51B3\u3001\u60C5\u7EEA\u3001\u670D\u52A1\u8BC4\u5206\u3001\u654F\u611F\u8BCD\u547D\u4E2D\uFF09\uFF1B\u6CA1\u6709\u8D28\u68C0\u8BB0\u5F55\u65F6\u8FD4\u56DE\u7A7A",
+    request: object({
+      sessionToken: sessionTokenField,
+      conversationId: number2().int().positive()
+    }),
+    response: object({
+      quality: object({
+        id: number2(),
+        conversationId: number2(),
+        resolved: boolean2().nullable(),
+        sentiment: _enum(["positive", "neutral", "negative"]).nullable(),
+        qualityScore: number2().nullable(),
+        sensitiveHits: string2(),
+        createdAt: string2()
+      }).nullable()
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db();
+      const row = (await db.select().from(aiQuality).where(eq(aiQuality.conversationId, args.conversationId)))[0];
+      if (!row)
+        return { quality: null };
+      return {
+        quality: {
+          id: row.id,
+          conversationId: row.conversationId,
+          resolved: row.resolved == null ? null : row.resolved === 1,
+          sentiment: row.sentiment,
+          qualityScore: row.qualityScore,
+          sensitiveHits: row.sensitiveHits,
+          createdAt: row.createdAt.toISOString()
+        }
+      };
+    }
+  }),
+  getAiInsights: defineAction({
+    description: "AI \u6570\u636E\u6D1E\u5BDF\uFF08\u5168\u90E8\u6309\u771F\u5B9E\u6570\u636E\u8BA1\u7B97\uFF0C\u65E0\u6570\u636E\u8FD4\u56DE\u7A7A\u5217\u8868\u4E0E 0\uFF09\uFF1A\u9AD8\u9891\u95EE\u9898\u6392\u884C\uFF08\u77E5\u8BC6\u547D\u4E2D\uFF09\u3001\u77E5\u8BC6\u7F3A\u53E3\uFF08AI \u7B54\u4E0D\u4E0A\u6765\u8F6C\u4EBA\u5DE5\u7684\u95EE\u9898\uFF09\u3001AI \u72EC\u7ACB\u89E3\u51B3\u7387\u3001\u5E73\u5747\u670D\u52A1\u8BC4\u5206\u3001\u60C5\u7EEA\u5206\u5E03\uFF1B\u6F14\u793A\u6570\u636E\u4E0D\u8BA1\u5165\uFF0C\u666E\u901A\u5BA2\u670D\u53EA\u770B\u81EA\u5DF1\u7684\u5BF9\u8BDD",
+    request: object({ sessionToken: sessionTokenField }),
+    response: object({
+      topQuestions: array(object({
+        id: number2(),
+        question: string2(),
+        category: string2(),
+        hits: number2()
+      })),
+      knowledgeGaps: array(object({ question: string2(), count: number2() })),
+      aiResolvedRate: number2(),
+      aiResolvedCount: number2(),
+      closedCount: number2(),
+      avgQualityScore: number2(),
+      qualityCount: number2(),
+      sentimentDistribution: object({
+        positive: number2(),
+        neutral: number2(),
+        negative: number2()
+      })
+    }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db();
+      const kb = await db.select().from(knowledge).limit(500);
+      const topQuestions = kb.filter((k) => k.hits > 0).sort((a, b) => b.hits - a.hits || a.id - b.id).slice(0, 10).map((k) => ({ id: k.id, question: k.question, category: k.category, hits: k.hits }));
+      const convs = (await db.select().from(conversations).limit(2000)).filter((c) => c.isDemo !== 1 && (authUser.role === "admin" || c.assignee === authUser.agentName));
+      const gapCounts = new Map;
+      for (const c of convs) {
+        if (!c.handoffReason.includes("AI \u7B54\u4E0D\u4E0A\u6765"))
+          continue;
+        const q = c.handoffQuestion.trim();
+        if (q)
+          gapCounts.set(q, (gapCounts.get(q) ?? 0) + 1);
+      }
+      const knowledgeGaps = [...gapCounts.entries()].map(([question, count]) => ({ question, count })).sort((a, b) => b.count - a.count || a.question.localeCompare(b.question)).slice(0, 10);
+      const closed = convs.filter((c) => c.status === "closed");
+      const aiResolvedCount = closed.filter((c) => !c.assignee).length;
+      const convIds = new Set(convs.map((c) => c.id));
+      const qualityRows = (await db.select().from(aiQuality).limit(2000)).filter((q) => convIds.has(q.conversationId));
+      const scored = qualityRows.filter((q) => q.qualityScore != null);
+      const sentimentDistribution = { positive: 0, neutral: 0, negative: 0 };
+      for (const q of qualityRows) {
+        if (q.sentiment)
+          sentimentDistribution[q.sentiment]++;
+      }
+      return {
+        topQuestions,
+        knowledgeGaps,
+        aiResolvedRate: closed.length ? Math.round(aiResolvedCount / closed.length * 100) : 0,
+        aiResolvedCount,
+        closedCount: closed.length,
+        avgQualityScore: scored.length ? Math.round(scored.reduce((a, q) => a + (q.qualityScore ?? 0), 0) / scored.length * 10) / 10 : 0,
+        qualityCount: scored.length,
+        sentimentDistribution
+      };
+    }
+  }),
   stats: defineAction({
     description: "\u5BA2\u670D\u6570\u636E\u7EDF\u8BA1\uFF1A\u6309\u65F6\u95F4\u8303\u56F4\uFF08\u8FD17\u5929/\u8FD130\u5929/\u5168\u90E8\uFF0C\u6309\u5BF9\u8BDD\u521B\u5EFA\u65F6\u95F4\uFF09\u7EDF\u8BA1\u603B\u91CF\u3001\u72B6\u6001\u3001\u6E20\u9053\u3001\u6EE1\u610F\u5EA6\u3001AI \u72EC\u7ACB\u89E3\u51B3\u7387\u3001\u5E73\u5747\u9996\u6B21\u54CD\u5E94\u65F6\u957F\u3001\u8F6C\u4EBA\u5DE5\u7387\u4E0E\u8D8B\u52BF\uFF0C\u5E76\u7ED9\u51FA\u6838\u5FC3\u6307\u6807\u4E0E\u4E0A\u4E00\u7B49\u957F\u5468\u671F\uFF08\u4ECA\u65E5\u5BF9\u8BDD\u4E0E\u6628\u65E5\uFF09\u7684\u73AF\u6BD4\uFF1A\u4E0A\u671F\u503C\u3001\u7EDD\u5BF9\u5DEE\u503C\u3001\u73AF\u6BD4\u767E\u5206\u6BD4\u4E0E\u5206\u6BCD/\u6837\u672C\u6570\uFF08\u6F14\u793A\u6570\u636E\u4E0D\u8BA1\u5165\uFF09",
     request: object({
@@ -9404,6 +11142,11 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
       handoffRate: number2(),
       messageTotal: number2(),
       ticketOpen: number2(),
+      callsTotal: number2(),
+      callsMissed: number2(),
+      slaResolveRate: number2().nullable(),
+      slaResolvedCount: number2(),
+      slaOverdueOpen: number2(),
       memberStats: object({
         totalMembers: number2(),
         byLevel: array(object({ level: number2(), name: string2(), count: number2() })),
@@ -9628,6 +11371,23 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
         handoffRate: cur.handoffRate,
         messageTotal: cur.messageTotal,
         ticketOpen: cur.ticketOpen,
+        ...await (async () => {
+          const convIds = new Set(convs.map((c) => c.id));
+          const calls = (await db.select().from(callSessions).limit(5000)).filter((c) => convIds.has(c.conversationId) && inRange(c.createdAt));
+          return {
+            callsTotal: calls.length,
+            callsMissed: calls.filter((c) => c.status === "missed").length
+          };
+        })(),
+        ...(() => {
+          const resolved = tix.filter((t) => (t.status === "\u5DF2\u89E3\u51B3" || t.status === "\u5DF2\u5173\u95ED") && t.slaResolveDueAt);
+          const onTime = resolved.filter((t) => t.slaResolveDueAt && t.updatedAt.getTime() <= t.slaResolveDueAt.getTime()).length;
+          return {
+            slaResolveRate: resolved.length ? Math.round(onTime / resolved.length * 1000) / 10 : null,
+            slaResolvedCount: resolved.length,
+            slaOverdueOpen: tix.filter((t) => t.status !== "\u5DF2\u89E3\u51B3" && t.status !== "\u5DF2\u5173\u95ED" && ticketSlaState(t) === "overdue").length
+          };
+        })(),
         memberStats,
         byChannel: [...channelMap.entries()].map(([name, value]) => ({ name, value })),
         trend,
@@ -9881,6 +11641,879 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
         phrases: demoPh.length,
         total: convIds.length + ticketIds.length + demoKb.length + demoPh.length
       };
+    }
+  }),
+  sendImageMessage: defineAction({
+    description: "\u53D1\u9001\u56FE\u7247\u6D88\u606F\uFF1A\u8BBF\u5BA2\u4E0E\u5BA2\u670D\u90FD\u53EF\u53D1\uFF08senderRole=agent \u987B\u767B\u5F55\u4E14\u53D7\u62A2\u63A5\u4FDD\u62A4\uFF0C\u8BBF\u5BA2\u51ED conversationId\uFF09\uFF1B\u4E0A\u4F20\u56FE\u7247\u5B58\u5165 blobs\uFF08JPG/PNG/WebP/GIF\uFF0C\u6700\u5927 5MB\uFF09\uFF0C\u6216\u4F20 sticker \u53D1\u5C0F\u805A\u8868\u60C5\uFF1B\u6D88\u606F kind=image\u3001body \u4E3A\u300C[\u56FE\u7247]\u300D/\u300C[\u8868\u60C5]\u300D",
+    request: object({
+      sessionToken: sessionTokenField,
+      conversationId: number2().int().positive(),
+      senderRole: _enum(["visitor", "agent"]).optional(),
+      sticker: _enum(["hello", "happy", "ok", "thanks", "sorry", "thinking", "confused", "cheering", "bye", "love", "working", "goodnight"]).optional(),
+      dataBase64: string2().max(7200000).default(""),
+      mimeType: _enum(["image/jpeg", "image/png", "image/webp", "image/gif"]).default("image/png")
+    }),
+    response: object({ ok: boolean2(), messageId: number2(), imageUrl: string2() }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const conv = (await db.select().from(conversations).where(eq(conversations.id, args.conversationId)))[0];
+      if (!conv)
+        throw new Error("\u5BF9\u8BDD\u4E0D\u5B58\u5728");
+      const { role, authUser } = await resolvePartyRole(ctx, args.sessionToken, args.senderRole);
+      let imageUrl = "";
+      let body = "[\u56FE\u7247]";
+      if (args.sticker) {
+        imageUrl = `sticker:${args.sticker}`;
+        body = "[\u8868\u60C5]";
+      } else {
+        if (!args.dataBase64)
+          throw new Error("\u8BF7\u9009\u62E9\u8981\u53D1\u9001\u7684\u56FE\u7247");
+        let binary;
+        try {
+          binary = atob(args.dataBase64);
+        } catch {
+          throw new Error("\u56FE\u7247\u6570\u636E\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9\u56FE\u7247");
+        }
+        if (binary.length > 5 * 1024 * 1024)
+          throw new Error("\u56FE\u7247\u4E0D\u80FD\u8D85\u8FC7 5MB\uFF0C\u8BF7\u6362\u4E00\u5F20\u8F83\u5C0F\u7684\u56FE\u7247");
+        if (binary.length === 0)
+          throw new Error("\u56FE\u7247\u4E3A\u7A7A\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9\u56FE\u7247");
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0;i < binary.length; i++)
+          bytes[i] = binary.charCodeAt(i);
+        const ext = args.mimeType === "image/png" ? "png" : args.mimeType === "image/webp" ? "webp" : args.mimeType === "image/gif" ? "gif" : "jpg";
+        const key = `chat-images/${args.conversationId}/${Date.now()}-${bytesToHex(crypto.getRandomValues(new Uint8Array(6)))}.${ext}`;
+        await ctx.blobs.put(key, bytes, { contentType: args.mimeType });
+        imageUrl = await ctx.blobs.getUrl(key);
+      }
+      if (role === "agent") {
+        const agentName = authUser?.agentName ?? "\u5BA2\u670D";
+        if (conv.status === "active" && conv.assignee && conv.assignee !== agentName) {
+          throw new Error(`\u5DF2\u88AB ${conv.assignee} \u63A5\u5165`);
+        }
+        if (conv.status !== "active")
+          assertCanAccept(await loadSettings(ctx));
+        const messageId = await addMessage(ctx, conv.id, "agent", body, undefined, "", { kind: "image", imageUrl });
+        await db.update(conversations).set({
+          status: "active",
+          assignee: conv.assignee || agentName,
+          unread: 0,
+          snoozedUntil: null,
+          updatedAt: new Date
+        }).where(eq(conversations.id, conv.id));
+        ctx.invalidateQueries();
+        return { ok: true, messageId, imageUrl };
+      }
+      const messageId = await addMessage(ctx, conv.id, "visitor", body, undefined, "", { kind: "image", imageUrl });
+      if (conv.status === "closed") {
+        const handoff = await buildHandoff(ctx, conv.id, body, "\u8BBF\u5BA2\u5728\u5DF2\u7ED3\u675F\u5BF9\u8BDD\u4E2D\u7EE7\u7EED\u7559\u8A00\uFF0C\u91CD\u65B0\u8F6C\u4EBA\u5DE5");
+        await db.update(conversations).set({ status: "waiting", unread: conv.unread + 1, updatedAt: new Date, ...handoff }).where(eq(conversations.id, conv.id));
+        await addMessage(ctx, conv.id, "system", "\u5BF9\u8BDD\u5DF2\u91CD\u65B0\u5F00\u542F\uFF0C\u7B49\u5F85\u5BA2\u670D\u63A5\u5165");
+      } else {
+        const wake = conv.status === "snoozed" ? { status: "waiting", snoozedUntil: null } : {};
+        await db.update(conversations).set({ unread: conv.unread + 1, updatedAt: new Date, ...wake }).where(eq(conversations.id, conv.id));
+      }
+      ctx.invalidateQueries();
+      return { ok: true, messageId, imageUrl };
+    }
+  }),
+  getPayStatus: defineAction({
+    description: "\u8BFB\u53D6\u652F\u4ED8\u6E20\u9053\u662F\u5426\u5DF2\u914D\u7F6E\uFF08\u8BBF\u5BA2\u7AEF\u8F6C\u8D26/\u7EA2\u5305\u5165\u53E3\u7F6E\u7070\u5224\u65AD\u7528\uFF0C\u53EA\u56DE\u662F\u5426\u914D\u7F6E\u4E0E\u6E20\u9053\u540D\uFF0C\u4E0D\u56DE\u5546\u6237\u53F7\u4E0E\u5BC6\u94A5\uFF09",
+    request: object({ sessionToken: sessionTokenField }),
+    response: object({ configured: boolean2(), provider: _enum(["none", "wechat", "alipay"]) }),
+    async handler(ctx) {
+      const pay = await loadPayConfig(ctx);
+      return { configured: payConfigured(pay), provider: pay.provider };
+    }
+  }),
+  startCall: defineAction({
+    description: "\u53D1\u8D77\u8BED\u97F3/\u89C6\u9891\u901A\u8BDD\uFF1A\u5EFA ringing \u4F1A\u8BDD\u5E76\u8FFD\u52A0\u7CFB\u7EDF\u6D88\u606F\uFF1B\u540C\u4E00\u4F1A\u8BDD\u5DF2\u6709\u54CD\u94C3\u4E2D\u6216\u8FDB\u884C\u4E2D\u7684\u901A\u8BDD\u65F6\u62D2\u7EDD\u65B0\u5EFA\u3002callerRole=agent \u987B\u767B\u5F55\uFF0C\u8BBF\u5BA2\u4FA7\u51ED conversationId \u53D1\u8D77",
+    request: object({
+      sessionToken: sessionTokenField,
+      conversationId: number2().int().positive(),
+      type: _enum(["voice", "video"]),
+      callerRole: _enum(["visitor", "agent"]).optional()
+    }),
+    response: object({ call: callOut }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const conv = (await db.select().from(conversations).where(eq(conversations.id, args.conversationId)))[0];
+      if (!conv)
+        throw new Error("\u5BF9\u8BDD\u4E0D\u5B58\u5728");
+      if (conv.status === "closed")
+        throw new Error("\u5BF9\u8BDD\u5DF2\u7ED3\u675F\uFF0C\u65E0\u6CD5\u53D1\u8D77\u901A\u8BDD");
+      const { role, authUser } = await resolvePartyRole(ctx, args.sessionToken, args.callerRole);
+      const ongoing = (await db.select().from(callSessions).where(eq(callSessions.conversationId, args.conversationId)).orderBy(desc(callSessions.id)).limit(20)).find((c) => c.status === "ringing" || c.status === "accepted");
+      if (ongoing) {
+        throw new Error(ongoing.status === "ringing" ? "\u5DF2\u6709\u901A\u8BDD\u54CD\u94C3\u4E2D\uFF0C\u8BF7\u5148\u5904\u7406\u540E\u518D\u53D1\u8D77" : "\u5DF2\u6709\u901A\u8BDD\u8FDB\u884C\u4E2D\uFF0C\u8BF7\u5148\u7ED3\u675F\u540E\u518D\u53D1\u8D77");
+      }
+      const callerName = role === "agent" ? authUser?.agentName ?? "\u5BA2\u670D" : conv.visitorName;
+      const calleeName = role === "agent" ? conv.visitorName : conv.assignee || "\u5BA2\u670D";
+      const inserted = await db.insert(callSessions).values({
+        conversationId: args.conversationId,
+        type: args.type,
+        callerRole: role,
+        callerName,
+        calleeName,
+        status: "ringing"
+      }).returning();
+      const row = inserted[0];
+      if (!row)
+        throw new Error("\u53D1\u8D77\u901A\u8BDD\u5931\u8D25");
+      await addMessage(ctx, args.conversationId, "system", `${callerName} \u53D1\u8D77\u4E86${args.type === "video" ? "\u89C6\u9891" : "\u8BED\u97F3"}\u901A\u8BDD`);
+      ctx.invalidateQueries();
+      return { call: callToOut(row) };
+    }
+  }),
+  sendCallSignal: defineAction({
+    description: "\u53D1\u9001 WebRTC \u4FE1\u4EE4\uFF08offer/answer/ice-candidate/bye\uFF0Cpayload \u4E3A\u6587\u672C JSON\uFF09\uFF1Bsender=agent \u987B\u767B\u5F55",
+    request: object({
+      sessionToken: sessionTokenField,
+      sessionId: number2().int().positive(),
+      sender: _enum(["visitor", "agent"]),
+      kind: _enum(["offer", "answer", "ice-candidate", "bye"]),
+      payload: string2().max(30000).default("")
+    }),
+    response: object({
+      signal: object({
+        id: number2(),
+        sessionId: number2(),
+        sender: _enum(["visitor", "agent"]),
+        kind: _enum(["offer", "answer", "ice-candidate", "bye"]),
+        payload: string2(),
+        createdAt: string2()
+      })
+    }),
+    async handler(ctx, args) {
+      if (args.sender === "agent")
+        await requireAuth(ctx, args.sessionToken);
+      const call = await getCallRow(ctx, args.sessionId);
+      if (call.status !== "ringing" && call.status !== "accepted" && args.kind !== "bye") {
+        throw new Error("\u901A\u8BDD\u5DF2\u7ED3\u675F\uFF0C\u65E0\u6CD5\u53D1\u9001\u4FE1\u4EE4");
+      }
+      if (args.payload) {
+        try {
+          JSON.parse(args.payload);
+        } catch {
+          throw new Error("\u4FE1\u4EE4 payload \u5FC5\u987B\u662F JSON \u6587\u672C");
+        }
+      }
+      const db = ctx.db();
+      const inserted = await db.insert(callSignals).values({
+        sessionId: args.sessionId,
+        sender: args.sender,
+        kind: args.kind,
+        payload: args.payload
+      }).returning();
+      const row = inserted[0];
+      if (!row)
+        throw new Error("\u53D1\u9001\u4FE1\u4EE4\u5931\u8D25");
+      return {
+        signal: {
+          id: row.id,
+          sessionId: row.sessionId,
+          sender: row.sender,
+          kind: row.kind,
+          payload: row.payload,
+          createdAt: row.createdAt.toISOString()
+        }
+      };
+    }
+  }),
+  getCallSignals: defineAction({
+    description: "\u589E\u91CF\u62C9\u53D6 WebRTC \u4FE1\u4EE4\uFF08afterId \u4E4B\u540E\uFF0CfromRole \u53EF\u53EA\u53D6\u5BF9\u65B9\u4FE1\u4EE4\uFF09\uFF0C\u540C\u65F6\u8FD4\u56DE\u901A\u8BDD\u5F53\u524D\u72B6\u6001\u4F9B\u8F6E\u8BE2\u63A5\u542C/\u62D2\u7EDD/\u7ED3\u675F",
+    request: object({
+      sessionToken: sessionTokenField,
+      sessionId: number2().int().positive(),
+      afterId: number2().int().min(0).default(0),
+      fromRole: _enum(["visitor", "agent"]).optional()
+    }),
+    response: object({
+      call: callOut,
+      signals: array(object({
+        id: number2(),
+        sessionId: number2(),
+        sender: _enum(["visitor", "agent"]),
+        kind: _enum(["offer", "answer", "ice-candidate", "bye"]),
+        payload: string2(),
+        createdAt: string2()
+      }))
+    }),
+    async handler(ctx, args) {
+      const call = await getCallRow(ctx, args.sessionId);
+      const db = ctx.db();
+      const rows = await db.select().from(callSignals).where(eq(callSignals.sessionId, args.sessionId)).orderBy(asc(callSignals.id)).limit(500);
+      const signals = rows.filter((r) => r.id > args.afterId && (!args.fromRole || r.sender === args.fromRole)).slice(0, 200).map((r) => ({
+        id: r.id,
+        sessionId: r.sessionId,
+        sender: r.sender,
+        kind: r.kind,
+        payload: r.payload,
+        createdAt: r.createdAt.toISOString()
+      }));
+      return { call: callToOut(call), signals };
+    }
+  }),
+  acceptCall: defineAction({
+    description: "\u63A5\u542C\u901A\u8BDD\uFF1Aringing \u7F6E accepted \u5E76\u8BB0\u5F55\u63A5\u542C\u65F6\u523B\uFF1B\u5DF2\u63A5\u542C\u65F6\u5E42\u7B49\u8FD4\u56DE",
+    request: object({
+      sessionToken: sessionTokenField,
+      sessionId: number2().int().positive()
+    }),
+    response: object({ call: callOut }),
+    async handler(ctx, args) {
+      const call = await getCallRow(ctx, args.sessionId);
+      if (call.status === "accepted")
+        return { call: callToOut(call) };
+      if (call.status !== "ringing")
+        throw new Error("\u901A\u8BDD\u72B6\u6001\u5DF2\u53D8\u5316\uFF0C\u65E0\u6CD5\u63A5\u542C");
+      const db = ctx.db();
+      const updated = await db.update(callSessions).set({ status: "accepted", startedAt: new Date }).where(eq(callSessions.id, args.sessionId)).returning();
+      ctx.invalidateQueries();
+      return { call: callToOut(updated[0] ?? call) };
+    }
+  }),
+  rejectCall: defineAction({
+    description: "\u62D2\u7EDD\u901A\u8BDD\uFF1Aringing \u7F6E rejected \u5E76\u8FFD\u52A0\u7CFB\u7EDF\u6D88\u606F\u300C\u5BF9\u65B9\u672A\u63A5\u542C\u300D\uFF1B\u5DF2\u62D2\u7EDD\u65F6\u5E42\u7B49\u8FD4\u56DE",
+    request: object({
+      sessionToken: sessionTokenField,
+      sessionId: number2().int().positive()
+    }),
+    response: object({ call: callOut }),
+    async handler(ctx, args) {
+      const call = await getCallRow(ctx, args.sessionId);
+      if (call.status === "rejected")
+        return { call: callToOut(call) };
+      if (call.status !== "ringing")
+        throw new Error("\u901A\u8BDD\u72B6\u6001\u5DF2\u53D8\u5316\uFF0C\u65E0\u6CD5\u62D2\u7EDD");
+      const db = ctx.db();
+      const updated = await db.update(callSessions).set({ status: "rejected", endedAt: new Date, durationSeconds: 0 }).where(eq(callSessions.id, args.sessionId)).returning();
+      await addMessage(ctx, call.conversationId, "system", "\u5BF9\u65B9\u672A\u63A5\u542C");
+      ctx.invalidateQueries();
+      return { call: callToOut(updated[0] ?? call) };
+    }
+  }),
+  endCall: defineAction({
+    description: "\u7ED3\u675F\u901A\u8BDD\uFF1A\u5DF2\u63A5\u542C\u7F6E ended \u5E76\u6309\u63A5\u542C\u65F6\u957F\u8FFD\u52A0\u7CFB\u7EDF\u6D88\u606F\u300C\u901A\u8BDD\u7ED3\u675F\uFF0C\u65F6\u957F X \u5206 X \u79D2\u300D\uFF1B\u54CD\u94C3\u4E2D\u7ED3\u675F\uFF0860 \u79D2\u65E0\u5E94\u7B54\u7531\u8C03\u7528\u65B9\u89E6\u53D1\uFF09\u7F6E missed \u5E76\u8FFD\u52A0\u300C\u5BF9\u65B9\u672A\u63A5\u542C\u300D\uFF1B\u5DF2\u7ED3\u675F\u65F6\u5E42\u7B49\u8FD4\u56DE",
+    request: object({
+      sessionToken: sessionTokenField,
+      sessionId: number2().int().positive()
+    }),
+    response: object({ call: callOut }),
+    async handler(ctx, args) {
+      const call = await getCallRow(ctx, args.sessionId);
+      if (call.status === "ended" || call.status === "rejected" || call.status === "missed") {
+        return { call: callToOut(call) };
+      }
+      const db = ctx.db();
+      const now = new Date;
+      if (call.status === "ringing") {
+        const updated = await db.update(callSessions).set({ status: "missed", endedAt: now, durationSeconds: 0 }).where(eq(callSessions.id, args.sessionId)).returning();
+        await addMessage(ctx, call.conversationId, "system", "\u5BF9\u65B9\u672A\u63A5\u542C");
+        ctx.invalidateQueries();
+        return { call: callToOut(updated[0] ?? call) };
+      }
+      const startedMs = (call.startedAt ?? call.createdAt).getTime();
+      const durationSeconds = Math.max(0, Math.round((now.getTime() - startedMs) / 1000));
+      const updated = await db.update(callSessions).set({ status: "ended", endedAt: now, durationSeconds }).where(eq(callSessions.id, args.sessionId)).returning();
+      await addMessage(ctx, call.conversationId, "system", `\u901A\u8BDD\u7ED3\u675F\uFF0C\u65F6\u957F ${Math.floor(durationSeconds / 60)} \u5206 ${durationSeconds % 60} \u79D2`);
+      ctx.invalidateQueries();
+      return { call: callToOut(updated[0] ?? call) };
+    }
+  }),
+  listCallHistory: defineAction({
+    description: "\u6309\u4F1A\u8BDD\u8FD4\u56DE\u901A\u8BDD\u8BB0\u5F55\uFF08\u5012\u5E8F\uFF0C\u542B\u54CD\u94C3\u4E2D\u7684\u901A\u8BDD\uFF0C\u4F9B\u88AB\u53EB\u65B9\u8F6E\u8BE2\u6765\u7535\uFF09",
+    request: object({
+      sessionToken: sessionTokenField,
+      conversationId: number2().int().positive()
+    }),
+    response: object({ items: array(callOut) }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const rows = await db.select().from(callSessions).where(eq(callSessions.conversationId, args.conversationId)).orderBy(desc(callSessions.id)).limit(100);
+      return { items: rows.map(callToOut) };
+    }
+  }),
+  createChatTransfer: defineAction({
+    description: "\u804A\u5929\u5185\u53D1\u8F6C\u8D26/\u7EA2\u5305\uFF08amount \u4E3A\u5143\uFF0C\u7EA2\u5305\u5355\u7B14\u4E0A\u9650 200 \u5143\u3001\u8F6C\u8D26\u5355\u7B14\u4E0A\u9650 5000 \u5143\uFF09\uFF1A\u652F\u4ED8\u6E20\u9053\u672A\u914D\u7F6E\u65F6\u76F4\u63A5\u62A5\u9519\u4E14\u4E0D\u5EFA\u4EFB\u4F55\u8BB0\u5F55\uFF1B\u5DF2\u914D\u7F6E\u65F6\u5EFA\u5F85\u9886\u53D6\u8BB0\u5F55\u3001\u5199\u8D26\u672C\u5E76\u8FFD\u52A0\u4F1A\u8BDD\u6D88\u606F\u5361\u7247",
+    request: object({
+      sessionToken: sessionTokenField,
+      conversationId: number2().int().positive(),
+      kind: _enum(["transfer", "redpacket"]),
+      amount: number2().positive(),
+      message: string2().trim().max(100).default(""),
+      senderRole: _enum(["visitor", "agent"]).optional()
+    }),
+    response: object({ transfer: chatTransferOut }),
+    async handler(ctx, args) {
+      const pay = await loadPayConfig(ctx);
+      if (!payConfigured(pay))
+        throw new Error(PAY_NOT_CONFIGURED);
+      const amountCents = Math.round(args.amount * 100);
+      if (Math.abs(args.amount * 100 - amountCents) > 0.000001) {
+        throw new Error("\u91D1\u989D\u6700\u591A\u4FDD\u7559\u4E24\u4F4D\u5C0F\u6570");
+      }
+      const limitCents = args.kind === "redpacket" ? 20000 : 500000;
+      if (amountCents > limitCents) {
+        throw new Error(args.kind === "redpacket" ? "\u7EA2\u5305\u5355\u7B14\u4E0A\u9650 200 \u5143" : "\u8F6C\u8D26\u5355\u7B14\u4E0A\u9650 5000 \u5143");
+      }
+      const db = ctx.db();
+      const conv = (await db.select().from(conversations).where(eq(conversations.id, args.conversationId)))[0];
+      if (!conv)
+        throw new Error("\u5BF9\u8BDD\u4E0D\u5B58\u5728");
+      const { role, authUser } = await resolvePartyRole(ctx, args.sessionToken, args.senderRole);
+      const senderName = role === "agent" ? authUser?.agentName ?? "\u5BA2\u670D" : conv.visitorName;
+      const receiverName = role === "agent" ? conv.visitorName : conv.assignee || "\u5BA2\u670D";
+      const inserted = await db.insert(chatTransfers).values({
+        conversationId: args.conversationId,
+        senderRole: role,
+        senderName,
+        receiverName,
+        kind: args.kind,
+        amountCents,
+        message: args.message,
+        status: "pending"
+      }).returning();
+      const row = inserted[0];
+      if (!row)
+        throw new Error("\u521B\u5EFA\u8F6C\u8D26\u5931\u8D25");
+      const label = args.kind === "redpacket" ? "\u7EA2\u5305" : "\u8F6C\u8D26";
+      await addLedger(ctx, {
+        refType: args.kind,
+        refId: row.id,
+        direction: "in",
+        amountCents,
+        reason: `\u804A\u5929${label}\u5F85\u9886\u53D6`,
+        operator: senderName,
+        status: "pending"
+      });
+      await addMessage(ctx, args.conversationId, role, `${label} ${yuanText(amountCents)} \u5F85\u9886\u53D6${args.message ? `\uFF1A${args.message}` : ""}`);
+      ctx.invalidateQueries();
+      return { transfer: chatTransferToOut(row) };
+    }
+  }),
+  listChatTransfers: defineAction({
+    description: "\u6309\u4F1A\u8BDD\u8FD4\u56DE\u8F6C\u8D26/\u7EA2\u5305\u8BB0\u5F55\uFF08\u5012\u5E8F\uFF09\uFF1B\u8BFB\u53D6\u65F6\u628A\u8D85\u8FC7 24 \u5C0F\u65F6\u672A\u9886\u53D6\u7684\u7F6E\u4E3A\u5DF2\u8FC7\u671F\u5E76\u8FFD\u52A0\u9000\u56DE\u7CFB\u7EDF\u6D88\u606F",
+    request: object({
+      sessionToken: sessionTokenField,
+      conversationId: number2().int().positive()
+    }),
+    response: object({ items: array(chatTransferOut) }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      let rows = await db.select().from(chatTransfers).where(eq(chatTransfers.conversationId, args.conversationId)).orderBy(desc(chatTransfers.id)).limit(100);
+      let changed = false;
+      for (const row of rows) {
+        if (await expireChatTransferIfNeeded(ctx, row))
+          changed = true;
+      }
+      if (changed) {
+        rows = await db.select().from(chatTransfers).where(eq(chatTransfers.conversationId, args.conversationId)).orderBy(desc(chatTransfers.id)).limit(100);
+        ctx.invalidateQueries();
+      }
+      return { items: rows.map(chatTransferToOut) };
+    }
+  }),
+  claimChatTransfer: defineAction({
+    description: "\u9886\u53D6\u8F6C\u8D26/\u7EA2\u5305\uFF1A\u7F6E claimed\uFF08\u5DF2\u9886\u53D6\u5F85\u6253\u6B3E\uFF09\u5E76\u5199\u8D26\u672C\u5F85\u5904\u7406\u8BB0\u5F55\uFF1B\u53D1\u8D77\u4EBA\u4E0D\u80FD\u9886\u53D6\u81EA\u5DF1\u7684\uFF0C\u5BA2\u670D\u9886\u53D6\u987B\u767B\u5F55\uFF1B\u8D85\u8FC7 24 \u5C0F\u65F6\u672A\u9886\u53D6\u81EA\u52A8\u8FC7\u671F\u9000\u56DE",
+    request: object({
+      sessionToken: sessionTokenField,
+      transferId: number2().int().positive(),
+      claimerRole: _enum(["visitor", "agent"]).optional()
+    }),
+    response: object({ transfer: chatTransferOut }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const row = (await db.select().from(chatTransfers).where(eq(chatTransfers.id, args.transferId)))[0];
+      if (!row)
+        throw new Error("\u8F6C\u8D26\u8BB0\u5F55\u4E0D\u5B58\u5728");
+      const label = row.kind === "redpacket" ? "\u7EA2\u5305" : "\u8F6C\u8D26";
+      if (await expireChatTransferIfNeeded(ctx, row)) {
+        throw new Error(`${label}\u8D85\u8FC7 24 \u5C0F\u65F6\u672A\u9886\u53D6\uFF0C\u5DF2\u8FC7\u671F\u9000\u56DE`);
+      }
+      if (row.status !== "pending") {
+        throw new Error(row.status === "claimed" || row.status === "paid" ? `${label}\u5DF2\u88AB\u9886\u53D6` : `${label}\u72B6\u6001\u5DF2\u53D8\u5316\uFF0C\u65E0\u6CD5\u9886\u53D6`);
+      }
+      const claimerRole = args.claimerRole ?? (row.senderRole === "visitor" ? "agent" : "visitor");
+      if (claimerRole === row.senderRole) {
+        throw new Error(`\u4E0D\u80FD\u9886\u53D6\u81EA\u5DF1\u53D1\u9001\u7684${label}`);
+      }
+      let claimerName = row.receiverName;
+      if (claimerRole === "agent") {
+        const authUser = await requireAuth(ctx, args.sessionToken);
+        if (row.receiverName !== "\u5BA2\u670D" && authUser.role !== "admin" && authUser.agentName !== row.receiverName) {
+          throw new Error(`\u8BE5${label}\u6307\u5B9A\u7531 ${row.receiverName} \u9886\u53D6`);
+        }
+        claimerName = authUser.agentName;
+      }
+      const updated = await db.update(chatTransfers).set({ status: "claimed", claimedAt: new Date }).where(eq(chatTransfers.id, row.id)).returning();
+      await addLedger(ctx, {
+        refType: row.kind,
+        refId: row.id,
+        direction: "out",
+        amountCents: row.amountCents,
+        reason: `\u804A\u5929${label}\u5DF2\u9886\u53D6\u5F85\u6253\u6B3E`,
+        operator: claimerName,
+        status: "pending"
+      });
+      await addMessage(ctx, row.conversationId, "system", `${label} ${yuanText(row.amountCents)} \u5DF2\u88AB\u9886\u53D6\uFF0C\u5F85\u6253\u6B3E`);
+      ctx.invalidateQueries();
+      return { transfer: chatTransferToOut(updated[0] ?? row) };
+    }
+  }),
+  returnChatTransfer: defineAction({
+    description: "\u53D1\u8D77\u4EBA\u9000\u56DE\u672A\u9886\u53D6\u7684\u8F6C\u8D26/\u7EA2\u5305\uFF1A\u7F6E returned\u3001\u5199\u8D26\u672C\u5E76\u8FFD\u52A0\u7CFB\u7EDF\u6D88\u606F\uFF1B\u5DF2\u88AB\u9886\u53D6\u540E\u4E0D\u80FD\u9000\u56DE",
+    request: object({
+      sessionToken: sessionTokenField,
+      transferId: number2().int().positive(),
+      role: _enum(["visitor", "agent"]).optional()
+    }),
+    response: object({ transfer: chatTransferOut }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const row = (await db.select().from(chatTransfers).where(eq(chatTransfers.id, args.transferId)))[0];
+      if (!row)
+        throw new Error("\u8F6C\u8D26\u8BB0\u5F55\u4E0D\u5B58\u5728");
+      const label = row.kind === "redpacket" ? "\u7EA2\u5305" : "\u8F6C\u8D26";
+      if (await expireChatTransferIfNeeded(ctx, row)) {
+        throw new Error(`${label}\u8D85\u8FC7 24 \u5C0F\u65F6\u672A\u9886\u53D6\uFF0C\u5DF2\u81EA\u52A8\u8FC7\u671F\u9000\u56DE`);
+      }
+      if (row.status !== "pending")
+        throw new Error(`${label}\u5DF2\u88AB\u9886\u53D6\u6216\u72B6\u6001\u5DF2\u53D8\u5316\uFF0C\u65E0\u6CD5\u9000\u56DE`);
+      const role = args.role ?? row.senderRole;
+      if (role !== row.senderRole)
+        throw new Error(`\u53EA\u6709\u53D1\u8D77\u4EBA\u53EF\u4EE5\u9000\u56DE${label}`);
+      if (role === "agent") {
+        const authUser = await requireAuth(ctx, args.sessionToken);
+        if (authUser.role !== "admin" && authUser.agentName !== row.senderName) {
+          throw new Error(`\u53EA\u6709\u53D1\u8D77\u4EBA ${row.senderName} \u53EF\u4EE5\u9000\u56DE${label}`);
+        }
+      }
+      const updated = await db.update(chatTransfers).set({ status: "returned" }).where(eq(chatTransfers.id, row.id)).returning();
+      const inLedger = await latestLedger(ctx, row.kind, row.id, "in");
+      if (inLedger && inLedger.status === "pending")
+        await setLedgerStatus(ctx, inLedger.id, "completed");
+      await addLedger(ctx, {
+        refType: row.kind,
+        refId: row.id,
+        direction: "out",
+        amountCents: row.amountCents,
+        reason: `\u804A\u5929${label}\u9000\u56DE\u53D1\u9001\u65B9`,
+        operator: row.senderName,
+        status: "completed"
+      });
+      await addMessage(ctx, row.conversationId, "system", `${label} ${yuanText(row.amountCents)} \u5DF2\u9000\u56DE`);
+      ctx.invalidateQueries();
+      return { transfer: chatTransferToOut(updated[0] ?? row) };
+    }
+  }),
+  executeTransferPayout: defineAction({
+    description: "\u7BA1\u7406\u5458\u5BF9\u5DF2\u9886\u53D6\u7684\u8F6C\u8D26/\u7EA2\u5305\u6267\u884C\u6E20\u9053\u6253\u6B3E\uFF08\u652F\u4ED8\u5B9D\u586B\u6536\u6B3E\u65B9\u652F\u4ED8\u5B9D\u8D26\u53F7\u3001\u5FAE\u4FE1\u586B\u6536\u6B3E\u65B9 openid \u4E8E payeeAccount\uFF09\uFF1A\u6210\u529F\u7F6E paid \u5199\u6E20\u9053\u4EA4\u6613\u53F7\u4E0E\u8D26\u672C\u5DF2\u5B8C\u6210\uFF0C\u5931\u8D25\u7F6E failed \u5199\u660E\u539F\u56E0\uFF1B\u672A\u914D\u7F6E\u6E20\u9053\u660E\u786E\u62A5\u9519\u4E0D\u4F2A\u9020\u5230\u8D26",
+    request: object({
+      sessionToken: sessionTokenField,
+      transferId: number2().int().positive(),
+      payeeAccount: string2().trim().max(120).default("")
+    }),
+    response: object({ ok: boolean2(), transfer: chatTransferOut, message: string2() }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken, { admin: true });
+      const pay = await loadPayConfig(ctx);
+      if (!payConfigured(pay))
+        throw new Error(PAY_NOT_CONFIGURED);
+      const db = ctx.db();
+      const row = (await db.select().from(chatTransfers).where(eq(chatTransfers.id, args.transferId)))[0];
+      if (!row)
+        throw new Error("\u8F6C\u8D26\u8BB0\u5F55\u4E0D\u5B58\u5728");
+      const label = row.kind === "redpacket" ? "\u7EA2\u5305" : "\u8F6C\u8D26";
+      if (row.status !== "claimed" && row.status !== "failed") {
+        throw new Error(row.status === "paid" ? `${label}\u5DF2\u6253\u6B3E\u5B8C\u6210` : `${label}\u5C1A\u672A\u88AB\u9886\u53D6\uFF0C\u65E0\u6CD5\u6253\u6B3E`);
+      }
+      const outLedger = await latestLedger(ctx, row.kind, row.id, "out");
+      const ledgerId = outLedger && outLedger.status !== "completed" ? outLedger.id : await addLedger(ctx, {
+        refType: row.kind,
+        refId: row.id,
+        direction: "out",
+        amountCents: row.amountCents,
+        reason: `\u804A\u5929${label}\u6253\u6B3E`,
+        operator: authUser.agentName,
+        status: "processing"
+      });
+      await setLedgerStatus(ctx, ledgerId, "processing");
+      const result = await providerPayout(pay, {
+        outBizNo: `juzhong-transfer-${row.id}`,
+        amountCents: row.amountCents,
+        payeeAccount: args.payeeAccount,
+        payeeName: row.receiverName === "\u5BA2\u670D" ? "" : row.receiverName,
+        remark: `\u804A\u5929${label}\u6253\u6B3E`
+      });
+      if (result.ok) {
+        const updated = await db.update(chatTransfers).set({ status: "paid", providerRef: result.providerRef, failureReason: "" }).where(eq(chatTransfers.id, row.id)).returning();
+        await setLedgerStatus(ctx, ledgerId, "completed");
+        const inLedger = await latestLedger(ctx, row.kind, row.id, "in");
+        if (inLedger && inLedger.status !== "completed")
+          await setLedgerStatus(ctx, inLedger.id, "completed");
+        await addMessage(ctx, row.conversationId, "system", `${label} ${yuanText(row.amountCents)} \u6253\u6B3E\u5B8C\u6210`);
+        ctx.invalidateQueries();
+        return { ok: true, transfer: chatTransferToOut(updated[0] ?? row), message: "\u6253\u6B3E\u5B8C\u6210" };
+      }
+      const updated = await db.update(chatTransfers).set({ status: "failed", failureReason: result.failureReason }).where(eq(chatTransfers.id, row.id)).returning();
+      await setLedgerStatus(ctx, ledgerId, "failed", result.failureReason);
+      const failedInLedger = await latestLedger(ctx, row.kind, row.id, "in");
+      if (failedInLedger && failedInLedger.status !== "completed") {
+        await setLedgerStatus(ctx, failedInLedger.id, "failed", result.failureReason);
+      }
+      ctx.invalidateQueries();
+      return { ok: false, transfer: chatTransferToOut(updated[0] ?? row), message: result.failureReason };
+    }
+  }),
+  listTransactions: defineAction({
+    description: "\u67E5\u8BE2\u8BA2\u5355/\u4EA4\u6613\u8BB0\u5F55\uFF08\u7BA1\u7406\u5458\u4E0E\u666E\u901A\u5BA2\u670D\u5747\u53EF\u53EA\u8BFB\u67E5\u770B\uFF0C\u53EF\u6309\u72B6\u6001\u4E0E\u5173\u952E\u8BCD\u7B5B\u9009\uFF09",
+    request: object({
+      sessionToken: sessionTokenField,
+      status: _enum(["paid", "refunded", "partially_refunded", "deducted"]).optional(),
+      search: string2().trim().max(80).default("")
+    }),
+    response: object({ items: array(transactionOut) }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db();
+      const rows = await db.select().from(transactions).orderBy(desc(transactions.id)).limit(500);
+      const kw = args.search.toLowerCase();
+      const items = rows.filter((r) => (!args.status || r.status === args.status) && (!kw || [r.orderNo, r.sellerName, r.buyerName, r.productName].some((v) => v.toLowerCase().includes(kw))));
+      return { items: items.map(transactionToOut) };
+    }
+  }),
+  createTransaction: defineAction({
+    description: "\u7BA1\u7406\u5458\u65B0\u589E\u8BA2\u5355/\u4EA4\u6613\u8BB0\u5F55\uFF08\u51FA\u552E\u65B9\u3001\u8D2D\u4E70\u65B9\u3001\u5546\u54C1\u3001\u91D1\u989D\u5FC5\u586B\uFF0CamountCents \u4E3A\u6574\u6570\u5206\uFF1B\u8BA2\u5355\u53F7\u53EF\u7A7A\u81EA\u52A8\u751F\u6210\uFF09",
+    request: object({
+      sessionToken: sessionTokenField,
+      orderNo: string2().trim().max(64).default(""),
+      sellerName: string2().trim().min(1, "\u51FA\u552E\u65B9\u4E0D\u80FD\u4E3A\u7A7A").max(60),
+      buyerName: string2().trim().min(1, "\u8D2D\u4E70\u65B9\u4E0D\u80FD\u4E3A\u7A7A").max(60),
+      productName: string2().trim().min(1, "\u5546\u54C1\u4E0D\u80FD\u4E3A\u7A7A").max(120),
+      amountCents: number2().int().positive("\u91D1\u989D\u5FC5\u987B\u5927\u4E8E 0"),
+      status: _enum(["paid", "refunded", "partially_refunded", "deducted"]).default("paid")
+    }),
+    response: object({ transaction: transactionOut }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db();
+      const orderNo = args.orderNo || `JZ${Date.now().toString(36).toUpperCase()}${Math.floor(Math.random() * 1e4).toString().padStart(4, "0")}`;
+      const dup = (await db.select({ id: transactions.id }).from(transactions).where(eq(transactions.orderNo, orderNo)))[0];
+      if (dup)
+        throw new Error(`\u8BA2\u5355\u53F7 ${orderNo} \u5DF2\u5B58\u5728`);
+      const inserted = await db.insert(transactions).values({
+        orderNo,
+        sellerName: args.sellerName,
+        buyerName: args.buyerName,
+        productName: args.productName,
+        amountCents: args.amountCents,
+        status: args.status
+      }).returning();
+      const row = inserted[0];
+      if (!row)
+        throw new Error("\u521B\u5EFA\u8BA2\u5355\u5931\u8D25");
+      ctx.invalidateQueries();
+      return { transaction: transactionToOut(row) };
+    }
+  }),
+  createAfterSale: defineAction({
+    description: "\u521B\u5EFA\u552E\u540E\u5355\uFF08\u9000\u6B3E/\u6263\u6B3E\uFF0Creason \u5FC5\u586B\uFF0CamountCents \u4E3A\u6574\u6570\u5206\uFF1B\u7BA1\u7406\u5458\u4E0E\u666E\u901A\u5BA2\u670D\u5747\u53EF\u63D0\u4EA4\u7533\u8BF7\uFF0C\u6267\u884C\u6253\u6B3E/\u51ED\u8BC1\u786E\u8BA4\u4EC5\u7BA1\u7406\u5458\uFF09\uFF1A\u91D1\u989D\u4E0D\u5F97\u8D85\u8FC7\u8BA2\u5355\u5269\u4F59\u53EF\u9000/\u53EF\u6263\u91D1\u989D\uFF0C\u5355\u7B14\u8D85\u8FC7 1000 \u5143\u9700 confirmed=true \u4E8C\u6B21\u786E\u8BA4\uFF1B\u5EFA\u5355 pending \u5E76\u5199\u8D26\u672C\u5F85\u5904\u7406\u8BB0\u5F55",
+    request: object({
+      sessionToken: sessionTokenField,
+      transactionId: number2().int().positive(),
+      type: _enum(["refund", "deduction"]),
+      amountCents: number2().int().positive("\u91D1\u989D\u5FC5\u987B\u5927\u4E8E 0"),
+      reason: string2().trim().min(1, "\u552E\u540E\u539F\u56E0\u4E0D\u80FD\u4E3A\u7A7A").max(300),
+      confirmed: boolean2().default(false)
+    }),
+    response: object({
+      ok: boolean2(),
+      needConfirm: boolean2(),
+      afterSale: afterSaleOut.nullable(),
+      message: string2()
+    }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db();
+      const tx = (await db.select().from(transactions).where(eq(transactions.id, args.transactionId)))[0];
+      if (!tx)
+        throw new Error("\u8BA2\u5355\u4E0D\u5B58\u5728");
+      const label = args.type === "refund" ? "\u9000\u6B3E" : "\u6263\u6B3E";
+      const existing = await db.select().from(afterSales).where(eq(afterSales.transactionId, args.transactionId)).limit(500);
+      const used = existing.filter((r) => r.type === args.type && r.status !== "failed").reduce((a, r) => a + r.amountCents, 0);
+      const remaining = tx.amountCents - used;
+      if (args.amountCents > remaining) {
+        throw new Error(`${label}\u91D1\u989D\u8D85\u8FC7\u8BA2\u5355\u5269\u4F59\u53EF${args.type === "refund" ? "\u9000" : "\u6263"}\u91D1\u989D ${yuanText(Math.max(0, remaining))}`);
+      }
+      if (args.amountCents > 1e5 && !args.confirmed) {
+        return {
+          ok: false,
+          needConfirm: true,
+          afterSale: null,
+          message: `\u5355\u7B14${label} ${yuanText(args.amountCents)} \u8D85\u8FC7 1000 \u5143\uFF0C\u8BF7\u4E8C\u6B21\u786E\u8BA4\u540E\u91CD\u8BD5`
+        };
+      }
+      const inserted = await db.insert(afterSales).values({
+        transactionId: args.transactionId,
+        type: args.type,
+        amountCents: args.amountCents,
+        reason: args.reason,
+        status: "pending",
+        operator: authUser.agentName
+      }).returning();
+      const row = inserted[0];
+      if (!row)
+        throw new Error("\u521B\u5EFA\u552E\u540E\u5355\u5931\u8D25");
+      await addLedger(ctx, {
+        refType: args.type,
+        refId: row.id,
+        direction: "out",
+        amountCents: args.amountCents,
+        reason: `${label}\uFF1A${args.reason}`,
+        operator: authUser.agentName,
+        status: "pending"
+      });
+      ctx.invalidateQueries();
+      return { ok: true, needConfirm: false, afterSale: afterSaleToOut(row), message: "\u552E\u540E\u5355\u5DF2\u521B\u5EFA\uFF0C\u5F85\u5904\u7406" };
+    }
+  }),
+  executeAfterSalePayout: defineAction({
+    description: "\u7BA1\u7406\u5458\u6309\u552E\u540E\u5355\u6267\u884C\u6E20\u9053\u6253\u6B3E\uFF08\u652F\u4ED8\u5B9D\u586B\u6536\u6B3E\u65B9\u652F\u4ED8\u5B9D\u8D26\u53F7\u3001\u5FAE\u4FE1\u586B\u6536\u6B3E\u65B9 openid \u4E8E payeeAccount\uFF0C\u6536\u6B3E\u65B9\u4E3A\u8D2D\u4E70\u65B9\uFF09\uFF1A\u6210\u529F\u7F6E completed \u5199\u6E20\u9053\u4EA4\u6613\u53F7\u5E76\u56DE\u5199\u8BA2\u5355\u72B6\u6001\uFF0C\u5931\u8D25\u7F6E failed \u5199\u660E\u539F\u56E0\uFF1B\u672A\u914D\u7F6E\u6E20\u9053\u660E\u786E\u62A5\u9519",
+    request: object({
+      sessionToken: sessionTokenField,
+      afterSaleId: number2().int().positive(),
+      payeeAccount: string2().trim().max(120).default("")
+    }),
+    response: object({ ok: boolean2(), afterSale: afterSaleOut, message: string2() }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken, { admin: true });
+      const pay = await loadPayConfig(ctx);
+      if (!payConfigured(pay))
+        throw new Error(PAY_NOT_CONFIGURED);
+      const db = ctx.db();
+      const row = (await db.select().from(afterSales).where(eq(afterSales.id, args.afterSaleId)))[0];
+      if (!row)
+        throw new Error("\u552E\u540E\u5355\u4E0D\u5B58\u5728");
+      if (row.status === "completed")
+        throw new Error("\u552E\u540E\u5355\u5DF2\u5B8C\u6210\uFF0C\u4E0D\u80FD\u91CD\u590D\u6253\u6B3E");
+      if (row.status === "processing")
+        throw new Error("\u552E\u540E\u5355\u5904\u7406\u4E2D\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5");
+      const tx = (await db.select().from(transactions).where(eq(transactions.id, row.transactionId)))[0];
+      const label = row.type === "refund" ? "\u9000\u6B3E" : "\u6263\u6B3E";
+      const outLedger = await latestLedger(ctx, row.type, row.id, "out");
+      const ledgerId = outLedger && outLedger.status !== "completed" ? outLedger.id : await addLedger(ctx, {
+        refType: row.type,
+        refId: row.id,
+        direction: "out",
+        amountCents: row.amountCents,
+        reason: `${label}\uFF1A${row.reason}`,
+        operator: authUser.agentName,
+        status: "processing"
+      });
+      await db.update(afterSales).set({ status: "processing", updatedAt: new Date }).where(eq(afterSales.id, row.id));
+      await setLedgerStatus(ctx, ledgerId, "processing");
+      const result = await providerPayout(pay, {
+        outBizNo: `juzhong-aftersale-${row.id}`,
+        amountCents: row.amountCents,
+        payeeAccount: args.payeeAccount,
+        payeeName: tx?.buyerName ?? "",
+        remark: `\u552E\u540E${label}\uFF1A${row.reason}`
+      });
+      if (result.ok) {
+        const updated = await db.update(afterSales).set({
+          status: "completed",
+          providerRef: result.providerRef,
+          failureReason: "",
+          updatedAt: new Date
+        }).where(eq(afterSales.id, row.id)).returning();
+        await setLedgerStatus(ctx, ledgerId, "completed");
+        await refreshTransactionStatus(ctx, row.transactionId);
+        ctx.invalidateQueries();
+        return { ok: true, afterSale: afterSaleToOut(updated[0] ?? row), message: "\u6253\u6B3E\u5B8C\u6210" };
+      }
+      const updated = await db.update(afterSales).set({ status: "failed", failureReason: result.failureReason, updatedAt: new Date }).where(eq(afterSales.id, row.id)).returning();
+      await setLedgerStatus(ctx, ledgerId, "failed", result.failureReason);
+      ctx.invalidateQueries();
+      return { ok: false, afterSale: afterSaleToOut(updated[0] ?? row), message: result.failureReason };
+    }
+  }),
+  confirmAfterSaleVoucher: defineAction({
+    description: "\u7BA1\u7406\u5458\u51ED\u6253\u6B3E\u51ED\u8BC1\u53F7\u786E\u8BA4\u552E\u540E\u5355\u5B8C\u6210\uFF08\u5DF2\u5728\u652F\u4ED8\u6E20\u9053\u540E\u53F0\u624B\u52A8\u6253\u6B3E\u540E\u4F7F\u7528\uFF0CvoucherNo \u5FC5\u586B\uFF09\uFF1A\u7F6E completed \u8BB0\u5F55\u51ED\u8BC1\u53F7\u3001\u8D26\u672C\u7F6E\u5DF2\u5B8C\u6210\u5E76\u56DE\u5199\u8BA2\u5355\u72B6\u6001",
+    request: object({
+      sessionToken: sessionTokenField,
+      afterSaleId: number2().int().positive(),
+      voucherNo: string2().trim().min(1, "\u6253\u6B3E\u51ED\u8BC1\u53F7\u4E0D\u80FD\u4E3A\u7A7A").max(120)
+    }),
+    response: object({ afterSale: afterSaleOut }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db();
+      const row = (await db.select().from(afterSales).where(eq(afterSales.id, args.afterSaleId)))[0];
+      if (!row)
+        throw new Error("\u552E\u540E\u5355\u4E0D\u5B58\u5728");
+      if (row.status === "completed")
+        throw new Error("\u552E\u540E\u5355\u5DF2\u5B8C\u6210\uFF0C\u4E0D\u80FD\u91CD\u590D\u786E\u8BA4");
+      const updated = await db.update(afterSales).set({
+        status: "completed",
+        voucherNo: args.voucherNo,
+        failureReason: "",
+        updatedAt: new Date
+      }).where(eq(afterSales.id, row.id)).returning();
+      const outLedger = await latestLedger(ctx, row.type, row.id, "out");
+      if (outLedger)
+        await setLedgerStatus(ctx, outLedger.id, "completed");
+      else {
+        await addLedger(ctx, {
+          refType: row.type,
+          refId: row.id,
+          direction: "out",
+          amountCents: row.amountCents,
+          reason: `${row.type === "refund" ? "\u9000\u6B3E" : "\u6263\u6B3E"}\uFF1A${row.reason}\uFF08\u51ED\u8BC1 ${args.voucherNo}\uFF09`,
+          operator: authUser.agentName,
+          status: "completed"
+        });
+      }
+      await refreshTransactionStatus(ctx, row.transactionId);
+      ctx.invalidateQueries();
+      return { afterSale: afterSaleToOut(updated[0] ?? row) };
+    }
+  }),
+  listAfterSales: defineAction({
+    description: "\u67E5\u8BE2\u552E\u540E\u5355\uFF08\u7BA1\u7406\u5458\u4E0E\u666E\u901A\u5BA2\u670D\u5747\u53EF\u53EA\u8BFB\u67E5\u770B\uFF0C\u53EF\u6309\u72B6\u6001\u3001\u8BA2\u5355\u4E0E\u521B\u5EFA\u65F6\u95F4\u7B5B\u9009\uFF0Cfrom/to \u4E3A ISO \u65F6\u95F4\uFF09",
+    request: object({
+      sessionToken: sessionTokenField,
+      status: _enum(["pending", "processing", "completed", "failed"]).optional(),
+      transactionId: number2().int().positive().optional(),
+      from: string2().max(40).default(""),
+      to: string2().max(40).default("")
+    }),
+    response: object({ items: array(afterSaleOut) }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const fromMs = parseTimeFilter(args.from, "\u5F00\u59CB");
+      const toMs = parseTimeFilter(args.to, "\u7ED3\u675F");
+      const db = ctx.db();
+      const rows = await db.select().from(afterSales).orderBy(desc(afterSales.id)).limit(500);
+      const items = rows.filter((r) => (!args.status || r.status === args.status) && (!args.transactionId || r.transactionId === args.transactionId) && (fromMs == null || r.createdAt.getTime() >= fromMs) && (toMs == null || r.createdAt.getTime() <= toMs));
+      return { items: items.map(afterSaleToOut) };
+    }
+  }),
+  listLedger: defineAction({
+    description: "\u67E5\u8BE2\u8D44\u91D1\u8D26\u672C\uFF08\u7BA1\u7406\u5458\u4E0E\u666E\u901A\u5BA2\u670D\u5747\u53EF\u53EA\u8BFB\u67E5\u770B\uFF0C\u53EF\u6309\u72B6\u6001\u3001\u7C7B\u578B\u4E0E\u521B\u5EFA\u65F6\u95F4\u7B5B\u9009\uFF0Cfrom/to \u4E3A ISO \u65F6\u95F4\uFF09",
+    request: object({
+      sessionToken: sessionTokenField,
+      status: _enum(["pending", "processing", "completed", "failed"]).optional(),
+      refType: _enum(["transfer", "redpacket", "refund", "deduction"]).optional(),
+      from: string2().max(40).default(""),
+      to: string2().max(40).default("")
+    }),
+    response: object({ items: array(ledgerOut) }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const fromMs = parseTimeFilter(args.from, "\u5F00\u59CB");
+      const toMs = parseTimeFilter(args.to, "\u7ED3\u675F");
+      const db = ctx.db();
+      const rows = await db.select().from(ledger).orderBy(desc(ledger.id)).limit(1000);
+      const items = rows.filter((r) => (!args.status || r.status === args.status) && (!args.refType || r.refType === args.refType) && (fromMs == null || r.createdAt.getTime() >= fromMs) && (toMs == null || r.createdAt.getTime() <= toMs));
+      return { items: items.map(ledgerToOut) };
+    }
+  }),
+  exportLedgerCsv: defineAction({
+    description: "\u7BA1\u7406\u5458\u5BFC\u51FA\u8D44\u91D1\u8D26\u672C CSV \u6587\u672C\uFF08\u53EF\u6309\u72B6\u6001\u3001\u7C7B\u578B\u4E0E\u521B\u5EFA\u65F6\u95F4\u7B5B\u9009\uFF09",
+    request: object({
+      sessionToken: sessionTokenField,
+      status: _enum(["pending", "processing", "completed", "failed"]).optional(),
+      refType: _enum(["transfer", "redpacket", "refund", "deduction"]).optional(),
+      from: string2().max(40).default(""),
+      to: string2().max(40).default("")
+    }),
+    response: object({ csv: string2(), filename: string2(), count: number2() }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const fromMs = parseTimeFilter(args.from, "\u5F00\u59CB");
+      const toMs = parseTimeFilter(args.to, "\u7ED3\u675F");
+      const db = ctx.db();
+      const rows = await db.select().from(ledger).orderBy(asc(ledger.id)).limit(5000);
+      const items = rows.filter((r) => (!args.status || r.status === args.status) && (!args.refType || r.refType === args.refType) && (fromMs == null || r.createdAt.getTime() >= fromMs) && (toMs == null || r.createdAt.getTime() <= toMs));
+      const typeLabel = { transfer: "\u8F6C\u8D26", redpacket: "\u7EA2\u5305", refund: "\u9000\u6B3E", deduction: "\u6263\u6B3E" };
+      const statusLabel = { pending: "\u5F85\u5904\u7406", processing: "\u5904\u7406\u4E2D", completed: "\u5DF2\u5B8C\u6210", failed: "\u5931\u8D25" };
+      const esc = (v) => `"${v.replace(/"/g, '""')}"`;
+      const lines = ["\u8D26\u672CID,\u7C7B\u578B,\u5173\u8054ID,\u65B9\u5411,\u91D1\u989D(\u5143),\u539F\u56E0,\u64CD\u4F5C\u4EBA,\u72B6\u6001,\u521B\u5EFA\u65F6\u95F4"];
+      for (const r of items) {
+        lines.push([
+          String(r.id),
+          typeLabel[r.refType],
+          String(r.refId),
+          r.direction === "in" ? "\u5165\u8D26" : "\u51FA\u8D26",
+          (r.amountCents / 100).toFixed(2),
+          esc(r.reason),
+          esc(r.operator),
+          statusLabel[r.status],
+          r.createdAt.toISOString()
+        ].join(","));
+      }
+      return {
+        csv: `\uFEFF${lines.join(`\r
+`)}`,
+        filename: `juzhong-ledger-${new Date().toISOString().slice(0, 10)}.csv`,
+        count: items.length
+      };
+    }
+  }),
+  getPayConfig: defineAction({
+    description: "\u8BFB\u53D6\u652F\u4ED8\u6E20\u9053\u914D\u7F6E\uFF1A\u6E20\u9053\u4E0E\u6253\u7801\u5546\u6237\u53F7\uFF0C\u5BC6\u94A5\u6C38\u8FDC\u4E0D\u8FD4\u56DE",
+    request: object({ sessionToken: sessionTokenField }),
+    response: payConfigOut,
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      return payConfigToOut(await loadPayConfig(ctx));
+    }
+  }),
+  savePayConfig: defineAction({
+    description: "\u7BA1\u7406\u5458\u4FDD\u5B58\u652F\u4ED8\u6E20\u9053\u914D\u7F6E\uFF08\u6E20\u9053/\u5546\u6237\u53F7/\u5BC6\u94A5\uFF0C\u5BC6\u94A5\u53EA\u5B58\u4E0D\u56DE\u663E\uFF1BapiKey \u7559\u7A7A\u4FDD\u7559\u539F\u5BC6\u94A5\uFF0C\u5207\u6362\u6E20\u9053\u987B\u91CD\u65B0\u586B\u5199\uFF1Bprovider=none \u6E05\u9664\u914D\u7F6E\uFF09",
+    request: object({
+      sessionToken: sessionTokenField,
+      provider: _enum(["none", "wechat", "alipay"]),
+      merchantId: string2().trim().max(80).default(""),
+      apiKey: string2().max(4000).default("")
+    }),
+    response: payConfigOut,
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const prev = await loadPayConfig(ctx);
+      let next;
+      if (args.provider === "none") {
+        next = { provider: "none", merchantId: "", apiKey: "" };
+      } else {
+        if (!args.merchantId) {
+          throw new Error(args.provider === "wechat" ? "\u8BF7\u586B\u5199\u5FAE\u4FE1\u652F\u4ED8\u5546\u6237\u53F7" : "\u8BF7\u586B\u5199\u652F\u4ED8\u5B9D\u5E94\u7528 AppID");
+        }
+        const apiKey = args.apiKey || (prev.provider === args.provider ? prev.apiKey : "");
+        if (!apiKey) {
+          throw new Error(args.provider === "wechat" ? "\u8BF7\u586B\u5199\u5FAE\u4FE1\u652F\u4ED8\u5BC6\u94A5\u914D\u7F6E\uFF08JSON\uFF1AappId/serialNo/privateKey\uFF09" : "\u8BF7\u586B\u5199\u652F\u4ED8\u5B9D\u5E94\u7528\u79C1\u94A5");
+        }
+        next = { provider: args.provider, merchantId: args.merchantId, apiKey };
+      }
+      const db = ctx.db();
+      const existing = await db.select({ id: settings.id }).from(settings).where(eq(settings.id, 1));
+      if (existing[0]) {
+        await db.update(settings).set({
+          payProvider: next.provider,
+          payMerchantId: next.merchantId,
+          payApiKey: next.apiKey
+        }).where(eq(settings.id, 1));
+      } else {
+        await db.insert(settings).values({
+          id: 1,
+          data: JSON.stringify(defaultSettings),
+          payProvider: next.provider,
+          payMerchantId: next.merchantId,
+          payApiKey: next.apiKey
+        });
+      }
+      ctx.invalidateQueries();
+      return payConfigToOut(next);
     }
   })
 };

@@ -21,7 +21,13 @@
   --border: #e2e7f0;
   --accent: #2563eb;
   --on-accent: #ffffff;
-  --navy: #16233f;
+  --navy: #1e293b;
+  /* 语义色：成功绿 / 警示琥珀 / 危险红 / 信息蓝 / 暂停紫，状态胶囊颜色+文字双通道 */
+  --success: #15803d;
+  --warning: #b45309;
+  --danger: #dc2626;
+  --info: #2563eb;
+  --violet: #7c3aed;
   --radius: 12px;
   --space-surface: var(--surface);
   --space-surface-alt: var(--surface2);
@@ -33,7 +39,9 @@
   :root {
     --bg: #0d1220; --surface: #161e30; --surface2: #1e2942;
     --text: #e8edf7; --dim: #93a0b8; --border: #27334d;
-    --accent: #3b82f6; --on-accent: #ffffff; --navy: #0a1122;
+    --accent: #3b82f6; --on-accent: #ffffff; --navy: #0f172a;
+    --success: #4ade80; --warning: #fbbf24; --danger: #f87171;
+    --info: #60a5fa; --violet: #a78bfa;
   }
 }
 body { font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; }

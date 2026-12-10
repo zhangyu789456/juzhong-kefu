@@ -11,9 +11,9 @@ import * as path from "node:path";
 import { inflateRawSync } from "node:zlib";
 import { Database } from "bun:sqlite";
 import {
-  CURRENT_VERSION, UPDATE_KEY_ID, UPDATE_MAX_PACKAGE_BYTES, UPDATE_PUBLIC_KEY_PEM,
-  fetchUpdateCheck, validateUpdateUrl,
-  type AvailableUpdate, type UpdateSettingsFields,
+CURRENT_VERSION, UPDATE_KEY_ID, UPDATE_MAX_PACKAGE_BYTES, UPDATE_PUBLIC_KEY_PEM,
+fetchUpdateCheck, validateUpdateUrl,
+type AvailableUpdate, type UpdateSettingsFields,
 } from "./update-core";
 
 export const updateContracts = definePrivilegedContracts({
