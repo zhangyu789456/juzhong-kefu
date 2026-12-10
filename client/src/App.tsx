@@ -38,7 +38,7 @@ import guideAiImg from "./assets/guide-ai.png";
 import guideTransferImg from "./assets/guide-transfer.png";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { api, type ApiResponse, storedSessionToken, saveSessionToken, clearSessionToken } from "./api";
+import { api, type ApiResponse, storedSessionToken, saveSessionToken, clearSessionToken, storedVisitorToken, saveVisitorToken, clearVisitorToken } from "./api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { LanguageSwitch, LocaleContext, LOCALE_STORAGE_KEY, STRINGS, normalizeLocale, storedLocale, useLocale, type Locale } from "./i18n";
@@ -50,10 +50,9 @@ type Msg = ApiResponse<typeof api, "getConversation">["messages"][number];
 type Kb = ApiResponse<typeof api, "listKnowledge">["items"][number];
 type Phrase = ApiResponse<typeof api, "listPhrases">["items"][number];
 type Ticket = ApiResponse<typeof api, "listTickets">["items"][number];
-type Macro = ApiResponse<typeof api, "listMacros">["items"][number];
 type SkillGroup = ApiResponse<typeof api, "listSkillGroups">["items"][number];
-type LatestTransfer = NonNullable<ApiResponse<typeof api, "getConversation">["latestTransfer"]>;
-type View = "workbench" | "visitor" | "knowledge" | "tickets" | "customers" | "stats" | "docs" | "settings" | "mine" | "login" | "account" | "funds";
+type View = "workbench" | "visitor" | "visitors" | "knowledge" | "tickets" | "customers" | "stats" | "docs" | "settings" | "mine" | "login" | "account" | "funds" | "qa";
+type VisitorItem = ApiResponse<typeof api, "listVisitors">["visitors"][number];
 type ChatTransfer = ApiResponse<typeof api, "listChatTransfers">["items"][number];
 type CallRecord = ApiResponse<typeof api, "listCallHistory">["items"][number];
 type Transaction = ApiResponse<typeof api, "listTransactions">["items"][number];
@@ -153,6 +152,33 @@ function persistSelectedConv(id: number | null) {
     if (id == null) localStorage.removeItem(SELECTED_CONV_STORAGE_KEY);
     else localStorage.setItem(SELECTED_CONV_STORAGE_KEY, String(id));
   } catch { /* 存储不可用时仅本次生效 */ }
+}
+/* 实时访客监控的访客标识：浏览器端生成一次、localStorage 持久化（同一
+   浏览器多标签页共享），心跳与邀请回应都凭它认访客。注意与通话鉴权用的
+   juzhong-visitor-token（每对话签发、随对话创建/清除）不是同一个东西。 */
+const VISITOR_ID_STORAGE_KEY = "juzhong-visitor-id";
+function storedVisitorId(): string {
+  try {
+    const existing = localStorage.getItem(VISITOR_ID_STORAGE_KEY);
+    if (existing) return existing;
+    const id = typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `v-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    localStorage.setItem(VISITOR_ID_STORAGE_KEY, id);
+    return id;
+  } catch { return `v-${Date.now()}-${Math.random().toString(36).slice(2)}`; }
+}
+/* 访客设备与浏览器：只按 UA 粗分桌面/手机与常见浏览器名，不采集更多信息 */
+function detectVisitorDevice(): { device: "desktop" | "mobile"; browser: string } {
+  const ua = navigator.userAgent;
+  const mobile = /Mobi|Android|iPhone|iPad|iPod/i.test(ua);
+  let browser = "其他浏览器";
+  if (/Edg\//.test(ua)) browser = "Edge";
+  else if (/OPR\/|Opera/.test(ua)) browser = "Opera";
+  else if (/Chrome\//.test(ua)) browser = "Chrome";
+  else if (/Firefox\//.test(ua)) browser = "Firefox";
+  else if (/Safari\//.test(ua)) browser = "Safari";
+  return { device: mobile ? "mobile" : "desktop", browser };
 }
 
 /* 消息轮询自适应：当前对话可见时 3 秒轮询；页面切到后台（visibilityState
@@ -308,6 +334,8 @@ const ICON_PATHS: Record<string, ReactNode> = {
   camOff: <><path d="m4 4 16 16M10 6h5a2 2 0 0 1 2 2v1.5l4-2.5v9.5M3 8.5V16a2 2 0 0 0 2 2h9" /></>,
   switchCam: <path d="M20 8A8 8 0 0 0 5.6 6M4 16a8 8 0 0 0 14.4 2M20 3v5h-5M4 21v-5h5" />,
   wallet: <><rect x="3" y="6" width="18" height="13" rx="2.5" /><path d="M3 10h18M16.5 15h.01" /></>,
+  shield: <><path d="M12 3 5 5.5v5c0 4.5 3 8 7 9.5 4-1.5 7-5 7-9.5v-5L12 3Z" /><path d="m9 11.5 2.2 2.2L15.5 9.5" /></>,
+  eye: <><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" /><circle cx="12" cy="12" r="3" /></>,
 };
 function Icon({ name, size = 22 }: { name: string; size?: number }) {
   return (
@@ -502,6 +530,8 @@ type Jz = {
   openPicker: (type: string) => void;
   on: (event: string, handler: (detail: unknown) => void) => void;
   off: (event: string, handler: (detail: unknown) => void) => void;
+  /* 实时访客监控：立即上报一次访客心跳（平时 SDK 每 12 秒自动上报） */
+  heartbeatNow: () => void;
   readonly isOpen: boolean; readonly state: string;
 };
 declare global {
@@ -559,7 +589,6 @@ export function App() {
   const [toast, setToast] = useState("");
   const [notifications, setNotificationsState] = useState<SysNotification[]>(storedNotifications);
   const setNotifications = (list: SysNotification[]) => { persistNotifications(list); setNotificationsState(list); };
-  const unreadNotifications = notifications.filter((n) => !n.read).length;
   const ticketsQ = useQuery({ queryKey: ["tickets"], queryFn: () => api.listTickets({}), refetchInterval: 10000, enabled: authed });
   const openTicketCount = (ticketsQ.data?.items ?? []).filter((x) => !x.isDemo && (x.status === "待处理" || x.status === "处理中")).length;
   const settingsQ = useQuery({ queryKey: ["settings"], queryFn: () => api.getSettings({}), enabled: authed });
@@ -585,6 +614,36 @@ export function App() {
   }));
   const locale = normalizeLocale(sdk.locale);
   const t = STRINGS[locale];
+  /* 服务端系统通知（抢接/占用释放）：10 秒轮询未读，合并进本地通知列表展示
+     （工作台顶部横幅 +「我的」通知中心）；标已读/清空时同步调接口，已读即消失，
+      durable 记录在会话事件里。id 前缀 srv- 用于区分来源。 */
+  const serverNotifsQ = useQuery({
+    queryKey: ["serverNotifications"],
+    queryFn: () => api.listNotifications({}),
+    refetchInterval: 10000, enabled: authed,
+  });
+  const serverNotifications: SysNotification[] = (serverNotifsQ.data?.items ?? []).map((n) => ({
+    id: `srv-${n.id}`, title: n.title, body: n.body,
+    at: fmtTime(n.createdAt, locale), important: n.type === "takeover", read: false,
+  }));
+  const allNotifications: SysNotification[] = [
+    ...serverNotifications,
+    ...notifications.filter((n) => !n.id.startsWith("srv-")),
+  ];
+  const unreadNotifications = allNotifications.filter((n) => !n.read).length;
+  const setAllNotifications = (list: SysNotification[]) => {
+    const prevSrv = allNotifications.filter((n) => n.id.startsWith("srv-"));
+    const nextSrv = list.filter((n) => n.id.startsWith("srv-"));
+    const readIds = nextSrv
+      .filter((n) => n.read && prevSrv.some((p) => p.id === n.id && !p.read))
+      .map((n) => Number(n.id.slice(4)));
+    const removedIds = prevSrv
+      .filter((p) => !nextSrv.some((n) => n.id === p.id))
+      .map((n) => Number(n.id.slice(4)));
+    const ids = [...readIds, ...removedIds];
+    if (ids.length) void api.markNotificationsRead({ ids }).catch(() => { /* 下次轮询再同步 */ });
+    setNotifications(list.filter((n) => !n.id.startsWith("srv-")));
+  };
   // 来访 / 发消息提醒（设置开关控制，应用内横幅）：在应用层对比轮询结果，
   // 客服不在工作台时新访客/新消息也会记下，回到工作台顶部显示；首次加载不提醒
   const [liveAlert, setLiveAlert] = useState("");
@@ -668,6 +727,7 @@ export function App() {
         if (next.length) handlersRef.current.set(event, next);
         else handlersRef.current.delete(event);
       },
+      heartbeatNow: () => { window.dispatchEvent(new CustomEvent("juzhong:heartbeat-now")); },
       get isOpen() { return sdkRef.current.open; },
       get state() { return sdkRef.current.state; },
     };
@@ -732,18 +792,20 @@ export function App() {
 
   const nav: { key: View; label: string; icon: string; dot?: boolean }[] = [
     { key: "workbench", label: t.navWorkbench, icon: "chat", dot: chatBadge > 0 },
+    { key: "visitors", label: t.navVisitors, icon: "eye" },
     { key: "visitor", label: t.navVisitor, icon: "window" },
     { key: "knowledge", label: t.navKnowledge, icon: "book" },
     { key: "tickets", label: t.navTickets, icon: "ticket", dot: openTicketCount > 0 },
     { key: "customers", label: t.navCustomers, icon: "users" },
     { key: "funds", label: "交易资金", icon: "wallet" },
     { key: "stats", label: t.navStats, icon: "chart" },
+    { key: "qa", label: "质检中心", icon: "shield" },
     { key: "docs", label: t.navDocs, icon: "code" },
     { key: "settings", label: t.navSettings, icon: "gear" },
   ];
   // 手机底栏只放 5 个高频入口，其余收进「我的」，跟手机 App 一样
   // 未读提示统一小红点：对话 / 工单 / 我的同一式样，不再混用数字角标
-  const visibleNav = isAdmin ? nav : nav.filter((n) => ["workbench", "tickets", "funds", "stats"].includes(n.key));
+  const visibleNav = isAdmin ? nav : nav.filter((n) => ["workbench", "visitors", "tickets", "funds", "stats"].includes(n.key));
   const mobileNav: { key: View; label: string; icon: string; dot?: boolean }[] = isAdmin ? [
     { key: "workbench", label: t.navChats, icon: "chat", dot: chatBadge > 0 },
     { key: "tickets", label: t.navTickets, icon: "ticket", dot: openTicketCount > 0 },
@@ -756,7 +818,7 @@ export function App() {
     { key: "stats", label: t.navStats, icon: "chart" },
     { key: "mine", label: t.navMine, icon: "user", dot: unreadNotifications > 0 },
   ];
-  const mobileActive: View = ["visitor", "knowledge", "docs", "settings", "login", "account", "funds"].includes(view) ? "mine" : view;
+  const mobileActive: View = ["visitor", "visitors", "knowledge", "docs", "settings", "login", "account", "funds", "qa"].includes(view) ? "mine" : view;
   const chatOpenMobile = view === "workbench" && selectedConv != null;
 
   // 未登录：只显示登录页（注册/找回密码/验证码/微信扫码都在登录页内）
@@ -858,11 +920,13 @@ export function App() {
         ) : view === "workbench" ? (
           <Workbench conversations={conversations} settings={settings} currentUser={currentUser} selected={selectedConv} setSelected={setSelectedConv}
             goVisitor={() => navigate("visitor")} goSettings={() => navigate("settings")} goMine={() => navigate("mine")}
-            notifications={notifications} setNotifications={setNotifications}
+            notifications={allNotifications} setNotifications={setAllNotifications}
             liveAlert={liveAlert} setLiveAlert={setLiveAlert}
             toast={showToast} invalidate={invalidate} />
         ) : view === "visitor" ? (
           <Visitor settings={settings} sdk={sdk} setSdk={setSdk} emit={emit} toast={showToast} invalidate={invalidate} />
+        ) : view === "visitors" ? (
+          <VisitorMonitor toast={showToast} invalidate={invalidate} openConversation={(id) => { setSelectedConv(id); navigate("workbench"); }} />
         ) : view === "knowledge" ? (
           <Knowledge toast={showToast} invalidate={invalidate} />
         ) : view === "tickets" ? (
@@ -873,13 +937,16 @@ export function App() {
           <Funds currentUser={currentUser} toast={showToast} invalidate={invalidate} />
         ) : view === "stats" ? (
           <Stats currentUser={currentUser} />
+        ) : view === "qa" ? (
+          <QualityCenter currentUser={currentUser} toast={showToast} invalidate={invalidate}
+            openConversation={(id) => { setSelectedConv(id); navigate("workbench"); }} />
         ) : view === "docs" ? (
           <Docs settings={settings} sdk={sdk} goVisitor={() => navigate("visitor")} toast={showToast} />
         ) : view === "login" ? (
           <WeChatLogin settings={settings} goSettings={() => navigate("settings")} toast={showToast} />
         ) : view === "mine" ? (
           <Mine settings={settings} conversations={conversations} currentUser={currentUser} go={navigate} toast={showToast} invalidate={invalidate}
-            notifications={notifications} setNotifications={setNotifications} onLogout={() => logout.mutate()} />
+            notifications={allNotifications} setNotifications={setAllNotifications} onLogout={() => logout.mutate()} />
         ) : view === "account" ? (
           <AccountSecurityPage settings={settings} currentUser={currentUser} toast={showToast} invalidate={invalidate} />
         ) : (
@@ -1813,10 +1880,12 @@ function Mine({ settings, currentUser, go, toast, invalidate, notifications, set
   });
   const allMenu: { key: View; label: string; icon: string; hint: string }[] = [
     { key: "workbench", label: t.navChats, icon: "chat", hint: t.hintChats },
+    { key: "visitors", label: t.navVisitors, icon: "eye", hint: t.hintVisitors },
     { key: "tickets", label: t.navTickets, icon: "ticket", hint: t.hintTickets },
     { key: "customers", label: t.navCustomers, icon: "users", hint: t.hintCustomers },
     { key: "funds", label: "交易资金", icon: "wallet", hint: "订单、售后退款/扣款与资金账本" },
     { key: "stats", label: t.navStats, icon: "chart", hint: t.hintStats },
+    { key: "qa", label: "质检中心", icon: "shield", hint: "抽检、复核与服务评分报表" },
     { key: "knowledge", label: t.navKnowledge, icon: "book", hint: t.hintKnowledge },
     { key: "visitor", label: t.visitorPreview, icon: "window", hint: t.hintVisitor },
     { key: "docs", label: t.navDocs, icon: "code", hint: t.hintDocs },
@@ -1825,7 +1894,7 @@ function Mine({ settings, currentUser, go, toast, invalidate, notifications, set
     { key: "login", label: t.wechatLogin, icon: "bolt", hint: t.wechatLoginHint },
   ];
   const menu = currentUser.role === "admin" ? allMenu
-    : allMenu.filter((m) => ["workbench", "tickets", "funds", "stats", "account"].includes(m.key));
+    : allMenu.filter((m) => ["workbench", "visitors", "tickets", "funds", "stats", "account"].includes(m.key));
   return (
     <div className="mx-auto max-w-2xl px-4 pb-10 pt-safe">
       <div className="flex items-center gap-3.5 pt-6">
@@ -2207,8 +2276,22 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                 )}
                 {m.sender === "ai" && (
                   <p className={`mt-1 flex flex-wrap items-center gap-1.5 ${own ? "justify-end" : ""}`}>
-                    <Pill tone="blue">AI 回答</Pill>
-                    {m.sourceRef && <span className="text-[11px] text-[var(--dim)]">依据：{m.sourceRef}</span>}
+                    {m.sourceRef.startsWith("触发器") ? (
+                      <Pill tone="amber">触发器自动回复</Pill>
+                    ) : (
+                      <Pill tone="blue">AI 回答</Pill>
+                    )}
+                    {m.sourceRef && (
+                      <span className="text-[11px] text-[var(--dim)]">
+                        {m.sourceRef.startsWith("触发器") ? m.sourceRef : `依据：${m.sourceRef}`}
+                      </span>
+                    )}
+                  </p>
+                )}
+                {/* 访客消息命中敏感词：仅客服侧实时标红提醒，不打断访客 */}
+                {m.sender === "visitor" && m.sensitiveHits && perspective !== "visitor" && (
+                  <p className="mt-1 flex items-center gap-1.5 text-xs font-medium text-red-600" role="alert">
+                    <span>含敏感词：{m.sensitiveHits}</span>
                   </p>
                 )}
                 {orderNo && m.kind !== "image" && (
@@ -2309,11 +2392,14 @@ function useImageSender(conversationId: number | null, role: "visitor" | "agent"
    移动端收进「+」抽屉（表情按钮常驻）；转账/红包输金额留言、二次确认后发出，
    未配置支付渠道入口置灰并明示。 */
 function ComposerTools({ conversationId, role, peerName, toast, invalidate, imageSender,
-  onQuickReply, onCall }: {
+  onQuickReply, onCall, disabled = false }: {
   conversationId: number | null; role: "visitor" | "agent"; peerName: string;
   toast: (t: string) => void; invalidate: () => void;
   imageSender: ReturnType<typeof useImageSender>;
   onQuickReply?: () => void; onCall: (type: "voice" | "video") => void;
+  // 占用锁定：会话正被其他客服处理时，表情/图片/转账/红包/通话等发送入口全部禁用
+  //（fieldset 一并锁住面板内的确认按钮；服务端同样拦截，只是第一层提示）
+  disabled?: boolean;
 }) {
   const [panel, setPanel] = useState<"none" | "sticker" | "plus" | "transfer" | "redpacket">("none");
   const [amount, setAmount] = useState("");
@@ -2361,7 +2447,7 @@ function ComposerTools({ conversationId, role, peerName, toast, invalidate, imag
   ];
   const payKind = panel === "transfer" || panel === "redpacket" ? panel : null;
   return (
-    <div>
+    <fieldset disabled={disabled} className={`min-w-0 border-0 p-0 m-0 ${disabled ? "opacity-60" : ""}`}>
       <input ref={fileRef} type="file" accept="image/jpeg,image/png,image/webp,image/gif" className="hidden"
         aria-label="选择要发送的图片"
         onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) imageSender.sendFile(f); }} />
@@ -2476,7 +2562,7 @@ function ComposerTools({ conversationId, role, peerName, toast, invalidate, imag
           )}
         </div>
       )}
-    </div>
+    </fieldset>
   );
 }
 
@@ -2514,6 +2600,10 @@ function CallManager({ conversationId, role, peerName, toast, invalidate, reques
   phaseRef.current = phase;
   const callRef = useRef(call);
   callRef.current = call;
+  /* 访客侧通话鉴权：每次通话动作都带本对话的访客通话令牌；客服侧不带，
+     走登录会话鉴权（api 代理自动带 sessionToken）。 */
+  const callAuth = () => role === "visitor"
+    ? { visitorToken: storedVisitorToken(conversationId ?? 0) } : {};
 
   const cleanupMedia = () => {
     localStreamRef.current?.getTracks().forEach((track) => track.stop());
@@ -2559,7 +2649,7 @@ function CallManager({ conversationId, role, peerName, toast, invalidate, reques
       if (event.candidate) {
         void api.sendCallSignal({
           sessionId: record.id, sender: role, kind: "ice-candidate",
-          payload: JSON.stringify(event.candidate.toJSON()),
+          payload: JSON.stringify(event.candidate.toJSON()), ...callAuth(),
         }).catch(() => { /* 信令失败由状态轮询兜底提示 */ });
       }
     };
@@ -2578,7 +2668,7 @@ function CallManager({ conversationId, role, peerName, toast, invalidate, reques
         await pc.setLocalDescription(answer);
         await api.sendCallSignal({
           sessionId: record.id, sender: role, kind: "answer",
-          payload: JSON.stringify(answer),
+          payload: JSON.stringify(answer), ...callAuth(),
         });
       } else if (kind === "answer") {
         await pc.setRemoteDescription(JSON.parse(payload) as RTCSessionDescriptionInit);
@@ -2607,7 +2697,7 @@ function CallManager({ conversationId, role, peerName, toast, invalidate, reques
     localStreamRef.current = stream;
     try {
       const { call: record } = await api.startCall({
-        conversationId, type, callerRole: role,
+        conversationId, type, callerRole: role, ...callAuth(),
       });
       handledCallRef.current = record.id;
       cursorRef.current = 0;
@@ -2617,7 +2707,7 @@ function CallManager({ conversationId, role, peerName, toast, invalidate, reques
       await pc.setLocalDescription(offer);
       await api.sendCallSignal({
         sessionId: record.id, sender: role, kind: "offer",
-        payload: JSON.stringify(offer),
+        payload: JSON.stringify(offer), ...callAuth(),
       });
       invalidate();
     } catch (e) {
@@ -2641,7 +2731,7 @@ function CallManager({ conversationId, role, peerName, toast, invalidate, reques
     }
     localStreamRef.current = stream;
     try {
-      const { call: accepted } = await api.acceptCall({ sessionId: record.id });
+      const { call: accepted } = await api.acceptCall({ sessionId: record.id, ...callAuth() });
       handledCallRef.current = record.id;
       cursorRef.current = 0;
       setCall(accepted); setPhase("active");
@@ -2655,7 +2745,7 @@ function CallManager({ conversationId, role, peerName, toast, invalidate, reques
   };
   useEffect(() => {
     if (!autoAccept || phaseRef.current !== "idle") return;
-    void api.listCallHistory({ conversationId: conversationId ?? 0 }).then(({ items }) => {
+    void api.listCallHistory({ conversationId: conversationId ?? 0, ...callAuth() }).then(({ items }) => {
       const record = items.find((x) => x.id === autoAccept.callId && x.status === "ringing");
       if (record) void acceptIncoming(record);
     }).catch(() => { /* 来电已结束时静默 */ });
@@ -2666,7 +2756,7 @@ function CallManager({ conversationId, role, peerName, toast, invalidate, reques
     const record = callRef.current;
     setCall(null); setPhase("idle"); setError("");
     if (record) {
-      try { await api.rejectCall({ sessionId: record.id }); } catch { /* 已结束则忽略 */ }
+      try { await api.rejectCall({ sessionId: record.id, ...callAuth() }); } catch { /* 已结束则忽略 */ }
       handledCallRef.current = record.id;
       invalidate();
     }
@@ -2674,9 +2764,9 @@ function CallManager({ conversationId, role, peerName, toast, invalidate, reques
   const hangup = async () => {
     const record = callRef.current;
     if (record) {
-      void api.sendCallSignal({ sessionId: record.id, sender: role, kind: "bye", payload: "" })
+      void api.sendCallSignal({ sessionId: record.id, sender: role, kind: "bye", payload: "", ...callAuth() })
         .catch(() => { /* 对方靠状态轮询感知挂断 */ });
-      try { await api.endCall({ sessionId: record.id }); } catch { /* 已结束则忽略 */ }
+      try { await api.endCall({ sessionId: record.id, ...callAuth() }); } catch { /* 已结束则忽略 */ }
       handledCallRef.current = record.id;
     }
     finishLocal();
@@ -2689,7 +2779,7 @@ function CallManager({ conversationId, role, peerName, toast, invalidate, reques
     const tick = async () => {
       if (phaseRef.current !== "idle") return;
       try {
-        const { items } = await api.listCallHistory({ conversationId });
+        const { items } = await api.listCallHistory({ conversationId, ...callAuth() });
         if (stopped) return;
         const ringing = items.find((x) => x.status === "ringing"
           && x.callerRole !== role && x.id !== handledCallRef.current);
@@ -2713,7 +2803,7 @@ function CallManager({ conversationId, role, peerName, toast, invalidate, reques
       try {
         const result = await api.getCallSignals({
           sessionId: call.id, afterId: cursorRef.current,
-          fromRole: role === "agent" ? "visitor" : "agent",
+          fromRole: role === "agent" ? "visitor" : "agent", ...callAuth(),
         });
         if (stopped) return;
         for (const signal of result.signals) {
@@ -2755,7 +2845,7 @@ function CallManager({ conversationId, role, peerName, toast, invalidate, reques
           const record = callRef.current;
           if (record) {
             handledCallRef.current = record.id;
-            void api.endCall({ sessionId: record.id }).catch(() => { /* 已结束则忽略 */ });
+            void api.endCall({ sessionId: record.id, ...callAuth() }).catch(() => { /* 已结束则忽略 */ });
           }
           finishLocal("对方未接听，可转文字留言");
         }
@@ -3024,9 +3114,9 @@ function AiQualityCard({ conversationId }: { conversationId: number }) {
         <dl className="mt-2 space-y-1.5 text-sm">
           <div className="flex items-center justify-between gap-2">
             <dt className="text-[var(--dim)]">是否解决</dt>
-            <dd>{quality.resolved == null
+            <dd>{(quality.finalResolved ?? quality.resolved) == null
               ? <Pill tone="gray">未判定</Pill>
-              : quality.resolved ? <Pill tone="green">已解决</Pill> : <Pill tone="amber">未解决</Pill>}</dd>
+              : (quality.finalResolved ?? quality.resolved) ? <Pill tone="green">已解决</Pill> : <Pill tone="amber">未解决</Pill>}</dd>
           </div>
           <div className="flex items-center justify-between gap-2">
             <dt className="text-[var(--dim)]">客户情绪</dt>
@@ -3034,8 +3124,14 @@ function AiQualityCard({ conversationId }: { conversationId: number }) {
           </div>
           <div className="flex items-center justify-between gap-2">
             <dt className="text-[var(--dim)]">服务评分</dt>
-            <dd className="font-semibold num">{quality.qualityScore != null ? `${quality.qualityScore} / 5` : "未评分"}</dd>
+            <dd className="font-semibold num">{(quality.finalScore ?? quality.qualityScore) != null ? `${quality.finalScore ?? quality.qualityScore} / 5` : "未评分"}</dd>
           </div>
+          {quality.finalScore != null && quality.qualityScore != null && quality.finalScore !== quality.qualityScore && (
+            <div className="flex items-center justify-between gap-2">
+              <dt className="text-[var(--dim)]">AI 原分</dt>
+              <dd className="text-[var(--dim)] num">{quality.qualityScore} / 5</dd>
+            </div>
+          )}
           <div className="flex items-start justify-between gap-2">
             <dt className="shrink-0 text-[var(--dim)]">敏感词</dt>
             <dd className="min-w-0 text-right">
@@ -3044,6 +3140,23 @@ function AiQualityCard({ conversationId }: { conversationId: number }) {
                 : "无命中"}
             </dd>
           </div>
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-[var(--dim)]">复核状态</dt>
+            <dd>{quality.reviewStatus === "reviewed"
+              ? <Pill tone="green">已复核{quality.reviewer ? ` · ${quality.reviewer}` : ""}</Pill>
+              : <Pill tone="amber">待复核</Pill>}</dd>
+          </div>
+          {quality.reviewStatus === "reviewed" && quality.reviewComment && (
+            <div className="flex items-start justify-between gap-2">
+              <dt className="shrink-0 text-[var(--dim)]">复核评语</dt>
+              <dd className="min-w-0 text-right">{quality.reviewComment}</dd>
+            </div>
+          )}
+          {quality.source === "sampled" && (
+            <p className="pt-1 text-xs text-[var(--dim)]">
+              抽检入队{quality.sampleRule ? `（${quality.sampleRule}）` : ""}{quality.sampledBy ? ` · 抽检人 ${quality.sampledBy}` : ""}
+            </p>
+          )}
         </dl>
       )}
     </section>
@@ -3416,6 +3529,62 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const conv = detailQ.data?.conversation ?? conversations.find((c) => c.id === selected) ?? null;
   const messages = detailQ.data?.messages ?? [];
   const latestTransfer = detailQ.data?.latestTransfer ?? null;
+  const convEvents = detailQ.data?.events ?? [];
+  // 会话占用（v1.7.0 Track 2）：当前打开的会话是否正被其他客服占用；
+  // 占用时输入框置灰、发送类入口禁用，抢接走二次确认流程
+  const occupancy = conv?.occupancy ?? null;
+  const occupiedByOther = conv?.status === "active" && occupancy != null && occupancy.by !== currentUser.agentName;
+  const [takeoverPreview, setTakeoverPreview] = useState<{ currentAssignee: string; handledSince: string; handledMinutes: number } | null>(null);
+  const [takeoverReason, setTakeoverReason] = useState("");
+  const [takeoverBusy, setTakeoverBusy] = useState(false);
+  const openTakeover = async () => {
+    if (!conv) return;
+    setTakeoverBusy(true);
+    try {
+      const r = await api.takeoverConversation({ conversationId: conv.id, confirmed: false });
+      setTakeoverPreview({
+        currentAssignee: r.currentAssignee,
+        handledSince: r.handledSince ?? conv.handledAt ?? conv.updatedAt,
+        handledMinutes: r.handledMinutes,
+      });
+      setTakeoverReason("");
+    } catch (e) {
+      toast(e instanceof Error && e.message ? e.message : "无法抢接，请重试");
+      invalidate();
+    } finally { setTakeoverBusy(false); }
+  };
+  const confirmTakeover = async () => {
+    if (!conv) return;
+    setTakeoverBusy(true);
+    try {
+      await api.takeoverConversation({ conversationId: conv.id, confirmed: true, reason: takeoverReason.trim() });
+      setTakeoverPreview(null);
+      toast("已接手该会话");
+      invalidate();
+    } catch (e) {
+      toast(e instanceof Error && e.message ? e.message : "抢接失败，请重试");
+      setTakeoverPreview(null);
+      invalidate();
+    } finally { setTakeoverBusy(false); }
+  };
+  // 操作活跃心跳（占用超时判断用）：真实指针/键盘操作才发，节流 60 秒；
+  // 列表轮询不算操作，否则「长时间无操作」永远触发不了
+  const lastActivityPing = useRef(0);
+  useEffect(() => {
+    const ping = () => {
+      const now = Date.now();
+      if (now - lastActivityPing.current < 60000) return;
+      lastActivityPing.current = now;
+      void api.markActivity({}).catch(() => { /* 心跳失败不打扰工作 */ });
+    };
+    ping();
+    window.addEventListener("pointerdown", ping);
+    window.addEventListener("keydown", ping);
+    return () => {
+      window.removeEventListener("pointerdown", ping);
+      window.removeEventListener("keydown", ping);
+    };
+  }, []);
   // 今日概览条：今日对话 / 等待中 / 待处理工单用 stats 真实数据（全部范围口径），
   // 已暂停用对话列表真实计数（stats 无此项）；没有数据就是 0，不编造
   const overviewQ = useQuery({
@@ -3443,11 +3612,16 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected, detailQ.data]);
 
+  // 敏感词发送前提醒：服务端命中敏感词且未确认时不发送，弹提醒由客服决定改后重发或确认坚持发送
+  const [sensitiveAlert, setSensitiveAlert] = useState<{ hits: string[]; body: string } | null>(null);
   const send = useMutation({
-    mutationFn: (body: string) => api.agentSend({
-      conversationId: selected ?? 0, body, agentName: currentUser.agentName, simulateFailure,
+    mutationFn: (v: { body: string; confirmSensitive?: boolean }) => api.agentSend({
+      conversationId: selected ?? 0, body: v.body, agentName: currentUser.agentName, simulateFailure,
+      confirmSensitive: v.confirmSensitive ?? false,
     }),
-    onSuccess: (r) => {
+    onSuccess: (r, v) => {
+      if (r.needConfirm) { setSensitiveAlert({ hits: r.hits, body: v.body }); return; }
+      setSensitiveAlert(null);
       setDraft("");
       if (!r.delivered) toast(t.notDelivered(r.failureReason));
       invalidate();
@@ -3641,9 +3815,9 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
         : "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
   const importantUnread = notifications.find((n) => n.important && !n.read);
   const handleAccept = (c: Conv) => {
-    // 已被他人接入：弹出明确提示，不静默抢走
+    // 已被他人占用：不直接弹「已被接入」了事，改走抢接二次确认（原处理人 + 已处理时长）
     if (c.status === "active" && c.assignee && c.assignee !== me) {
-      setAcceptAlert({ title: t.alreadyAcceptedTitle, body: `已被 ${c.assignee} 接入` });
+      void openTakeover();
       return;
     }
     // 已到期 / 坐席已满：明确提示而非悄悄失败
@@ -3682,7 +3856,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
       </div>
       <dl className="space-y-1.5 text-sm">
         <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfStatus}</dt><dd style={{ color: STATUS_COLOR[conv.status] }} className="font-medium">{t.status[conv.status]}</dd></div>
-        <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfAssignee}</dt><dd>{conv.assignee || t.pfAiUnassigned}</dd></div>
+        <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfAssignee}</dt><dd className="flex items-center gap-1.5">{conv.assignee || t.pfAiUnassigned}{conv.occupancy && <Pill tone="green">处理中</Pill>}</dd></div>
         <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfGroup}</dt><dd>{conv.routingGroup || t.pfNotSet}</dd></div>
         <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfSource}</dt><dd className="max-w-[55%] truncate">{conv.sourcePage || "—"}</dd></div>
         <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfSatisfaction}</dt><dd>{conv.satisfaction ? `${"★".repeat(conv.satisfaction)} ${conv.satisfaction}/5` : t.pfNotRated}</dd></div>
@@ -3701,6 +3875,21 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
       {conv.status === "closed" && <AiSummaryCard conv={conv} toast={toast} invalidate={invalidate} />}
       <AiQualityCard conversationId={conv.id} />
       <CallHistory conversationId={conv.id} />
+      {/* 会话记录：接入 / 抢接 / 占用释放事件时间线（服务端落库，刷新不丢） */}
+      {convEvents.length > 0 && (
+        <div>
+          <p className="mb-2 text-xs font-medium text-[var(--dim)]">会话记录</p>
+          <ul className="space-y-1.5">
+            {convEvents.map((e) => (
+              <li key={e.id} className="rounded-lg bg-[var(--surface2)] px-3 py-2 text-xs leading-relaxed">
+                <span className="font-medium">{e.type === "takeover" ? "抢接" : e.type === "release" ? "占用释放" : "接入"}</span>
+                <span className="text-[var(--dim)]"> · {fmtTime(e.createdAt, locale)}</span>
+                <span className="mt-0.5 block text-[var(--dim)]">{e.detail}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       <button className={`${ghostCls} w-full`} disabled={toTicket.isPending} onClick={() => toTicket.mutate(conv)}>{t.toTicket}</button>
       <div>
         <p className="mb-2 text-xs font-medium text-[var(--dim)]">{t.extDemo}</p>
@@ -3870,6 +4059,8 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                   <span className="flex items-baseline gap-2">
                     <span className="truncate text-[15px] font-semibold sm:text-sm">{c.visitorName}</span>
                     <MemberBadge settings={settings} name={c.visitorName} memberId={c.memberId} />
+                    {c.priority === "紧急" && <Pill tone="red">紧急</Pill>}
+                    {c.priority === "高" && <Pill tone="amber">高优先级</Pill>}
                     <span className="hidden shrink-0 rounded px-1 text-[10px] font-medium text-white sm:inline" style={{ background: STATUS_COLOR[c.status] }}>{t.status[c.status]}</span>
                     {c.isDemo && <DemoBadge />}
                     <span className="ml-auto shrink-0 text-[11px] text-[var(--dim)] num">{fmtTime(c.updatedAt, locale)}</span>
@@ -3886,6 +4077,12 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                     <span className="mt-1 flex items-center gap-1.5 text-[11px] text-[var(--dim)]">
                       <Pill tone="violet">已暂停</Pill>
                       {c.snoozedUntil && <span className="num">{fmtTime(c.snoozedUntil, locale)} 回流</span>}
+                    </span>
+                  )}
+                  {c.occupancy && c.occupancy.by !== me && (
+                    <span className="mt-1 flex items-center gap-1.5 text-[11px] text-[var(--dim)]">
+                      <Pill tone="blue">{c.occupancy.by} 正在处理</Pill>
+                      <span className="num">自 {fmtTime(c.occupancy.since ?? c.updatedAt, locale)} · 已处理 {c.occupancy.minutes} 分钟</span>
                     </span>
                   )}
                 </span>
@@ -3926,20 +4123,20 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                   <p className="truncate text-xs text-[var(--dim)]">{t.channels[conv.channel] ?? conv.channel}{conv.assignee ? ` · ${t.handlingBy(conv.assignee)}` : ""}</p>
                 </div>
                 <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-                  <button aria-label="语音通话" title="语音通话"
-                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--accent)]"
+                  <button aria-label="语音通话" title="语音通话" disabled={occupiedByOther}
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--accent)] disabled:opacity-45"
                     onClick={() => setCallRequest({ type: "voice", nonce: Date.now() })}>
                     <Icon name="phone" size={17} />
                   </button>
-                  <button aria-label="视频通话" title="视频通话"
-                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--accent)]"
+                  <button aria-label="视频通话" title="视频通话" disabled={occupiedByOther}
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--accent)] disabled:opacity-45"
                     onClick={() => setCallRequest({ type: "video", nonce: Date.now() })}>
                     <Icon name="video" size={17} />
                   </button>
                   {(conv.status === "waiting" || conv.status === "bot" || (conv.status === "active" && conv.assignee && conv.assignee !== me)) && (
                     <button className={`${btnCls} shrink-0 max-md:rounded-full max-md:px-4`}
                       onClick={() => handleAccept(conv)}>
-                      {t.accept}
+                      {occupiedByOther ? "接手" : t.accept}
                     </button>
                   )}
                   {(conv.status === "waiting" || conv.status === "bot") && (
@@ -3949,7 +4146,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                     </button>
                   )}
                   {conv.status !== "closed" && (
-                    <button className={`${ghostCls} shrink-0 max-md:hidden`} onClick={() => setShowTransfer(true)}>
+                    <button className={`${ghostCls} shrink-0 max-md:hidden`} disabled={occupiedByOther} onClick={() => setShowTransfer(true)}>
                       转接
                     </button>
                   )}
@@ -3957,7 +4154,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                   <label className="sr-only" htmlFor="macro-run">执行宏</label>
                   <select id="macro-run" aria-label="执行宏"
                     className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm max-md:hidden" value=""
-                    disabled={runMacro.isPending || macros.length === 0}
+                    disabled={occupiedByOther || runMacro.isPending || macros.length === 0}
                     onChange={(e) => { const id = Number(e.target.value); if (id) runMacro.mutate(id); }}>
                     <option value="">{macrosQ.isLoading ? "宏加载中…" : macros.length === 0 ? "暂无宏" : "宏…"}</option>
                     {macros.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
@@ -3996,6 +4193,23 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                     className="shrink-0 rounded-full px-2.5 py-1 text-xl leading-none text-[var(--dim)] active:bg-[var(--surface2)] md:hidden">···</button>
                 </div>
               </div>
+              {/* 占用提示条：会话正被其他客服处理时，顶部常驻处理人、开始时间与接手入口 */}
+              {occupiedByOther && occupancy && (
+                <div role="status" className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--info)]/10 px-4 py-2 text-sm max-md:px-3.5">
+                  <span className="relative shrink-0">
+                    <Avatar name={occupancy.by} size={28} />
+                    <span aria-hidden className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-[var(--surface)] bg-green-500" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="font-semibold">{occupancy.by}</span> 正在处理
+                    <span className="text-[var(--dim)]">（自 {fmtTime(occupancy.since ?? conv.updatedAt, locale)}，已处理 {occupancy.minutes} 分钟）</span>
+                  </span>
+                  <Pill tone="green">处理中</Pill>
+                  <button className={btnCls} disabled={takeoverBusy} onClick={() => void openTakeover()}>
+                    {takeoverBusy ? "确认中…" : "接手"}
+                  </button>
+                </div>
+              )}
               {showMenu && (
                 <>
                   {/* 菜单遮罩覆盖全屏（含顶部 56px），层级高于底栏（z-40）与 Toast（z-50），点任意处关闭 */}
@@ -4179,8 +4393,15 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                 className="shrink-0 border-t border-[var(--border)] bg-[var(--surface)] p-3 pb-safe max-md:px-3 max-md:pt-2">
                 <ComposerTools conversationId={conv.id} role="agent" peerName={conv.visitorName}
                   toast={toast} invalidate={invalidate} imageSender={imageSender}
+                  disabled={occupiedByOther}
                   onQuickReply={() => setShowPhrases(!showPhrases)}
                   onCall={(type) => setCallRequest({ type, nonce: Date.now() })} />
+                {/* 占用提示：输入框置灰并说明由谁处理，发送由服务端同样拦截 */}
+                {occupiedByOther && occupancy && (
+                  <p role="status" className="mb-2 rounded-lg bg-[var(--info)]/10 px-3 py-2 text-[13px] text-[var(--dim)]">
+                    该会话正由 <span className="font-semibold text-[var(--text)]">{occupancy.by}</span> 处理，输入框已锁定；如需接手请点会话顶部的「接手」。
+                  </p>
+                )}
                 {showPhrases && (
                   <div className="mb-2 rounded-lg border border-[var(--border)] p-2">
                     {allPhrases.length > 0 && (
@@ -4285,11 +4506,12 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                 )}
                 <div className="mb-2 flex flex-wrap items-center gap-2">
                   <button className={`${ghostCls} !px-2.5 !py-1.5 text-xs`} aria-expanded={showSuggest}
+                    disabled={occupiedByOther}
                     onClick={() => { setShowSuggest(true); suggest.mutate(); }}>
                     AI 建议
                   </button>
                   <button className={`${ghostCls} !px-2.5 !py-1.5 text-xs`}
-                    disabled={!draft.trim() || polish.isPending}
+                    disabled={occupiedByOther || !draft.trim() || polish.isPending}
                     onClick={() => polish.mutate(draft.trim())}>
                     {polish.isPending ? "润色中…" : "润色"}
                   </button>
@@ -4303,11 +4525,11 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                   </select>
                 </div>
                 <div className="flex items-end gap-2">
-                  <button className={`${ghostCls} max-md:hidden`} onClick={() => setShowPhrases(!showPhrases)} aria-expanded={showPhrases}>{t.phrases}</button>
+                  <button className={`${ghostCls} max-md:hidden`} disabled={occupiedByOther} onClick={() => setShowPhrases(!showPhrases)} aria-expanded={showPhrases}>{t.phrases}</button>
                   <textarea {...FIELDS.agentSend.body} aria-label={t.replyAria} className={`${inputCls} max-h-28 flex-1 resize-none max-md:h-11 max-md:rounded-full max-md:border-transparent max-md:bg-[var(--surface2)] max-md:px-4 max-md:py-2.5 max-md:text-base`} rows={2} value={draft}
-                    placeholder={t.replyPh} onChange={(e) => setDraft(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (draft.trim()) send.mutate(draft.trim()); } }} />
-                  <button className={`${btnCls} max-md:h-11 max-md:shrink-0 max-md:rounded-full max-md:px-5`} disabled={!draft.trim() || send.isPending} onClick={() => send.mutate(draft.trim())}>{t.send}</button>
+                    placeholder={occupiedByOther && occupancy ? `该会话正由 ${occupancy.by} 处理` : t.replyPh} disabled={occupiedByOther} onChange={(e) => setDraft(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (draft.trim()) send.mutate({ body: draft.trim() }); } }} />
+                  <button className={`${btnCls} max-md:h-11 max-md:shrink-0 max-md:rounded-full max-md:px-5`} disabled={occupiedByOther || !draft.trim() || send.isPending} onClick={() => send.mutate({ body: draft.trim() })}>{t.send}</button>
                 </div>
               </div>
             </>
@@ -4329,6 +4551,48 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
         <TransferPanel conv={conv} skillGroups={skillGroups} groupsLoading={skillGroupsQ.isLoading}
           candidates={transferCandidates}
           onClose={() => setShowTransfer(false)} toast={toast} invalidate={invalidate} />
+      )}
+      {/* 抢接二次确认：说明原处理人是谁、已处理多久；确认后原客服收系统通知、写抢接事件、访客收转接消息 */}
+      {takeoverPreview && conv && (
+        <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/40 p-4" role="alertdialog" aria-label="抢接确认">
+          <div className="w-full max-w-sm rounded-2xl bg-[var(--surface)] p-5 shadow-2xl">
+            <h2 className="font-bold">确认接手该会话？</h2>
+            <p className="mt-2 text-sm leading-relaxed">
+              该会话正由 <span className="font-semibold">{takeoverPreview.currentAssignee}</span> 处理，
+              自 {fmtTime(takeoverPreview.handledSince, locale)} 开始，已处理 {takeoverPreview.handledMinutes} 分钟。
+            </p>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+              确认后会话转由你处理；{takeoverPreview.currentAssignee} 会收到系统通知，访客会收到「已为您转接至 {currentUser.agentName} 客服」，交接记录写入会话记录。
+            </p>
+            <label className="mt-3 block text-xs font-medium text-[var(--dim)]" htmlFor="takeover-reason">抢接原因（选填）</label>
+            <input id="takeover-reason" className={`${inputCls} mt-1`} placeholder="如：原客服临时离开，我先接手"
+              value={takeoverReason} onChange={(e) => setTakeoverReason(e.target.value)} />
+            <div className="mt-4 flex justify-end gap-2">
+              <button className={ghostCls} disabled={takeoverBusy} onClick={() => setTakeoverPreview(null)}>取消</button>
+              <button className={btnCls} disabled={takeoverBusy} onClick={() => void confirmTakeover()}>
+                {takeoverBusy ? "接手中…" : "确认接手"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* 敏感词发送前提醒：可修改后发送，或确认坚持发送（坚持发送会记日志） */}
+      {sensitiveAlert && (
+        <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/40 p-4" role="alertdialog" aria-label="敏感词提醒">
+          <div className="w-full max-w-sm rounded-2xl bg-[var(--surface)] p-5 shadow-2xl">
+            <h2 className="font-bold text-[var(--danger)]">消息包含敏感词</h2>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+              命中敏感词：<span className="font-medium text-[var(--danger)]">{sensitiveAlert.hits.join("、")}</span>
+              。请检查后修改再发送，或确认坚持发送（坚持发送将记录日志供质检复核）。
+            </p>
+            <p className="mt-2 rounded-lg bg-[var(--surface2)] p-2.5 text-sm leading-relaxed">{sensitiveAlert.body}</p>
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
+              <button className={ghostCls} onClick={() => setSensitiveAlert(null)}>修改后发送</button>
+              <button className="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white" disabled={send.isPending}
+                onClick={() => send.mutate({ body: sensitiveAlert.body, confirmSensitive: true })}>确认坚持发送</button>
+            </div>
+          </div>
+        </div>
       )}
       <CallManager conversationId={selected} role="agent" peerName={conv?.visitorName ?? "访客"}
         toast={toast} invalidate={invalidate} request={callRequest} autoAccept={autoAcceptCall} />
@@ -4439,15 +4703,85 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
     refetchIntervalInBackground: true,
   });
   useRefetchOnVisible(detailVisible, () => { if (!detailQ.isFetching) void detailQ.refetch(); });
+  /* 实时访客监控心跳（v1.7.0 Track 4）：访客端 SDK 每 12 秒上报一次当前
+     页面、停留与来源；本页就是接入了客服代码的模拟官网，打开即被监控页
+     看到。心跳失败不打扰访客，下次重试；返回待回应邀请时弹出邀请卡片。 */
+  const visitorIdRef = useRef(storedVisitorId());
+  const [pendingInvite, setPendingInvite] = useState<{ id: number; agentName: string } | null>(null);
+  const inviteSeenRef = useRef(0);
+  const respondInvite = useMutation({
+    mutationFn: (response: "accepted" | "declined" | "ignored") =>
+      api.respondInvite({ inviteId: pendingInvite?.id ?? 0, visitorId: visitorIdRef.current, response }),
+    onSuccess: (r, response) => {
+      if (response === "accepted" && r.conversationId) {
+        setConvId(r.conversationId);
+        localStorage.setItem("visitor-conv", String(r.conversationId));
+        setPendingInvite(null);
+        window.juzhong?.((jz) => jz.open());
+        emit("conversation:start", String(r.conversationId));
+        emit("session:started", String(r.conversationId));
+        toast(t.vmInviteAccepted);
+        invalidate();
+      } else if (response === "declined") { setPendingInvite(null); toast(t.vmInviteDeclined); }
+      else { setPendingInvite(null); toast(t.vmInviteIgnored); }
+    },
+    onError: () => { setPendingInvite(null); toast(t.vmInviteFail); },
+  });
+  useEffect(() => {
+    const send = async () => {
+      try {
+        const { device, browser } = detectVisitorDevice();
+        const r = await api.visitorHeartbeat({
+          visitorId: visitorIdRef.current,
+          visitorName: name || sdk.visitorName,
+          url: window.location.href, title: document.title,
+          referrer: document.referrer, device, browser,
+        });
+        if (r.pendingInvite) {
+          setPendingInvite(r.pendingInvite);
+          if (inviteSeenRef.current !== r.pendingInvite.id) {
+            inviteSeenRef.current = r.pendingInvite.id;
+            emit("invite:received", r.pendingInvite.agentName);
+          }
+        } else {
+          setPendingInvite(null);
+          inviteSeenRef.current = 0;
+        }
+      } catch { /* 心跳失败不打扰访客，下次重试 */ }
+    };
+    void send();
+    const timer = setInterval(() => { void send(); }, 12000);
+    const onVisible = () => { if (document.visibilityState === "visible") void send(); };
+    const onNow = () => { void send(); };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("juzhong:heartbeat-now", onNow);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("juzhong:heartbeat-now", onNow);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [name, sdk.visitorName]);
   const conv = detailQ.data?.conversation ?? null;
   const messages = detailQ.data?.messages ?? [];
   // 本地存的对话已被删除/不存在时回到开始咨询表单，不卡在空聊天里
   useEffect(() => {
     if (convId != null && detailQ.isSuccess && detailQ.data.conversation == null) {
-      setConvId(null); localStorage.removeItem("visitor-conv");
+      setConvId(null); localStorage.removeItem("visitor-conv"); clearVisitorToken();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [detailQ.isSuccess, convId]);
+  /* 访客通话令牌：老对话（v1.7.0 之前创建）本地没有令牌时补领一次；
+     新对话由 visitorStart 直接签发。补领失败不影响文字聊天。 */
+  useEffect(() => {
+    if (convId == null || storedVisitorToken(convId)) return;
+    let cancelled = false;
+    void api.getVisitorToken({ conversationId: convId }).then((r) => {
+      if (!cancelled && r.visitorToken) saveVisitorToken(convId, r.visitorToken);
+    }).catch(() => { /* 已发放/对话不存在时静默，通话会明确提示 */ });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [convId]);
   const prevAssignee = useRef("");
   useEffect(() => {
     const a = conv?.assignee ?? "";
@@ -4474,9 +4808,11 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
     mutationFn: () => api.visitorStart({
       visitorName: name.trim() || t.defaultVisitorName, contact, channel,
       sourcePage: t.previewSource, routingGroup: sdk.routing, memberId: memberId.trim(),
+      monitorVisitorId: visitorIdRef.current,
     }),
     onSuccess: (r) => {
       setConvId(r.id); localStorage.setItem("visitor-conv", String(r.id));
+      if (r.visitorToken) saveVisitorToken(r.id, r.visitorToken);
       emit("conversation:start", String(r.id)); emit("session:started", String(r.id)); invalidate();
     },
     onError: () => toast(t.startFail),
@@ -4649,7 +4985,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                   <div className="mt-2 flex gap-3 text-xs opacity-70">
                     <button onClick={() => setShowLeave(!showLeave)}>{t.leave}</button>
                     {conv?.status !== "closed" && <button onClick={() => endConv.mutate()}>{t.endConv}</button>}
-                    <button onClick={() => { setConvId(null); localStorage.removeItem("visitor-conv"); setRated(false); setDraft(""); }}>{t.newConv}</button>
+                    <button onClick={() => { setConvId(null); localStorage.removeItem("visitor-conv"); clearVisitorToken(); setRated(false); setDraft(""); }}>{t.newConv}</button>
                     {/* 双向翻译入口（尚未开通，点击明确提示） */}
                     <button onClick={() => toast(t.translateSoon)}>{t.translateEntry}</button>
                   </div>
@@ -4673,6 +5009,28 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
           onClick={() => { emit("launcher:click"); window.juzhong?.((jz) => jz.toggle()); }}>
           {sdk.open ? "×" : <Icon name="chat" size={26} />}
         </button>
+
+        {/* 客服主动邀请卡片：心跳返回待回应邀请时弹出，可接受 / 拒绝 / 忽略 */}
+        {pendingInvite && (
+          <div role="alertdialog" aria-label={t.vmInviteTitle}
+            className="absolute bottom-24 right-5 z-10 w-[min(320px,calc(100%-2rem))] rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 text-[var(--text)] shadow-2xl">
+            <div className="flex items-start gap-3">
+              <img src={mascotMainImg} alt="小聚" width={40} height={40} className="h-10 w-10 shrink-0 rounded-full object-cover" />
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-semibold">{t.vmInviteTitle}</p>
+                <p className="mt-0.5 text-sm leading-relaxed text-[var(--dim)]">{t.vmInviteBody(pendingInvite.agentName)}</p>
+              </div>
+            </div>
+            <div className="mt-3 flex gap-2">
+              <button className={`${btnCls} flex-1`} disabled={respondInvite.isPending}
+                onClick={() => respondInvite.mutate("accepted")}>{t.vmInviteAccept}</button>
+              <button className={`${ghostCls} flex-1`} disabled={respondInvite.isPending}
+                onClick={() => respondInvite.mutate("declined")}>{t.vmInviteDecline}</button>
+              <button className={`${ghostCls} flex-1`} disabled={respondInvite.isPending}
+                onClick={() => respondInvite.mutate("ignored")}>{t.vmInviteIgnore}</button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* SDK 事件日志 */}
@@ -4727,7 +5085,7 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
   });
   /* 导入：网页 URL / 粘贴文本生成草稿，草稿不生效，逐条确认才加入知识库 */
   const [showImport, setShowImport] = useState(false);
-  const [importTab, setImportTab] = useState<"url" | "text">("url");
+  const [importTab, setImportTab] = useState<"url" | "text" | "file">("url");
   const [importUrl, setImportUrl] = useState("");
   const [importText, setImportText] = useState("");
   const [importCategory, setImportCategory] = useState("通用");
@@ -4737,7 +5095,8 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
   const [drafts, setDrafts] = useState<{ key: number; question: string; answer: string; category: string }[]>([]);
   const genDrafts = useMutation({
     mutationFn: () => api.previewKnowledgeImport({
-      source: importTab, url: importUrl.trim(), text: importText,
+      // 文件导入不走这条动作（走 previewKnowledgeFileImport）；这里只在 url/text 页签触发
+      source: importTab === "file" ? "url" : importTab, url: importUrl.trim(), text: importText,
       category: importCategory.trim() || "通用",
     }),
     onSuccess: (r) => {
@@ -4752,6 +5111,12 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
   const startImport = () => {
     if (importTab === "url" && !importUrl.trim()) { setImportError(t.kbNeedUrl); return; }
     if (importTab === "text" && importText.trim().length < 20) { setImportError(t.kbTextTooShort); return; }
+    if (importTab === "file") {
+      if (!importFile) { setFileError(t.kbNeedFile); return; }
+      setFileError("");
+      parseFile.mutate();
+      return;
+    }
     setImportError("");
     genDrafts.mutate();
   };
@@ -4767,6 +5132,72 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
   });
   const patchDraft = (key: number, patch: Partial<{ question: string; answer: string; category: string }>) =>
     setDrafts((prev) => prev.map((d) => (d.key === key ? { ...d, ...patch } : d)));
+  /* 文档导入：上传 txt/md/docx/pdf，服务端解析成条目预览（不落库），
+     逐条编辑/删除、重复条目可选跳过或覆盖，确认导入后记一条导入记录 */
+  type FileEntry = {
+    key: number; question: string; answer: string; category: string;
+    duplicateOf: { id: number; question: string } | null;
+    action: "import" | "skip" | "overwrite";
+  };
+  const [importFile, setImportFile] = useState<{ name: string; size: number; dataBase64: string } | null>(null);
+  const [fileEntries, setFileEntries] = useState<FileEntry[]>([]);
+  const [fileNotice, setFileNotice] = useState("");
+  const [fileError, setFileError] = useState("");
+  const [fileSource, setFileSource] = useState("");
+  const historyQ = useQuery({
+    queryKey: ["knowledge-imports"],
+    queryFn: () => api.listKnowledgeImports({}),
+    enabled: showImport,
+  });
+  const readFileAsBase64 = (f: File) => new Promise<string>((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => {
+      const bytes = new Uint8Array(r.result as ArrayBuffer);
+      let bin = "";
+      const CHUNK = 0x8000;
+      for (let i = 0; i < bytes.length; i += CHUNK) bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+      resolve(btoa(bin));
+    };
+    r.onerror = () => reject(new Error("read"));
+    r.readAsArrayBuffer(f);
+  });
+  const parseFile = useMutation({
+    mutationFn: () => {
+      if (!importFile) throw new Error("nofile");
+      return api.previewKnowledgeFileImport({
+        fileName: importFile.name, mimeType: "", dataBase64: importFile.dataBase64,
+        category: importCategory.trim() || "通用",
+      });
+    },
+    onSuccess: (r) => {
+      setFileEntries(r.entries.map((e, i) => ({ ...e, key: Date.now() + i, action: e.duplicateOf ? "skip" as const : "import" as const })));
+      setFileSource(r.fileName);
+      setFileNotice(r.notice);
+      setFileError("");
+      toast(t.kbFileParsed(r.entries.length, r.fileName));
+    },
+    onError: (e) => {
+      setFileEntries([]);
+      setFileError(locale === "en" ? t.kbFileParseFail : e instanceof Error && e.message ? e.message : t.kbFileParseFail);
+    },
+  });
+  const confirmFileImport = useMutation({
+    mutationFn: () => api.confirmKnowledgeFileImport({
+      fileName: fileSource,
+      items: fileEntries.map((e) => ({
+        question: e.question.trim(), answer: e.answer.trim(),
+        category: e.category.trim() || "通用", action: e.action, duplicateOfId: e.duplicateOf?.id ?? null,
+      })),
+    }),
+    onSuccess: (r) => {
+      setFileEntries([]); setImportFile(null); setFileSource(""); setFileNotice("");
+      toast(t.kbImportDone(r.imported, r.skipped, r.overwritten));
+      invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : t.kbImportFail),
+  });
+  const patchFileEntry = (key: number, patch: Partial<FileEntry>) =>
+    setFileEntries((prev) => prev.map((d) => (d.key === key ? { ...d, ...patch } : d)));
   return (
     <div className="mx-auto max-w-4xl px-4 pb-10 pt-safe">
       <div className="flex flex-wrap items-center gap-3 pt-5">
@@ -4786,8 +5217,8 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
             <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">{t.kbImportDesc}</p>
           </div>
           <div className="flex gap-1.5" role="tablist" aria-label={t.kbImportMethod}>
-            {([["url", t.kbImportUrlTab], ["text", t.kbImportTextTab]] as const).map(([k, label]) => (
-              <button key={k} role="tab" aria-selected={importTab === k} onClick={() => { setImportTab(k); setImportError(""); }}
+            {([["url", t.kbImportUrlTab], ["text", t.kbImportTextTab], ["file", t.kbImportFileTab]] as const).map(([k, label]) => (
+              <button key={k} role="tab" aria-selected={importTab === k} onClick={() => { setImportTab(k); setImportError(""); setFileError(""); }}
                 className={`rounded-full px-3 py-1.5 text-sm ${importTab === k ? "bg-[var(--accent)] font-semibold text-white" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}>{label}</button>
             ))}
           </div>
@@ -4796,11 +5227,35 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
               <input {...FIELDS.previewKnowledgeImport.url} type="url" aria-label={t.kbImportUrlLabel} className={inputCls}
                 placeholder="https://example.com/help" value={importUrl} onChange={(e) => setImportUrl(e.target.value)} />
             </Field>
-          ) : (
+          ) : importTab === "text" ? (
             <Field label={t.kbImportTextLabel}>
               <textarea {...FIELDS.previewKnowledgeImport.text} aria-label={t.kbImportTextLabel} className={`${inputCls} resize-none`} rows={8}
                 placeholder={t.kbImportTextPh} value={importText} onChange={(e) => setImportText(e.target.value)} />
             </Field>
+          ) : (
+            <>
+              <Field label={t.kbImportFileLabel}>
+                <span className="flex flex-wrap items-center gap-3">
+                  <label className={ghostCls}>
+                    {t.kbChooseFile}
+                    <input type="file" accept=".txt,.md,.docx,.pdf" className="hidden" onChange={async (e) => {
+                      const f = e.target.files?.[0]; e.target.value = "";
+                      if (!f) return;
+                      if (f.size > 2 * 1024 * 1024) { setFileError(t.kbFileTooBig(+(f.size / 1024 / 1024).toFixed(1))); return; }
+                      try {
+                        const dataBase64 = await readFileAsBase64(f);
+                        setImportFile({ name: f.name, size: f.size, dataBase64 });
+                        setFileError("");
+                      } catch { setFileError(t.kbFileParseFail); }
+                    }} />
+                  </label>
+                  <span className="text-sm text-[var(--dim)]">
+                    {importFile ? `${importFile.name}（${(importFile.size / 1024).toFixed(0)} KB）` : t.kbNoFile}
+                  </span>
+                </span>
+              </Field>
+              <p className="text-xs leading-relaxed text-[var(--dim)]">{t.kbImportFileHint}</p>
+            </>
           )}
           {importTab === "url" && <p className="text-xs text-[var(--dim)]">{t.kbImportUrlHint}</p>}
           <div className="flex flex-wrap items-end gap-3">
@@ -4810,10 +5265,81 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
                   value={importCategory} onChange={(e) => setImportCategory(e.target.value)} />
               </Field>
             </div>
-            <button className={`${btnCls} ml-auto`} disabled={genDrafts.isPending} onClick={startImport}>
-              {genDrafts.isPending ? t.kbGenerating : t.kbGenDrafts}
+            <button className={`${btnCls} ml-auto`} disabled={importTab === "file" ? parseFile.isPending : genDrafts.isPending} onClick={startImport}>
+              {importTab === "file" ? (parseFile.isPending ? t.kbParsing : t.kbParseFile) : (genDrafts.isPending ? t.kbGenerating : t.kbGenDrafts)}
             </button>
           </div>
+          {importTab === "file" && fileError && (
+            <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">{fileError}</p>
+          )}
+          {importTab === "file" && fileNotice && <p className="text-sm text-[var(--dim)]">{fileNotice}</p>}
+          {importTab === "file" && fileEntries.length > 0 && (
+            <div className="space-y-3">
+              <h3 className="text-sm font-semibold">{t.kbFileEntriesPending(fileEntries.length, fileSource)}</h3>
+              {fileEntries.map((d, i) => (
+                <article key={d.key} className="space-y-2 rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface2)] p-3">
+                  {d.duplicateOf && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rounded-full bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-700 dark:bg-amber-950 dark:text-amber-300">{t.kbDuplicateBadge}</span>
+                      <span className="text-xs text-[var(--dim)]">{t.kbDuplicateOf(d.duplicateOf.question)}</span>
+                      <span className="ml-auto flex gap-1.5" role="group" aria-label={t.kbDuplicateBadge}>
+                        <button onClick={() => patchFileEntry(d.key, { action: "skip" })}
+                          className={`rounded-full px-3 py-1 text-xs ${d.action === "skip" ? "bg-[var(--accent)] font-semibold text-white" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}>{t.kbDupSkip}</button>
+                        <button onClick={() => patchFileEntry(d.key, { action: "overwrite" })}
+                          className={`rounded-full px-3 py-1 text-xs ${d.action === "overwrite" ? "bg-[var(--accent)] font-semibold text-white" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}>{t.kbDupOverwrite}</button>
+                      </span>
+                    </div>
+                  )}
+                  <Field label={t.kbFileEntryQuestion(i + 1)}>
+                    <input aria-label={t.kbFileEntryQuestion(i + 1)} className={inputCls}
+                      value={d.question} onChange={(e) => patchFileEntry(d.key, { question: e.target.value })} />
+                  </Field>
+                  <Field label={t.kbFileEntryAnswer(i + 1)}>
+                    <textarea aria-label={t.kbFileEntryAnswer(i + 1)} className={`${inputCls} resize-none`} rows={3}
+                      value={d.answer} onChange={(e) => patchFileEntry(d.key, { answer: e.target.value })} />
+                  </Field>
+                  <div className="flex flex-wrap items-end gap-3">
+                    <div className="w-36">
+                      <Field label={t.kbDraftCategoryItem(i + 1)}>
+                        <input aria-label={t.kbDraftCategoryItem(i + 1)} className={inputCls}
+                          value={d.category} onChange={(e) => patchFileEntry(d.key, { category: e.target.value })} />
+                      </Field>
+                    </div>
+                    <span className="ml-auto flex gap-2">
+                      <button className={ghostCls} onClick={() => setFileEntries((prev) => prev.filter((x) => x.key !== d.key))}>{t.kbDiscard}</button>
+                    </span>
+                  </div>
+                </article>
+              ))}
+              <div className="flex justify-end">
+                <button className={btnCls} disabled={confirmFileImport.isPending} onClick={() => {
+                  if (fileEntries.some((e) => e.action !== "skip" && (!e.question.trim() || !e.answer.trim()))) { toast(t.kbNeedQa); return; }
+                  confirmFileImport.mutate();
+                }}>
+                  {confirmFileImport.isPending ? t.kbImporting : t.kbConfirmImport(fileEntries.length)}
+                </button>
+              </div>
+            </div>
+          )}
+          {importTab === "file" && (
+            <div className="border-t border-[var(--border)] pt-3">
+              <h3 className="text-sm font-semibold">{t.kbImportHistory}</h3>
+              {historyQ.isLoading
+                ? <p className="mt-2 text-sm text-[var(--dim)]">{t.kbHistoryLoading}</p>
+                : (historyQ.data?.items.length ?? 0) === 0
+                ? <p className="mt-2 text-sm text-[var(--dim)]">{t.kbImportHistoryEmpty}</p>
+                : (
+                  <ul className="mt-2 space-y-1.5">
+                    {historyQ.data!.items.map((h) => (
+                      <li key={h.id} className="text-sm leading-relaxed text-[var(--dim)]">
+                        {t.kbImportHistoryItem(h.fileName, h.totalEntries, h.imported, h.skipped, h.overwritten, h.operator)}
+                        <span className="text-xs"> · {new Date(h.createdAt).toLocaleString(locale === "en" ? "en-US" : "zh-CN")}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+            </div>
+          )}
           {importError && (
             <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">{importError}</p>
           )}
@@ -5278,6 +5804,198 @@ function Customers({ settings, conversations, open, toast, invalidate }: {
   );
 }
 
+/* ---------------- 实时访客监控 ---------------- */
+/* 访客时间线事件文案：服务端只存类型与原始详情（页面标题/客服名/对话号），
+   展示文案由这里按类型拼，不把展示文案写进库。 */
+function visitorEventLabel(type: string, detail: string, t: ReturnType<typeof useLocale>["t"]): string {
+  switch (type) {
+    case "page_view": return t.vmEventPageView(detail);
+    case "invite_sent": return t.vmEventInviteSent(detail);
+    case "invite_accepted": return t.vmEventInviteAccepted(detail);
+    case "invite_declined": return t.vmEventInviteDeclined(detail);
+    case "invite_ignored": return t.vmEventInviteIgnored(detail);
+    case "invite_expired": return t.vmEventInviteExpired(detail);
+    case "conversation_started": return t.vmEventConvStarted(detail);
+    case "left": return t.vmEventLeft(detail);
+    default: return detail;
+  }
+}
+function VisitorMonitor({ toast, invalidate, openConversation }: {
+  toast: (t: string) => void; invalidate: () => void;
+  openConversation: (id: number) => void;
+}) {
+  const { t } = useLocale();
+  const pageVisible = usePageVisible();
+  const [filter, setFilter] = useState<"all" | "unchatted">("all");
+  const [search, setSearch] = useState("");
+  const [sort, setSort] = useState<"stay" | "recent">("stay");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedSnap, setSelectedSnap] = useState<VisitorItem | null>(null);
+  const visitorsQ = useQuery({
+    queryKey: ["visitors"], queryFn: () => api.listVisitors({}),
+    refetchInterval: messagePollInterval(pageVisible, true),
+    refetchIntervalInBackground: true,
+  });
+  useRefetchOnVisible(pageVisible, () => { if (!visitorsQ.isFetching) void visitorsQ.refetch(); });
+  const visitors = visitorsQ.data?.visitors ?? [];
+  const onlineCount = visitorsQ.data?.onlineCount ?? visitors.length;
+  const unchattedCount = visitorsQ.data?.unchattedCount ?? visitors.filter((v) => !v.hasConversation).length;
+  const shown = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return visitors
+      .filter((v) => (filter === "unchatted" ? !v.hasConversation : true))
+      .filter((v) => !q || v.name.toLowerCase().includes(q) || v.currentTitle.toLowerCase().includes(q) || v.currentUrl.toLowerCase().includes(q))
+      .sort((a, b) => sort === "stay"
+        ? b.staySeconds - a.staySeconds
+        : new Date(b.firstSeenAt).getTime() - new Date(a.firstSeenAt).getTime());
+  }, [visitors, filter, search, sort]);
+  const invite = useMutation({
+    mutationFn: (visitorId: string) => api.inviteVisitor({ visitorId }),
+    onSuccess: (r) => {
+      toast(r.alreadyInvited ? t.vmInviteAlready : t.vmInviteSent);
+      invalidate();
+      void visitorsQ.refetch();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : t.vmInviteFail),
+  });
+  // 访客离开后仍保留详情（快照 + 时间线可查历史），不因列表消失而闪退
+  const selected = visitors.find((v) => v.visitorId === selectedId) ?? selectedSnap;
+  const historyQ = useQuery({
+    queryKey: ["visitorHistory", selected?.visitorId], enabled: selected != null,
+    queryFn: () => api.getVisitorHistory({ visitorId: selected?.visitorId ?? "" }),
+    refetchInterval: 10000, refetchIntervalInBackground: true,
+  });
+  const sourceLabel = (v: VisitorItem) => v.sourceType === "direct" ? t.vmSourceDirect
+    : v.sourceType === "search" ? t.vmSourceSearch : t.vmSourceExternal(v.referrerDomain);
+  const openDetail = (v: VisitorItem) => { setSelectedId(v.visitorId); setSelectedSnap(v); };
+  return (
+    <div className="mx-auto max-w-5xl px-4 pb-10 pt-safe">
+      <div className="pt-5">
+        <h1 className="text-xl font-bold">{t.vmTitle}</h1>
+        <p className="mt-1 text-sm text-[var(--dim)]">{t.vmSub}</p>
+      </div>
+      <div className="mt-4 flex flex-wrap items-center gap-2 text-sm">
+        <span className="rounded-full bg-[var(--surface2)] px-3 py-1.5"><span className="mr-1.5 inline-block h-2 w-2 rounded-full bg-green-500" />{t.vmOnline(onlineCount)}</span>
+        <span className="rounded-full bg-[var(--surface2)] px-3 py-1.5">{t.vmUnchatted(unchattedCount)}</span>
+      </div>
+      <div className="mt-4 flex flex-wrap items-center gap-2">
+        <div className="flex gap-1.5" role="tablist" aria-label={t.vmTitle}>
+          {([["all", t.vmFilterAll], ["unchatted", t.vmFilterUnchatted]] as const).map(([k, label]) => (
+            <button key={k} role="tab" aria-selected={filter === k} onClick={() => setFilter(k)}
+              className={`rounded-full px-2.5 py-1 text-xs ${filter === k ? "bg-[var(--accent)] font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}>{label}</button>
+          ))}
+        </div>
+        <input aria-label={t.vmSearchPh} className={`${inputCls} w-56 max-md:w-full`} value={search}
+          onChange={(e) => setSearch(e.target.value)} placeholder={t.vmSearchPh} />
+        <select aria-label={t.vmSortStay} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-2 text-sm"
+          value={sort} onChange={(e) => setSort(e.target.value as "stay" | "recent")}>
+          <option value="stay">{t.vmSortStay}</option>
+          <option value="recent">{t.vmSortRecent}</option>
+        </select>
+      </div>
+      {visitorsQ.isError ? (
+        <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 text-center text-sm text-[var(--dim)]">
+          {t.vmLoadFail}
+          <button className={`${btnCls} ml-3`} onClick={() => void visitorsQ.refetch()}>{t.reload}</button>
+        </div>
+      ) : visitorsQ.isPending ? (
+        <p className="mt-4 px-1 text-sm text-[var(--dim)]">{t.loading}</p>
+      ) : shown.length === 0 ? (
+        <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+          <Empty image={mascotMainImg} imageAlt="小聚" text={t.vmEmpty} />
+        </div>
+      ) : (
+        <div className="mt-4 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+          {shown.map((v) => (
+            <div key={v.visitorId} role="button" tabIndex={0}
+              onClick={() => openDetail(v)}
+              onKeyDown={(e) => { if (e.key === "Enter") openDetail(v); }}
+              className="flex min-h-14 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 border-b border-[var(--border)] px-4 py-3 text-sm last:border-b-0 hover:bg-[var(--surface2)]">
+              <span aria-hidden className="h-2.5 w-2.5 shrink-0 rounded-full bg-green-500" />
+              <span className="min-w-0 flex-1">
+                <span className="flex flex-wrap items-center gap-2">
+                  <span className="truncate font-medium">{v.name || t.defaultVisitorName}</span>
+                  {v.hasConversation
+                    ? <Pill tone="blue">{t.vmChatted}</Pill>
+                    : <Pill tone="amber">{t.vmUnchattedBadge}</Pill>}
+                  {v.pendingInvite && <Pill tone="gray">{t.vmInvited}</Pill>}
+                </span>
+                <span className="block truncate text-[var(--dim)]">{v.currentTitle || v.currentUrl}</span>
+                <span className="block truncate text-xs text-[var(--dim)]">{v.currentUrl}</span>
+                <span className="block truncate text-xs text-[var(--dim)]">
+                  {t.vmStaying(fmtDuration(v.staySeconds, t))} · {t.vmTotal(fmtDuration(v.totalSeconds, t))} · {sourceLabel(v)} · {(v.device === "mobile" ? t.vmDeviceMobile : t.vmDeviceDesktop)}{v.browser ? ` ${v.browser}` : ""}{v.region ? ` · ${v.region}` : ""}
+                </span>
+              </span>
+              <span className="flex shrink-0 gap-2" onClick={(e) => e.stopPropagation()}>
+                {v.hasConversation && v.conversationId != null ? (
+                  <button className={ghostCls} onClick={() => openConversation(v.conversationId as number)}>{t.vmGoChat}</button>
+                ) : v.pendingInvite ? (
+                  <button className={ghostCls} disabled>{t.vmInvited}</button>
+                ) : (
+                  <button className={btnCls} disabled={invite.isPending && invite.variables === v.visitorId}
+                    onClick={() => invite.mutate(v.visitorId)}>{t.vmInvite}</button>
+                )}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+      {selected && (
+        <div className="fixed inset-0 z-[85] flex items-end justify-center bg-black/40 p-4 sm:items-center" role="dialog" aria-modal="true" aria-label={t.vmHistory}>
+          <div className="max-h-[85vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-[var(--surface)] p-5 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <div className="min-w-0 flex-1">
+                <h2 className="truncate text-base font-bold">{selected.name || t.defaultVisitorName}</h2>
+                <p className="mt-0.5 text-xs text-[var(--dim)]">
+                  {historyQ.data?.visitor.online ? t.vmOnlineNow : t.vmOfflineNow}
+                  {historyQ.data ? ` · ${t.vmVisitCount(historyQ.data.visitor.visitCount)}` : ""}
+                </p>
+              </div>
+              <button aria-label={t.close} className="shrink-0 rounded-lg px-2 py-1 text-lg text-[var(--dim)] hover:bg-[var(--surface2)]" onClick={() => { setSelectedId(null); setSelectedSnap(null); }}>×</button>
+            </div>
+            <div className="mt-3 space-y-1 text-sm">
+              <p className="truncate"><span className="text-[var(--dim)]">当前页面：</span>{selected.currentTitle || selected.currentUrl}</p>
+              <p className="truncate text-xs text-[var(--dim)]">{selected.currentUrl}</p>
+              <p><span className="text-[var(--dim)]">来源：</span>{sourceLabel(selected)}{selected.referrerDomain && selected.sourceType !== "direct" ? `（${selected.referrerDomain}）` : ""}</p>
+              <p><span className="text-[var(--dim)]">设备：</span>{(selected.device === "mobile" ? t.vmDeviceMobile : t.vmDeviceDesktop)}{selected.browser ? ` · ${selected.browser}` : ""}{selected.region ? ` · ${selected.region}` : ""}</p>
+              <p><span className="text-[var(--dim)]">停留：</span>{t.vmStaying(fmtDuration(selected.staySeconds, t))} · {t.vmTotal(fmtDuration(selected.totalSeconds, t))}</p>
+            </div>
+            <div className="mt-4 flex flex-wrap gap-2">
+              {selected.hasConversation && selected.conversationId != null && (
+                <button className={btnCls} onClick={() => { setSelectedId(null); setSelectedSnap(null); openConversation(selected.conversationId as number); }}>{t.vmGoChat}</button>
+              )}
+              {!selected.hasConversation && !selected.pendingInvite && (
+                <button className={btnCls} disabled={invite.isPending} onClick={() => invite.mutate(selected.visitorId)}>{t.vmInvite}</button>
+              )}
+              {!selected.hasConversation && selected.pendingInvite && (
+                <button className={ghostCls} disabled>{t.vmInvited}</button>
+              )}
+            </div>
+            <h3 className="mb-2 mt-5 text-sm font-semibold">{t.vmHistory}</h3>
+            {historyQ.isPending ? (
+              <p className="text-sm text-[var(--dim)]">{t.loading}</p>
+            ) : (historyQ.data?.events.length ?? 0) === 0 ? (
+              <p className="text-sm text-[var(--dim)]">{t.vmHistoryEmpty}</p>
+            ) : (
+              <ol className="space-y-2">
+                {historyQ.data?.events.map((e) => (
+                  <li key={e.id} className="flex gap-3 text-sm">
+                    <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-[var(--accent)]" />
+                    <span className="min-w-0 flex-1">
+                      <span className="block">{visitorEventLabel(e.type, e.detail, t)}</span>
+                      <span className="text-xs text-[var(--dim)]">{fmtTime(e.createdAt)}</span>
+                    </span>
+                  </li>
+                ))}
+              </ol>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /* ---------------- 数据统计 ---------------- */
 type StatsRange = "7d" | "30d" | "all";
 function fmtDuration(seconds: number | null, t: ReturnType<typeof useLocale>["t"]): string {
@@ -5591,6 +6309,499 @@ function Stats({ currentUser }: { currentUser: CurrentUser }) {
           </ul>
         )}
       </section>
+    </div>
+  );
+}
+
+/* ---------------- 质检中心（v1.7.0 Track 5） ----------------
+   质检队列（AI 打分待复核 + 抽检入队）/ 服务评分报表 / 敏感词库。
+   仅管理员可见（导航已按角色过滤）。AI 未评分时留空不编造；
+   复核分覆盖最终分，AI 原分保留；复核人/时间/评语留痕。 */
+type QaQueueItem = ApiResponse<typeof api, "listQaQueue">["items"][number];
+type QaRule = ApiResponse<typeof api, "listQaSampleRules">["rules"][number];
+function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
+  currentUser: CurrentUser; toast: (t: string) => void; invalidate: () => void;
+  openConversation: (id: number) => void;
+}) {
+  const [tab, setTab] = useState<"queue" | "report" | "words">("queue");
+  const isAdmin = currentUser.role === "admin";
+
+  /* ---------- 质检队列 ---------- */
+  const [qStatus, setQStatus] = useState<"all" | "pending_review" | "reviewed">("pending_review");
+  const [qAgent, setQAgent] = useState("");
+  const [qGroup, setQGroup] = useState("");
+  const queueQ = useQuery({
+    queryKey: ["qaQueue", qStatus, qAgent, qGroup],
+    queryFn: () => api.listQaQueue({ status: qStatus, agent: qAgent, group: qGroup }),
+    refetchInterval: 10000,
+  });
+  const queue = queueQ.data?.items ?? [];
+  const counts = queueQ.data?.counts ?? { pending: 0, reviewed: 0, total: 0 };
+  const groupsQ = useQuery({ queryKey: ["skillGroups"], queryFn: () => api.listSkillGroups({}) });
+  const skillGroups = groupsQ.data?.items ?? [];
+  // 客服下拉不过滤：取全量队列的接待人，避免筛选中途下拉收窄
+  const agentsQ = useQuery({
+    queryKey: ["qaQueue", "all", "", ""],
+    queryFn: () => api.listQaQueue({ status: "all" }),
+    refetchInterval: 10000,
+  });
+  const agentNames = [...new Set((agentsQ.data?.items ?? []).map((x) => x.assignee).filter(Boolean))].sort();
+  const rulesQ = useQuery({ queryKey: ["qaSampleRules"], queryFn: () => api.listQaSampleRules({}) });
+  const rules = rulesQ.data?.rules ?? [];
+  const [ruleName, setRuleName] = useState("");
+  const [ruleType, setRuleType] = useState<QaRule["type"]>("random");
+  const [ruleRatio, setRuleRatio] = useState(10);
+  const [ruleAgent, setRuleAgent] = useState("");
+  const [ruleTag, setRuleTag] = useState("");
+  const [manualConvId, setManualConvId] = useState("");
+  const saveRule = useMutation({
+    mutationFn: () => api.saveQaSampleRule({
+      name: ruleName.trim(), type: ruleType, ratio: ruleRatio, agentName: ruleAgent.trim(), tag: ruleTag.trim(),
+    }),
+    onSuccess: () => {
+      toast("抽检规则已保存");
+      setRuleName(""); setRuleAgent(""); setRuleTag(""); setRuleRatio(10);
+      void rulesQ.refetch();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "保存规则失败"),
+  });
+  const deleteRule = useMutation({
+    mutationFn: (id: number) => api.deleteQaSampleRule({ id }),
+    onSuccess: () => { toast("规则已删除"); void rulesQ.refetch(); },
+    onError: () => toast("删除规则失败"),
+  });
+  const runSampling = useMutation({
+    mutationFn: (ruleId?: number) => api.runQaSampling(ruleId ? { ruleId } : {}),
+    onSuccess: (r) => { toast(r.message); invalidate(); void queueQ.refetch(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "执行抽检失败"),
+  });
+  const manualSample = useMutation({
+    mutationFn: () => api.sampleConversation({ conversationId: Number(manualConvId) }),
+    onSuccess: (r) => {
+      toast(r.already ? "该会话已在质检队列中" : "已抽检进入质检队列");
+      setManualConvId(""); invalidate(); void queueQ.refetch();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "手动抽检失败"),
+  });
+  // 复核表单：同意 AI 分（AI 未评分时不可选）或修正分数 + 是否解决 + 评语（必填）
+  const [reviewingId, setReviewingId] = useState<number | null>(null);
+  const [reviewAgree, setReviewAgree] = useState(true);
+  const [reviewScore, setReviewScore] = useState(5);
+  const [reviewResolved, setReviewResolved] = useState<"" | "yes" | "no">("");
+  const [reviewComment, setReviewComment] = useState("");
+  const reviewing = queue.find((x) => x.conversationId === reviewingId) ?? null;
+  const startReview = (item: QaQueueItem) => {
+    setReviewingId(item.conversationId);
+    setReviewAgree(item.qualityScore != null);
+    setReviewScore(item.qualityScore ?? 5);
+    setReviewResolved("");
+    setReviewComment("");
+  };
+  const submitReview = useMutation({
+    mutationFn: () => api.reviewQuality({
+      conversationId: reviewingId ?? 0,
+      agree: reviewAgree,
+      ...(reviewAgree ? {} : { finalScore: reviewScore }),
+      ...(reviewResolved ? { finalResolved: reviewResolved === "yes" } : {}),
+      comment: reviewComment.trim(),
+    }),
+    onSuccess: (r) => {
+      toast(`已复核，最终评分 ${r.finalScore ?? "未评分"} 分`);
+      setReviewingId(null); setReviewComment("");
+      invalidate(); void queueQ.refetch();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "复核失败"),
+  });
+
+  /* ---------- 服务评分报表 ---------- */
+  const [repAgent, setRepAgent] = useState("");
+  const [repGroup, setRepGroup] = useState("");
+  const [repFrom, setRepFrom] = useState("");
+  const [repTo, setRepTo] = useState("");
+  const reportQ = useQuery({
+    queryKey: ["qualityReport", repAgent, repGroup, repFrom, repTo],
+    queryFn: () => api.getQualityReport({ agent: repAgent, group: repGroup, from: repFrom, to: repTo }),
+    refetchInterval: 10000,
+  });
+  const rep = reportQ.data;
+  const exportCsv = useMutation({
+    mutationFn: () => api.exportQualityReportCsv({ agent: repAgent, group: repGroup, from: repFrom, to: repTo }),
+    onSuccess: (r) => {
+      const blob = new Blob([r.csv], { type: "text/csv;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = r.filename;
+      document.body.appendChild(a); a.click(); a.remove();
+      URL.revokeObjectURL(url);
+      toast(`已导出 ${r.count} 条质检记录`);
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "导出失败，请重试"),
+  });
+  const distMax = rep ? Math.max(1, ...([1, 2, 3, 4, 5] as const).map((s) => rep.overall.distribution[s])) : 1;
+
+  /* ---------- 敏感词库 ---------- */
+  const wordsQ = useQuery({ queryKey: ["sensitiveWords"], queryFn: () => api.listSensitiveWords({}) });
+  const words = wordsQ.data?.words ?? [];
+  const [newWord, setNewWord] = useState("");
+  const [newCategory, setNewCategory] = useState("违规");
+  const saveWord = useMutation({
+    mutationFn: () => api.saveSensitiveWord({ word: newWord.trim(), category: newCategory.trim() || "违规" }),
+    onSuccess: () => { toast("敏感词已添加"); setNewWord(""); void wordsQ.refetch(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "添加失败"),
+  });
+  const toggleWord = useMutation({
+    mutationFn: (v: { id: number; enabled: boolean }) => api.setSensitiveWordEnabled(v),
+    onSuccess: () => void wordsQ.refetch(),
+    onError: () => toast("操作失败"),
+  });
+  const deleteWord = useMutation({
+    mutationFn: (id: number) => api.deleteSensitiveWord({ id }),
+    onSuccess: () => { toast("敏感词已删除"); void wordsQ.refetch(); },
+    onError: () => toast("删除失败"),
+  });
+
+  if (!isAdmin) {
+    return (
+      <div className="mx-auto max-w-5xl px-4 pb-10 pt-safe">
+        <p className="px-6 py-16 text-center text-sm text-[var(--dim)]">质检中心仅管理员可见。</p>
+      </div>
+    );
+  }
+  const scoreText = (s: number | null) => s == null ? "未评分" : `${s} / 5`;
+  return (
+    <div className="mx-auto max-w-5xl px-4 pb-10 pt-safe">
+      <div className="flex flex-wrap items-center gap-3 pt-5">
+        <div>
+          <h1 className="text-xl font-bold">质检中心</h1>
+          <p className="mt-1 text-sm text-[var(--dim)]">AI 全量打分打底，人工复核定稿；敏感词规则匹配，不依赖大模型。</p>
+        </div>
+      </div>
+      <div className="mt-4 flex gap-2" role="tablist" aria-label="质检中心">
+        {(["queue", "report", "words"] as const).map((k) => (
+          <button key={k} role="tab" aria-selected={tab === k} onClick={() => setTab(k)}
+            className={`rounded-lg px-3 py-2 text-sm ${tab === k ? "bg-[var(--accent)] font-semibold text-[var(--on-accent)]" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}>
+            {k === "queue" ? `质检队列（待复核 ${counts.pending}）` : k === "report" ? "服务评分报表" : "敏感词库"}
+          </button>
+        ))}
+      </div>
+
+      {tab === "queue" && (
+        <div className="mt-4 space-y-4">
+          {/* 抽检规则：随机比例 / 指定客服 / 指定标签，只抽进行中会话 */}
+          <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+            <h2 className="font-semibold">抽检规则</h2>
+            <p className="mt-1 text-sm text-[var(--dim)]">只针对进行中会话（未关闭），命中会话进入质检队列；已在队列的不重复抽检。</p>
+            {rules.length === 0 ? (
+              <p className="mt-3 text-sm text-[var(--dim)]">暂无抽检规则。先建一条规则，例如随机抽检 10%。</p>
+            ) : (
+              <ul className="mt-3 space-y-2">
+                {rules.map((r) => (
+                  <li key={r.id} className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] px-3 py-2 text-sm">
+                    <span className="font-medium">{r.name}</span>
+                    <Pill tone="blue">{r.type === "random" ? `随机 ${r.ratio}%` : r.type === "agent" ? `指定客服 ${r.agentName}` : `指定标签 ${r.tag}`}</Pill>
+                    {!r.enabled && <Pill tone="gray">已停用</Pill>}
+                    <span className="ml-auto flex gap-2">
+                      <button className={ghostCls} disabled={!r.enabled || runSampling.isPending}
+                        onClick={() => runSampling.mutate(r.id)}>执行抽检</button>
+                      <ConfirmDelete label="删除" onConfirm={() => deleteRule.mutate(r.id)} />
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="mt-3 flex flex-wrap items-end gap-2">
+              <Field label="规则名称"><input className={inputCls} value={ruleName} onChange={(e) => setRuleName(e.target.value)} placeholder="如：随机抽检 10%" /></Field>
+              <Field label="规则类型">
+                <select className={inputCls} value={ruleType} onChange={(e) => setRuleType(e.target.value as QaRule["type"])}>
+                  <option value="random">随机比例</option>
+                  <option value="agent">指定客服</option>
+                  <option value="tag">指定标签</option>
+                </select>
+              </Field>
+              {ruleType === "random" && (
+                <Field label="抽检比例 %"><input className={inputCls} type="number" min={1} max={100} value={ruleRatio}
+                  onChange={(e) => setRuleRatio(Math.max(1, Math.min(100, Number(e.target.value) || 10)))} /></Field>
+              )}
+              {ruleType === "agent" && (
+                <Field label="客服姓名"><input className={inputCls} value={ruleAgent} onChange={(e) => setRuleAgent(e.target.value)} placeholder="如：客服小李" /></Field>
+              )}
+              {ruleType === "tag" && (
+                <Field label="标签"><input className={inputCls} value={ruleTag} onChange={(e) => setRuleTag(e.target.value)} placeholder="如：投诉" /></Field>
+              )}
+              <button className={btnCls} disabled={!ruleName.trim() || saveRule.isPending} onClick={() => saveRule.mutate()}>保存规则</button>
+              <button className={ghostCls} disabled={runSampling.isPending || !rules.some((r) => r.enabled)}
+                onClick={() => runSampling.mutate(undefined)}>执行全部启用规则</button>
+            </div>
+            <div className="mt-3 flex flex-wrap items-end gap-2 border-t border-[var(--border)] pt-3">
+              <Field label="手动抽检（会话 ID）"><input className={inputCls} inputMode="numeric" value={manualConvId}
+                onChange={(e) => setManualConvId(e.target.value.replace(/[^0-9]/g, ""))} placeholder="如：12" /></Field>
+              <button className={ghostCls} disabled={!manualConvId || manualSample.isPending} onClick={() => manualSample.mutate()}>手动抽检</button>
+            </div>
+          </section>
+
+          {/* 质检队列 */}
+          <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="font-semibold">质检队列</h2>
+              <span className="text-sm text-[var(--dim)]">共 {counts.total} 条 · 待复核 {counts.pending} · 已复核 {counts.reviewed}</span>
+              <span className="ml-auto flex flex-wrap gap-2">
+                <select className={inputCls} aria-label="复核状态" value={qStatus}
+                  onChange={(e) => setQStatus(e.target.value as typeof qStatus)}>
+                  <option value="pending_review">待复核</option>
+                  <option value="reviewed">已复核</option>
+                  <option value="all">全部</option>
+                </select>
+                <select className={inputCls} aria-label="客服" value={qAgent} onChange={(e) => setQAgent(e.target.value)}>
+                  <option value="">全部客服</option>
+                  {agentNames.map((n) => <option key={n} value={n}>{n}</option>)}
+                </select>
+                <select className={inputCls} aria-label="技能组" value={qGroup} onChange={(e) => setQGroup(e.target.value)}>
+                  <option value="">全部技能组</option>
+                  {skillGroups.map((g) => <option key={g.id} value={g.name}>{g.name}</option>)}
+                </select>
+                <button className={ghostCls} onClick={() => void queueQ.refetch()}>刷新</button>
+              </span>
+            </div>
+            {queueQ.isLoading ? (
+              <p className="py-8 text-center text-sm text-[var(--dim)]">正在加载质检队列…</p>
+            ) : queueQ.isError ? (
+              <p className="py-8 text-center text-sm text-[var(--dim)]">加载失败。<button className="font-medium text-[var(--accent)] underline" onClick={() => void queueQ.refetch()}>重试</button></p>
+            ) : queue.length === 0 ? (
+              <Empty text="暂无质检记录。会话关闭后自动生成质检，或用上方规则抽检进行中会话。" />
+            ) : (
+              <ul className="mt-3 space-y-2">
+                {queue.map((item) => (
+                  <li key={item.conversationId} className="rounded-xl border border-[var(--border)] px-3 py-3">
+                    <div className="flex flex-wrap items-center gap-2 text-sm">
+                      <button className="font-semibold text-[var(--accent)]" onClick={() => openConversation(item.conversationId)}>
+                        #{item.conversationId} {item.visitorName}
+                      </button>
+                      <span className="text-[var(--dim)]">{item.assignee || "未指派"}{item.routingGroup ? ` · ${item.routingGroup}` : ""}</span>
+                      <Pill tone={item.source === "sampled" ? "blue" : "gray"}>{item.source === "sampled" ? "抽检" : "关闭自动"}</Pill>
+                      {item.source === "sampled" && item.sampleRule && <span className="text-xs text-[var(--dim)]">{item.sampleRule}{item.sampledBy ? ` · ${item.sampledBy}` : ""}</span>}
+                      <span className="ml-auto flex items-center gap-2">
+                        {item.reviewStatus === "reviewed" ? <Pill tone="green">已复核</Pill> : <Pill tone="amber">待复核</Pill>}
+                        <button className={ghostCls} onClick={() => startReview(item)}>
+                          {item.reviewStatus === "reviewed" ? "重新复核" : "复核"}
+                        </button>
+                      </span>
+                    </div>
+                    <dl className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-sm text-[var(--dim)]">
+                      <span>AI 评分：<span className="font-medium text-[var(--text)] num">{scoreText(item.qualityScore)}</span></span>
+                      <span>最终评分：<span className="font-medium text-[var(--text)] num">{scoreText(item.finalScore)}</span></span>
+                      <span>是否解决：{(item.finalResolved ?? item.resolved) == null ? "未判定" : (item.finalResolved ?? item.resolved) ? "已解决" : "未解决"}</span>
+                      {item.sensitiveHits && <span className="font-medium text-[var(--danger)]">敏感词：{item.sensitiveHits}</span>}
+                      {item.tags && <span>标签：{item.tags}</span>}
+                      <span>{fmtTime(item.createdAt, "zh-CN")}</span>
+                    </dl>
+                    {item.reviewStatus === "reviewed" && (
+                      <p className="mt-1.5 text-sm text-[var(--dim)]">复核：{item.reviewer}{item.reviewedAt ? ` · ${fmtTime(item.reviewedAt, "zh-CN")}` : ""}{item.reviewComment ? ` · 「${item.reviewComment}」` : ""}</p>
+                    )}
+                    {reviewingId === item.conversationId && reviewing && (
+                      <div className="mt-3 rounded-xl bg-[var(--surface2)] p-3">
+                        <p className="text-sm font-medium">复核 #{item.conversationId} {item.visitorName}</p>
+                        {item.qualityScore != null ? (
+                          <label className="mt-2 flex items-center gap-2 text-sm">
+                            <input type="checkbox" checked={reviewAgree} onChange={(e) => setReviewAgree(e.target.checked)} />
+                            同意 AI 评分（{item.qualityScore} / 5{item.resolved != null ? ` · ${item.resolved ? "已解决" : "未解决"}` : ""}）
+                          </label>
+                        ) : (
+                          <p className="mt-2 text-sm text-[var(--dim)]">AI 未评分（模型未配置），请填写修正分数。</p>
+                        )}
+                        {!reviewAgree && (
+                          <div className="mt-2 flex flex-wrap gap-2">
+                            <Field label="修正分数">
+                              <select className={inputCls} value={reviewScore} onChange={(e) => setReviewScore(Number(e.target.value))}>
+                                {[1, 2, 3, 4, 5].map((s) => <option key={s} value={s}>{s} 分</option>)}
+                              </select>
+                            </Field>
+                          </div>
+                        )}
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          <Field label="是否解决">
+                            <select className={inputCls} value={reviewResolved} onChange={(e) => setReviewResolved(e.target.value as typeof reviewResolved)}>
+                              <option value="">保持 AI 判定</option>
+                              <option value="yes">已解决</option>
+                              <option value="no">未解决</option>
+                            </select>
+                          </Field>
+                          <Field label="复核评语（必填）">
+                            <input className={`${inputCls} w-64 max-w-full`} value={reviewComment}
+                              onChange={(e) => setReviewComment(e.target.value)} placeholder="如：回复切题但未确认客户是否满意" maxLength={500} />
+                          </Field>
+                        </div>
+                        <div className="mt-3 flex gap-2">
+                          <button className={btnCls} disabled={!reviewComment.trim() || submitReview.isPending}
+                            onClick={() => submitReview.mutate()}>提交复核</button>
+                          <button className={ghostCls} onClick={() => setReviewingId(null)}>取消</button>
+                        </div>
+                      </div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </div>
+      )}
+
+      {tab === "report" && (
+        <div className="mt-4 space-y-4">
+          <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+            <div className="flex flex-wrap items-end gap-2">
+              <Field label="客服">
+                <select className={inputCls} value={repAgent} onChange={(e) => setRepAgent(e.target.value)}>
+                  <option value="">全部客服</option>
+                  {agentNames.map((n) => <option key={n} value={n}>{n}</option>)}
+                </select>
+              </Field>
+              <Field label="技能组">
+                <select className={inputCls} value={repGroup} onChange={(e) => setRepGroup(e.target.value)}>
+                  <option value="">全部技能组</option>
+                  {skillGroups.map((g) => <option key={g.id} value={g.name}>{g.name}</option>)}
+                </select>
+              </Field>
+              <Field label="开始日期"><input className={inputCls} type="date" value={repFrom} onChange={(e) => setRepFrom(e.target.value)} /></Field>
+              <Field label="结束日期"><input className={inputCls} type="date" value={repTo} onChange={(e) => setRepTo(e.target.value)} /></Field>
+              <button className={ghostCls} onClick={() => void reportQ.refetch()}>刷新</button>
+              <button className={btnCls} disabled={exportCsv.isPending || !rep || rep.overall.total === 0}
+                onClick={() => exportCsv.mutate()}>导出 CSV</button>
+            </div>
+            {reportQ.isLoading ? (
+              <p className="py-8 text-center text-sm text-[var(--dim)]">正在加载报表…</p>
+            ) : reportQ.isError || !rep ? (
+              <p className="py-8 text-center text-sm text-[var(--dim)]">加载失败。<button className="font-medium text-[var(--accent)] underline" onClick={() => void reportQ.refetch()}>重试</button></p>
+            ) : rep.overall.total === 0 ? (
+              <Empty text="暂无质检数据。会话关闭后自动生成质检，或在质检队列里抽检进行中会话。" />
+            ) : (
+              <>
+                <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  <div className="rounded-xl border border-[var(--border)] p-3">
+                    <p className="text-xs text-[var(--dim)]">质检会话</p>
+                    <p className="mt-1 text-2xl font-bold num">{rep.overall.total}</p>
+                    <p className="text-xs text-[var(--dim)]">已复核 {rep.overall.reviewed} · 待复核 {rep.overall.pending}</p>
+                  </div>
+                  <div className="rounded-xl border border-[var(--border)] p-3">
+                    <p className="text-xs text-[var(--dim)]">平均分</p>
+                    <p className="mt-1 text-2xl font-bold num">{rep.overall.avgScore == null ? "—" : `${rep.overall.avgScore} / 5`}</p>
+                    <p className="text-xs text-[var(--dim)]">最终分口径（复核分覆盖 AI 分）</p>
+                  </div>
+                  <div className="rounded-xl border border-[var(--border)] p-3">
+                    <p className="text-xs text-[var(--dim)]">解决率</p>
+                    <p className="mt-1 text-2xl font-bold num">{rep.overall.resolvedRate == null ? "—" : `${rep.overall.resolvedRate}%`}</p>
+                    <p className="text-xs text-[var(--dim)]">已解决 {rep.overall.resolvedCount} / {rep.overall.resolvedTotal}</p>
+                  </div>
+                  <div className="rounded-xl border border-[var(--border)] p-3">
+                    <p className="text-xs text-[var(--dim)]">敏感词命中</p>
+                    <p className="mt-1 text-2xl font-bold num">{rep.overall.sensitiveHitCount}</p>
+                    <p className="text-xs text-[var(--dim)]">命中日志条数</p>
+                  </div>
+                </div>
+                <div className="mt-4">
+                  <h3 className="text-sm font-semibold">评分分布</h3>
+                  <ul className="mt-2 space-y-1.5">
+                    {([5, 4, 3, 2, 1] as const).map((s) => (
+                      <li key={s} className="flex items-center gap-2 text-sm">
+                        <span className="w-8 shrink-0 text-[var(--dim)] num">{s} 分</span>
+                        <span className="h-3 flex-1 overflow-hidden rounded-full bg-[var(--surface2)]">
+                          <span className="block h-full rounded-full bg-[var(--accent)]"
+                            style={{ width: `${Math.round((rep.overall.distribution[s] / distMax) * 100)}%` }} />
+                        </span>
+                        <span className="w-8 shrink-0 text-right num">{rep.overall.distribution[s]}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+                <div className="mt-4 grid gap-4 md:grid-cols-2">
+                  <div>
+                    <h3 className="text-sm font-semibold">按客服</h3>
+                    <div className="mt-2 overflow-x-auto rounded-xl border border-[var(--border)]">
+                      <table className="w-full text-left text-sm">
+                        <thead><tr className="text-xs text-[var(--dim)]">
+                          <th className="px-3 py-2 font-medium">客服</th><th className="px-3 py-2 font-medium">会话</th>
+                          <th className="px-3 py-2 font-medium">平均分</th><th className="px-3 py-2 font-medium">解决率</th>
+                          <th className="px-3 py-2 font-medium">敏感词</th>
+                        </tr></thead>
+                        <tbody>
+                          {rep.byAgent.map((r) => (
+                            <tr key={r.name} className="border-t border-[var(--border)]">
+                              <td className="px-3 py-2">{r.name}</td>
+                              <td className="px-3 py-2 num">{r.total}</td>
+                              <td className="px-3 py-2 num">{r.avgScore == null ? "—" : `${r.avgScore} / 5`}</td>
+                              <td className="px-3 py-2 num">{r.resolvedRate == null ? "—" : `${r.resolvedRate}%`}</td>
+                              <td className="px-3 py-2 num">{r.sensitiveHitCount}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-semibold">按技能组</h3>
+                    <div className="mt-2 overflow-x-auto rounded-xl border border-[var(--border)]">
+                      <table className="w-full text-left text-sm">
+                        <thead><tr className="text-xs text-[var(--dim)]">
+                          <th className="px-3 py-2 font-medium">技能组</th><th className="px-3 py-2 font-medium">会话</th>
+                          <th className="px-3 py-2 font-medium">平均分</th><th className="px-3 py-2 font-medium">解决率</th>
+                          <th className="px-3 py-2 font-medium">敏感词</th>
+                        </tr></thead>
+                        <tbody>
+                          {rep.byGroup.map((r) => (
+                            <tr key={r.name} className="border-t border-[var(--border)]">
+                              <td className="px-3 py-2">{r.name}</td>
+                              <td className="px-3 py-2 num">{r.total}</td>
+                              <td className="px-3 py-2 num">{r.avgScore == null ? "—" : `${r.avgScore} / 5`}</td>
+                              <td className="px-3 py-2 num">{r.resolvedRate == null ? "—" : `${r.resolvedRate}%`}</td>
+                              <td className="px-3 py-2 num">{r.sensitiveHitCount}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
+          </section>
+        </div>
+      )}
+
+      {tab === "words" && (
+        <div className="mt-4 space-y-4">
+          <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+            <h2 className="font-semibold">敏感词库</h2>
+            <p className="mt-1 text-sm text-[var(--dim)]">规则匹配，不依赖大模型；客服发送前命中会弹提醒，访客消息命中在客服侧标红并记日志。</p>
+            <div className="mt-3 flex flex-wrap items-end gap-2">
+              <Field label="敏感词"><input className={inputCls} value={newWord} onChange={(e) => setNewWord(e.target.value)}
+                placeholder="如：加私人微信" maxLength={20} /></Field>
+              <Field label="分类"><input className={inputCls} value={newCategory} onChange={(e) => setNewCategory(e.target.value)} maxLength={20} /></Field>
+              <button className={btnCls} disabled={!newWord.trim() || saveWord.isPending} onClick={() => saveWord.mutate()}>添加敏感词</button>
+              <button className={ghostCls} onClick={() => void wordsQ.refetch()}>刷新</button>
+            </div>
+            {wordsQ.isLoading ? (
+              <p className="py-8 text-center text-sm text-[var(--dim)]">正在加载敏感词库…</p>
+            ) : words.length === 0 ? (
+              <Empty text="敏感词库为空，命中检测将回落内置词表。" />
+            ) : (
+              <ul className="mt-3 grid gap-2 sm:grid-cols-2">
+                {words.map((w) => (
+                  <li key={w.id} className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] px-3 py-2 text-sm">
+                    <span className="font-medium">{w.word}</span>
+                    <Pill tone="gray">{w.category}</Pill>
+                    {!w.enabled && <Pill tone="gray">已停用</Pill>}
+                    <span className="ml-auto flex gap-2">
+                      <button className={ghostCls} onClick={() => toggleWord.mutate({ id: w.id, enabled: !w.enabled })}>
+                        {w.enabled ? "停用" : "启用"}
+                      </button>
+                      <ConfirmDelete label="删除" onConfirm={() => deleteWord.mutate(w.id)} />
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </div>
+      )}
     </div>
   );
 }
@@ -6258,7 +7469,7 @@ function Funds({ currentUser, toast, invalidate }: {
 }
 
 /* ---------------- 设置 ---------------- */
-type SettingsGroupKey = "basic" | "security" | "channels" | "team" | "skillGroups" | "accounts" | "quickLogin" | "members" | "sla" | "macros" | "tools" | "phrases" | "demo" | "update";
+type SettingsGroupKey = "basic" | "security" | "channels" | "team" | "skillGroups" | "accounts" | "quickLogin" | "members" | "sla" | "macros" | "triggers" | "tools" | "phrases" | "demo" | "update";
 const SETTINGS_GROUPS: { key: SettingsGroupKey; label: string }[] = [
   { key: "basic", label: "基础与聊天窗口" },
   { key: "security", label: "个人 · 账号与安全" },
@@ -6270,6 +7481,7 @@ const SETTINGS_GROUPS: { key: SettingsGroupKey; label: string }[] = [
   { key: "members", label: "会员等级" },
   { key: "sla", label: "工单 SLA" },
   { key: "macros", label: "宏管理" },
+  { key: "triggers", label: "触发器自动化" },
   { key: "tools", label: "AI HTTP 工具" },
   { key: "demo", label: "演示数据" },
   { key: "phrases", label: "快捷话术" },
@@ -7095,6 +8307,483 @@ function MacroSettings({ settings, toast, invalidate }: {
   );
 }
 
+/* 触发器自动化（管理员维护规则，普通客服只读规则与日志）：
+   三段式：触发事件 → 条件判断（满足全部/任一）→ 执行动作（多步有序）。
+   规则按列表顺序执行；每条规则每次触发写执行日志，可筛选、可清空。 */
+type TriggerRule = ApiResponse<typeof api, "listTriggerRules">["items"][number];
+type TriggerCondition = TriggerRule["conditions"][number];
+type TriggerAction = TriggerRule["actions"][number];
+type TriggerEvent = TriggerRule["events"][number];
+const TRIGGER_EVENT_OPTIONS: { value: TriggerEvent; label: string }[] = [
+  { value: "message_received", label: "收到访客消息" },
+  { value: "conversation_created", label: "新会话创建" },
+  { value: "handoff", label: "转人工" },
+  { value: "wait_timeout", label: "等待超时" },
+];
+const TRIGGER_COND_TYPES: { value: TriggerCondition["type"]; label: string }[] = [
+  { value: "keyword", label: "访客消息含关键词" },
+  { value: "channel", label: "会话来源渠道" },
+  { value: "tag", label: "客户标签" },
+  { value: "customer_type", label: "首次会话 / 老客户" },
+  { value: "wait_minutes", label: "等待时长超过" },
+  { value: "status", label: "会话状态" },
+  { value: "source_page", label: "来源页面含文字" },
+];
+const TRIGGER_ACTION_TYPES: { value: TriggerAction["type"]; label: string }[] = [
+  { value: "auto_reply", label: "自动回复" },
+  { value: "add_tags", label: "打标签" },
+  { value: "assign_agent", label: "指派给指定客服" },
+  { value: "assign_group", label: "指派给技能组" },
+  { value: "transfer_group", label: "转组" },
+  { value: "create_ticket", label: "建工单" },
+  { value: "set_priority", label: "设置优先级" },
+  { value: "internal_note", label: "发内部提醒" },
+];
+const TRIGGER_CHANNELS = ["网站", "公众号", "小程序", "APP", "对话链接"];
+const TRIGGER_STATUSES: { value: string; label: string }[] = [
+  { value: "bot", label: "AI 接待" }, { value: "waiting", label: "等待中" },
+  { value: "active", label: "接待中" }, { value: "snoozed", label: "已暂停" },
+  { value: "closed", label: "已关闭" },
+];
+const TRIGGER_PRIORITIES = ["低", "普通", "高", "紧急"] as const;
+function triggerCondLabel(c: TriggerCondition): string {
+  switch (c.type) {
+    case "keyword": return `消息含关键词「${c.keywords.join(" / ") || "（未填）"}」`;
+    case "channel": return `渠道为 ${c.channels.join(" / ")}`;
+    case "tag": return `客户标签含 ${c.tags.join(" / ") || "（未填）"}`;
+    case "customer_type": return c.value === "first" ? "首次会话" : "老客户";
+    case "wait_minutes": return `等待超过 ${c.minutes} 分钟`;
+    case "status": return `会话状态为 ${c.statuses.join(" / ")}`;
+    case "source_page": return `来源页面含「${c.contains}」`;
+  }
+}
+function triggerActionLabel(a: TriggerAction): string {
+  switch (a.type) {
+    case "auto_reply": return `自动回复「${a.body.slice(0, 30)}${a.body.length > 30 ? "…" : ""}」`;
+    case "add_tags": return `打标签 ${a.tags.join("、")}`;
+    case "assign_agent": return `指派给 ${a.agent}`;
+    case "assign_group": return `指派给技能组 ${a.group}`;
+    case "transfer_group": return `转组至 ${a.group}`;
+    case "create_ticket": return `建工单「${a.title}」（${a.priority}）`;
+    case "set_priority": return `设优先级为 ${a.priority}`;
+    case "internal_note": return `内部提醒「${a.text.slice(0, 30)}${a.text.length > 30 ? "…" : ""}」`;
+  }
+}
+function TriggerSettings({ settings, isAdmin, toast, invalidate }: {
+  settings: Settings; isAdmin: boolean; toast: (t: string) => void; invalidate: () => void;
+}) {
+  const { locale } = useLocale();
+  const rulesQ = useQuery({ queryKey: ["triggerRules"], queryFn: () => api.listTriggerRules({}) });
+  const groupsQ = useQuery({ queryKey: ["skillGroups"], queryFn: () => api.listSkillGroups({}) });
+  const rules = rulesQ.data?.items ?? [];
+  const groups = groupsQ.data?.items ?? [];
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [form, setForm] = useState<{
+    name: string; enabled: boolean; matchMode: "all" | "any";
+    events: TriggerEvent[]; conditions: TriggerCondition[]; actions: TriggerAction[];
+  }>({
+    name: "", enabled: true, matchMode: "all", events: ["message_received"],
+    conditions: [{ type: "keyword", keywords: [] }], actions: [{ type: "auto_reply", body: "" }],
+  });
+  const resetForm = () => {
+    setEditingId(null);
+    setForm({
+      name: "", enabled: true, matchMode: "all", events: ["message_received"],
+      conditions: [{ type: "keyword", keywords: [] }], actions: [{ type: "auto_reply", body: "" }],
+    });
+  };
+  const [logRuleId, setLogRuleId] = useState<number | "">("");
+  const [logStatus, setLogStatus] = useState<"" | "success" | "partial" | "failed">("");
+  const logsQ = useQuery({
+    queryKey: ["triggerLogs", logRuleId, logStatus],
+    queryFn: () => api.listTriggerLogs({
+      ...(logRuleId === "" ? {} : { ruleId: logRuleId }),
+      ...(logStatus === "" ? {} : { status: logStatus }),
+      limit: 100,
+    }),
+  });
+  const logs = logsQ.data?.items ?? [];
+  const errToast = (fallback: string) => (e: unknown) =>
+    toast(e instanceof Error && e.message ? e.message : fallback);
+  const validateForm = (): string => {
+    if (!form.name.trim()) return "请填写规则名称";
+    if (form.events.length === 0) return "请至少勾选一个触发事件";
+    if (form.conditions.length === 0) return "请至少添加一个触发条件";
+    if (form.actions.length === 0) return "请至少添加一个执行动作";
+    for (const c of form.conditions) {
+      if (c.type === "keyword" && c.keywords.length === 0) return "关键词条件请填写至少一个关键词";
+      if (c.type === "tag" && c.tags.length === 0) return "标签条件请填写至少一个标签";
+      if (c.type === "channel" && c.channels.length === 0) return "渠道条件请至少勾选一个渠道";
+      if (c.type === "status" && c.statuses.length === 0) return "状态条件请至少勾选一个状态";
+      if (c.type === "wait_minutes" && !(c.minutes >= 1)) return "等待时长请填写大于 0 的分钟数";
+      if (c.type === "source_page" && !c.contains.trim()) return "来源页面条件请填写文字";
+    }
+    for (const a of form.actions) {
+      if (a.type === "auto_reply" && !a.body.trim()) return "自动回复请填写回复内容";
+      if (a.type === "add_tags" && a.tags.length === 0) return "打标签请填写至少一个标签";
+      if (a.type === "assign_agent" && !a.agent) return "指派客服请选择一位客服";
+      if ((a.type === "assign_group" || a.type === "transfer_group") && !a.group) return "请选择目标技能组";
+      if (a.type === "create_ticket" && !a.title.trim()) return "建工单请填写工单标题";
+      if (a.type === "internal_note" && !a.text.trim()) return "内部提醒请填写提醒内容";
+    }
+    return "";
+  };
+  const save = useMutation({
+    mutationFn: async () => {
+      const err = validateForm();
+      if (err) throw new Error(err);
+      return editingId != null
+        ? await api.updateTriggerRule({ id: editingId, ...form })
+        : await api.createTriggerRule({ ...form });
+    },
+    onSuccess: () => { toast(editingId != null ? "触发器规则已保存" : "触发器规则已新建"); resetForm(); invalidate(); },
+    onError: errToast("触发器规则保存失败，请重试"),
+  });
+  const del = useMutation({
+    mutationFn: (id: number) => api.deleteTriggerRule({ id }),
+    onSuccess: () => { toast("触发器规则已删除，执行日志保留"); invalidate(); },
+    onError: errToast("触发器规则删除失败，请重试"),
+  });
+  const move = useMutation({
+    mutationFn: (v: { id: number; direction: "up" | "down" }) => api.moveTriggerRule(v),
+    onSuccess: () => invalidate(),
+    onError: errToast("调整顺序失败，请重试"),
+  });
+  const toggle = useMutation({
+    mutationFn: (r: TriggerRule) => api.updateTriggerRule({ ...r, enabled: !r.enabled }),
+    onSuccess: () => { toast("触发器规则状态已更新"); invalidate(); },
+    onError: errToast("切换启用状态失败，请重试"),
+  });
+  const clearLogs = useMutation({
+    mutationFn: () => api.clearTriggerLogs({ ...(logRuleId === "" ? {} : { ruleId: logRuleId }) }),
+    onSuccess: (r) => { toast(`已清空 ${r.deleted} 条执行日志`); invalidate(); },
+    onError: errToast("清空日志失败，请重试"),
+  });
+  const setCond = (i: number, next: TriggerCondition) =>
+    setForm({ ...form, conditions: form.conditions.map((c, j) => (j === i ? next : c)) });
+  const setAction = (i: number, next: TriggerAction) =>
+    setForm({ ...form, actions: form.actions.map((a, j) => (j === i ? next : a)) });
+  const toggleEvent = (ev: TriggerEvent) =>
+    setForm({ ...form, events: form.events.includes(ev) ? form.events.filter((e) => e !== ev) : [...form.events, ev] });
+  const condEditor = (c: TriggerCondition, i: number) => {
+    const typeSel = (
+      <select aria-label="条件类型" className={inputCls} value={c.type}
+        onChange={(e) => {
+          const t = e.target.value as TriggerCondition["type"];
+          const next: TriggerCondition = t === "keyword" ? { type: "keyword", keywords: [] }
+            : t === "channel" ? { type: "channel", channels: [] }
+            : t === "tag" ? { type: "tag", tags: [] }
+            : t === "customer_type" ? { type: "customer_type", value: "first" }
+            : t === "wait_minutes" ? { type: "wait_minutes", minutes: 5 }
+            : t === "status" ? { type: "status", statuses: [] }
+            : { type: "source_page", contains: "" };
+          setCond(i, next);
+        }}>
+        {TRIGGER_COND_TYPES.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+      </select>
+    );
+    const csv = (v: string) => v.split(/[,，、\s]+/).map((x) => x.trim()).filter(Boolean);
+    return (
+      <div key={i} className="space-y-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2.5">
+        <div className="flex items-center gap-2">
+          <span className="w-14 shrink-0 text-xs font-medium text-[var(--dim)]">条件 {i + 1}</span>
+          <span className="min-w-0 flex-1">{typeSel}</span>
+          <button type="button" className={ghostCls} onClick={() =>
+            setForm({ ...form, conditions: form.conditions.filter((_, j) => j !== i) })}>删除</button>
+        </div>
+        {c.type === "keyword" && (
+          <input aria-label="关键词（逗号分隔）" className={inputCls} placeholder="如：退款,退货（访客消息包含任一关键词即命中）"
+            value={c.keywords.join(",")} onChange={(e) => setCond(i, { type: "keyword", keywords: csv(e.target.value) })} />
+        )}
+        {c.type === "channel" && (
+          <div className="flex flex-wrap gap-3">
+            {TRIGGER_CHANNELS.map((ch) => (
+              <label key={ch} className="flex items-center gap-1 text-sm">
+                <input type="checkbox" checked={c.channels.includes(ch as never)}
+                  onChange={(e) => setCond(i, { type: "channel", channels: e.target.checked ? [...c.channels, ch as never] : c.channels.filter((x) => x !== ch) })} />
+                {ch}
+              </label>
+            ))}
+          </div>
+        )}
+        {c.type === "tag" && (
+          <input aria-label="客户标签（逗号分隔）" className={inputCls} placeholder="如：VIP,重点客户（会话带有任一标签即命中）"
+            value={c.tags.join(",")} onChange={(e) => setCond(i, { type: "tag", tags: csv(e.target.value) })} />
+        )}
+        {c.type === "customer_type" && (
+          <select aria-label="首次会话或老客户" className={inputCls} value={c.value}
+            onChange={(e) => setCond(i, { type: "customer_type", value: e.target.value as "first" | "returning" })}>
+            <option value="first">首次会话（该客户第一次来）</option>
+            <option value="returning">老客户（该客户以前来过）</option>
+          </select>
+        )}
+        {c.type === "wait_minutes" && (
+          <label className="flex items-center gap-2 text-sm">
+            等待超过
+            <input aria-label="等待分钟数" type="number" min={1} max={1440} className={`${inputCls} w-24`}
+              value={c.minutes} onChange={(e) => setCond(i, { type: "wait_minutes", minutes: Number(e.target.value) || 1 })} />
+            分钟（仅「等待超时」事件有效）
+          </label>
+        )}
+        {c.type === "status" && (
+          <div className="flex flex-wrap gap-3">
+            {TRIGGER_STATUSES.map((s) => (
+              <label key={s.value} className="flex items-center gap-1 text-sm">
+                <input type="checkbox" checked={c.statuses.includes(s.value as never)}
+                  onChange={(e) => setCond(i, { type: "status", statuses: e.target.checked ? [...c.statuses, s.value as never] : c.statuses.filter((x) => x !== s.value) })} />
+                {s.label}
+              </label>
+            ))}
+          </div>
+        )}
+        {c.type === "source_page" && (
+          <input aria-label="来源页面含文字" className={inputCls} placeholder="如：/pricing（访客来源页面包含该文字即命中）"
+            value={c.contains} onChange={(e) => setCond(i, { type: "source_page", contains: e.target.value })} />
+        )}
+      </div>
+    );
+  };
+  const actionEditor = (a: TriggerAction, i: number) => {
+    const typeSel = (
+      <select aria-label="动作类型" className={inputCls} value={a.type}
+        onChange={(e) => {
+          const t = e.target.value as TriggerAction["type"];
+          const next: TriggerAction = t === "auto_reply" ? { type: "auto_reply", body: "" }
+            : t === "add_tags" ? { type: "add_tags", tags: [] }
+            : t === "assign_agent" ? { type: "assign_agent", agent: "" }
+            : t === "assign_group" ? { type: "assign_group", group: "" }
+            : t === "transfer_group" ? { type: "transfer_group", group: "" }
+            : t === "create_ticket" ? { type: "create_ticket", title: "", priority: "普通", description: "" }
+            : t === "set_priority" ? { type: "set_priority", priority: "普通" }
+            : { type: "internal_note", text: "" };
+          setAction(i, next);
+        }}>
+        {TRIGGER_ACTION_TYPES.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+      </select>
+    );
+    const csv = (v: string) => v.split(/[,，、\s]+/).map((x) => x.trim()).filter(Boolean);
+    return (
+      <div key={i} className="space-y-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2.5">
+        <div className="flex items-center gap-2">
+          <span className="w-14 shrink-0 text-xs font-medium text-[var(--dim)]">动作 {i + 1}</span>
+          <span className="min-w-0 flex-1">{typeSel}</span>
+          <button type="button" className={ghostCls} onClick={() =>
+            setForm({ ...form, actions: form.actions.filter((_, j) => j !== i) })}>删除</button>
+        </div>
+        {a.type === "auto_reply" && (
+          <textarea aria-label="自动回复内容" className={`${inputCls} resize-none`} rows={2}
+            placeholder="如：您好，退款申请已收到，我们会在 1 个工作日内为您处理。发送后会标注为触发器自动回复。"
+            value={a.body} onChange={(e) => setAction(i, { type: "auto_reply", body: e.target.value })} />
+        )}
+        {a.type === "add_tags" && (
+          <input aria-label="追加标签（逗号分隔）" className={inputCls} placeholder="如：退款,待跟进"
+            value={a.tags.join(",")} onChange={(e) => setAction(i, { type: "add_tags", tags: csv(e.target.value) })} />
+        )}
+        {a.type === "assign_agent" && (
+          <select aria-label="指派客服" className={inputCls} value={a.agent}
+            onChange={(e) => setAction(i, { type: "assign_agent", agent: e.target.value })}>
+            <option value="">请选择客服</option>
+            {settings.agents.map((ag) => <option key={ag.name} value={ag.name}>{ag.name}{ag.group ? `（${ag.group}）` : ""}</option>)}
+          </select>
+        )}
+        {(a.type === "assign_group" || a.type === "transfer_group") && (
+          <select aria-label="目标技能组" className={inputCls} value={a.group}
+            onChange={(e) => setAction(i, { type: a.type, group: e.target.value } as TriggerAction)}>
+            <option value="">请选择技能组</option>
+            {groups.map((g) => <option key={g.id} value={g.name}>{g.name}</option>)}
+          </select>
+        )}
+        {a.type === "create_ticket" && (
+          <div className="space-y-2">
+            <input aria-label="工单标题" className={inputCls} placeholder="如：退款跟进-{访客}（可用 {访客} {渠道} {消息} 占位）"
+              value={a.title} onChange={(e) => setAction(i, { ...a, title: e.target.value })} />
+            <div className="flex gap-2">
+              <select aria-label="工单优先级" className={inputCls} value={a.priority}
+                onChange={(e) => setAction(i, { ...a, priority: e.target.value as typeof TRIGGER_PRIORITIES[number] })}>
+                {TRIGGER_PRIORITIES.map((p) => <option key={p} value={p}>{p}</option>)}
+              </select>
+              <input aria-label="工单描述（可选）" className={`${inputCls} flex-1`} placeholder="工单描述（可选，留空自动写触发器来源）"
+                value={a.description} onChange={(e) => setAction(i, { ...a, description: e.target.value })} />
+            </div>
+          </div>
+        )}
+        {a.type === "set_priority" && (
+          <select aria-label="会话优先级" className={inputCls} value={a.priority}
+            onChange={(e) => setAction(i, { type: "set_priority", priority: e.target.value as typeof TRIGGER_PRIORITIES[number] })}>
+            {TRIGGER_PRIORITIES.map((p) => <option key={p} value={p}>{p}</option>)}
+          </select>
+        )}
+        {a.type === "internal_note" && (
+          <input aria-label="内部提醒内容" className={inputCls} placeholder="如：该客户等待已超过 10 分钟，请尽快接入（只记会话备注，访客看不到）"
+            value={a.text} onChange={(e) => setAction(i, { type: "internal_note", text: e.target.value })} />
+        )}
+      </div>
+    );
+  };
+  const logStatusMeta: Record<string, { label: string; tone: PillTone }> = {
+    success: { label: "全部成功", tone: "green" },
+    partial: { label: "部分成功", tone: "amber" },
+    failed: { label: "全部失败", tone: "red" },
+  };
+  return (
+    <div className="space-y-4">
+      <p className="text-sm text-[var(--dim)]">
+        触发器是「触发事件 → 条件判断 → 执行动作」三段式自动化：事件发生时按顺序检查每条启用的规则，
+        条件命中就依次执行动作并写执行日志。自动回复会标注为「触发器自动回复」，不与 AI 回复混淆；
+        同一条规则在同一次事件里只触发一次，自动回复本身不再触发规则。仅管理员可维护规则，
+        普通客服可查看规则与执行日志。
+      </p>
+      {isAdmin ? (
+        <form className="space-y-3 rounded-xl bg-[var(--surface2)] p-3"
+          onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="规则名称（必填）">
+              <input {...FIELDS.createTriggerRule.name} aria-label="规则名称" className={inputCls}
+                placeholder="如：退款关键词自动回复并打标签" value={form.name}
+                onChange={(e) => setForm({ ...form, name: e.target.value })} />
+            </Field>
+            <Field label="条件组合方式">
+              <select aria-label="条件组合方式" className={inputCls} value={form.matchMode}
+                onChange={(e) => setForm({ ...form, matchMode: e.target.value as "all" | "any" })}>
+                <option value="all">满足全部条件</option>
+                <option value="any">满足任一条件</option>
+              </select>
+            </Field>
+          </div>
+          <Field label="触发事件（至少勾选一个）">
+            <div className="flex flex-wrap gap-3">
+              {TRIGGER_EVENT_OPTIONS.map((o) => (
+                <label key={o.value} className="flex items-center gap-1 text-sm">
+                  <input type="checkbox" checked={form.events.includes(o.value)}
+                    onChange={() => toggleEvent(o.value)} />
+                  {o.label}
+                </label>
+              ))}
+            </div>
+          </Field>
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-medium">触发条件</span>
+              <button type="button" className={ghostCls} onClick={() =>
+                setForm({ ...form, conditions: [...form.conditions, { type: "keyword", keywords: [] }] })}>+ 添加条件</button>
+            </div>
+            {form.conditions.map((c, i) => condEditor(c, i))}
+          </div>
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-medium">执行动作（按顺序执行）</span>
+              <button type="button" className={ghostCls} onClick={() =>
+                setForm({ ...form, actions: [...form.actions, { type: "auto_reply", body: "" }] })}>+ 添加动作</button>
+            </div>
+            {form.actions.map((a, i) => actionEditor(a, i))}
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <label className="flex items-center gap-1.5 text-sm">
+              <input type="checkbox" checked={form.enabled}
+                onChange={(e) => setForm({ ...form, enabled: e.target.checked })} />
+              启用这条规则
+            </label>
+            <span className="flex gap-2">
+              {editingId != null && <button type="button" className={ghostCls} onClick={resetForm}>取消编辑</button>}
+              <button type="submit" className={btnCls} disabled={save.isPending}>
+                {save.isPending ? "保存中…" : editingId != null ? "保存规则" : "新建规则"}
+              </button>
+            </span>
+          </div>
+        </form>
+      ) : (
+        <p className="text-sm text-[var(--dim)]">触发器规则仅管理员可维护，普通客服可查看规则与执行日志。</p>
+      )}
+      {rulesQ.isLoading ? (
+        <p className="py-4 text-center text-sm text-[var(--dim)]">正在加载触发器规则…</p>
+      ) : rules.length === 0 ? (
+        <p className="rounded-xl border border-dashed border-[var(--border)] px-4 py-6 text-center text-sm text-[var(--dim)]">
+          暂无触发器规则。{isAdmin ? "在上方新建第一条规则，例如：访客消息含「退款」时自动回复并打标签。" : ""}
+        </p>
+      ) : (
+        <ul className="space-y-1.5">
+          {rules.map((r, idx) => (
+            <li key={r.id} className="space-y-1 rounded-lg bg-[var(--surface2)] px-3 py-2 text-sm">
+              <span className="flex flex-wrap items-center gap-2">
+                <span className="font-medium">{r.name}</span>
+                {r.enabled ? <Pill tone="green">启用</Pill> : <Pill tone="gray">已停用</Pill>}
+                <span className="text-[var(--dim)]">事件：{r.events.map((e) => TRIGGER_EVENT_OPTIONS.find((o) => o.value === e)?.label ?? e).join(" / ")}</span>
+                <span className="text-[var(--dim)]">{r.matchMode === "all" ? "满足全部" : "满足任一"}</span>
+                {isAdmin && (
+                  <span className="ml-auto flex gap-1.5">
+                    <button className={ghostCls} disabled={idx === 0 || move.isPending}
+                      onClick={() => move.mutate({ id: r.id, direction: "up" })} aria-label="上移">↑</button>
+                    <button className={ghostCls} disabled={idx === rules.length - 1 || move.isPending}
+                      onClick={() => move.mutate({ id: r.id, direction: "down" })} aria-label="下移">↓</button>
+                    <button className={ghostCls} onClick={() => toggle.mutate(r)}>
+                      {r.enabled ? "停用" : "启用"}
+                    </button>
+                    <button className={ghostCls} onClick={() => {
+                      setEditingId(r.id);
+                      setForm({
+                        name: r.name, enabled: r.enabled, matchMode: r.matchMode,
+                        events: [...r.events], conditions: JSON.parse(JSON.stringify(r.conditions)),
+                        actions: JSON.parse(JSON.stringify(r.actions)),
+                      });
+                    }}>编辑</button>
+                    <ConfirmDelete onConfirm={() => del.mutate(r.id)} />
+                  </span>
+                )}
+              </span>
+              <span className="block text-[var(--dim)]">条件：{r.conditions.map(triggerCondLabel).join("；") || "（无）"}</span>
+              <span className="block text-[var(--dim)]">动作：{r.actions.map(triggerActionLabel).join(" → ") || "（无）"}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="space-y-2 border-t border-[var(--border)] pt-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-sm font-medium">执行日志</span>
+          <select aria-label="按规则筛选日志" className={inputCls} value={logRuleId}
+            onChange={(e) => setLogRuleId(e.target.value === "" ? "" : Number(e.target.value))}>
+            <option value="">全部规则</option>
+            {rules.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+          </select>
+          <select aria-label="按结果筛选日志" className={inputCls} value={logStatus}
+            onChange={(e) => setLogStatus(e.target.value as "" | "success" | "partial" | "failed")}>
+            <option value="">全部结果</option>
+            <option value="success">全部成功</option>
+            <option value="partial">部分成功</option>
+            <option value="failed">全部失败</option>
+          </select>
+          {isAdmin && <ConfirmDelete label="清空日志" onConfirm={() => clearLogs.mutate()} />}
+        </div>
+        {logsQ.isLoading ? (
+          <p className="py-4 text-center text-sm text-[var(--dim)]">正在加载执行日志…</p>
+        ) : logs.length === 0 ? (
+          <p className="rounded-xl border border-dashed border-[var(--border)] px-4 py-6 text-center text-sm text-[var(--dim)]">
+            暂无执行日志。规则触发后，这里会记录时间、会话、命中条件与每个动作的成功/失败。
+          </p>
+        ) : (
+          <ul className="space-y-1.5">
+            {logs.map((l) => (
+              <li key={l.id} className="space-y-1 rounded-lg bg-[var(--surface2)] px-3 py-2 text-sm">
+                <span className="flex flex-wrap items-center gap-2">
+                  <Pill tone={logStatusMeta[l.status]?.tone ?? "gray"}>{logStatusMeta[l.status]?.label ?? l.status}</Pill>
+                  <span className="font-medium">{l.ruleName}</span>
+                  <span className="text-[var(--dim)]">会话 #{l.conversationId} · {l.eventLabel}</span>
+                  <span className="ml-auto text-xs text-[var(--dim)] num">{fmtTime(l.createdAt, locale)}</span>
+                </span>
+                {l.matchedConditions && <span className="block text-[var(--dim)]">命中：{l.matchedConditions}</span>}
+                {l.actions.map((a, i) => (
+                  <span key={i} className="block text-[var(--dim)]">
+                    {a.ok ? "✓" : "✗"} {triggerActionLabel({ type: a.type } as TriggerAction)} — {a.detail}
+                  </span>
+                ))}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /* 技能组管理（仅管理员）：新建/编辑/删除组（组名、负责的问题类型），组内添加/移除客服成员。
    转接面板按组选人；删组只删成员关系，不删会话数据。 */
 function SkillGroupSettings({ settings, toast, invalidate }: {
@@ -7222,6 +8911,56 @@ function SkillGroupSettings({ settings, toast, invalidate }: {
   );
 }
 
+/* 会话占用一览（管理端，v1.7.0 Track 2）：谁在处理哪个会话、接手时间、
+   已处理时长、处理人在线状态与最后操作时间；10 秒轮询，占用过期自动消失 */
+function OccupancyOverview() {
+  const { t, locale } = useLocale();
+  const q = useQuery({
+    queryKey: ["occupancy"], queryFn: () => api.listOccupancy({}),
+    refetchInterval: 10000,
+  });
+  const items = q.data?.items ?? [];
+  return (
+    <div className="rounded-xl border border-[var(--border)] p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="text-sm font-semibold">会话占用一览</h3>
+        {q.data && <span className="text-xs text-[var(--dim)]">占用超时 {q.data.timeoutMinutes} 分钟 · 离线或超时无操作自动释放回等待队列</span>}
+        <button className={`${ghostCls} ml-auto !px-2 !py-1 text-xs`} disabled={q.isFetching} onClick={() => void q.refetch()}>刷新</button>
+      </div>
+      {q.isLoading ? (
+        <p className="mt-2 text-sm text-[var(--dim)]">正在加载占用情况…</p>
+      ) : q.isError ? (
+        <p className="mt-2 text-sm text-[var(--dim)]">占用情况加载失败，稍后重试。</p>
+      ) : items.length === 0 ? (
+        <p className="mt-2 text-sm text-[var(--dim)]">当前没有进行中的会话占用。</p>
+      ) : (
+        <ul className="mt-2 space-y-1.5">
+          {items.map((it) => (
+            <li key={it.conversationId} className="flex flex-wrap items-center gap-2 rounded-lg bg-[var(--surface2)] px-3 py-2 text-sm">
+              <Avatar name={it.visitorName} size={28} />
+              <span className="min-w-0 flex-1">
+                <span className="font-medium">{it.visitorName}</span>
+                <span className="text-[var(--dim)]"> · {t.channels[it.channel] ?? it.channel}</span>
+              </span>
+              <span className="flex items-center gap-1.5">
+                <Avatar name={it.assignee} size={24} />
+                <span className="font-medium">{it.assignee}</span>
+                <Pill tone={it.occupantPresence === "offline" ? "gray" : it.occupantPresence === "busy" ? "amber" : "green"}>
+                  {it.occupantPresence === "online" ? "在线" : it.occupantPresence === "busy" ? "忙碌" : "离线"}
+                </Pill>
+              </span>
+              <span className="text-xs text-[var(--dim)] num">
+                自 {it.handledSince ? fmtTime(it.handledSince, locale) : "—"} · 已处理 {it.handledMinutes} 分钟
+                {it.idleMinutes != null && ` · ${it.idleMinutes} 分钟无操作`}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange }: {
   settings: Settings; currentUser: CurrentUser; toast: (t: string) => void; invalidate: () => void;
   onDirtyChange: (dirty: boolean) => void;
@@ -7252,6 +8991,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
       case "team": return JSON.stringify({
         agents: s.agents, seatLimit: s.seatLimit, assignStrategy: s.assignStrategy,
         queueEnabled: s.queueEnabled, returningCustomerFirst: s.returningCustomerFirst,
+        occupancyTimeoutMinutes: s.occupancyTimeoutMinutes,
       });
       case "quickLogin": return JSON.stringify({
         wechatAppId: s.wechatAppId, wechatRedirectUri: s.wechatRedirectUri,
@@ -7294,6 +9034,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         next.agents = settings.agents; next.seatLimit = settings.seatLimit;
         next.assignStrategy = settings.assignStrategy; next.queueEnabled = settings.queueEnabled;
         next.returningCustomerFirst = settings.returningCustomerFirst;
+        next.occupancyTimeoutMinutes = settings.occupancyTimeoutMinutes;
       }
       if (clean("members")) next.memberLevelNames = settings.memberLevelNames;
       if (clean("sla")) next.sla = settings.sla;
@@ -7332,6 +9073,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
     sla: groupSnapshot(form, "sla", "") !== groupSnapshot(baseline, "sla", ""),
     skillGroups: false,
     macros: false,
+    triggers: false,
     update: false,
   };
   const dirtyGroups = SETTINGS_GROUPS.filter((g) => dirty[g.key]);
@@ -7392,6 +9134,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         payload.agents = form.agents; payload.seatLimit = form.seatLimit;
         payload.assignStrategy = form.assignStrategy; payload.queueEnabled = form.queueEnabled;
         payload.returningCustomerFirst = form.returningCustomerFirst;
+        payload.occupancyTimeoutMinutes = form.occupancyTimeoutMinutes;
       } else if (group === "members") payload.memberLevelNames = form.memberLevelNames;
       else if (group === "sla") payload.sla = form.sla;
       else if (group === "tools") payload.httpTools = form.httpTools;
@@ -7440,6 +9183,9 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
       if (onlineSeats > form.seatLimit) {
         toast(`坐席已满：当前在线 ${onlineSeats} 人，已超过坐席上限 ${form.seatLimit} 个，请先将不在岗的客服强制离线再上线`);
         return;
+      }
+      if (!(form.occupancyTimeoutMinutes >= 1 && form.occupancyTimeoutMinutes <= 120)) {
+        toast("占用超时需为 1–120 分钟"); return;
       }
     }
     if (group === "members" && form.memberLevelNames.some((n) => !n.trim())) {
@@ -7636,6 +9382,13 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
                       onChange={(e) => setForm({ ...form, seatLimit: Math.max(1, Math.min(50, Number(e.target.value) || 1)) })} />
                   </Field>
                 </div>
+                <div className="w-44">
+                  <Field label="占用超时（分钟）">
+                    <input aria-label="占用超时分钟数" type="number" min={1} max={120} className={inputCls} value={form.occupancyTimeoutMinutes}
+                      onChange={(e) => setForm({ ...form, occupancyTimeoutMinutes: Math.max(1, Math.min(120, Number(e.target.value) || 10)) })} />
+                  </Field>
+                </div>
+                <p className="pb-2 text-xs text-[var(--dim)]">接待客服离线或超过此时长无操作，占用自动释放、会话回等待队列。</p>
                 <div className="w-52">
                   <Field label="分配策略">
                     <select aria-label="分配策略" className={inputCls} value={form.assignStrategy}
@@ -7724,6 +9477,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         <p className="text-xs leading-relaxed text-[var(--dim)]">
           新增账号不受坐席数限制，新坐席默认离线不占坐席；上线时若坐席已满会明确提示。转接与自动分配按在线状态与当前接待量选人，离线、停用或接满的坐席不再被分配新对话。
         </p>
+        <OccupancyOverview />
       </section>
 
       <section id="settings-skillGroups" aria-label="技能组管理" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
@@ -7781,6 +9535,11 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         {currentUser.role === "admin"
           ? <MacroSettings settings={settings} toast={toast} invalidate={invalidate} />
           : <p className="text-sm text-[var(--dim)]">宏管理仅管理员可用，普通客服可在工作台执行宏。</p>}
+      </section>
+
+      <section id="settings-triggers" aria-label="触发器自动化" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
+        {groupHeader("triggers", "触发器自动化", false)}
+        <TriggerSettings settings={settings} isAdmin={currentUser.role === "admin"} toast={toast} invalidate={invalidate} />
       </section>
 
       <HttpTools form={form} setForm={setForm} toast={toast} header={groupHeader("tools", "AI HTTP 工具")} />

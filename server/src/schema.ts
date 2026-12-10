@@ -18,9 +18,14 @@ export const conversations = sqliteTable("conversations", {
   status: text("status", { enum: ["bot", "waiting", "active", "closed", "snoozed"] })
     .notNull()
     .default("bot"),
+  // 会话优先级（迁移 0021）：低/普通/高/紧急，供触发器「设置优先级」动作使用
+  priority: text("priority", { enum: ["低", "普通", "高", "紧急"] }).notNull().default("普通"),
   // 暂停到期时间：status=snoozed 时有效，到期后 listConversations 懒回流为 waiting 并清空
   snoozedUntil: integer("snoozed_until", { mode: "timestamp_ms" }),
   assignee: text("assignee").notNull().default(""),
+  // 当前接待客服接手该会话的时间（迁移 0016）：占用提示与抢接确认里的「已处理多久」
+  // 由此算出；接待人变更时更新，接待人清空/会话离开进行中时清空
+  handledAt: integer("handled_at", { mode: "timestamp_ms" }),
   unread: integer("unread").notNull().default(0),
   tags: text("tags").notNull().default(""),
   note: text("note").notNull().default(""),
@@ -53,6 +58,8 @@ export const messages = sqliteTable("messages", {
   // blobs 可访问地址或 sticker:<表情名>，body 为「[图片]」/「[表情]」预览文案）
   kind: text("kind", { enum: ["text", "image"] }).notNull().default("text"),
   imageUrl: text("image_url").notNull().default(""),
+  // 敏感词命中（迁移 0016）：本条消息命中的敏感词，多个用「、」分隔；访客消息命中时客服侧标红提醒
+  sensitiveHits: text("sensitive_hits").notNull().default(""),
   // 送达状态：sent=已送达，failed=未送达（failure_reason 写明原因，如内容被拦截）
   deliveryStatus: text("delivery_status", { enum: ["sent", "failed"] }).notNull().default("sent"),
   failureReason: text("failure_reason").notNull().default(""),
@@ -72,6 +79,19 @@ export const knowledge = sqliteTable("knowledge", {
   isDemo: integer("is_demo").notNull().default(0),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 知识库文档导入记录（迁移 0016）：每次文件导入记一条，含文件名、
+// 条目总数、新增/跳过/覆盖数、操作人与时间，供管理员查看历史。
+export const knowledgeImports = sqliteTable("knowledge_imports", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  fileName: text("file_name").notNull(),
+  totalEntries: integer("total_entries").notNull().default(0),
+  importedCount: integer("imported_count").notNull().default(0),
+  skippedCount: integer("skipped_count").notNull().default(0),
+  overwrittenCount: integer("overwritten_count").notNull().default(0),
+  operator: text("operator").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 
 export const phrases = sqliteTable("phrases", {
@@ -124,6 +144,9 @@ export const macros = sqliteTable("macros", {
 
 // AI 质检：会话关闭时尽力打分（是否解决/情绪/服务评分 1-5），每会话一条；
 // 模型失败时 resolved/sentiment/quality_score 留空，只做敏感词检查（sensitive_hits）。
+// 迁移 0016（全量质检）：source=auto 关闭自动生成 / sampled 抽检入队；
+// review_status 待复核 pending_review / 已复核 reviewed；复核分 final_score、
+// final_resolved 覆盖最终分数，AI 原分保留不动，复核人/评语/时间留痕。
 export const aiQuality = sqliteTable("ai_quality", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   conversationId: integer("conversation_id").notNull().unique(),
@@ -131,6 +154,64 @@ export const aiQuality = sqliteTable("ai_quality", {
   sentiment: text("sentiment", { enum: ["positive", "neutral", "negative"] }),
   qualityScore: integer("quality_score"),
   sensitiveHits: text("sensitive_hits").notNull().default(""),
+  source: text("source", { enum: ["auto", "sampled"] }).notNull().default("auto"),
+  sampleRule: text("sample_rule").notNull().default(""),
+  sampledBy: text("sampled_by").notNull().default(""),
+  reviewStatus: text("review_status", { enum: ["pending_review", "reviewed"] }).notNull().default("pending_review"),
+  finalScore: integer("final_score"),
+  finalResolved: integer("final_resolved"),
+  reviewer: text("reviewer").notNull().default(""),
+  reviewComment: text("review_comment").notNull().default(""),
+  reviewedAt: integer("reviewed_at", { mode: "timestamp_ms" }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 敏感词库（迁移 0016）：管理员维护，可增删改、启用/停用；词唯一，分类自由文本。
+// 命中检测是规则匹配（子串），不依赖大模型，未配置模型时照常工作。
+export const sensitiveWords = sqliteTable("sensitive_words", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  word: text("word").notNull().unique(),
+  category: text("category").notNull().default("违规"),
+  enabled: integer("enabled").notNull().default(1),
+  createdBy: text("created_by").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 抽检规则（迁移 0016）：random 随机比例 / agent 指定客服 / tag 指定标签。
+// ratio 只对 random 有效（0-100）；agent_name/tag 按规则类型填写。
+export const qaSampleRules = sqliteTable("qa_sample_rules", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull(),
+  type: text("type", { enum: ["random", "agent", "tag"] }).notNull().default("random"),
+  ratio: integer("ratio").notNull().default(10),
+  agentName: text("agent_name").notNull().default(""),
+  tag: text("tag").notNull().default(""),
+  enabled: integer("enabled").notNull().default(1),
+  createdBy: text("created_by").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 抽检记录（迁移 0016）：每次抽检入队的事件，一会话一条，可追溯谁、按什么规则、
+// 什么时候抽的；rule_id 为空 = 人工手动单条抽检。
+export const qaSamples = sqliteTable("qa_samples", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  conversationId: integer("conversation_id").notNull().unique(),
+  ruleId: integer("rule_id"),
+  ruleType: text("rule_type", { enum: ["random", "agent", "tag", "manual"] }).notNull().default("manual"),
+  sampledBy: text("sampled_by").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 敏感词日志（迁移 0016）：每次命中留痕。action：flagged 访客消息命中提醒 /
+// warned 客服发送前提醒 / confirmed_send 客服确认坚持发送。
+export const sensitiveLogs = sqliteTable("sensitive_logs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  conversationId: integer("conversation_id").notNull(),
+  messageId: integer("message_id").notNull().default(0),
+  sender: text("sender", { enum: ["visitor", "agent"] }).notNull().default("visitor"),
+  word: text("word").notNull(),
+  action: text("action", { enum: ["flagged", "warned", "confirmed_send"] }).notNull().default("flagged"),
+  operator: text("operator").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 
@@ -260,6 +341,16 @@ export const callSessions = sqliteTable("call_sessions", {
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 
+// 访客通话令牌（迁移 0016）：访客首次接入时签发，明文只在签发响应里给一次，
+// 库里只存令牌的 SHA-256 哈希；与单个对话绑定、7 天过期；过期/作废时删行。
+// 通话操作访客侧凭此令牌、客服侧凭登录会话鉴权。
+export const visitorTokens = sqliteTable("visitor_tokens", {
+  id: text("id").primaryKey(),
+  conversationId: integer("conversation_id").notNull(),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
 // WebRTC 信令：offer/answer/ice-candidate/bye，payload 为文本 JSON，
 // 客户端按 afterId 增量轮询拉取对方信令。
 export const callSignals = sqliteTable("call_signals", {
@@ -341,5 +432,130 @@ export const ledger = sqliteTable("ledger", {
   operator: text("operator").notNull().default(""),
   status: text("status", { enum: ["pending", "processing", "completed", "failed"] })
     .notNull().default("pending"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 实时访客监控（迁移 0017）：在线访客会话，只存当前在线的访客；
+// 3 分钟收不到心跳视为离开，读取时懒清理删行；历史只留在 visitor_events。
+// visitor_id 是浏览器端生成的访客标识，与通话鉴权的 visitor_tokens 无关。
+export const visitorSessions = sqliteTable("visitor_sessions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  visitorId: text("visitor_id").notNull().unique(),
+  visitorName: text("visitor_name").notNull().default(""),
+  currentUrl: text("current_url").notNull().default(""),
+  currentTitle: text("current_title").notNull().default(""),
+  referrer: text("referrer").notNull().default(""),
+  referrerDomain: text("referrer_domain").notNull().default(""),
+  sourceType: text("source_type", { enum: ["direct", "search", "external"] }).notNull().default("direct"),
+  device: text("device", { enum: ["desktop", "mobile"] }).notNull().default("desktop"),
+  browser: text("browser").notNull().default(""),
+  // 地区：没有可信来源时留空，绝不编造；目前 SDK 不上报地理位置
+  region: text("region").notNull().default(""),
+  firstSeenAt: integer("first_seen_at", { mode: "timestamp_ms" }).notNull(),
+  lastSeenAt: integer("last_seen_at", { mode: "timestamp_ms" }).notNull(),
+  pageEnteredAt: integer("page_entered_at", { mode: "timestamp_ms" }).notNull(),
+  conversationId: integer("conversation_id"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 访客时间线（迁移 0017）：页面浏览 / 邀请发出与回应 / 发起对话 / 离开。
+// 访客离线后会话行删除，事件保留，可查历史访问记录。
+export const visitorEvents = sqliteTable("visitor_events", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  visitorId: text("visitor_id").notNull(),
+  type: text("type", { enum: ["page_view", "invite_sent", "invite_accepted", "invite_declined", "invite_ignored", "invite_expired", "conversation_started", "left"] }).notNull(),
+  detail: text("detail").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 主动邀请记录（迁移 0017）：pending 待回应 / accepted 已接受 / declined 已拒绝 /
+// ignored 已忽略 / expired 已过期（120 秒未回应或访客离线时懒置）。
+// 同一访客同一时间只有一条 pending 邀请；接受后 conversation_id 回填。
+export const visitorInvites = sqliteTable("visitor_invites", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  visitorId: text("visitor_id").notNull(),
+  agentName: text("agent_name").notNull().default(""),
+  status: text("status", { enum: ["pending", "accepted", "declined", "ignored", "expired"] })
+    .notNull().default("pending"),
+  conversationId: integer("conversation_id"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  respondedAt: integer("responded_at", { mode: "timestamp_ms" }),
+});
+
+// 会话占用与抢接事件（迁移 0016）：接手 / 抢接 / 占用释放 / 接入都记一条，
+// 工作台「会话记录」与 listConversationEvents 据此展示，抢接留痕可查。
+// type: accept 接入 / takeover 抢接 / release 占用释放。
+export const conversationEvents = sqliteTable("conversation_events", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  conversationId: integer("conversation_id").notNull(),
+  type: text("type", { enum: ["accept", "takeover", "release"] }).notNull(),
+  operator: text("operator").notNull().default(""),
+  fromAgent: text("from_agent").notNull().default(""),
+  toAgent: text("to_agent").notNull().default(""),
+  detail: text("detail").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 客服操作活跃时间（迁移 0016）：只由真实操作更新——工作台真实交互心跳
+// （markActivity，节流 60 秒）、发消息/接入/转接等客服动作；列表轮询不更新，
+// 否则「长时间无操作」永远触发不了。占用超时释放据此判断。
+export const agentActivity = sqliteTable("agent_activity", {
+  agentName: text("agent_name").primaryKey(),
+  lastActiveAt: integer("last_active_at", { mode: "timestamp_ms" }).notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 客服系统通知（迁移 0016）：抢接、占用释放等需要原客服知道的事。
+// 只存未读的才进 listNotifications；已读即从列表消失， durable 记录在会话事件里。
+export const agentNotifications = sqliteTable("agent_notifications", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  agentName: text("agent_name").notNull(),
+  conversationId: integer("conversation_id"),
+  type: text("type", { enum: ["takeover", "released"] }).notNull(),
+  title: text("title").notNull(),
+  body: text("body").notNull().default(""),
+  isRead: integer("is_read").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 触发器规则（迁移 0021）：三段式自动化——触发事件 → 条件判断 → 执行动作。
+// events/conditions/actions 均为 JSON 文本：
+// events: ["message_received" 收到访客消息 | "conversation_created" 新会话创建 |
+//   "handoff" 转人工 | "wait_timeout" 等待超时]；
+// conditions: [{type:"keyword",keywords:[...]} 消息含关键词 | {type:"channel",channels:[...]} |
+//   {type:"tag",tags:[...]} 客户标签 | {type:"customer_type",value:"first"|"returning"} 首次/老客户 |
+//   {type:"wait_minutes",minutes:N} 等待超过 N 分钟 | {type:"status",statuses:[...]} |
+//   {type:"source_page",contains:"..."} 来源页面含文字]；
+// actions: [{type:"auto_reply",body} 自动回复 | {type:"add_tags",tags:[...]} 打标签 |
+//   {type:"assign_agent",agent} 指派客服 | {type:"assign_group",group} 指派技能组 |
+//   {type:"transfer_group",group} 转组（建转接记录走接手流程） |
+//   {type:"create_ticket",title,priority,description} 建工单 |
+//   {type:"set_priority",priority} 设会话优先级 | {type:"internal_note",text} 发内部提醒（记会话备注）]。
+// match_mode: all 满足全部条件 / any 满足任一条件；sort_order 越小越先执行。
+export const triggerRules = sqliteTable("trigger_rules", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull(),
+  enabled: integer("enabled").notNull().default(1),
+  matchMode: text("match_mode", { enum: ["all", "any"] }).notNull().default("all"),
+  events: text("events").notNull().default('["message_received"]'),
+  conditions: text("conditions").notNull().default("[]"),
+  actions: text("actions").notNull().default("[]"),
+  sortOrder: integer("sort_order").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 触发器执行日志（迁移 0021）：每条规则每次触发写一条；rule_name 为触发时规则名快照，
+// 删规则后日志仍可读；dedupe_key 用于同事件去重（规则+会话+事件+事件锚点）。
+export const triggerLogs = sqliteTable("trigger_logs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  ruleId: integer("rule_id").notNull(),
+  ruleName: text("rule_name").notNull().default(""),
+  conversationId: integer("conversation_id").notNull(),
+  event: text("event").notNull().default(""),
+  dedupeKey: text("dedupe_key").notNull().default(""),
+  matchedConditions: text("matched_conditions").notNull().default(""),
+  actions: text("actions").notNull().default("[]"),
+  status: text("status", { enum: ["success", "partial", "failed"] }).notNull().default("success"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });

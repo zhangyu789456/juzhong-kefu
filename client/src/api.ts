@@ -34,6 +34,31 @@ export function clearSessionToken() {
   } catch { /* 忽略 */ }
 }
 
+/* 访客通话令牌：visitorStart 签发、与对话绑定，明文只在签发时返回一次。
+   与对话 id 一起存在 localStorage（同一浏览器多标签页共享），只随对话
+   创建/清除而写入/清除；通话动作（发起/信令/接听/拒绝/挂断/拉取）访客侧
+   每次调用都带上，服务端校验令牌与对话的绑定关系与有效期。 */
+const VISITOR_TOKEN_STORAGE_KEY = "juzhong-visitor-token";
+
+export function storedVisitorToken(conversationId: number): string {
+  try {
+    const raw = localStorage.getItem(VISITOR_TOKEN_STORAGE_KEY);
+    if (!raw) return "";
+    const parsed = JSON.parse(raw) as { conversationId?: unknown; token?: unknown };
+    return parsed.conversationId === conversationId && typeof parsed.token === "string"
+      ? parsed.token : "";
+  } catch { return ""; }
+}
+export function saveVisitorToken(conversationId: number, token: string) {
+  try {
+    localStorage.setItem(VISITOR_TOKEN_STORAGE_KEY,
+      JSON.stringify({ conversationId, token }));
+  } catch { /* 存储不可用时本次会话仍可用（内存状态） */ }
+}
+export function clearVisitorToken() {
+  try { localStorage.removeItem(VISITOR_TOKEN_STORAGE_KEY); } catch { /* 忽略 */ }
+}
+
 const rawApi = createActionClient<typeof Actions>();
 export const api = new Proxy(rawApi, {
   get(target, prop, receiver) {
