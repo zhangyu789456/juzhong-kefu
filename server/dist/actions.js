@@ -4546,6 +4546,21 @@ function json(params) {
   return jsonSchema;
 }
 // ../node_modules/@hatch/space-sdk/dist/server-contract.js
+var PRIVILEGED_CONTRACT_BRAND = "@hatch/space-sdk/privileged-contract/v1";
+function definePrivilegedContracts(specs) {
+  const contracts = {};
+  for (const [name, spec] of Object.entries(specs)) {
+    contracts[name] = {
+      __brand: PRIVILEGED_CONTRACT_BRAND,
+      name,
+      request: spec.request,
+      response: spec.response,
+      ...spec.capabilities !== undefined ? { capabilities: spec.capabilities } : {},
+      ...spec.timeoutMs !== undefined ? { timeoutMs: spec.timeoutMs } : {}
+    };
+  }
+  return contracts;
+}
 var ACTION_BRAND = "@hatch/space-sdk/action/v1";
 var LEGACY_ACTION_BRAND = Symbol.for("@hatch/space-sdk/action");
 function createDefineAction() {
@@ -5544,6 +5559,41 @@ function priceLabel(item, live, messages) {
 var defineAction = createDefineAction();
 var savedProductsAction = savedProductsActionFor();
 
+// .generated/privileged.contract.ts
+var updateContracts = definePrivilegedContracts({
+  updateHostInfo: {
+    request: object({
+      updateServerUrl: string2().max(500),
+      updateChannel: _enum(["stable", "beta"]),
+      updateAutoInstall: boolean2()
+    }),
+    response: object({
+      serverUrl: string2(),
+      channel: _enum(["stable", "beta"]),
+      autoInstall: boolean2(),
+      deployLayout: boolean2()
+    }),
+    timeoutMs: 30000
+  },
+  updateInstallPackage: {
+    request: object({
+      updateServerUrl: string2().max(500),
+      updateChannel: _enum(["stable", "beta"]),
+      updateAutoInstall: boolean2(),
+      downloadUrl: string2().max(2000),
+      latestVersion: string2().max(30),
+      sha256: string2().max(64),
+      size: number2(),
+      signature: string2().max(1000),
+      keyId: string2().max(60),
+      channel: string2().max(30),
+      activeCount: number2().int().min(0)
+    }),
+    response: object({ ok: boolean2(), message: string2() }),
+    timeoutMs: 240000
+  }
+});
+
 // ../node_modules/drizzle-orm/sqlite-core/foreign-keys.js
 class ForeignKeyBuilder {
   static [entityKind] = "SQLiteForeignKeyBuilder";
@@ -6166,6 +6216,8 @@ var accounts = sqliteTable("accounts", {
   mustChangePassword: integer2("must_change_password").notNull().default(0),
   enabled: integer2("enabled").notNull().default(1),
   agentName: text("agent_name").notNull().default(""),
+  authProvider: text("auth_provider", { enum: ["", "wechat", "qq"] }).notNull().default(""),
+  authSubject: text("auth_subject").notNull().default(""),
   failedAttempts: integer2("failed_attempts").notNull().default(0),
   lockedUntil: integer2("locked_until", { mode: "timestamp_ms" }),
   lastLoginAt: integer2("last_login_at", { mode: "timestamp_ms" }),
@@ -6197,6 +6249,111 @@ var accountEvents = sqliteTable("account_events", {
   detail: text("detail").notNull().default(""),
   createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
 });
+
+// src/update-core.ts
+var CURRENT_VERSION = "1.5.0";
+var UPDATE_PUBLIC_KEY_PEM = [
+  "-----BEGIN PUBLIC KEY-----",
+  "MCowBQYDK2VwAyEAPRRiXHdl8LA+bchosWLatfpk/zwuo2v0ASodZB3Kdfk=",
+  "-----END PUBLIC KEY-----"
+].join(`
+`);
+var UPDATE_MAX_PACKAGE_BYTES = 200 * 1024 * 1024;
+var UPDATE_CHECK_FAILED = "\u68C0\u67E5\u66F4\u65B0\u5931\u8D25\uFF0C\u8BF7\u786E\u8BA4\u66F4\u65B0\u670D\u52A1\u5730\u5740\u53EF\u8BBF\u95EE\u540E\u91CD\u8BD5";
+function compareVersions(a, b) {
+  const pa = a.split(".").map(Number);
+  const pb = b.split(".").map(Number);
+  for (let i = 0;i < 3; i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0)
+      return diff;
+  }
+  return 0;
+}
+function validateUpdateUrl(raw) {
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return { ok: false, message: "\u66F4\u65B0\u670D\u52A1\u5730\u5740\u4E0D\u5408\u6CD5\uFF0C\u8BF7\u5728\u8BBE\u7F6E\u4E2D\u586B\u5199\u5B8C\u6574\u7684\u66F4\u65B0\u670D\u52A1\u5730\u5740" };
+  }
+  if (url.username || url.password) {
+    return { ok: false, message: "\u66F4\u65B0\u670D\u52A1\u5730\u5740\u4E0D\u80FD\u5305\u542B\u7528\u6237\u540D\u5BC6\u7801\uFF0C\u8BF7\u586B\u5199\u4E0D\u5E26\u8D26\u53F7\u5BC6\u7801\u7684\u5730\u5740" };
+  }
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const loopback = host === "localhost" || host === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+  const privateHost = /^10\./.test(host) || /^192\.168\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host) || host.endsWith(".local") || host.endsWith(".internal") || /^169\.254\./.test(host) || host === "0.0.0.0" || host.startsWith("fe80:") || /^f[cd][0-9a-f]{2}:/.test(host);
+  if (privateHost && !loopback) {
+    return { ok: false, message: "\u66F4\u65B0\u670D\u52A1\u5730\u5740\u4E0D\u80FD\u662F\u5185\u7F51\u5730\u5740\uFF0C\u8BF7\u586B\u5199\u516C\u7F51\u66F4\u65B0\u670D\u52A1\u5730\u5740\uFF08\u672C\u673A\u8C03\u8BD5\u53EF\u7528 localhost\uFF09" };
+  }
+  if (loopback) {
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      return { ok: false, message: "\u66F4\u65B0\u670D\u52A1\u5730\u5740\u5FC5\u987B\u662F http \u6216 https \u5730\u5740" };
+    }
+  } else if (url.protocol !== "https:") {
+    return { ok: false, message: "\u66F4\u65B0\u670D\u52A1\u5730\u5740\u5FC5\u987B\u662F https \u5730\u5740\uFF08\u672C\u673A localhost \u8C03\u8BD5\u53EF\u4F7F\u7528 http\uFF09" };
+  }
+  return { ok: true, url };
+}
+async function fetchUpdateCheck(config, instanceId) {
+  const base = config.serverUrl.replace(/\/+$/, "");
+  const query = new URLSearchParams({
+    product: "server",
+    channel: config.channel,
+    platform: "all",
+    current: CURRENT_VERSION,
+    instance: instanceId
+  });
+  let data;
+  try {
+    const res = await fetch(`${base}/api/updates/check?${query.toString()}`, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(1e4)
+    });
+    if (!res.ok)
+      return { kind: "error", message: UPDATE_CHECK_FAILED };
+    const text = await res.text();
+    if (text.length > 512 * 1024)
+      return { kind: "error", message: UPDATE_CHECK_FAILED };
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object")
+      return { kind: "error", message: UPDATE_CHECK_FAILED };
+    data = parsed;
+  } catch {
+    return { kind: "error", message: UPDATE_CHECK_FAILED };
+  }
+  const latestVersion = typeof data.latestVersion === "string" ? data.latestVersion.trim() : "";
+  if (data.ok !== true || !/^\d+\.\d+\.\d+$/.test(latestVersion) || typeof data.updateAvailable !== "boolean") {
+    return { kind: "error", message: UPDATE_CHECK_FAILED };
+  }
+  if (!data.updateAvailable || compareVersions(latestVersion, CURRENT_VERSION) <= 0) {
+    return {
+      kind: "up_to_date",
+      latestVersion,
+      message: typeof data.message === "string" && data.message ? data.message : "\u5DF2\u662F\u6700\u65B0\u7248\u672C"
+    };
+  }
+  const sha256 = typeof data.sha256 === "string" ? data.sha256.trim() : "";
+  const signature = typeof data.signature === "string" ? data.signature.trim() : "";
+  const downloadUrl = typeof data.downloadUrl === "string" ? data.downloadUrl.trim() : "";
+  const size = typeof data.size === "number" ? data.size : NaN;
+  if (!/^[0-9a-fA-F]{64}$/.test(sha256) || !signature || !downloadUrl || !Number.isFinite(size) || size <= 0) {
+    return { kind: "error", message: UPDATE_CHECK_FAILED };
+  }
+  const notes = Array.isArray(data.changelog) ? data.changelog.filter((n) => typeof n === "string").slice(0, 20) : [];
+  return {
+    kind: "update_available",
+    latestVersion,
+    notes,
+    forced: data.forced === true,
+    downloadUrl,
+    sha256,
+    size,
+    signature,
+    keyId: typeof data.keyId === "string" ? data.keyId : "",
+    channel: typeof data.channel === "string" && data.channel ? data.channel : config.channel
+  };
+}
 
 // src/actions.ts
 var channelEnum = _enum(["\u7F51\u7AD9", "\u516C\u4F17\u53F7", "\u5C0F\u7A0B\u5E8F", "APP", "\u5BF9\u8BDD\u94FE\u63A5"]);
@@ -6253,16 +6410,26 @@ var settingsSchema = object({
   soundReminder: boolean2().default(true),
   avatarOverrides: record(string2().max(80), string2().max(200)).default({}),
   avatarUrls: record(string2().max(80), string2().max(500)).default({}),
+  quickLoginWechatEnabled: boolean2().default(true),
+  quickLoginQqEnabled: boolean2().default(true),
   wechatAppId: string2().trim().max(80).default(""),
   wechatAppSecret: string2().max(200).default(""),
   hasWechatSecret: boolean2().default(false),
   wechatRedirectUri: string2().trim().max(500).default(""),
+  qqAppId: string2().trim().max(80).default(""),
+  qqAppKey: string2().max(200).default(""),
+  hasQqAppKey: boolean2().default(false),
+  qqRedirectUri: string2().trim().max(500).default(""),
   accountPhone: string2().trim().max(20).default(""),
   accountEmail: string2().trim().max(120).default(""),
   accountPasswordHash: string2().max(300).default(""),
   hasAccountPassword: boolean2().default(false),
   twoFactorEnabled: boolean2().default(false),
   updateServerUrl: string2().trim().max(500).default(""),
+  updateChannel: _enum(["stable", "beta"]).default("stable"),
+  updateAutoInstall: boolean2().default(false),
+  updateInstanceId: string2().max(80).default(""),
+  updateBlacklist: array(string2().max(30)).max(20).default([]),
   verifySmsUrl: string2().trim().max(500).default(""),
   verifySmsToken: string2().max(500).default(""),
   hasVerifySmsToken: boolean2().default(false),
@@ -6317,16 +6484,26 @@ var defaultSettings = {
   soundReminder: true,
   avatarOverrides: {},
   avatarUrls: {},
+  quickLoginWechatEnabled: true,
+  quickLoginQqEnabled: true,
   wechatAppId: "",
   wechatAppSecret: "",
   hasWechatSecret: false,
   wechatRedirectUri: "",
+  qqAppId: "",
+  qqAppKey: "",
+  hasQqAppKey: false,
+  qqRedirectUri: "",
   accountPhone: "",
   accountEmail: "",
   accountPasswordHash: "",
   hasAccountPassword: false,
   twoFactorEnabled: false,
   updateServerUrl: "",
+  updateChannel: "stable",
+  updateAutoInstall: false,
+  updateInstanceId: "",
+  updateBlacklist: [],
   verifySmsUrl: "",
   verifySmsToken: "",
   hasVerifySmsToken: false,
@@ -6362,7 +6539,7 @@ async function loadSettings(ctx) {
 }
 async function persistSettings(ctx, s) {
   const db = ctx.db();
-  const data = JSON.stringify({ ...s, hasWechatSecret: false, hasAccountPassword: false, hasVerifySmsToken: false, hasVerifyEmailToken: false });
+  const data = JSON.stringify({ ...s, hasWechatSecret: false, hasQqAppKey: false, hasAccountPassword: false, hasVerifySmsToken: false, hasVerifyEmailToken: false });
   const existing = await db.select().from(settings).where(eq(settings.id, 1));
   if (existing[0])
     await db.update(settings).set({ data }).where(eq(settings.id, 1));
@@ -6425,6 +6602,7 @@ var accountOut = object({
   enabled: boolean2(),
   mustChangePassword: boolean2(),
   agentName: string2(),
+  authProvider: _enum(["", "wechat", "qq"]),
   lastLoginAt: string2().nullable(),
   createdAt: string2()
 });
@@ -6439,6 +6617,7 @@ function accountToOut(a) {
     enabled: a.enabled === 1,
     mustChangePassword: a.mustChangePassword === 1,
     agentName: a.agentName,
+    authProvider: a.authProvider,
     lastLoginAt: a.lastLoginAt ? a.lastLoginAt.toISOString() : null,
     createdAt: a.createdAt.toISOString()
   };
@@ -6560,7 +6739,7 @@ async function setSeatPresence(ctx, agentName, presence) {
 }
 async function ensureSeatForAccount(ctx, name, accountLabel) {
   const s = await loadSettings(ctx);
-  if (s.agents.some((a) => a.name === name))
+  if (s.agents.some((a) => a.name === name) || s.agents.length >= 50)
     return;
   await persistSettings(ctx, {
     ...s,
@@ -6631,6 +6810,151 @@ var loginResponse = object({
   message: string2(),
   seatFull: boolean2()
 });
+function quickProviderLabel(provider) {
+  return provider === "wechat" ? "\u5FAE\u4FE1" : "QQ";
+}
+function quickLoginEnabled(s, provider) {
+  return provider === "wechat" ? s.quickLoginWechatEnabled : s.quickLoginQqEnabled;
+}
+function quickLoginConfigured(s, provider) {
+  return provider === "wechat" ? Boolean(s.wechatAppId.trim() && s.wechatAppSecret && s.wechatRedirectUri.trim()) : Boolean(s.qqAppId.trim() && s.qqAppKey && s.qqRedirectUri.trim());
+}
+async function fetchWechatProfile(s, code) {
+  const tokenUrl = "https://api.weixin.qq.com/sns/oauth2/access_token" + `?appid=${encodeURIComponent(s.wechatAppId.trim())}` + `&secret=${encodeURIComponent(s.wechatAppSecret)}` + `&code=${encodeURIComponent(code)}&grant_type=authorization_code`;
+  let token;
+  try {
+    const res = await fetch(tokenUrl, { signal: AbortSignal.timeout(1e4) });
+    token = await res.json();
+  } catch {
+    throw new Error("\u8C03\u7528\u5FAE\u4FE1\u6362 token \u63A5\u53E3\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u540E\u91CD\u8BD5");
+  }
+  if (!token.access_token || !token.openid) {
+    throw new Error(`\u5FAE\u4FE1\u6388\u6743\u5931\u8D25${token.errcode ? `\uFF08errcode ${token.errcode}\uFF09` : ""}\uFF1A${token.errmsg ?? "code \u65E0\u6548\u6216\u5DF2\u8FC7\u671F"}`);
+  }
+  let user = {};
+  try {
+    const infoUrl = "https://api.weixin.qq.com/sns/userinfo" + `?access_token=${encodeURIComponent(token.access_token)}` + `&openid=${encodeURIComponent(token.openid)}&lang=zh_CN`;
+    const res = await fetch(infoUrl, { signal: AbortSignal.timeout(1e4) });
+    user = await res.json();
+  } catch {
+    throw new Error("\u5DF2\u6362\u5230 access_token\uFF0C\u4F46\u53D6\u5FAE\u4FE1\u7528\u6237\u4FE1\u606F\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5");
+  }
+  if (user.errcode) {
+    throw new Error(`\u53D6\u5FAE\u4FE1\u7528\u6237\u4FE1\u606F\u5931\u8D25\uFF08errcode ${user.errcode}\uFF09\uFF1A${user.errmsg ?? ""}`);
+  }
+  const openid = user.openid ?? token.openid;
+  const unionid = user.unionid ?? token.unionid ?? "";
+  return {
+    subject: unionid || openid,
+    openid,
+    unionid,
+    nickname: user.nickname ?? "",
+    avatar: user.headimgurl ?? ""
+  };
+}
+function parseQqCallbackJson(text) {
+  const trimmed = text.trim();
+  const jsonText = trimmed.startsWith("callback(") ? trimmed.slice("callback(".length).replace(/\);\s*$/, "") : trimmed;
+  try {
+    const parsed = JSON.parse(jsonText);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+async function fetchQqProfile(s, code) {
+  const tokenUrl = "https://graph.qq.com/oauth2.0/token" + `?grant_type=authorization_code&client_id=${encodeURIComponent(s.qqAppId.trim())}` + `&client_secret=${encodeURIComponent(s.qqAppKey)}` + `&code=${encodeURIComponent(code)}` + `&redirect_uri=${encodeURIComponent(s.qqRedirectUri.trim())}`;
+  let tokenText;
+  try {
+    const res = await fetch(tokenUrl, { signal: AbortSignal.timeout(1e4) });
+    tokenText = await res.text();
+  } catch {
+    throw new Error("\u8C03\u7528 QQ \u6362 token \u63A5\u53E3\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u540E\u91CD\u8BD5");
+  }
+  const tokenJson = parseQqCallbackJson(tokenText);
+  const tokenParams = new URLSearchParams(tokenText.trim());
+  const accessToken = String(tokenJson?.access_token ?? tokenParams.get("access_token") ?? "");
+  if (!accessToken) {
+    const detail = String(tokenJson?.error_description ?? tokenJson?.error ?? tokenParams.get("error_description") ?? "code \u65E0\u6548\u6216\u5DF2\u8FC7\u671F");
+    throw new Error(`QQ \u6388\u6743\u5931\u8D25\uFF1A${detail}`);
+  }
+  let me;
+  try {
+    const res = await fetch(`https://graph.qq.com/oauth2.0/me?access_token=${encodeURIComponent(accessToken)}&unionid=1`, { signal: AbortSignal.timeout(1e4) });
+    me = parseQqCallbackJson(await res.text());
+  } catch {
+    throw new Error("\u5DF2\u6362\u5230 access_token\uFF0C\u4F46\u53D6 QQ \u7528\u6237\u6807\u8BC6\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5");
+  }
+  const openid = String(me?.openid ?? "");
+  const unionid = String(me?.unionid ?? "");
+  if (!openid) {
+    const detail = String(me?.error_description ?? me?.error ?? "\u672A\u8FD4\u56DE openid");
+    throw new Error(`QQ \u6388\u6743\u5931\u8D25\uFF1A${detail}`);
+  }
+  let nickname = "";
+  let avatar = "";
+  try {
+    const infoUrl = "https://graph.qq.com/user/get_user_info" + `?access_token=${encodeURIComponent(accessToken)}` + `&oauth_consumer_key=${encodeURIComponent(s.qqAppId.trim())}` + `&openid=${encodeURIComponent(openid)}`;
+    const res = await fetch(infoUrl, { signal: AbortSignal.timeout(1e4) });
+    const user = await res.json();
+    if (user.ret && user.ret !== 0)
+      throw new Error(user.msg || `ret ${user.ret}`);
+    nickname = user.nickname ?? "";
+    avatar = user.figureurl_qq_2 ?? user.figureurl_qq_1 ?? user.figureurl_2 ?? user.figureurl_1 ?? "";
+  } catch (e) {
+    throw new Error(`\u53D6 QQ \u7528\u6237\u4FE1\u606F\u5931\u8D25\uFF1A${e instanceof Error ? e.message : "\u8BF7\u91CD\u8BD5"}`);
+  }
+  return { subject: unionid || openid, openid, unionid, nickname, avatar };
+}
+async function findOrCreateQuickLoginAccount(ctx, provider, profile) {
+  const db = ctx.db();
+  const subjectHash = await sha256Hex(`${provider}:${profile.subject}`);
+  const rows = await db.select().from(accounts).limit(500);
+  const existing = rows.find((a) => a.authProvider === provider && a.authSubject === subjectHash);
+  if (existing)
+    return existing;
+  const label = quickProviderLabel(provider);
+  const cleanNickname = profile.nickname.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 30);
+  const baseName = cleanNickname || `${label}\u7528\u6237`;
+  const s = await loadSettings(ctx);
+  const takenNames = new Set([...rows.map((a) => a.name), ...s.agents.map((a) => a.name)]);
+  let name = baseName;
+  if (takenNames.has(name))
+    name = `${baseName.slice(0, 26)}\xB7${label}`;
+  for (let i = 2;takenNames.has(name); i++) {
+    const suffix = `\xB7${label}${i}`;
+    name = `${baseName.slice(0, 30 - suffix.length)}${suffix}`;
+  }
+  const takenUsernames = new Set(rows.map((a) => a.username.toLowerCase()));
+  let username = `${provider}-${subjectHash.slice(0, 16)}`;
+  for (let i = 2;takenUsernames.has(username.toLowerCase()); i++) {
+    username = `${provider}-${subjectHash.slice(0, 16)}-${i}`;
+  }
+  try {
+    const inserted = await db.insert(accounts).values({
+      username,
+      name,
+      role: "agent",
+      passwordHash: await hashAccountPassword(randomToken()),
+      mustChangePassword: 0,
+      enabled: 1,
+      agentName: name,
+      authProvider: provider,
+      authSubject: subjectHash
+    }).returning();
+    const account = inserted[0];
+    if (!account)
+      throw new Error("\u5FEB\u6377\u767B\u5F55\u5F00\u901A\u6210\u5458\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5");
+    await ensureSeatForAccount(ctx, account.name, username);
+    await logAccountEvent(ctx, account.name, account.name, "\u7B2C\u4E09\u65B9\u5FEB\u6377\u767B\u5F55\u5F00\u901A", `${label}\u5FEB\u6377\u767B\u5F55`);
+    return account;
+  } catch (e) {
+    const raced = (await db.select().from(accounts).limit(500)).find((a) => a.authProvider === provider && a.authSubject === subjectHash);
+    if (raced)
+      return raced;
+    throw e;
+  }
+}
 function isPhoneTarget(v) {
   return /^1[3-9]\d{9}$/.test(v);
 }
@@ -7012,9 +7336,27 @@ function assertCanAccept(s) {
   if (s.accountStatus === "seatsFull")
     throw new Error("\u5750\u5E2D\u5DF2\u6EE1\uFF0C\u6682\u65F6\u4E0D\u80FD\u63A5\u5F85\u65B0\u5BF9\u8BDD\uFF0C\u8BF7\u91CA\u653E\u5750\u5E2D\u540E\u91CD\u8BD5");
 }
-var CURRENT_VERSION = "1.3.0";
 var CURRENT_VERSION_DATE = "2026-12-10";
 var VERSION_HISTORY = [
+  {
+    version: "1.5.0",
+    date: "2026-12-10",
+    notes: [
+      "\u5728\u7EBF\u66F4\u65B0\u6B63\u5F0F\u63A5\u901A\u66F4\u65B0\u670D\u52A1\uFF0C\u8BBE\u7F6E\u91CC\u586B\u597D\u66F4\u65B0\u670D\u52A1\u5730\u5740\u540E\u53EF\u771F\u5B9E\u68C0\u67E5\u3001\u4E0B\u8F7D\u5E76\u5B89\u88C5\u65B0\u7248",
+      "\u66F4\u65B0\u5305\u5B89\u88C5\u524D\u9A8C SHA-256 \u4E0E Ed25519 \u7B7E\u540D\uFF0C\u4EFB\u4E00\u4E0D\u901A\u8FC7\u90FD\u62D2\u7EDD\u5B89\u88C5\u5E76\u5220\u9664\u66F4\u65B0\u5305",
+      "\u6709\u8FDB\u884C\u4E2D\u5BF9\u8BDD\u65F6\u53EA\u4E0B\u8F7D\u4E0D\u5B89\u88C5\uFF0C\u5F3A\u5236\u66F4\u65B0\u4E0D\u4E2D\u65AD\u63A5\u5F85\u3001\u53EA\u4E0D\u63D0\u4F9B\u201C\u5FFD\u7565\u672C\u6B21\u201D",
+      "\u5B89\u88C5\u5931\u8D25\u81EA\u52A8\u7528\u5907\u4EFD\u56DE\u6EDA\u5230\u4E0A\u4E00\u7248\u5E76\u8BB0\u4E00\u6761\u5931\u8D25\u8BB0\u5F55"
+    ]
+  },
+  {
+    version: "1.4.0",
+    date: "2026-12-10",
+    notes: [
+      "\u767B\u5F55\u9875\u65B0\u589E\u5FAE\u4FE1 / QQ \u5FEB\u6377\u767B\u5F55\u56FE\u6807\uFF0C\u540E\u53F0\u53EF\u5206\u522B\u5F00\u542F\u6216\u5173\u95ED",
+      "\u5FAE\u4FE1\u590D\u7528\u5F00\u653E\u5E73\u53F0 AppID/AppSecret\uFF0CQQ \u53EF\u914D\u7F6E\u4E92\u8054 AppID/AppKey\uFF0C\u672A\u914D\u7F6E\u65F6\u660E\u786E\u63D0\u793A",
+      "\u7B2C\u4E09\u65B9\u9996\u6B21\u767B\u5F55\u81EA\u52A8\u5EFA\u666E\u901A\u5BA2\u670D\u6210\u5458\uFF0C\u771F\u5B9E\u5EFA\u4F1A\u8BDD\u5E76\u9075\u5B88\u5750\u5E2D\u4E0A\u9650\u4E0E\u89D2\u8272\u6743\u9650"
+    ]
+  },
   {
     version: "1.3.0",
     date: "2026-12-10",
@@ -7056,15 +7398,28 @@ var VERSION_HISTORY = [
     ]
   }
 ];
-function compareVersions(a, b) {
-  const pa = a.split(".").map(Number);
-  const pb = b.split(".").map(Number);
-  for (let i = 0;i < 3; i++) {
-    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
-    if (diff !== 0)
-      return diff;
+async function ensureUpdateInstanceId(ctx, s) {
+  if (s.updateInstanceId)
+    return s.updateInstanceId;
+  const instanceId = crypto.randomUUID();
+  await persistSettings(ctx, { ...s, avatarUrls: {}, updateInstanceId: instanceId });
+  return instanceId;
+}
+async function hostUpdateConfig(ctx, s) {
+  try {
+    return await ctx.executePrivileged(updateContracts.updateHostInfo, {
+      updateServerUrl: s.updateServerUrl,
+      updateChannel: s.updateChannel,
+      updateAutoInstall: s.updateAutoInstall
+    });
+  } catch {
+    return {
+      serverUrl: s.updateServerUrl.trim(),
+      channel: s.updateChannel,
+      autoInstall: s.updateAutoInstall,
+      deployLayout: false
+    };
   }
-  return 0;
 }
 async function assertAssignable(ctx, assignee, conversationId, selfAccept = false) {
   const s = await loadSettings(ctx);
@@ -7083,7 +7438,7 @@ async function assertAssignable(ctx, assignee, conversationId, selfAccept = fals
 var FAILURE_REASONS = { blocked: "\u5185\u5BB9\u88AB\u62E6\u622A", platform: "\u5E73\u53F0\u8D26\u53F7\u4E0D\u53EF\u7528" };
 var Actions = {
   authStatus: defineAction({
-    description: "\u767B\u5F55\u9875\u72B6\u6001\uFF1A\u54C1\u724C\u540D\u3001\u9ED8\u8BA4\u7BA1\u7406\u5458\u5BC6\u7801\u662F\u5426\u4ECD\u672A\u4FEE\u6539\u3001\u9A8C\u8BC1\u7801\u4E0E\u5FAE\u4FE1\u767B\u5F55\u662F\u5426\u5DF2\u914D\u7F6E",
+    description: "\u767B\u5F55\u9875\u72B6\u6001\uFF1A\u54C1\u724C\u540D\u3001\u9ED8\u8BA4\u7BA1\u7406\u5458\u5BC6\u7801\u662F\u5426\u4ECD\u672A\u4FEE\u6539\u3001\u9A8C\u8BC1\u7801\u4E0E\u5FAE\u4FE1/QQ \u5FEB\u6377\u767B\u5F55\u5F00\u5173\u548C\u914D\u7F6E\u72B6\u6001",
     request: object({}),
     response: object({
       brandName: string2(),
@@ -7092,7 +7447,12 @@ var Actions = {
       emailConfigured: boolean2(),
       wechatConfigured: boolean2(),
       wechatAppId: string2(),
-      wechatRedirectUri: string2()
+      wechatRedirectUri: string2(),
+      quickLoginWechatEnabled: boolean2(),
+      quickLoginQqEnabled: boolean2(),
+      qqConfigured: boolean2(),
+      qqAppId: string2(),
+      qqRedirectUri: string2()
     }),
     async handler(ctx) {
       await ensureDefaultAdmin(ctx);
@@ -7104,9 +7464,14 @@ var Actions = {
         defaultPasswordActive: Boolean(admin && admin.mustChangePassword === 1),
         smsConfigured: Boolean(s.verifySmsUrl.trim()),
         emailConfigured: s.verifyEmailProvider === "resend" ? Boolean(s.verifyEmailToken && s.verifyEmailFrom.trim()) : Boolean(s.verifyEmailUrl.trim()),
-        wechatConfigured: Boolean(s.wechatAppId && s.wechatAppSecret && s.wechatRedirectUri),
+        wechatConfigured: quickLoginConfigured(s, "wechat"),
         wechatAppId: s.wechatAppId,
-        wechatRedirectUri: s.wechatRedirectUri
+        wechatRedirectUri: s.wechatRedirectUri,
+        quickLoginWechatEnabled: s.quickLoginWechatEnabled,
+        quickLoginQqEnabled: s.quickLoginQqEnabled,
+        qqConfigured: quickLoginConfigured(s, "qq"),
+        qqAppId: s.qqAppId,
+        qqRedirectUri: s.qqRedirectUri
       };
     }
   }),
@@ -7268,6 +7633,98 @@ var Actions = {
       }
       await consumeVerificationCode(ctx, args.target.trim(), "login", args.code.trim());
       return finishLogin(ctx, account, args.remember);
+    }
+  }),
+  quickLogin: defineAction({
+    description: "\u5FAE\u4FE1/QQ \u5FEB\u6377\u767B\u5F55\uFF1A\u7528\u6388\u6743 code \u6362\u7528\u6237\u4FE1\u606F\uFF0C\u9996\u6B21\u767B\u5F55\u81EA\u52A8\u5EFA\u666E\u901A\u5BA2\u670D\u6210\u5458\uFF0C\u771F\u5B9E\u5EFA\u4F1A\u8BDD\u5E76\u9075\u5B88\u5750\u5E2D\u4E0A\u9650\u4E0E\u89D2\u8272\u6743\u9650\uFF1B\u6E20\u9053\u5173\u95ED\u6216\u51ED\u8BC1\u672A\u914D\u7F6E\u65F6\u660E\u786E\u62D2\u7EDD",
+    request: object({
+      provider: _enum(["wechat", "qq"]),
+      code: string2().trim().min(1).max(500),
+      state: string2().max(200).default(""),
+      remember: boolean2().default(true)
+    }),
+    response: loginResponse,
+    async handler(ctx, args) {
+      await ensureDefaultAdmin(ctx);
+      const s = await loadSettings(ctx);
+      const label = quickProviderLabel(args.provider);
+      if (!quickLoginEnabled(s, args.provider)) {
+        return {
+          ok: false,
+          sessionToken: "",
+          user: null,
+          seatFull: false,
+          message: `${label}\u5FEB\u6377\u767B\u5F55\u672A\u5F00\u542F\uFF0C\u8BF7\u4F7F\u7528\u8D26\u53F7\u5BC6\u7801\u767B\u5F55`
+        };
+      }
+      if (!quickLoginConfigured(s, args.provider)) {
+        return {
+          ok: false,
+          sessionToken: "",
+          user: null,
+          seatFull: false,
+          message: `${label}\u5FEB\u6377\u767B\u5F55\u672A\u914D\u7F6E\uFF0C\u8BF7\u5148\u5728\u540E\u53F0\u914D\u7F6E`
+        };
+      }
+      let profile;
+      try {
+        profile = args.provider === "wechat" ? await fetchWechatProfile(s, args.code) : await fetchQqProfile(s, args.code);
+      } catch (e) {
+        return {
+          ok: false,
+          sessionToken: "",
+          user: null,
+          seatFull: false,
+          message: e instanceof Error && e.message ? e.message : `${label}\u5FEB\u6377\u767B\u5F55\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5`
+        };
+      }
+      const account = await findOrCreateQuickLoginAccount(ctx, args.provider, profile);
+      if (account.enabled !== 1) {
+        return { ok: false, sessionToken: "", user: null, message: "\u8D26\u53F7\u5DF2\u88AB\u505C\u7528\uFF0C\u8BF7\u8054\u7CFB\u7BA1\u7406\u5458", seatFull: false };
+      }
+      try {
+        assertLoginNotLocked(account);
+      } catch (e) {
+        return {
+          ok: false,
+          sessionToken: "",
+          user: null,
+          seatFull: false,
+          message: e instanceof Error ? e.message : "\u8D26\u53F7\u5DF2\u9501\u5B9A"
+        };
+      }
+      return finishLogin(ctx, account, args.remember);
+    }
+  }),
+  setQuickLoginEnabled: defineAction({
+    description: "\u7BA1\u7406\u5458\u5F00\u542F\u6216\u5173\u95ED\u5FAE\u4FE1/QQ \u5FEB\u6377\u767B\u5F55\u6E20\u9053\uFF0C\u7ACB\u5373\u751F\u6548\uFF1B\u5173\u95ED\u540E\u767B\u5F55\u9875\u4E0D\u663E\u793A\u8BE5\u6E20\u9053\u56FE\u6807\uFF0C\u670D\u52A1\u7AEF\u4E5F\u62D2\u7EDD\u767B\u5F55",
+    request: object({
+      sessionToken: sessionTokenField,
+      provider: _enum(["wechat", "qq"]),
+      enabled: boolean2()
+    }),
+    response: object({
+      ok: boolean2(),
+      provider: _enum(["wechat", "qq"]),
+      enabled: boolean2(),
+      message: string2()
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const s = await loadSettings(ctx);
+      await persistSettings(ctx, {
+        ...s,
+        avatarUrls: {},
+        ...args.provider === "wechat" ? { quickLoginWechatEnabled: args.enabled } : { quickLoginQqEnabled: args.enabled }
+      });
+      ctx.invalidateQueries();
+      const label = quickProviderLabel(args.provider);
+      return {
+        ok: true,
+        provider: args.provider,
+        enabled: args.enabled,
+        message: `${label}\u5FEB\u6377\u767B\u5F55\u5DF2${args.enabled ? "\u5F00\u542F" : "\u5173\u95ED"}`
+      };
     }
   }),
   resetPasswordWithCode: defineAction({
@@ -7633,6 +8090,8 @@ var Actions = {
         httpTools: s.httpTools.map((t) => ({ ...t, authValue: "", hasAuth: Boolean(t.authValue) })),
         wechatAppSecret: "",
         hasWechatSecret: Boolean(s.wechatAppSecret),
+        qqAppKey: "",
+        hasQqAppKey: Boolean(s.qqAppKey),
         verifySmsToken: "",
         hasVerifySmsToken: Boolean(s.verifySmsToken),
         verifyEmailToken: "",
@@ -7660,6 +8119,8 @@ var Actions = {
         ...args.settings,
         hasWechatSecret: false,
         wechatAppSecret: args.settings.wechatAppSecret || prev.wechatAppSecret || "",
+        hasQqAppKey: false,
+        qqAppKey: args.settings.qqAppKey || prev.qqAppKey || "",
         accountPhone: prev.accountPhone,
         accountEmail: prev.accountEmail,
         accountPasswordHash: prev.accountPasswordHash,
@@ -7673,6 +8134,8 @@ var Actions = {
         avatarUrls: {},
         memberLevels: prev.memberLevels,
         lastAssignedAgent: prev.lastAssignedAgent,
+        updateInstanceId: prev.updateInstanceId,
+        updateBlacklist: prev.updateBlacklist,
         httpTools: args.settings.httpTools.map((t) => ({
           ...t,
           hasAuth: false,
@@ -7932,7 +8395,8 @@ var Actions = {
     }
   }),
   getVersionInfo: defineAction({
-    description: "\u8BFB\u53D6\u5F53\u524D\u7248\u672C\u53F7\u3001\u66F4\u65B0\u65F6\u95F4\u3001\u66F4\u65B0\u670D\u52A1\u5668\u914D\u7F6E\u72B6\u6001\u4E0E\u5386\u53F2\u7248\u672C\u66F4\u65B0\u8BB0\u5F55",
+    description: "\u8BFB\u53D6\u5F53\u524D\u7248\u672C\u53F7\u3001\u66F4\u65B0\u65F6\u95F4\u3001\u66F4\u65B0\u670D\u52A1\u914D\u7F6E\u72B6\u6001\u4E0E\u5386\u53F2\u7248\u672C\u66F4\u65B0\u8BB0\u5F55",
+    privileged: [updateContracts.updateHostInfo],
     request: object({ sessionToken: sessionTokenField }),
     response: object({
       currentVersion: string2(),
@@ -7943,85 +8407,153 @@ var Actions = {
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
       const s = await loadSettings(ctx);
+      const config = await hostUpdateConfig(ctx, s);
       return {
         currentVersion: CURRENT_VERSION,
         updatedAt: CURRENT_VERSION_DATE,
-        updateServerConfigured: Boolean(s.updateServerUrl.trim()),
+        updateServerConfigured: Boolean(config.serverUrl),
         history: VERSION_HISTORY
       };
     }
   }),
   checkUpdate: defineAction({
-    description: "\u68C0\u67E5\u66F4\u65B0\uFF1A\u672A\u914D\u7F6E\u66F4\u65B0\u670D\u52A1\u5668\u65F6\u660E\u786E\u63D0\u793A\u5E76\u8FD4\u56DE\u5185\u7F6E\u7248\u672C\uFF1B\u5DF2\u914D\u7F6E\u65F6\u67E5\u8BE2\u7248\u672C\u6E05\u5355\u5E76\u6BD4\u8F83\u7248\u672C\u53F7",
+    description: "\u68C0\u67E5\u66F4\u65B0\uFF1A\u672A\u914D\u7F6E\u66F4\u65B0\u670D\u52A1\u65F6\u660E\u786E\u63D0\u793A\uFF1B\u5DF2\u914D\u7F6E\u65F6\u5411\u66F4\u65B0\u670D\u52A1\u67E5\u8BE2\u65B0\u7248\uFF08\u542B\u5F3A\u5236\u6807\u8BB0\u4E0E\u66F4\u65B0\u5305\u6821\u9A8C\u4FE1\u606F\uFF09",
+    privileged: [updateContracts.updateHostInfo],
     request: object({ sessionToken: sessionTokenField }),
     response: object({
       status: _enum(["not_configured", "up_to_date", "update_available", "error"]),
       currentVersion: string2(),
       latestVersion: string2(),
       notes: array(string2()),
-      message: string2()
+      message: string2(),
+      forced: boolean2().optional(),
+      downloadUrl: string2().optional(),
+      sha256: string2().optional(),
+      size: number2().optional(),
+      signature: string2().optional()
     }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
-      const s = await loadSettings(ctx);
-      const urlText = s.updateServerUrl.trim();
-      if (!urlText) {
-        return {
-          status: "not_configured",
-          currentVersion: CURRENT_VERSION,
-          latestVersion: CURRENT_VERSION,
-          notes: [],
-          message: "\u672A\u914D\u7F6E\u66F4\u65B0\u670D\u52A1\uFF0C\u5F53\u524D\u4E3A\u5185\u7F6E\u7248\u672C"
-        };
-      }
-      let url;
       try {
-        url = new URL(urlText);
-        assertPublicWebUrl(url);
-      } catch {
-        return { status: "error", currentVersion: CURRENT_VERSION, latestVersion: "", notes: [], message: "\u66F4\u65B0\u670D\u52A1\u5730\u5740\u4E0D\u5408\u6CD5\uFF0C\u8BF7\u5728\u8BBE\u7F6E\u4E2D\u586B\u5199\u516C\u7F51 https \u7248\u672C\u6E05\u5355\u5730\u5740" };
-      }
-      if (url.protocol !== "https:") {
-        return { status: "error", currentVersion: CURRENT_VERSION, latestVersion: "", notes: [], message: "\u66F4\u65B0\u670D\u52A1\u5730\u5740\u5FC5\u987B\u662F\u516C\u7F51 https \u5730\u5740" };
-      }
-      try {
-        const res = await fetch(url.toString(), {
-          headers: { Accept: "application/json" },
-          signal: AbortSignal.timeout(1e4)
-        });
-        if (!res.ok)
-          throw new Error(`HTTP ${res.status}`);
-        const buf = await res.arrayBuffer();
-        if (buf.byteLength > 512 * 1024)
-          throw new Error("\u7248\u672C\u6E05\u5355\u8FC7\u5927");
-        const manifest = JSON.parse(new TextDecoder().decode(buf));
-        const latest = typeof manifest.version === "string" ? manifest.version.trim() : "";
-        if (!/^\d+\.\d+\.\d+$/.test(latest))
-          throw new Error("\u7248\u672C\u6E05\u5355\u683C\u5F0F\u4E0D\u6B63\u786E");
-        const notes = Array.isArray(manifest.notes) ? manifest.notes.filter((n) => typeof n === "string").slice(0, 20) : [];
-        if (compareVersions(latest, CURRENT_VERSION) > 0) {
-          return { status: "update_available", currentVersion: CURRENT_VERSION, latestVersion: latest, notes, message: `\u53D1\u73B0\u65B0\u7248\u672C ${latest}` };
+        const s = await loadSettings(ctx);
+        const config = await hostUpdateConfig(ctx, s);
+        if (!config.serverUrl) {
+          return {
+            status: "not_configured",
+            currentVersion: CURRENT_VERSION,
+            latestVersion: CURRENT_VERSION,
+            notes: [],
+            forced: false,
+            message: "\u672A\u914D\u7F6E\u66F4\u65B0\u670D\u52A1\uFF0C\u5F53\u524D\u4E3A\u5185\u7F6E\u7248\u672C"
+          };
         }
-        return { status: "up_to_date", currentVersion: CURRENT_VERSION, latestVersion: latest, notes: [], message: "\u5DF2\u662F\u6700\u65B0\u7248\u672C" };
+        const validated = validateUpdateUrl(config.serverUrl);
+        if (!validated.ok) {
+          return {
+            status: "error",
+            currentVersion: CURRENT_VERSION,
+            latestVersion: "",
+            notes: [],
+            forced: false,
+            message: validated.message
+          };
+        }
+        const instanceId = await ensureUpdateInstanceId(ctx, s);
+        const check = await fetchUpdateCheck(config, instanceId);
+        if (check.kind === "error") {
+          return {
+            status: "error",
+            currentVersion: CURRENT_VERSION,
+            latestVersion: "",
+            notes: [],
+            forced: false,
+            message: check.message
+          };
+        }
+        if (check.kind === "up_to_date") {
+          return {
+            status: "up_to_date",
+            currentVersion: CURRENT_VERSION,
+            latestVersion: check.latestVersion,
+            notes: [],
+            forced: false,
+            message: check.message
+          };
+        }
+        return {
+          status: "update_available",
+          currentVersion: CURRENT_VERSION,
+          latestVersion: check.latestVersion,
+          notes: check.notes,
+          message: `\u53D1\u73B0\u65B0\u7248\u672C ${check.latestVersion}`,
+          forced: check.forced,
+          downloadUrl: check.downloadUrl,
+          sha256: check.sha256,
+          size: check.size,
+          signature: check.signature
+        };
       } catch {
-        return { status: "error", currentVersion: CURRENT_VERSION, latestVersion: "", notes: [], message: "\u68C0\u67E5\u66F4\u65B0\u5931\u8D25\uFF0C\u8BF7\u786E\u8BA4\u66F4\u65B0\u670D\u52A1\u5730\u5740\u53EF\u516C\u5F00\u8BBF\u95EE\u540E\u91CD\u8BD5" };
+        return {
+          status: "error",
+          currentVersion: CURRENT_VERSION,
+          latestVersion: "",
+          notes: [],
+          forced: false,
+          message: UPDATE_CHECK_FAILED
+        };
       }
     }
   }),
   applyUpdate: defineAction({
-    description: "\u7ACB\u5373\u66F4\u65B0\uFF08\u63A5\u53E3\u5C42\uFF09\uFF1A\u5F53\u524D\u73AF\u5883\u65E0\u6CD5\u76F4\u63A5\u5B89\u88C5\u65B0\u7248\u65F6\u660E\u786E\u8BF4\u660E\uFF0C\u4E0D\u4F2A\u9020\u66F4\u65B0\u6210\u529F",
+    description: "\u7ACB\u5373\u66F4\u65B0\uFF08\u7BA1\u7406\u5458\uFF09\uFF1A\u91CD\u65B0\u68C0\u67E5\u9632\u64A4\u56DE\uFF0C\u4E0B\u8F7D\u66F4\u65B0\u5305\u5E76\u9A8C SHA-256 \u4E0E Ed25519 \u7B7E\u540D\uFF0C\u90E8\u7F72\u7248\u5907\u4EFD\u540E\u66FF\u6362\u6587\u4EF6\u5E76\u91CD\u542F\uFF0C\u6258\u7BA1\u73AF\u5883\u5982\u5B9E\u8BF4\u660E\u65E0\u6CD5\u81EA\u52A8\u5B89\u88C5",
+    privileged: [updateContracts.updateHostInfo, updateContracts.updateInstallPackage],
     request: object({
       sessionToken: sessionTokenField,
       version: string2().max(30).default("")
     }),
     response: object({ ok: boolean2(), message: string2() }),
     async handler(ctx, args) {
-      await requireAuth(ctx, args.sessionToken);
-      const s = await loadSettings(ctx);
-      if (!s.updateServerUrl.trim()) {
-        return { ok: false, message: "\u672A\u914D\u7F6E\u66F4\u65B0\u670D\u52A1\uFF0C\u5F53\u524D\u4E3A\u5185\u7F6E\u7248\u672C\uFF0C\u65E0\u6CD5\u5728\u7EBF\u66F4\u65B0" };
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      try {
+        const s = await loadSettings(ctx);
+        const config = await hostUpdateConfig(ctx, s);
+        if (!config.serverUrl) {
+          return { ok: false, message: "\u672A\u914D\u7F6E\u66F4\u65B0\u670D\u52A1\uFF0C\u5F53\u524D\u4E3A\u5185\u7F6E\u7248\u672C\uFF0C\u65E0\u6CD5\u5728\u7EBF\u66F4\u65B0" };
+        }
+        const validated = validateUpdateUrl(config.serverUrl);
+        if (!validated.ok)
+          return { ok: false, message: validated.message };
+        const instanceId = await ensureUpdateInstanceId(ctx, s);
+        const check = await fetchUpdateCheck(config, instanceId);
+        if (check.kind === "error")
+          return { ok: false, message: check.message };
+        if (check.kind !== "update_available") {
+          return { ok: false, message: "\u8BE5\u7248\u672C\u5DF2\u88AB\u64A4\u56DE\u6216\u5DF2\u662F\u6700\u65B0\u7248\u672C\uFF0C\u5DF2\u53D6\u6D88\u5B89\u88C5" };
+        }
+        if (args.version && args.version !== check.latestVersion) {
+          return {
+            ok: false,
+            message: `\u6307\u5B9A\u7248\u672C ${args.version} \u4E0E\u53EF\u66F4\u65B0\u7248\u672C ${check.latestVersion} \u4E0D\u4E00\u81F4\uFF0C\u5DF2\u53D6\u6D88\u5B89\u88C5`
+          };
+        }
+        const db = ctx.db();
+        const activeRows = await db.select({ id: conversations.id }).from(conversations).where(inArray(conversations.status, ["bot", "waiting", "active"]));
+        return await ctx.executePrivileged(updateContracts.updateInstallPackage, {
+          updateServerUrl: s.updateServerUrl,
+          updateChannel: s.updateChannel,
+          updateAutoInstall: s.updateAutoInstall,
+          downloadUrl: check.downloadUrl,
+          latestVersion: check.latestVersion,
+          sha256: check.sha256,
+          size: check.size,
+          signature: check.signature,
+          keyId: check.keyId,
+          channel: check.channel,
+          activeCount: activeRows.length
+        });
+      } catch {
+        return { ok: false, message: "\u5728\u7EBF\u66F4\u65B0\u5931\u8D25\uFF0C\u5F53\u524D\u7248\u672C\u672A\u53D7\u5F71\u54CD\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5" };
       }
-      return { ok: false, message: "\u5F53\u524D\u73AF\u5883\u65E0\u6CD5\u76F4\u63A5\u5B89\u88C5\u66F4\u65B0\uFF0C\u8BF7\u7531\u7BA1\u7406\u5458\u90E8\u7F72\u65B0\u7248\u540E\u5237\u65B0\u9875\u9762" };
     }
   }),
   setMemberLevel: defineAction({
@@ -9105,7 +9637,7 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
     }
   }),
   wechatLoginExchange: defineAction({
-    description: "\u5FAE\u4FE1\u7F51\u7AD9\u626B\u7801\u767B\u5F55\u63A5\u53E3\uFF1A\u7528\u6388\u6743 code \u5411\u5FAE\u4FE1\u5F00\u653E\u5E73\u53F0\u6362 access_token \u5E76\u53D6\u7528\u6237\u4FE1\u606F\uFF1B\u672A\u914D\u7F6E AppID/AppSecret \u65F6\u8FD4\u56DE\u660E\u786E\u672A\u914D\u7F6E\u9519\u8BEF\uFF0C\u4E0D\u4F2A\u9020\u767B\u5F55\u6210\u529F",
+    description: "\u5FAE\u4FE1\u7F51\u7AD9\u626B\u7801\u767B\u5F55\u63A5\u53E3\uFF1A\u7528\u6388\u6743 code \u5411\u5FAE\u4FE1\u5F00\u653E\u5E73\u53F0\u6362 access_token \u5E76\u53D6\u7528\u6237\u4FE1\u606F\uFF1B\u6E20\u9053\u5173\u95ED\u6216\u672A\u914D\u7F6E AppID/AppSecret/\u56DE\u8C03\u5730\u5740\u65F6\u8FD4\u56DE\u660E\u786E\u9519\u8BEF\uFF0C\u4E0D\u4F2A\u9020\u767B\u5F55\u6210\u529F",
     request: object({
       code: string2().trim().min(1).max(200),
       state: string2().max(100).default("")
@@ -9130,40 +9662,25 @@ ${histText}`, { schema: object({ reply: string2().max(800), transfer: boolean2()
         nickname: "",
         headimgurl: ""
       });
-      if (!s.wechatAppId || !s.wechatAppSecret) {
-        return fail("\u672A\u914D\u7F6E\u5FAE\u4FE1\u5F00\u653E\u5E73\u53F0 AppID/AppSecret\uFF0C\u626B\u7801\u767B\u5F55\u6682\u4E0D\u53EF\u7528", false);
+      if (!s.quickLoginWechatEnabled)
+        return fail("\u5FAE\u4FE1\u5FEB\u6377\u767B\u5F55\u672A\u5F00\u542F", quickLoginConfigured(s, "wechat"));
+      if (!quickLoginConfigured(s, "wechat")) {
+        return fail("\u5FAE\u4FE1\u5FEB\u6377\u767B\u5F55\u672A\u914D\u7F6E\uFF0C\u8BF7\u5148\u5728\u540E\u53F0\u914D\u7F6E", false);
       }
-      const tokenUrl = "https://api.weixin.qq.com/sns/oauth2/access_token" + `?appid=${encodeURIComponent(s.wechatAppId)}` + `&secret=${encodeURIComponent(s.wechatAppSecret)}` + `&code=${encodeURIComponent(args.code)}&grant_type=authorization_code`;
-      let token;
       try {
-        const res = await fetch(tokenUrl, { signal: AbortSignal.timeout(1e4) });
-        token = await res.json();
-      } catch {
-        return fail("\u8C03\u7528\u5FAE\u4FE1\u6362 token \u63A5\u53E3\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u540E\u91CD\u8BD5", true);
+        const profile = await fetchWechatProfile(s, args.code);
+        return {
+          ok: true,
+          configured: true,
+          error: "",
+          openid: profile.openid,
+          unionid: profile.unionid,
+          nickname: profile.nickname,
+          headimgurl: profile.avatar
+        };
+      } catch (e) {
+        return fail(e instanceof Error && e.message ? e.message : "\u5FAE\u4FE1\u6388\u6743\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5", true);
       }
-      if (!token.access_token || !token.openid) {
-        return fail(`\u5FAE\u4FE1\u6388\u6743\u5931\u8D25${token.errcode ? `\uFF08errcode ${token.errcode}\uFF09` : ""}\uFF1A${token.errmsg ?? "code \u65E0\u6548\u6216\u5DF2\u8FC7\u671F"}`, true);
-      }
-      let user = {};
-      try {
-        const infoUrl = "https://api.weixin.qq.com/sns/userinfo" + `?access_token=${encodeURIComponent(token.access_token)}` + `&openid=${encodeURIComponent(token.openid)}&lang=zh_CN`;
-        const res = await fetch(infoUrl, { signal: AbortSignal.timeout(1e4) });
-        user = await res.json();
-      } catch {
-        return fail("\u5DF2\u6362\u5230 access_token\uFF0C\u4F46\u53D6\u7528\u6237\u4FE1\u606F\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5", true);
-      }
-      if (user.errcode) {
-        return fail(`\u53D6\u5FAE\u4FE1\u7528\u6237\u4FE1\u606F\u5931\u8D25\uFF08errcode ${user.errcode}\uFF09\uFF1A${user.errmsg ?? ""}`, true);
-      }
-      return {
-        ok: true,
-        configured: true,
-        error: "",
-        openid: user.openid ?? token.openid,
-        unionid: user.unionid ?? token.unionid ?? "",
-        nickname: user.nickname ?? "",
-        headimgurl: user.headimgurl ?? ""
-      };
     }
   }),
   testHttpTool: defineAction({

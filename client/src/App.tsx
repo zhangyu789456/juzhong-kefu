@@ -853,8 +853,8 @@ export function App() {
 }
 
 /* ---------------- 登录 / 注册 / 找回密码 ----------------
-   账号密码、验证码、微信扫码三种登录方式；注册即开通普通客服；
-   验证码未配置发送服务时明确提示，不假装发送成功。 */
+   账号密码、验证码两种主登录方式，密码框下方有微信 / QQ 快捷登录图标；
+   注册即开通普通客服；验证码或第三方渠道未配置时明确提示，不假装成功。 */
 type AuthStatus = ApiResponse<typeof api, "authStatus">;
 const authInputCls = "h-11 w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 text-sm max-md:text-base text-[var(--text)] outline-none transition focus:border-[var(--accent)] focus:ring-4 focus:ring-[var(--accent)]/15";
 function AuthField({ label, children }: { label: string; children: ReactNode }) {
@@ -865,13 +865,41 @@ function AuthField({ label, children }: { label: string; children: ReactNode }) 
     </label>
   );
 }
+type QuickLoginProvider = "wechat" | "qq";
+const QUICK_LOGIN_STATE_KEY = "juzhong-quick-login-state";
+function QuickLoginIcon({ provider }: { provider: QuickLoginProvider }) {
+  if (provider === "wechat") {
+    return (
+      <svg aria-hidden viewBox="0 0 48 48" className="h-12 w-12 drop-shadow-sm">
+        <circle cx="24" cy="24" r="23" fill="#07c160" />
+        <path fill="#fff" d="M19.7 13.5c-6.2 0-11.2 4.2-11.2 9.4 0 3 1.7 5.6 4.3 7.2l-1 3.5 3.8-2c1.2.5 2.6.7 4.1.7.7 0 1.4-.1 2.1-.2-.3-.8-.4-1.7-.4-2.6 0-5 4.7-9 10.4-9 .5 0 1 0 1.5.1-1.7-4.1-7-7.1-13.6-7.1Z" />
+        <circle cx="15.7" cy="22.2" r="1.45" fill="#07c160" />
+        <circle cx="23.8" cy="22.2" r="1.45" fill="#07c160" />
+        <path fill="#fff" d="M31.8 23.2c-4.9 0-8.8 3.3-8.8 7.3 0 2.3 1.3 4.4 3.4 5.6l-.8 2.7 3-1.6c.9.4 2 .6 3.2.6 4.9 0 8.8-3.3 8.8-7.3s-3.9-7.3-8.8-7.3Z" />
+        <circle cx="28.6" cy="29.8" r="1.15" fill="#07c160" />
+        <circle cx="35" cy="29.8" r="1.15" fill="#07c160" />
+      </svg>
+    );
+  }
+  return (
+    <svg aria-hidden viewBox="0 0 48 48" className="h-12 w-12 drop-shadow-sm">
+      <circle cx="24" cy="24" r="23" fill="#12b7f5" />
+      <path fill="#1f2937" d="M24 8.5c6.8 0 11.5 5.3 11.5 13 0 4.5-1.4 8.2-3.8 10.7 1.7.5 3 1.7 3.7 3.4.3.8-.3 1.6-1.1 1.5-1.7-.2-3.2-.8-4.4-1.8-1.7.8-3.7 1.2-5.9 1.2s-4.2-.4-5.9-1.2c-1.2 1-2.7 1.6-4.4 1.8-.8.1-1.4-.7-1.1-1.5.7-1.7 2-2.9 3.7-3.4-2.4-2.5-3.8-6.2-3.8-10.7 0-7.7 4.7-13 11.5-13Z" />
+      <ellipse cx="24" cy="27.5" rx="7.2" ry="9" fill="#fff" />
+      <circle cx="19.8" cy="19" r="1.55" fill="#fff" />
+      <circle cx="28.2" cy="19" r="1.55" fill="#fff" />
+      <path fill="#f59e0b" d="M21.8 22.2h4.4l-2.2 2.5-2.2-2.5Z" />
+      <path fill="#ef4444" d="M16.8 25.2c2.2 1.3 4.6 2 7.2 2s5-.7 7.2-2l-1.1 3.4c-1.9.9-4 1.3-6.1 1.3s-4.2-.4-6.1-1.3l-1.1-3.4Z" />
+    </svg>
+  );
+}
 function LoginPage({ status, statusLoading, onLogin }: {
   status: AuthStatus | undefined; statusLoading: boolean;
   onLogin: (token: string, remember: boolean) => void;
 }) {
   const { t } = useLocale();
   const [mode, setMode] = useState<"login" | "register" | "forgot">("login");
-  const [tab, setTab] = useState<"password" | "code" | "wechat">("password");
+  const [tab, setTab] = useState<"password" | "code">("password");
   const [account, setAccount] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -879,7 +907,10 @@ function LoginPage({ status, statusLoading, onLogin }: {
   const [name, setName] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [code, setCode] = useState("");
-  const [wechatCode, setWechatCode] = useState("");
+  const [quickCode, setQuickCode] = useState("");
+  const [quickProvider, setQuickProvider] = useState<QuickLoginProvider | null>(null);
+  const [quickState, setQuickState] = useState("");
+  const quickCallbackHandledRef = useRef(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -961,16 +992,106 @@ function LoginPage({ status, statusLoading, onLogin }: {
       setMode("login"); setTab("password"); setPassword(""); setConfirmPassword(""); setCode("");
     } catch (e) { fail(e); } finally { setBusy(false); }
   };
-  const submitWechatExchange = async () => {
+  const submitQuickLogin = async (
+    provider: QuickLoginProvider, code: string, state: string, rememberValue: boolean,
+  ) => {
     setError(""); setNotice("");
-    if (!wechatCode.trim()) { setError(t.wechatCodeLabel); return; }
     setBusy(true);
     try {
-      const r = await api.wechatLoginExchange({ code: wechatCode.trim(), state: "" });
-      if (!r.ok) { setError(r.error); return; }
-      setNotice(`已获取微信用户信息（${r.nickname || r.openid}）。微信扫码目前为接口层，工作台登录请用账号密码。`);
+      const r = await api.quickLogin({ provider, code: code.trim(), state, remember: rememberValue });
+      if (!r.ok || !r.sessionToken) { setError(r.message); return; }
+      try { sessionStorage.removeItem(QUICK_LOGIN_STATE_KEY); } catch { /* 忽略 */ }
+      onLogin(r.sessionToken, rememberValue);
     } catch (e) { fail(e); } finally { setBusy(false); }
   };
+  const startQuickLogin = (provider: QuickLoginProvider) => {
+    setError(""); setNotice("");
+    const configured = provider === "wechat" ? status?.wechatConfigured : status?.qqConfigured;
+    const providerName = provider === "wechat" ? t.quickLoginWechatName : t.quickLoginQqName;
+    if (!configured) {
+      setQuickProvider(null);
+      setError(t.quickLoginNotConfigured(providerName));
+      return;
+    }
+    const state = [...crypto.getRandomValues(new Uint8Array(16))]
+      .map((b) => b.toString(16).padStart(2, "0")).join("");
+    try {
+      sessionStorage.setItem(QUICK_LOGIN_STATE_KEY, JSON.stringify({ provider, state, remember }));
+    } catch { /* 存储不可用时仍可手动填 code 完成登录 */ }
+    if (provider === "wechat") {
+      setQuickState(state);
+      setQuickProvider("wechat");
+      setQuickCode("");
+      return;
+    }
+    const params = new URLSearchParams({
+      response_type: "code",
+      client_id: status?.qqAppId ?? "",
+      redirect_uri: status?.qqRedirectUri ?? "",
+      state,
+      scope: "get_user_info",
+    });
+    window.location.assign(`https://graph.qq.com/oauth2.0/authorize?${params.toString()}`);
+  };
+  const submitWechatQuickCode = async () => {
+    if (!quickCode.trim()) { setError(t.wechatCodeLabel); return; }
+    await submitQuickLogin("wechat", quickCode, quickState, remember);
+  };
+  // 第三方授权回调落回本页时（redirect_uri 指向本系统地址），校验 state 后自动完成登录
+  useEffect(() => {
+    if (quickCallbackHandledRef.current) return;
+    quickCallbackHandledRef.current = true;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const code = params.get("code") ?? "";
+      const state = params.get("state") ?? "";
+      const raw = sessionStorage.getItem(QUICK_LOGIN_STATE_KEY);
+      if (!code || !raw) return;
+      const stored = JSON.parse(raw) as { provider?: string; state?: string; remember?: boolean };
+      params.delete("code");
+      params.delete("state");
+      const query = params.toString();
+      window.history.replaceState(null, "", `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`);
+      sessionStorage.removeItem(QUICK_LOGIN_STATE_KEY);
+      if ((stored.provider !== "wechat" && stored.provider !== "qq") || !stored.state || stored.state !== state) {
+        setError(t.quickLoginStateMismatch);
+        return;
+      }
+      void submitQuickLogin(stored.provider, code, state, stored.remember !== false);
+    } catch { /* 无回调参数或存储不可用时保持普通登录页 */ }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  // 微信快捷登录二维码（配置齐全时按开放平台内嵌方式渲染）
+  useEffect(() => {
+    if (quickProvider !== "wechat" || !status?.wechatConfigured || !quickState) return;
+    const render = () => {
+      const el = document.getElementById("login-wechat-qr");
+      if (el && window.WxLogin) {
+        el.innerHTML = "";
+        new window.WxLogin({
+          id: "login-wechat-qr",
+          appid: status.wechatAppId,
+          scope: "snsapi_login",
+          redirect_uri: encodeURIComponent(status.wechatRedirectUri),
+          state: quickState,
+          style: "",
+          href: "",
+        });
+      }
+    };
+    if (window.WxLogin) { render(); return; }
+    const existing = document.querySelector<HTMLScriptElement>('script[data-juzhong-wxlogin="1"]');
+    if (existing) {
+      existing.addEventListener("load", render, { once: true });
+      return () => existing.removeEventListener("load", render);
+    }
+    const script = document.createElement("script");
+    script.src = "https://res.wx.qq.com/connect/zh_CN/htmledition/js/wxLogin.js";
+    script.dataset.juzhongWxlogin = "1";
+    script.onload = render;
+    script.onerror = () => setError(t.wechatNotConfigured);
+    document.body.appendChild(script);
+  }, [quickProvider, quickState, status?.wechatConfigured, status?.wechatAppId, status?.wechatRedirectUri, t]);
   const passwordInput = (label: string, value: string, setValue: (v: string) => void,
     placeholder: string, autoComplete: string, onEnter?: () => void) => (
     <AuthField label={label}>
@@ -1041,8 +1162,8 @@ function LoginPage({ status, statusLoading, onLogin }: {
             className="mt-5 h-28 w-full rounded-2xl object-cover lg:hidden" />
 
           {mode === "login" && (
-            <div className="mt-6 grid grid-cols-3 rounded-full bg-[var(--surface2)] p-1" role="tablist" aria-label={t.loginSubmit}>
-              {([["password", t.loginTabPassword], ["code", t.loginTabCode], ["wechat", t.loginTabWechat]] as const).map(([k, label]) => (
+            <div className="mt-6 grid grid-cols-2 rounded-full bg-[var(--surface2)] p-1" role="tablist" aria-label={t.loginSubmit}>
+              {([["password", t.loginTabPassword], ["code", t.loginTabCode]] as const).map(([k, label]) => (
                 <button key={k} role="tab" aria-selected={tab === k}
                   className={`h-9 rounded-full text-sm transition ${tab === k ? "bg-[var(--surface)] font-semibold shadow-sm" : "text-[var(--dim)]"}`}
                   onClick={() => { setTab(k); setError(""); setNotice(""); }}>
@@ -1072,15 +1193,13 @@ function LoginPage({ status, statusLoading, onLogin }: {
                   onChange={(e) => setName(e.target.value)} />
               </AuthField>
             )}
-            {!(mode === "login" && tab === "wechat") && (
-              <AuthField label={mode === "login" && tab === "password" ? t.loginAccount : t.loginCodeTarget}>
+            <AuthField label={mode === "login" && tab === "password" ? t.loginAccount : t.loginCodeTarget}>
                 <input {...FIELDS.login.account} aria-label={mode === "login" && tab === "password" ? t.loginAccount : t.loginCodeTarget}
                   autoComplete="username" className={authInputCls}
                   placeholder={mode === "login" && tab === "password" ? t.loginAccountPh : t.loginCodeTargetPh}
                   value={account} onChange={(e) => setAccount(e.target.value)}
                   onKeyDown={(e) => { if (e.key === "Enter" && mode === "login" && tab === "password") void submitPassword(); }} />
-              </AuthField>
-            )}
+            </AuthField>
 
             {mode === "login" && tab === "password" && (
               <>
@@ -1100,6 +1219,48 @@ function LoginPage({ status, statusLoading, onLogin }: {
                   onClick={() => void submitPassword()}>
                   {busy ? t.loginSubmitting : t.loginSubmit}
                 </button>
+                {(status?.quickLoginWechatEnabled || status?.quickLoginQqEnabled) && (
+                  <section aria-label={t.quickLogin} className="pt-1">
+                    <div className="flex items-center gap-3" aria-hidden>
+                      <span className="h-px flex-1 bg-[var(--border)]" />
+                      <span className="text-xs font-medium text-[var(--dim)]">{t.quickLogin}</span>
+                      <span className="h-px flex-1 bg-[var(--border)]" />
+                    </div>
+                    <div className="mt-3 flex items-start justify-center gap-8">
+                      {status.quickLoginWechatEnabled && (
+                        <button type="button" aria-label={t.quickLoginWechat} disabled={busy || statusLoading}
+                          className="group flex w-16 flex-col items-center gap-1.5 rounded-2xl py-1 text-sm font-medium text-[var(--text)] outline-none transition hover:bg-[var(--surface2)] focus-visible:ring-4 focus-visible:ring-emerald-500/20 disabled:opacity-50"
+                          onClick={() => startQuickLogin("wechat")}>
+                          <QuickLoginIcon provider="wechat" />
+                          <span>{t.quickLoginWechatName}</span>
+                        </button>
+                      )}
+                      {status.quickLoginQqEnabled && (
+                        <button type="button" aria-label={t.quickLoginQq} disabled={busy || statusLoading}
+                          className="group flex w-16 flex-col items-center gap-1.5 rounded-2xl py-1 text-sm font-medium text-[var(--text)] outline-none transition hover:bg-[var(--surface2)] focus-visible:ring-4 focus-visible:ring-sky-500/20 disabled:opacity-50"
+                          onClick={() => startQuickLogin("qq")}>
+                          <QuickLoginIcon provider="qq" />
+                          <span>{t.quickLoginQqName}</span>
+                        </button>
+                      )}
+                    </div>
+                    {quickProvider === "wechat" && status.wechatConfigured && (
+                      <div className="mt-4 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface2)] p-4">
+                        <div id="login-wechat-qr" className="mx-auto flex min-h-[260px] items-center justify-center overflow-hidden rounded-xl bg-white" />
+                        <p className="text-center text-sm font-medium">{t.wechatScanTip}</p>
+                        <AuthField label={t.wechatCodeLabel}>
+                          <input {...FIELDS.quickLogin.code} aria-label={t.wechatCodeLabel} className={authInputCls} value={quickCode}
+                            onChange={(e) => setQuickCode(e.target.value)} />
+                        </AuthField>
+                        <button type="button" disabled={busy}
+                          className="h-11 w-full rounded-xl bg-[#07c160] text-[15px] font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
+                          onClick={() => void submitWechatQuickCode()}>
+                          {busy ? t.loginSubmitting : t.quickLoginWechatComplete}
+                        </button>
+                      </div>
+                    )}
+                  </section>
+                )}
               </>
             )}
 
@@ -1122,30 +1283,6 @@ function LoginPage({ status, statusLoading, onLogin }: {
                   onClick={() => void submitCode()}>
                   {busy ? t.loginSubmitting : t.loginCodeSubmit}
                 </button>
-              </>
-            )}
-
-            {mode === "login" && tab === "wechat" && (
-              <>
-                <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-[var(--border)] bg-[var(--surface2)] px-4 py-8 text-center">
-                  <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-500/12 text-emerald-600">
-                    <Icon name="chat" size={28} />
-                  </span>
-                  <p className="text-sm font-medium">{status?.wechatConfigured ? t.wechatScanTip : t.wechatQrPlaceholder}</p>
-                  {!status?.wechatConfigured && (
-                    <p className="text-[13px] leading-relaxed text-[var(--dim)]">{t.wechatNotConfigured}</p>
-                  )}
-                </div>
-                <AuthField label={t.wechatCodeLabel}>
-                  <input {...FIELDS.wechatLoginExchange.code} aria-label={t.wechatCodeLabel} className={authInputCls} value={wechatCode}
-                    onChange={(e) => setWechatCode(e.target.value)} />
-                </AuthField>
-                <button type="button" disabled={busy}
-                  className="h-11 w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] text-[15px] font-semibold disabled:opacity-50"
-                  onClick={() => void submitWechatExchange()}>
-                  {t.wechatExchange}
-                </button>
-                <p className="text-xs leading-relaxed text-[var(--dim)]">{t.wechatExchangeHint}</p>
               </>
             )}
 
@@ -1281,10 +1418,10 @@ function ForceChangePassword({ user, brandName, onDone, onLogout }: {
   );
 }
 
-/* ---------------- 微信一键登录（网站扫码登录接口层） ----------------
+/* ---------------- 微信快捷登录（网站扫码） ----------------
    按微信开放平台「网站应用微信登录开发指南」内嵌二维码方式：
    引入 wxLogin.js，new WxLogin({id, appid, scope:'snsapi_login', redirect_uri, state, style, href})。
-   appid / redirect_uri 从设置读取；未配置时只显示占位并明确提示不可用，不伪造登录成功。
+   appid / redirect_uri 从「设置 → 快捷登录」读取；渠道关闭或未配置时明确提示不可用。
    AppSecret 只存服务端，换 code 走服务端动作 wechatLoginExchange。 */
 declare global {
   interface Window {
@@ -1302,7 +1439,7 @@ function WeChatLogin({ settings, goSettings, toast }: {
   const [code, setCode] = useState("");
   const [codeError, setCodeError] = useState("");
   const [result, setResult] = useState("");
-  const configured = Boolean(settings.wechatAppId && settings.hasWechatSecret && settings.wechatRedirectUri);
+  const configured = Boolean(settings.quickLoginWechatEnabled && settings.wechatAppId && settings.hasWechatSecret && settings.wechatRedirectUri);
   const [state] = useState(() => Math.random().toString(36).slice(2, 12));
   useEffect(() => {
     if (!showQr || !configured) return;
@@ -1331,7 +1468,7 @@ function WeChatLogin({ settings, goSettings, toast }: {
   const exchange = useMutation({
     mutationFn: () => api.wechatLoginExchange({ code: code.trim(), state }),
     onSuccess: (r) => setResult(r.ok
-      ? `登录成功：${r.nickname || r.openid}${r.unionid ? `（unionid ${r.unionid}）` : ""}`
+      ? `已获取微信用户信息：${r.nickname || r.openid}${r.unionid ? `（unionid ${r.unionid}）` : ""}`
       : r.error),
     onError: (e) => setResult(e instanceof Error && e.message ? e.message : t.opFail),
   });
@@ -1342,7 +1479,14 @@ function WeChatLogin({ settings, goSettings, toast }: {
         <p className="mt-1 text-sm text-[var(--dim)]">{t.wechatLoginHint}</p>
       </div>
       <div className="mt-6 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5">
-        {!showQr ? (
+        {!settings.quickLoginWechatEnabled ? (
+          <div className="text-center">
+            <p role="alert" className="rounded-lg bg-amber-500/10 px-3 py-2 text-left text-sm leading-relaxed text-amber-800 dark:text-amber-200">
+              微信快捷登录已在后台关闭，登录页不会显示微信图标。
+            </p>
+            <button className={`${btnCls} mt-4`} onClick={goSettings}>{t.navSettings}</button>
+          </div>
+        ) : !showQr ? (
           <button className="w-full rounded-full bg-[#07c160] px-4 py-3 text-base font-semibold text-white"
             onClick={() => setShowQr(true)}>
             {t.wechatLogin}
@@ -1393,6 +1537,10 @@ function UpdatePanel({ settings, toast, invalidate, showServerConfig = false }: 
   const [showHistory, setShowHistory] = useState(false);
   const [serverUrl, setServerUrl] = useState(settings.updateServerUrl);
   useEffect(() => { setServerUrl(settings.updateServerUrl); }, [settings.updateServerUrl]);
+  const [channel, setChannel] = useState<Settings["updateChannel"]>(settings.updateChannel);
+  useEffect(() => { setChannel(settings.updateChannel); }, [settings.updateChannel]);
+  const [autoInstall, setAutoInstall] = useState(settings.updateAutoInstall);
+  useEffect(() => { setAutoInstall(settings.updateAutoInstall); }, [settings.updateAutoInstall]);
   const check = useMutation({
     mutationFn: () => api.checkUpdate({}),
     onSuccess: (r) => {
@@ -1407,8 +1555,8 @@ function UpdatePanel({ settings, toast, invalidate, showServerConfig = false }: 
     onError: () => toast("更新失败，请重试"),
   });
   const saveServer = useMutation({
-    mutationFn: () => api.saveSettings({ settings: { ...settings, updateServerUrl: serverUrl.trim() } }),
-    onSuccess: () => { toast(serverUrl.trim() ? "更新服务地址已保存" : "更新服务地址已清空"); setCheckResult(null); invalidate(); },
+    mutationFn: () => api.saveSettings({ settings: { ...settings, updateServerUrl: serverUrl.trim(), updateChannel: channel, updateAutoInstall: autoInstall } }),
+    onSuccess: () => { toast("更新设置已保存"); setCheckResult(null); invalidate(); },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "保存失败，请重试"),
   });
   const info = versionQ.data;
@@ -1439,32 +1587,72 @@ function UpdatePanel({ settings, toast, invalidate, showServerConfig = false }: 
           {checkResult.status === "update_available" && (
             <>
               <p className="font-semibold">发现新版本 v{checkResult.latestVersion}（当前 v{checkResult.currentVersion}）</p>
+              {checkResult.forced && (
+                <p className="mt-1 font-semibold text-red-600 dark:text-red-400">强制更新：必须更新后才能继续使用，但不会在接待中途强行重启</p>
+              )}
+              {typeof checkResult.size === "number" && checkResult.size > 0 && (
+                <p className="mt-1 text-xs text-[var(--dim)]">更新包约 {(checkResult.size / 1024 / 1024).toFixed(1)} MB</p>
+              )}
               {checkResult.notes.length > 0 && (
                 <ul className="mt-1 list-disc space-y-0.5 pl-5">
                   {checkResult.notes.map((n) => <li key={n}>{n}</li>)}
                 </ul>
               )}
-              <button className={`${btnCls} mt-2`} disabled={apply.isPending}
-                onClick={() => apply.mutate(checkResult.latestVersion)}>
-                {apply.isPending ? "更新中…" : "立即更新"}
-              </button>
+              <span className="mt-2 flex flex-wrap gap-2">
+                <button className={btnCls} disabled={apply.isPending}
+                  onClick={() => apply.mutate(checkResult.latestVersion)}>
+                  {apply.isPending ? "更新中…" : "立即更新"}
+                </button>
+                {!checkResult.forced && (
+                  <button className={ghostCls} onClick={() => setCheckResult(null)}>忽略本次</button>
+                )}
+              </span>
             </>
           )}
         </div>
       )}
       {showServerConfig && (
         <div className="space-y-2 rounded-xl bg-[var(--surface2)] p-3">
-          <Field label="更新服务器地址（版本清单 JSON，公网 https）">
+          <Field label="更新服务器地址（聚众客服更新服务，公网 https）">
             <input {...FIELDS.saveSettings.settings.updateServerUrl} aria-label="更新服务器地址" className={inputCls} value={serverUrl}
-              placeholder="https://your-domain.com/juzhong/version.json"
+              placeholder="https://updates.你的域名.com"
               onChange={(e) => setServerUrl(e.target.value)} />
           </Field>
+          <div>
+            <span className="mb-1 block text-xs font-medium text-[var(--dim)]">更新渠道</span>
+            <div className="flex flex-wrap gap-2" role="group" aria-label="更新渠道">
+              {([["stable", "正式版"], ["beta", "内测版"]] as const).map(([value, label]) => (
+                <button key={value} type="button" aria-pressed={channel === value}
+                  className={`min-h-11 rounded-lg border px-4 py-2 text-sm ${channel === value
+                    ? "border-[var(--accent)] bg-[var(--accent)] font-medium text-[var(--on-accent)]"
+                    : "border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"}`}
+                  onClick={() => setChannel(value)}>
+                  {label}<span className="ml-1.5 text-xs opacity-75">{value}</span>
+                </button>
+              ))}
+            </div>
+            <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">内测渠道同时接收正式版与内测版更新</p>
+          </div>
+          <div>
+            <label className="flex min-h-11 items-center gap-2 text-sm">
+              <input type="checkbox" checked={autoInstall} aria-label="自动安装"
+                onChange={(e) => setAutoInstall(e.target.checked)} />
+              自动安装
+            </label>
+            <p className="text-xs leading-relaxed text-[var(--dim)]">
+              开启后，有新版时系统只在无进行中对话且凌晨 03:00–05:00 才自动安装；默认关闭，只下载、不自动装，等管理员点“立即更新”
+            </p>
+          </div>
           <div className="flex flex-wrap items-center gap-2">
-            <button className={ghostCls} disabled={saveServer.isPending || serverUrl.trim() === settings.updateServerUrl}
-              onClick={() => saveServer.mutate()}>保存更新服务地址</button>
+            <button className={ghostCls}
+              disabled={saveServer.isPending
+                || (serverUrl.trim() === settings.updateServerUrl
+                  && channel === settings.updateChannel
+                  && autoInstall === settings.updateAutoInstall)}
+              onClick={() => saveServer.mutate()}>保存更新设置</button>
             <p className="text-xs leading-relaxed text-[var(--dim)]">
               {settings.updateServerUrl
-                ? "已配置更新服务，检查更新将查询该地址的版本清单。"
+                ? "已配置更新服务，检查更新将查询该更新服务的版本。"
                 : "未配置更新服务，当前为内置版本；填入真实更新服务器地址后才能在线升级。"}
             </p>
           </div>
@@ -3745,13 +3933,14 @@ function Docs({ settings, sdk, goVisitor, toast }: { settings: Settings; sdk: Sd
 }
 
 /* ---------------- 设置 ---------------- */
-type SettingsGroupKey = "basic" | "security" | "channels" | "team" | "accounts" | "members" | "tools" | "phrases" | "demo" | "update";
+type SettingsGroupKey = "basic" | "security" | "channels" | "team" | "accounts" | "quickLogin" | "members" | "tools" | "phrases" | "demo" | "update";
 const SETTINGS_GROUPS: { key: SettingsGroupKey; label: string }[] = [
   { key: "basic", label: "基础与聊天窗口" },
   { key: "security", label: "个人 · 账号与安全" },
   { key: "channels", label: "接入渠道" },
   { key: "team", label: "团队成员与技能组" },
   { key: "accounts", label: "成员管理" },
+  { key: "quickLogin", label: "快捷登录" },
   { key: "members", label: "会员等级" },
   { key: "tools", label: "AI HTTP 工具" },
   { key: "demo", label: "演示数据" },
@@ -3982,7 +4171,7 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
   const items = accountsQ.data?.items ?? [];
   const keyword = search.trim().toLowerCase();
   const visible = items.filter((a) => !keyword
-    || [a.name, a.username, a.phone, a.email].some((f) => f.toLowerCase().includes(keyword)));
+    || [a.name, a.username, a.phone, a.email, a.authProvider === "wechat" ? "微信" : a.authProvider === "qq" ? "QQ" : ""].some((f) => f.toLowerCase().includes(keyword)));
   const defaultAdminPending = items.some((a) => a.username === "admin" && a.mustChangePassword);
   const openModal = (next: typeof modal) => {
     setModal(next); setModalError("");
@@ -4117,6 +4306,10 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
                       <span className="truncate">{a.name}</span>
                       {badge(a.role === "admin" ? "管理员" : "普通客服",
                         a.role === "admin" ? "bg-[var(--accent)]/12 text-[var(--accent)]" : "bg-[var(--surface2)] text-[var(--dim)]")}
+                      {a.authProvider && badge(a.authProvider === "wechat" ? "微信快捷登录" : "QQ 快捷登录",
+                        a.authProvider === "wechat"
+                          ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                          : "bg-sky-500/12 text-sky-700 dark:text-sky-300")}
                       {badge(PRESENCE_LABEL[a.presence] + (a.loggedIn ? " · 已登录" : ""),
                         a.presence === "online" ? "bg-green-500/12 text-green-700 dark:text-green-300"
                           : a.presence === "busy" ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
@@ -4358,6 +4551,114 @@ function VerifyServiceConfig({ settings, toast, invalidate }: {
   );
 }
 
+/* 快捷登录设置（管理员）：微信 / QQ 分别开关（即时生效）与凭证配置（保存本组）。
+   关闭的渠道不在登录页显示；开启但凭证未配齐时登录页点击会明确提示未配置。
+   AppSecret / AppKey 只存服务端，回读只显示是否已保存。 */
+function QuickLoginSettings({ form, setForm, settings, header, toast, invalidate }: {
+  form: Settings; setForm: (s: Settings) => void; settings: Settings; header: ReactNode;
+  toast: (t: string) => void; invalidate: () => void;
+}) {
+  const toggle = useMutation({
+    mutationFn: (args: { provider: QuickLoginProvider; enabled: boolean }) => api.setQuickLoginEnabled(args),
+    onSuccess: (r) => { toast(r.message); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "开关保存失败，请重试"),
+  });
+  const wechatConfigured = Boolean(settings.wechatAppId.trim() && settings.hasWechatSecret && settings.wechatRedirectUri.trim());
+  const qqConfigured = Boolean(settings.qqAppId.trim() && settings.hasQqAppKey && settings.qqRedirectUri.trim());
+  const statusBadge = (ok: boolean, okText: string, noText: string) => (
+    <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+      ok ? "bg-green-500/12 text-green-700 dark:text-green-300" : "bg-amber-500/15 text-amber-700 dark:text-amber-300"}`}>
+      {ok ? okText : noText}
+    </span>
+  );
+  const channelHeader = (
+    provider: QuickLoginProvider, name: string, desc: string, enabled: boolean, configured: boolean,
+  ) => (
+    <div className="flex flex-wrap items-center gap-3">
+      <QuickLoginIcon provider={provider} />
+      <div className="min-w-0 flex-1">
+        <p className="flex flex-wrap items-center gap-1.5 font-semibold">
+          {name}快捷登录
+          {statusBadge(enabled, "已开启", "已关闭")}
+          {statusBadge(configured, "已配置", "未配置")}
+        </p>
+        <p className="mt-0.5 text-[13px] leading-relaxed text-[var(--dim)]">{desc}</p>
+      </div>
+      <button role="switch" aria-checked={enabled} aria-label={`${name}快捷登录开关`}
+        disabled={toggle.isPending}
+        onClick={() => toggle.mutate({ provider, enabled: !enabled })}
+        className={`relative h-7 w-12 shrink-0 rounded-full transition-colors disabled:opacity-50 ${
+          enabled ? "bg-[var(--accent)]" : "bg-gray-300 dark:bg-gray-600"}`}>
+        <span aria-hidden className={`absolute top-0.5 h-6 w-6 rounded-full bg-white shadow transition-all ${enabled ? "left-[22px]" : "left-0.5"}`} />
+      </button>
+    </div>
+  );
+  return (
+    <section id="settings-quickLogin" aria-label="快捷登录" className="scroll-mt-16 space-y-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
+      {header}
+      <p className="text-sm leading-relaxed text-[var(--dim)]">
+        开关即时生效：关闭的渠道不会出现在登录页。凭证改完点「保存本组」；
+        渠道开启但凭证未配齐时，登录页点击图标会提示未配置。第三方首次登录会自动在成员管理中
+        建一条普通客服成员（可改名、改角色），并遵守坐席上限与角色权限。
+      </p>
+
+      <div className="space-y-3 rounded-2xl bg-[var(--surface2)] p-4">
+        {channelHeader("wechat", "微信",
+          "复用微信开放平台网站应用配置，登录页点击图标后扫码授权。",
+          settings.quickLoginWechatEnabled, wechatConfigured)}
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Field label="微信开放平台 AppID">
+            <input {...FIELDS.saveSettings.settings.wechatAppId} aria-label="微信开放平台 AppID" className={inputCls}
+              value={form.wechatAppId} placeholder="wx…"
+              onChange={(e) => setForm({ ...form, wechatAppId: e.target.value })} />
+          </Field>
+          <Field label="微信开放平台 AppSecret">
+            <input {...FIELDS.saveSettings.settings.wechatAppSecret} aria-label="微信开放平台 AppSecret" type="password" className={inputCls}
+              value={form.wechatAppSecret} placeholder={form.hasWechatSecret ? "已保存，留空不修改" : ""}
+              onChange={(e) => setForm({ ...form, wechatAppSecret: e.target.value })} />
+          </Field>
+        </div>
+        <Field label="微信授权回调 redirect_uri">
+          <input {...FIELDS.saveSettings.settings.wechatRedirectUri} aria-label="微信授权回调 redirect_uri" className={inputCls}
+            value={form.wechatRedirectUri} placeholder="https://your-domain.com/"
+            onChange={(e) => setForm({ ...form, wechatRedirectUri: e.target.value })} />
+        </Field>
+        <p className="text-xs leading-relaxed text-[var(--dim)]">
+          先在微信开放平台注册并审核通过网站应用、填好授权回调域，再填这里。回调地址指向本系统登录页时，
+          扫码授权后会自动完成登录；AppSecret 只存服务端，不下发前端。
+        </p>
+      </div>
+
+      <div className="space-y-3 rounded-2xl bg-[var(--surface2)] p-4">
+        {channelHeader("qq", "QQ",
+          "使用 QQ 互联网站应用配置，登录页点击图标后跳转 QQ 授权。",
+          settings.quickLoginQqEnabled, qqConfigured)}
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Field label="QQ 互联 AppID">
+            <input {...FIELDS.saveSettings.settings.qqAppId} aria-label="QQ 互联 AppID" className={inputCls}
+              value={form.qqAppId} placeholder="QQ 互联网站应用 AppID"
+              onChange={(e) => setForm({ ...form, qqAppId: e.target.value })} />
+          </Field>
+          <Field label="QQ 互联 AppKey">
+            <input {...FIELDS.saveSettings.settings.qqAppKey} aria-label="QQ 互联 AppKey" type="password" className={inputCls}
+              value={form.qqAppKey} placeholder={form.hasQqAppKey ? "已保存，留空不修改" : ""}
+              onChange={(e) => setForm({ ...form, qqAppKey: e.target.value })} />
+          </Field>
+        </div>
+        <Field label="QQ 回调地址 redirect_uri">
+          <input {...FIELDS.saveSettings.settings.qqRedirectUri} aria-label="QQ 回调地址 redirect_uri" className={inputCls}
+            value={form.qqRedirectUri} placeholder="https://your-domain.com/"
+            onChange={(e) => setForm({ ...form, qqRedirectUri: e.target.value })} />
+        </Field>
+        <p className="text-xs leading-relaxed text-[var(--dim)]">
+          先在 QQ 互联创建并审核通过网站应用，回调地址与这里保持一致，并指向本系统登录页，
+          授权后会自动完成登录；AppKey 只存服务端，不下发前端。
+        </p>
+      </div>
+    </section>
+  );
+}
+
 function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange }: {
   settings: Settings; currentUser: CurrentUser; toast: (t: string) => void; invalidate: () => void;
   onDirtyChange: (dirty: boolean) => void;
@@ -4382,14 +4683,18 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         welcome: s.welcome, offlineMessage: s.offlineMessage, aiMode: s.aiMode,
         accountStatus: s.accountStatus, notifyVisit: s.notifyVisit, notifyMessage: s.notifyMessage,
         soundReminder: s.soundReminder,
-        wechatAppId: s.wechatAppId, wechatRedirectUri: s.wechatRedirectUri,
-        wechatAppSecret: isForm && s.wechatAppSecret ? "•" : "",
         quickButtons: isForm ? parsedQuick(quick) : s.quickButtons,
       });
       case "channels": return JSON.stringify(s.channels);
       case "team": return JSON.stringify({
         agents: s.agents, seatLimit: s.seatLimit, assignStrategy: s.assignStrategy,
         queueEnabled: s.queueEnabled, returningCustomerFirst: s.returningCustomerFirst,
+      });
+      case "quickLogin": return JSON.stringify({
+        wechatAppId: s.wechatAppId, wechatRedirectUri: s.wechatRedirectUri,
+        wechatAppSecret: isForm && s.wechatAppSecret ? "•" : "",
+        qqAppId: s.qqAppId, qqRedirectUri: s.qqRedirectUri,
+        qqAppKey: isForm && s.qqAppKey ? "•" : "",
       });
       case "members": return JSON.stringify(s.memberLevelNames);
       case "tools": return JSON.stringify(s.httpTools.map((t) => ({ ...t, authValue: t.authValue ? "•" : "", hasAuth: undefined })));
@@ -4411,8 +4716,14 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         next.accountStatus = settings.accountStatus;
         next.notifyVisit = settings.notifyVisit; next.notifyMessage = settings.notifyMessage;
         next.soundReminder = settings.soundReminder;
+      }
+      next.quickLoginWechatEnabled = settings.quickLoginWechatEnabled;
+      next.quickLoginQqEnabled = settings.quickLoginQqEnabled;
+      if (clean("quickLogin")) {
         next.wechatAppId = settings.wechatAppId; next.wechatRedirectUri = settings.wechatRedirectUri;
         next.hasWechatSecret = settings.hasWechatSecret; next.wechatAppSecret = "";
+        next.qqAppId = settings.qqAppId; next.qqRedirectUri = settings.qqRedirectUri;
+        next.hasQqAppKey = settings.hasQqAppKey; next.qqAppKey = "";
       }
       if (clean("channels")) next.channels = settings.channels;
       if (clean("team")) {
@@ -4451,6 +4762,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
     demo: false,
     security: false,
     accounts: false,
+    quickLogin: groupSnapshot(form, "quickLogin", "", true) !== groupSnapshot(baseline, "quickLogin", ""),
     members: groupSnapshot(form, "members", "") !== groupSnapshot(baseline, "members", ""),
     update: false,
   };
@@ -4502,8 +4814,11 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         payload.accountStatus = form.accountStatus;
         payload.notifyVisit = form.notifyVisit; payload.notifyMessage = form.notifyMessage;
         payload.soundReminder = form.soundReminder;
+      } else if (group === "quickLogin") {
         payload.wechatAppId = form.wechatAppId; payload.wechatRedirectUri = form.wechatRedirectUri;
         payload.wechatAppSecret = form.wechatAppSecret;
+        payload.qqAppId = form.qqAppId; payload.qqRedirectUri = form.qqRedirectUri;
+        payload.qqAppKey = form.qqAppKey;
       } else if (group === "channels") payload.channels = form.channels;
       else if (group === "team") {
         payload.agents = form.agents; payload.seatLimit = form.seatLimit;
@@ -4515,9 +4830,13 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
     },
     onSuccess: (_r, group) => {
       toast(`「${SETTINGS_GROUPS.find((g) => g.key === group)?.label ?? ""}」已保存`);
-      if (group === "basic") {
-        // AppSecret 已落库，表单清空明文（服务端回读只给 hasWechatSecret 标记）
-        setForm((prev) => ({ ...prev, hasWechatSecret: prev.hasWechatSecret || Boolean(prev.wechatAppSecret), wechatAppSecret: "" }));
+      if (group === "quickLogin") {
+        // AppSecret / AppKey 已落库，表单清空明文（服务端回读只给 has 标记）
+        setForm((prev) => ({
+          ...prev,
+          hasWechatSecret: prev.hasWechatSecret || Boolean(prev.wechatAppSecret), wechatAppSecret: "",
+          hasQqAppKey: prev.hasQqAppKey || Boolean(prev.qqAppKey), qqAppKey: "",
+        }));
       }
       if (group === "tools") {
         // 凭据已落库，表单里清空明文（服务端回读只给 hasAuth），避免保存后仍显示未保存
@@ -4534,6 +4853,14 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
     if (group === "basic") {
       if (!form.brandName.trim()) { toast("客服名称不能为空"); return; }
       if (!form.aiName.trim()) { toast("AI 客服名字不能为空"); return; }
+    }
+    if (group === "quickLogin") {
+      if (form.wechatRedirectUri.trim() && !form.wechatRedirectUri.trim().startsWith("https://")) {
+        toast("微信授权回调 redirect_uri 请填写 https 地址"); return;
+      }
+      if (form.qqRedirectUri.trim() && !form.qqRedirectUri.trim().startsWith("https://")) {
+        toast("QQ 回调地址请填写 https 地址"); return;
+      }
     }
     if (group === "channels" && form.channels.every((c) => !c.enabled)) { toast("至少启用一个接入渠道"); return; }
     if (group === "team" && (form.agents.length === 0 || form.agents.some((a) => !a.name.trim()))) {
@@ -4690,29 +5017,6 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
           提醒为应用内横幅加提示音，不含真实推送通知（真实推送当前未提供）。
           浏览器自动播放限制：需先在页面上点过一次，提示音才能出声。
         </p>
-        <div className="space-y-3 rounded-xl bg-[var(--surface2)] p-3">
-          <p className="text-sm font-semibold">微信一键登录（网站扫码登录接口）</p>
-          <p className="text-xs leading-relaxed text-[var(--dim)]">
-            先在微信开放平台注册并审核通过网站应用，填好授权回调域，再把 AppID / AppSecret 填到这里。
-            未配置时登录页扫码区只显示占位、明确提示不可用；AppSecret 只存服务端，不下发前端。
-          </p>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <Field label="微信开放平台 AppID">
-              <input aria-label="微信开放平台 AppID" className={inputCls} value={form.wechatAppId}
-                onChange={(e) => setForm({ ...form, wechatAppId: e.target.value })} placeholder="wx…" />
-            </Field>
-            <Field label="微信开放平台 AppSecret">
-              <input aria-label="微信开放平台 AppSecret" type="password" className={inputCls} value={form.wechatAppSecret}
-                placeholder={form.hasWechatSecret ? "已保存，留空不修改" : ""}
-                onChange={(e) => setForm({ ...form, wechatAppSecret: e.target.value })} />
-            </Field>
-          </div>
-          <Field label="授权回调 redirect_uri">
-            <input aria-label="授权回调 redirect_uri" className={inputCls} value={form.wechatRedirectUri}
-              onChange={(e) => setForm({ ...form, wechatRedirectUri: e.target.value })}
-              placeholder="https://your-domain.com/wechat/callback" />
-          </Field>
-        </div>
       </section>
 
       <section id="settings-security" aria-label="个人账号与安全" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
@@ -4850,6 +5154,9 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         {groupHeader("accounts", "成员管理", false)}
         <AccountManagement settings={settings} currentUser={currentUser} toast={toast} invalidate={invalidate} />
       </section>
+
+      <QuickLoginSettings form={form} setForm={setForm} settings={settings}
+        header={groupHeader("quickLogin", "快捷登录")} toast={toast} invalidate={invalidate} />
 
       <section id="settings-members" aria-label="会员等级" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
         {groupHeader("members", "会员等级")}

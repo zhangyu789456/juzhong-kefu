@@ -64,6 +64,13 @@
       "when": 1796880036816,
       "tag": "0009_accounts_and_sessions",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1796883389113,
+      "tag": "0010_third_party_login_identities",
+      "breakpoints": true
     }
   ]
 }

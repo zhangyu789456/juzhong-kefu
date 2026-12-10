@@ -113,6 +113,10 @@ export const accounts = sqliteTable("accounts", {
   mustChangePassword: integer("must_change_password").notNull().default(0),
   enabled: integer("enabled").notNull().default(1),
   agentName: text("agent_name").notNull().default(""),
+  // 第三方快捷登录绑定：provider=wechat/qq；subject 只存渠道用户标识的 SHA-256，
+  // 不保存 openid/unionid 明文。普通账号两列均为空。
+  authProvider: text("auth_provider", { enum: ["", "wechat", "qq"] }).notNull().default(""),
+  authSubject: text("auth_subject").notNull().default(""),
   failedAttempts: integer("failed_attempts").notNull().default(0),
   lockedUntil: integer("locked_until", { mode: "timestamp_ms" }),
   lastLoginAt: integer("last_login_at", { mode: "timestamp_ms" }),

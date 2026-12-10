@@ -1,6 +1,10 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { asc, desc, eq, inArray } from "drizzle-orm";
+import { updateContracts } from "@space/privileged";
 import * as schema from "./schema";
+import {
+  CURRENT_VERSION, UPDATE_CHECK_FAILED, fetchUpdateCheck, validateUpdateUrl,
+} from "./update-core";
 
 const channelEnum = z.enum(["网站", "公众号", "小程序", "APP", "对话链接"]);
 const statusEnum = z.enum(["bot", "waiting", "active", "closed"]);
@@ -68,12 +72,21 @@ const settingsSchema = z.object({
   // 可访问地址，不落库。只能经 setAvatar/removeAvatar 修改，saveSettings 保留旧值。
   avatarOverrides: z.record(z.string().max(80), z.string().max(200)).default({}),
   avatarUrls: z.record(z.string().max(80), z.string().max(500)).default({}),
-  // 微信网站扫码登录接口配置（微信开放平台网站应用）：AppSecret 只存服务端，
+  // 第三方快捷登录：管理员可分别开关微信 / QQ。关闭的渠道不在登录页显示，
+  // 服务端也拒绝该渠道登录；开启但凭证未配齐时明确提示未配置，不伪造成功。
+  quickLoginWechatEnabled: z.boolean().default(true),
+  quickLoginQqEnabled: z.boolean().default(true),
+  // 微信网站扫码登录配置（微信开放平台网站应用）：AppSecret 只存服务端，
   // getSettings 回读时清空明文（hasWechatSecret 标记是否已保存），绝不下发前端
   wechatAppId: z.string().trim().max(80).default(""),
   wechatAppSecret: z.string().max(200).default(""),
   hasWechatSecret: z.boolean().default(false),
   wechatRedirectUri: z.string().trim().max(500).default(""),
+  // QQ 互联网站应用配置：AppKey 只存服务端，回读只给 hasQqAppKey 标记
+  qqAppId: z.string().trim().max(80).default(""),
+  qqAppKey: z.string().max(200).default(""),
+  hasQqAppKey: z.boolean().default(false),
+  qqRedirectUri: z.string().trim().max(500).default(""),
   // 账号安全：手机号/邮箱可回读展示；登录密码只存 PBKDF2 哈希（accountPasswordHash），
   // getSettings 回读时清空、只给 hasAccountPassword 标记，绝不明文存储、绝不下发前端。
   // 这四个字段只能经账号安全专用动作修改（先验证当前密码），saveSettings 一律保留旧值。
@@ -83,9 +96,14 @@ const settingsSchema = z.object({
   hasAccountPassword: z.boolean().default(false),
   // 双重认证开关真实状态；短信/邮箱验证码通道未配置时开启会被服务端拒绝、保持关闭
   twoFactorEnabled: z.boolean().default(false),
-  // 在线更新服务地址（版本清单 JSON 的公网 https 地址）；未配置时检查更新
-  // 只读系统内置版本清单并明确提示，不伪造已下载/已安装
+  // 在线更新服务基地址；未配置时检查更新明确提示，不伪造已下载/已安装。
+  // 渠道 stable/beta 与是否允许凌晨自动安装由管理员设置；
+  // 实例 id 与更新黑名单由服务端管理，普通保存不能改写。
   updateServerUrl: z.string().trim().max(500).default(""),
+  updateChannel: z.enum(["stable", "beta"]).default("stable"),
+  updateAutoInstall: z.boolean().default(false),
+  updateInstanceId: z.string().max(80).default(""),
+  updateBlacklist: z.array(z.string().max(30)).max(20).default([]),
   // 验证码发送服务（管理员在设置里配置，配置后无需改代码即可真实发送）：
   // 短信走通用 HTTP 接口（POST JSON {phone, code, purpose, templateId, signName}，
   // 可带 Authorization: Bearer <token>）；邮箱可走通用 HTTP 接口或 Resend 官方接口。
@@ -148,16 +166,26 @@ const defaultSettings: Settings = {
   soundReminder: true,
   avatarOverrides: {},
   avatarUrls: {},
+  quickLoginWechatEnabled: true,
+  quickLoginQqEnabled: true,
   wechatAppId: "",
   wechatAppSecret: "",
   hasWechatSecret: false,
   wechatRedirectUri: "",
+  qqAppId: "",
+  qqAppKey: "",
+  hasQqAppKey: false,
+  qqRedirectUri: "",
   accountPhone: "",
   accountEmail: "",
   accountPasswordHash: "",
   hasAccountPassword: false,
   twoFactorEnabled: false,
   updateServerUrl: "",
+  updateChannel: "stable",
+  updateAutoInstall: false,
+  updateInstanceId: "",
+  updateBlacklist: [],
   verifySmsUrl: "",
   verifySmsToken: "",
   hasVerifySmsToken: false,
@@ -194,7 +222,7 @@ async function loadSettings(ctx: Ctx): Promise<Settings> {
 
 async function persistSettings(ctx: Ctx, s: Settings) {
   const db = ctx.db<typeof schema>();
-  const data = JSON.stringify({ ...s, hasWechatSecret: false, hasAccountPassword: false, hasVerifySmsToken: false, hasVerifyEmailToken: false });
+  const data = JSON.stringify({ ...s, hasWechatSecret: false, hasQqAppKey: false, hasAccountPassword: false, hasVerifySmsToken: false, hasVerifyEmailToken: false });
   const existing = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
   if (existing[0]) await db.update(schema.settings).set({ data }).where(eq(schema.settings.id, 1));
   else await db.insert(schema.settings).values({ id: 1, data });
@@ -253,13 +281,14 @@ type AccountRow = typeof schema.accounts.$inferSelect;
 const accountOut = z.object({
 id: z.number(), username: z.string(), name: z.string(), phone: z.string(), email: z.string(),
 role: roleEnum, enabled: z.boolean(), mustChangePassword: z.boolean(), agentName: z.string(),
+authProvider: z.enum(["", "wechat", "qq"]),
 lastLoginAt: z.string().nullable(), createdAt: z.string(),
 });
 function accountToOut(a: AccountRow): z.infer<typeof accountOut> {
 return {
 id: a.id, username: a.username, name: a.name, phone: a.phone, email: a.email,
 role: a.role, enabled: a.enabled === 1, mustChangePassword: a.mustChangePassword === 1,
-agentName: a.agentName,
+agentName: a.agentName, authProvider: a.authProvider,
 lastLoginAt: a.lastLoginAt? a.lastLoginAt.toISOString(): null,
 createdAt: a.createdAt.toISOString(),
 };
@@ -378,7 +407,7 @@ agents: s.agents.map((a) => a.name === agentName
 已有同名坐席则直接关联（老团队成员开账号即接上原坐席）。 */
 async function ensureSeatForAccount(ctx: Ctx, name: string, accountLabel: string) {
 const s = await loadSettings(ctx);
-if (s.agents.some((a) => a.name === name)) return;
+if (s.agents.some((a) => a.name === name) || s.agents.length >= 50) return;
 await persistSettings(ctx, {
 ...s, avatarUrls: {},
 agents: [...s.agents, {
@@ -434,6 +463,181 @@ const loginResponse = z.object({
 ok: z.boolean(), sessionToken: z.string(), user: accountOut.nullable(),
 message: z.string(), seatFull: z.boolean(),
 });
+
+/* ---- 第三方快捷登录（微信 / QQ）----
+   渠道开关与凭证都在设置里；密钥只在服务端换 token 时使用。
+   首次登录按渠道用户标识的哈希自动建普通客服成员并补离线坐席，
+   之后同一第三方账号始终进同一成员；会话、角色与坐席上限走 finishLogin。 */
+type QuickLoginProvider = "wechat" | "qq";
+type QuickLoginProfile = {
+  subject: string; openid: string; unionid: string; nickname: string; avatar: string;
+};
+function quickProviderLabel(provider: QuickLoginProvider): string {
+  return provider === "wechat" ? "微信" : "QQ";
+}
+function quickLoginEnabled(s: Settings, provider: QuickLoginProvider): boolean {
+  return provider === "wechat" ? s.quickLoginWechatEnabled : s.quickLoginQqEnabled;
+}
+function quickLoginConfigured(s: Settings, provider: QuickLoginProvider): boolean {
+  return provider === "wechat"
+    ? Boolean(s.wechatAppId.trim() && s.wechatAppSecret && s.wechatRedirectUri.trim())
+    : Boolean(s.qqAppId.trim() && s.qqAppKey && s.qqRedirectUri.trim());
+}
+async function fetchWechatProfile(s: Settings, code: string): Promise<QuickLoginProfile> {
+  const tokenUrl = "https://api.weixin.qq.com/sns/oauth2/access_token"
+    + `?appid=${encodeURIComponent(s.wechatAppId.trim())}`
+    + `&secret=${encodeURIComponent(s.wechatAppSecret)}`
+    + `&code=${encodeURIComponent(code)}&grant_type=authorization_code`;
+  let token: { access_token?: string; openid?: string; unionid?: string; errcode?: number; errmsg?: string };
+  try {
+    const res = await fetch(tokenUrl, { signal: AbortSignal.timeout(10000) });
+    token = await res.json() as typeof token;
+  } catch {
+    throw new Error("调用微信换 token 接口失败，请检查网络后重试");
+  }
+  if (!token.access_token || !token.openid) {
+    throw new Error(`微信授权失败${token.errcode ? `（errcode ${token.errcode}）` : ""}：${token.errmsg ?? "code 无效或已过期"}`);
+  }
+  let user: { openid?: string; unionid?: string; nickname?: string; headimgurl?: string; errcode?: number; errmsg?: string } = {};
+  try {
+    const infoUrl = "https://api.weixin.qq.com/sns/userinfo"
+      + `?access_token=${encodeURIComponent(token.access_token)}`
+      + `&openid=${encodeURIComponent(token.openid)}&lang=zh_CN`;
+    const res = await fetch(infoUrl, { signal: AbortSignal.timeout(10000) });
+    user = await res.json() as typeof user;
+  } catch {
+    throw new Error("已换到 access_token，但取微信用户信息失败，请重试");
+  }
+  if (user.errcode) {
+    throw new Error(`取微信用户信息失败（errcode ${user.errcode}）：${user.errmsg ?? ""}`);
+  }
+  const openid = user.openid ?? token.openid;
+  const unionid = user.unionid ?? token.unionid ?? "";
+  return {
+    subject: unionid || openid, openid, unionid,
+    nickname: user.nickname ?? "", avatar: user.headimgurl ?? "",
+  };
+}
+function parseQqCallbackJson(text: string): Record<string, unknown> | null {
+  const trimmed = text.trim();
+  const jsonText = trimmed.startsWith("callback(")
+    ? trimmed.slice("callback(".length).replace(/\);\s*$/, "")
+    : trimmed;
+  try {
+    const parsed = JSON.parse(jsonText) as unknown;
+    return parsed && typeof parsed === "object" ? parsed as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+}
+async function fetchQqProfile(s: Settings, code: string): Promise<QuickLoginProfile> {
+  // QQ 互联 server-side 流程：code 换 access_token → /oauth2.0/me 取 openid → get_user_info 取昵称
+  const tokenUrl = "https://graph.qq.com/oauth2.0/token"
+    + `?grant_type=authorization_code&client_id=${encodeURIComponent(s.qqAppId.trim())}`
+    + `&client_secret=${encodeURIComponent(s.qqAppKey)}`
+    + `&code=${encodeURIComponent(code)}`
+    + `&redirect_uri=${encodeURIComponent(s.qqRedirectUri.trim())}`;
+  let tokenText: string;
+  try {
+    const res = await fetch(tokenUrl, { signal: AbortSignal.timeout(10000) });
+    tokenText = await res.text();
+  } catch {
+    throw new Error("调用 QQ 换 token 接口失败，请检查网络后重试");
+  }
+  const tokenJson = parseQqCallbackJson(tokenText);
+  const tokenParams = new URLSearchParams(tokenText.trim());
+  const accessToken = String(tokenJson?.access_token ?? tokenParams.get("access_token") ?? "");
+  if (!accessToken) {
+    const detail = String(tokenJson?.error_description ?? tokenJson?.error ?? tokenParams.get("error_description") ?? "code 无效或已过期");
+    throw new Error(`QQ 授权失败：${detail}`);
+  }
+  let me: Record<string, unknown> | null;
+  try {
+    const res = await fetch(
+      `https://graph.qq.com/oauth2.0/me?access_token=${encodeURIComponent(accessToken)}&unionid=1`,
+      { signal: AbortSignal.timeout(10000) },
+    );
+    me = parseQqCallbackJson(await res.text());
+  } catch {
+    throw new Error("已换到 access_token，但取 QQ 用户标识失败，请重试");
+  }
+  const openid = String(me?.openid ?? "");
+  const unionid = String(me?.unionid ?? "");
+  if (!openid) {
+    const detail = String(me?.error_description ?? me?.error ?? "未返回 openid");
+    throw new Error(`QQ 授权失败：${detail}`);
+  }
+  let nickname = "";
+  let avatar = "";
+  try {
+    const infoUrl = "https://graph.qq.com/user/get_user_info"
+      + `?access_token=${encodeURIComponent(accessToken)}`
+      + `&oauth_consumer_key=${encodeURIComponent(s.qqAppId.trim())}`
+      + `&openid=${encodeURIComponent(openid)}`;
+    const res = await fetch(infoUrl, { signal: AbortSignal.timeout(10000) });
+    const user = await res.json() as {
+      ret?: number; msg?: string; nickname?: string;
+      figureurl_qq_2?: string; figureurl_qq_1?: string; figureurl_2?: string; figureurl_1?: string;
+    };
+    if (user.ret && user.ret !== 0) throw new Error(user.msg || `ret ${user.ret}`);
+    nickname = user.nickname ?? "";
+    avatar = user.figureurl_qq_2 ?? user.figureurl_qq_1 ?? user.figureurl_2 ?? user.figureurl_1 ?? "";
+  } catch (e) {
+    throw new Error(`取 QQ 用户信息失败：${e instanceof Error ? e.message : "请重试"}`);
+  }
+  return { subject: unionid || openid, openid, unionid, nickname, avatar };
+}
+async function findOrCreateQuickLoginAccount(
+  ctx: Ctx, provider: QuickLoginProvider, profile: QuickLoginProfile,
+): Promise<AccountRow> {
+  const db = ctx.db<typeof schema>();
+  const subjectHash = await sha256Hex(`${provider}:${profile.subject}`);
+  const rows = await db.select().from(schema.accounts).limit(500);
+  const existing = rows.find((a) => a.authProvider === provider && a.authSubject === subjectHash);
+  if (existing) return existing;
+
+  const label = quickProviderLabel(provider);
+  const cleanNickname = profile.nickname.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 30);
+  const baseName = cleanNickname || `${label}用户`;
+  const s = await loadSettings(ctx);
+  const takenNames = new Set([...rows.map((a) => a.name), ...s.agents.map((a) => a.name)]);
+  let name = baseName;
+  if (takenNames.has(name)) name = `${baseName.slice(0, 26)}·${label}`;
+  for (let i = 2; takenNames.has(name); i++) {
+    const suffix = `·${label}${i}`;
+    name = `${baseName.slice(0, 30 - suffix.length)}${suffix}`;
+  }
+  const takenUsernames = new Set(rows.map((a) => a.username.toLowerCase()));
+  let username = `${provider}-${subjectHash.slice(0, 16)}`;
+  for (let i = 2; takenUsernames.has(username.toLowerCase()); i++) {
+    username = `${provider}-${subjectHash.slice(0, 16)}-${i}`;
+  }
+  try {
+    const inserted = await db.insert(schema.accounts).values({
+      username,
+      name,
+      role: "agent",
+      // 第三方账号不设可用密码：随机口令只存哈希，管理员可在成员管理中重置密码
+      passwordHash: await hashAccountPassword(randomToken()),
+      mustChangePassword: 0,
+      enabled: 1,
+      agentName: name,
+      authProvider: provider,
+      authSubject: subjectHash,
+    }).returning();
+    const account = inserted[0];
+    if (!account) throw new Error("快捷登录开通成员失败，请重试");
+    await ensureSeatForAccount(ctx, account.name, username);
+    await logAccountEvent(ctx, account.name, account.name, "第三方快捷登录开通", `${label}快捷登录`);
+    return account;
+  } catch (e) {
+    // 并发首次登录时唯一索引只放行一条，另一条回读已建成员
+    const raced = (await db.select().from(schema.accounts).limit(500))
+      .find((a) => a.authProvider === provider && a.authSubject === subjectHash);
+    if (raced) return raced;
+    throw e;
+  }
+}
 
 /* ---- 验证码：真实生成存库（哈希）、10 分钟过期、最多试 5 次；
 发送走设置里配置的短信/邮箱 HTTP 服务，未配置明确报错不假装成功 ---- */
@@ -820,10 +1024,26 @@ function assertCanAccept(s: Settings) {
   if (s.accountStatus === "seatsFull") throw new Error("坐席已满，暂时不能接待新对话，请释放坐席后重试");
 }
 /* 系统内置版本清单（自有文案）：当前版本、更新时间与历史更新记录。
-   在线更新未配置服务器时，检查更新只读这份清单并如实提示。 */
-const CURRENT_VERSION = "1.3.0";
+   在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
 const CURRENT_VERSION_DATE = "2026-12-10";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "1.5.0", date: "2026-12-10",
+    notes: [
+      "在线更新正式接通更新服务，设置里填好更新服务地址后可真实检查、下载并安装新版",
+      "更新包安装前验 SHA-256 与 Ed25519 签名，任一不通过都拒绝安装并删除更新包",
+      "有进行中对话时只下载不安装，强制更新不中断接待、只不提供“忽略本次”",
+      "安装失败自动用备份回滚到上一版并记一条失败记录",
+    ],
+  },
+  {
+    version: "1.4.0", date: "2026-12-10",
+    notes: [
+      "登录页新增微信 / QQ 快捷登录图标，后台可分别开启或关闭",
+      "微信复用开放平台 AppID/AppSecret，QQ 可配置互联 AppID/AppKey，未配置时明确提示",
+      "第三方首次登录自动建普通客服成员，真实建会话并遵守坐席上限与角色权限",
+    ],
+  },
   {
     version: "1.3.0", date: "2026-12-10",
     notes: [
@@ -861,14 +1081,32 @@ const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
     ],
   },
 ];
-function compareVersions(a: string, b: string): number {
-  const pa = a.split(".").map(Number);
-  const pb = b.split(".").map(Number);
-  for (let i = 0; i < 3; i++) {
-    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
-    if (diff !== 0) return diff;
+/* ---- 在线更新（v1.5.0 起正式接通更新服务）----
+   检查在动作层完成；下载、验签、备份替换、重启与定时检查等宿主能力
+   经契约在宿主层执行（server/src/privileged.ts），托管环境如实说明
+   无法自动安装，绝不伪造成功。 */
+/* 实例 id 首次生成后持久化，重启不变（灰度分桶稳定） */
+async function ensureUpdateInstanceId(ctx: Ctx, s: Settings): Promise<string> {
+  if (s.updateInstanceId) return s.updateInstanceId;
+  const instanceId = crypto.randomUUID();
+  await persistSettings(ctx, { ...s, avatarUrls: {}, updateInstanceId: instanceId });
+  return instanceId;
+}
+/* 宿主侧更新配置：设置与部署环境变量回落后的有效值（顺带启动自检）。
+   宿主调用失败时回落到设置原值，检查/安装仍会给出明确结果。 */
+async function hostUpdateConfig(ctx: Ctx, s: Settings) {
+  try {
+    return await ctx.executePrivileged(updateContracts.updateHostInfo, {
+      updateServerUrl: s.updateServerUrl,
+      updateChannel: s.updateChannel,
+      updateAutoInstall: s.updateAutoInstall,
+    });
+  } catch {
+    return {
+      serverUrl: s.updateServerUrl.trim(), channel: s.updateChannel,
+      autoInstall: s.updateAutoInstall, deployLayout: false,
+    };
   }
-  return 0;
 }
 
 /* 模拟发送失败原因（沙箱验证用）：与真实失败同一落库/展示路径 */
@@ -891,12 +1129,14 @@ const FAILURE_REASONS = { blocked: "内容被拦截", platform: "平台账号不
 export const Actions = {
   /* ---- 账号登录 / 注册 / 验证码 / 成员管理 ---- */
   authStatus: defineAction({
-    description: "登录页状态：品牌名、默认管理员密码是否仍未修改、验证码与微信登录是否已配置",
+    description: "登录页状态：品牌名、默认管理员密码是否仍未修改、验证码与微信/QQ 快捷登录开关和配置状态",
     request: z.object({}),
     response: z.object({
       brandName: z.string(), defaultPasswordActive: z.boolean(),
       smsConfigured: z.boolean(), emailConfigured: z.boolean(),
       wechatConfigured: z.boolean(), wechatAppId: z.string(), wechatRedirectUri: z.string(),
+      quickLoginWechatEnabled: z.boolean(), quickLoginQqEnabled: z.boolean(),
+      qqConfigured: z.boolean(), qqAppId: z.string(), qqRedirectUri: z.string(),
     }),
     async handler(ctx) {
       await ensureDefaultAdmin(ctx);
@@ -911,8 +1151,12 @@ export const Actions = {
         emailConfigured: s.verifyEmailProvider === "resend"
           ? Boolean(s.verifyEmailToken && s.verifyEmailFrom.trim())
           : Boolean(s.verifyEmailUrl.trim()),
-        wechatConfigured: Boolean(s.wechatAppId && s.wechatAppSecret && s.wechatRedirectUri),
+        wechatConfigured: quickLoginConfigured(s, "wechat"),
         wechatAppId: s.wechatAppId, wechatRedirectUri: s.wechatRedirectUri,
+        quickLoginWechatEnabled: s.quickLoginWechatEnabled,
+        quickLoginQqEnabled: s.quickLoginQqEnabled,
+        qqConfigured: quickLoginConfigured(s, "qq"),
+        qqAppId: s.qqAppId, qqRedirectUri: s.qqRedirectUri,
       };
     },
   }),
@@ -1067,6 +1311,85 @@ export const Actions = {
       catch (e) { return { ok: false, sessionToken: "", user: null, message: e instanceof Error ? e.message : "账号已锁定", seatFull: false }; }
       await consumeVerificationCode(ctx, args.target.trim(), "login", args.code.trim());
       return finishLogin(ctx, account, args.remember);
+    },
+  }),
+
+  quickLogin: defineAction({
+    description: "微信/QQ 快捷登录：用授权 code 换用户信息，首次登录自动建普通客服成员，真实建会话并遵守坐席上限与角色权限；渠道关闭或凭证未配置时明确拒绝",
+    request: z.object({
+      provider: z.enum(["wechat", "qq"]),
+      code: z.string().trim().min(1).max(500),
+      state: z.string().max(200).default(""),
+      remember: z.boolean().default(true),
+    }),
+    response: loginResponse,
+    async handler(ctx, args) {
+      await ensureDefaultAdmin(ctx);
+      const s = await loadSettings(ctx);
+      const label = quickProviderLabel(args.provider);
+      if (!quickLoginEnabled(s, args.provider)) {
+        return {
+          ok: false, sessionToken: "", user: null, seatFull: false,
+          message: `${label}快捷登录未开启，请使用账号密码登录`,
+        };
+      }
+      if (!quickLoginConfigured(s, args.provider)) {
+        return {
+          ok: false, sessionToken: "", user: null, seatFull: false,
+          message: `${label}快捷登录未配置，请先在后台配置`,
+        };
+      }
+      let profile: QuickLoginProfile;
+      try {
+        profile = args.provider === "wechat"
+          ? await fetchWechatProfile(s, args.code)
+          : await fetchQqProfile(s, args.code);
+      } catch (e) {
+        return {
+          ok: false, sessionToken: "", user: null, seatFull: false,
+          message: e instanceof Error && e.message ? e.message : `${label}快捷登录失败，请重试`,
+        };
+      }
+      const account = await findOrCreateQuickLoginAccount(ctx, args.provider, profile);
+      if (account.enabled !== 1) {
+        return { ok: false, sessionToken: "", user: null, message: "账号已被停用，请联系管理员", seatFull: false };
+      }
+      try { assertLoginNotLocked(account); }
+      catch (e) {
+        return {
+          ok: false, sessionToken: "", user: null, seatFull: false,
+          message: e instanceof Error ? e.message : "账号已锁定",
+        };
+      }
+      return finishLogin(ctx, account, args.remember);
+    },
+  }),
+
+  setQuickLoginEnabled: defineAction({
+    description: "管理员开启或关闭微信/QQ 快捷登录渠道，立即生效；关闭后登录页不显示该渠道图标，服务端也拒绝登录",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      provider: z.enum(["wechat", "qq"]),
+      enabled: z.boolean(),
+    }),
+    response: z.object({
+      ok: z.boolean(), provider: z.enum(["wechat", "qq"]), enabled: z.boolean(), message: z.string(),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const s = await loadSettings(ctx);
+      await persistSettings(ctx, {
+        ...s, avatarUrls: {},
+        ...(args.provider === "wechat"
+          ? { quickLoginWechatEnabled: args.enabled }
+          : { quickLoginQqEnabled: args.enabled }),
+      });
+      ctx.invalidateQueries();
+      const label = quickProviderLabel(args.provider);
+      return {
+        ok: true, provider: args.provider, enabled: args.enabled,
+        message: `${label}快捷登录已${args.enabled ? "开启" : "关闭"}`,
+      };
     },
   }),
 
@@ -1419,6 +1742,7 @@ export const Actions = {
         ...s,
         httpTools: s.httpTools.map((t) => ({ ...t, authValue: "", hasAuth: Boolean(t.authValue) })),
         wechatAppSecret: "", hasWechatSecret: Boolean(s.wechatAppSecret),
+        qqAppKey: "", hasQqAppKey: Boolean(s.qqAppKey),
         // 验证码发送服务 token 只存服务端，回读只给是否已配置标记
         verifySmsToken: "", hasVerifySmsToken: Boolean(s.verifySmsToken),
         verifyEmailToken: "", hasVerifyEmailToken: Boolean(s.verifyEmailToken),
@@ -1443,6 +1767,8 @@ export const Actions = {
         ...args.settings,
         hasWechatSecret: false,
         wechatAppSecret: args.settings.wechatAppSecret || prev.wechatAppSecret || "",
+        hasQqAppKey: false,
+        qqAppKey: args.settings.qqAppKey || prev.qqAppKey || "",
         // 账号安全字段不走普通保存：手机号/邮箱/密码哈希/双重认证一律保留旧值，
         // 只能经下方专用动作在验证当前密码后修改，防止绕过身份验证
         accountPhone: prev.accountPhone,
@@ -1458,6 +1784,9 @@ export const Actions = {
         avatarUrls: {},
         memberLevels: prev.memberLevels,
         lastAssignedAgent: prev.lastAssignedAgent,
+        // 更新实例 id 与黑名单由服务端管理，普通保存一律保留旧值
+        updateInstanceId: prev.updateInstanceId,
+        updateBlacklist: prev.updateBlacklist,
         httpTools: args.settings.httpTools.map((t) => ({
         ...t, hasAuth: false,
         authValue: t.authValue || prev.httpTools.find((x) => x.id === t.id)?.authValue || "",
@@ -1704,10 +2033,12 @@ export const Actions = {
     },
   }),
 
-  /* ---- 在线更新（接口层）：版本清单内置；未配置更新服务器时如实提示，
-     配置公网 https 版本清单地址后才真正查询最新版，绝不伪造下载/安装成功 ---- */
+  /* ---- 在线更新：正式接通更新服务。未配置时如实提示；已配置时真实检查、
+     下载并验 SHA-256 与 Ed25519 签名，部署版备份后替换重启，托管环境如实
+     说明无法自动安装，绝不伪造下载/安装成功 ---- */
   getVersionInfo: defineAction({
-    description: "读取当前版本号、更新时间、更新服务器配置状态与历史版本更新记录",
+    description: "读取当前版本号、更新时间、更新服务配置状态与历史版本更新记录",
+    privileged: [updateContracts.updateHostInfo],
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
       currentVersion: z.string(), updatedAt: z.string(), updateServerConfigured: z.boolean(),
@@ -1716,75 +2047,130 @@ export const Actions = {
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
       const s = await loadSettings(ctx);
+      const config = await hostUpdateConfig(ctx, s);
       return {
         currentVersion: CURRENT_VERSION, updatedAt: CURRENT_VERSION_DATE,
-        updateServerConfigured: Boolean(s.updateServerUrl.trim()),
+        updateServerConfigured: Boolean(config.serverUrl),
         history: VERSION_HISTORY,
       };
     },
   }),
 
   checkUpdate: defineAction({
-    description: "检查更新：未配置更新服务器时明确提示并返回内置版本；已配置时查询版本清单并比较版本号",
+    description: "检查更新：未配置更新服务时明确提示；已配置时向更新服务查询新版（含强制标记与更新包校验信息）",
+    privileged: [updateContracts.updateHostInfo],
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
       status: z.enum(["not_configured", "up_to_date", "update_available", "error"]),
       currentVersion: z.string(), latestVersion: z.string(),
       notes: z.array(z.string()), message: z.string(),
+      forced: z.boolean().optional(),
+      downloadUrl: z.string().optional(),
+      sha256: z.string().optional(),
+      size: z.number().optional(),
+      signature: z.string().optional(),
     }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
-      const s = await loadSettings(ctx);
-      const urlText = s.updateServerUrl.trim();
-      if (!urlText) {
-        return {
-          status: "not_configured" as const, currentVersion: CURRENT_VERSION,
-          latestVersion: CURRENT_VERSION, notes: [],
-          message: "未配置更新服务，当前为内置版本",
-        };
-      }
-      let url: URL;
-      try { url = new URL(urlText); assertPublicWebUrl(url); }
-      catch { return { status: "error" as const, currentVersion: CURRENT_VERSION, latestVersion: "", notes: [], message: "更新服务地址不合法，请在设置中填写公网 https 版本清单地址" }; }
-      if (url.protocol !== "https:") {
-        return { status: "error" as const, currentVersion: CURRENT_VERSION, latestVersion: "", notes: [], message: "更新服务地址必须是公网 https 地址" };
-      }
       try {
-        const res = await fetch(url.toString(), {
-          headers: { Accept: "application/json" }, signal: AbortSignal.timeout(10000),
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const buf = await res.arrayBuffer();
-        if (buf.byteLength > 512 * 1024) throw new Error("版本清单过大");
-        const manifest = JSON.parse(new TextDecoder().decode(buf)) as {
-          version?: unknown; notes?: unknown;
-        };
-        const latest = typeof manifest.version === "string" ? manifest.version.trim() : "";
-        if (!/^\d+\.\d+\.\d+$/.test(latest)) throw new Error("版本清单格式不正确");
-        const notes = Array.isArray(manifest.notes)
-          ? manifest.notes.filter((n): n is string => typeof n === "string").slice(0, 20) : [];
-        if (compareVersions(latest, CURRENT_VERSION) > 0) {
-          return { status: "update_available" as const, currentVersion: CURRENT_VERSION, latestVersion: latest, notes, message: `发现新版本 ${latest}` };
+        const s = await loadSettings(ctx);
+        const config = await hostUpdateConfig(ctx, s);
+        if (!config.serverUrl) {
+          return {
+            status: "not_configured" as const, currentVersion: CURRENT_VERSION,
+            latestVersion: CURRENT_VERSION, notes: [], forced: false,
+            message: "未配置更新服务，当前为内置版本",
+          };
         }
-        return { status: "up_to_date" as const, currentVersion: CURRENT_VERSION, latestVersion: latest, notes: [], message: "已是最新版本" };
+        const validated = validateUpdateUrl(config.serverUrl);
+        if (!validated.ok) {
+          return {
+            status: "error" as const, currentVersion: CURRENT_VERSION,
+            latestVersion: "", notes: [], forced: false, message: validated.message,
+          };
+        }
+        const instanceId = await ensureUpdateInstanceId(ctx, s);
+        const check = await fetchUpdateCheck(config, instanceId);
+        if (check.kind === "error") {
+          return {
+            status: "error" as const, currentVersion: CURRENT_VERSION,
+            latestVersion: "", notes: [], forced: false, message: check.message,
+          };
+        }
+        if (check.kind === "up_to_date") {
+          return {
+            status: "up_to_date" as const, currentVersion: CURRENT_VERSION,
+            latestVersion: check.latestVersion, notes: [], forced: false,
+            message: check.message,
+          };
+        }
+        return {
+          status: "update_available" as const, currentVersion: CURRENT_VERSION,
+          latestVersion: check.latestVersion, notes: check.notes,
+          message: `发现新版本 ${check.latestVersion}`,
+          forced: check.forced, downloadUrl: check.downloadUrl,
+          sha256: check.sha256, size: check.size, signature: check.signature,
+        };
       } catch {
-        return { status: "error" as const, currentVersion: CURRENT_VERSION, latestVersion: "", notes: [], message: "检查更新失败，请确认更新服务地址可公开访问后重试" };
+        return {
+          status: "error" as const, currentVersion: CURRENT_VERSION,
+          latestVersion: "", notes: [], forced: false, message: UPDATE_CHECK_FAILED,
+        };
       }
     },
   }),
 
   applyUpdate: defineAction({
-    description: "立即更新（接口层）：当前环境无法直接安装新版时明确说明，不伪造更新成功",
+    description: "立即更新（管理员）：重新检查防撤回，下载更新包并验 SHA-256 与 Ed25519 签名，部署版备份后替换文件并重启，托管环境如实说明无法自动安装",
+    privileged: [updateContracts.updateHostInfo, updateContracts.updateInstallPackage],
     request: z.object({
       sessionToken: sessionTokenField, version: z.string().max(30).default("") }),
     response: z.object({ ok: z.boolean(), message: z.string() }),
     async handler(ctx, args) {
-      await requireAuth(ctx, args.sessionToken);
-      const s = await loadSettings(ctx);
-      if (!s.updateServerUrl.trim()) {
-        return { ok: false, message: "未配置更新服务，当前为内置版本，无法在线更新" };
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      try {
+        const s = await loadSettings(ctx);
+        const config = await hostUpdateConfig(ctx, s);
+        if (!config.serverUrl) {
+          return { ok: false, message: "未配置更新服务，当前为内置版本，无法在线更新" };
+        }
+        const validated = validateUpdateUrl(config.serverUrl);
+        if (!validated.ok) return { ok: false, message: validated.message };
+        const instanceId = await ensureUpdateInstanceId(ctx, s);
+        // 安装前重新查一次：版本被撤回或已是最新时直接取消（黑名单只拦自动安装）
+        const check = await fetchUpdateCheck(config, instanceId);
+        if (check.kind === "error") return { ok: false, message: check.message };
+        if (check.kind !== "update_available") {
+          return { ok: false, message: "该版本已被撤回或已是最新版本，已取消安装" };
+        }
+        if (args.version && args.version !== check.latestVersion) {
+          return {
+            ok: false,
+            message: `指定版本 ${args.version} 与可更新版本 ${check.latestVersion} 不一致，已取消安装`,
+          };
+        }
+        const db = ctx.db<typeof schema>();
+        const activeRows = await db.select({ id: schema.conversations.id })
+          .from(schema.conversations)
+          .where(inArray(schema.conversations.status, ["bot", "waiting", "active"]));
+        // 下载、验 SHA-256 与签名、备份替换重启在宿主层完成；
+        // 有进行中对话时宿主层只下载不安装，托管环境如实拒绝
+        return await ctx.executePrivileged(updateContracts.updateInstallPackage, {
+          updateServerUrl: s.updateServerUrl,
+          updateChannel: s.updateChannel,
+          updateAutoInstall: s.updateAutoInstall,
+          downloadUrl: check.downloadUrl,
+          latestVersion: check.latestVersion,
+          sha256: check.sha256,
+          size: check.size,
+          signature: check.signature,
+          keyId: check.keyId,
+          channel: check.channel,
+          activeCount: activeRows.length,
+        });
+      } catch {
+        return { ok: false, message: "在线更新失败，当前版本未受影响，请稍后重试" };
       }
-      return { ok: false, message: "当前环境无法直接安装更新，请由管理员部署新版后刷新页面" };
     },
   }),
 
@@ -2835,7 +3221,7 @@ export const Actions = {
     },
   }),
   wechatLoginExchange: defineAction({
-    description: "微信网站扫码登录接口：用授权 code 向微信开放平台换 access_token 并取用户信息；未配置 AppID/AppSecret 时返回明确未配置错误，不伪造登录成功",
+    description: "微信网站扫码登录接口：用授权 code 向微信开放平台换 access_token 并取用户信息；渠道关闭或未配置 AppID/AppSecret/回调地址时返回明确错误，不伪造登录成功",
     request: z.object({
       code: z.string().trim().min(1).max(200),
       state: z.string().max(100).default(""),
@@ -2849,45 +3235,20 @@ export const Actions = {
       const fail = (error: string, configured: boolean) => ({
         ok: false, configured, error, openid: "", unionid: "", nickname: "", headimgurl: "",
       });
-      if (!s.wechatAppId || !s.wechatAppSecret) {
-        return fail("未配置微信开放平台 AppID/AppSecret，扫码登录暂不可用", false);
+      if (!s.quickLoginWechatEnabled) return fail("微信快捷登录未开启", quickLoginConfigured(s, "wechat"));
+      if (!quickLoginConfigured(s, "wechat")) {
+        return fail("微信快捷登录未配置，请先在后台配置", false);
       }
-      // 官方流程第二步：code 换 access_token（AppSecret 只在服务端使用，不下发前端）
-      const tokenUrl = "https://api.weixin.qq.com/sns/oauth2/access_token"
-        + `?appid=${encodeURIComponent(s.wechatAppId)}`
-        + `&secret=${encodeURIComponent(s.wechatAppSecret)}`
-        + `&code=${encodeURIComponent(args.code)}&grant_type=authorization_code`;
-      let token: { access_token?: string; openid?: string; unionid?: string; errcode?: number; errmsg?: string };
       try {
-        const res = await fetch(tokenUrl, { signal: AbortSignal.timeout(10000) });
-        token = await res.json() as typeof token;
-      } catch {
-        return fail("调用微信换 token 接口失败，请检查网络后重试", true);
+        const profile = await fetchWechatProfile(s, args.code);
+        return {
+          ok: true, configured: true, error: "",
+          openid: profile.openid, unionid: profile.unionid,
+          nickname: profile.nickname, headimgurl: profile.avatar,
+        };
+      } catch (e) {
+        return fail(e instanceof Error && e.message ? e.message : "微信授权失败，请重试", true);
       }
-      if (!token.access_token || !token.openid) {
-        return fail(`微信授权失败${token.errcode ? `（errcode ${token.errcode}）` : ""}：${token.errmsg ?? "code 无效或已过期"}`, true);
-      }
-      // 官方流程第三步：用 access_token + openid 取用户信息
-      let user: { openid?: string; unionid?: string; nickname?: string; headimgurl?: string; errcode?: number; errmsg?: string } = {};
-      try {
-        const infoUrl = "https://api.weixin.qq.com/sns/userinfo"
-          + `?access_token=${encodeURIComponent(token.access_token)}`
-          + `&openid=${encodeURIComponent(token.openid)}&lang=zh_CN`;
-        const res = await fetch(infoUrl, { signal: AbortSignal.timeout(10000) });
-        user = await res.json() as typeof user;
-      } catch {
-        return fail("已换到 access_token，但取用户信息失败，请重试", true);
-      }
-      if (user.errcode) {
-        return fail(`取微信用户信息失败（errcode ${user.errcode}）：${user.errmsg ?? ""}`, true);
-      }
-      return {
-        ok: true, configured: true, error: "",
-        openid: user.openid ?? token.openid,
-        unionid: user.unionid ?? token.unionid ?? "",
-        nickname: user.nickname ?? "",
-        headimgurl: user.headimgurl ?? "",
-      };
     },
   }),
 

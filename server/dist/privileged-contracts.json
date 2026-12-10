@@ -1,0 +1,155 @@
+{
+  "format": "hatch-space-privileged-contracts-v1",
+  "contracts": [
+    {
+      "name": "updateHostInfo",
+      "request_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "updateServerUrl": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "updateChannel": {
+            "type": "string",
+            "enum": [
+              "stable",
+              "beta"
+            ]
+          },
+          "updateAutoInstall": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "updateServerUrl",
+          "updateChannel",
+          "updateAutoInstall"
+        ],
+        "additionalProperties": false
+      },
+      "response_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "serverUrl": {
+            "type": "string"
+          },
+          "channel": {
+            "type": "string",
+            "enum": [
+              "stable",
+              "beta"
+            ]
+          },
+          "autoInstall": {
+            "type": "boolean"
+          },
+          "deployLayout": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "serverUrl",
+          "channel",
+          "autoInstall",
+          "deployLayout"
+        ],
+        "additionalProperties": false
+      },
+      "capabilities": [],
+      "timeout_ms": 30000,
+      "contract_hash": "e62832c54ffa0013fca87a3cd8f352edae40efafb2ac9340b8e81c50002bc9bd"
+    },
+    {
+      "name": "updateInstallPackage",
+      "request_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "updateServerUrl": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "updateChannel": {
+            "type": "string",
+            "enum": [
+              "stable",
+              "beta"
+            ]
+          },
+          "updateAutoInstall": {
+            "type": "boolean"
+          },
+          "downloadUrl": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "latestVersion": {
+            "type": "string",
+            "maxLength": 30
+          },
+          "sha256": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "size": {
+            "type": "number"
+          },
+          "signature": {
+            "type": "string",
+            "maxLength": 1000
+          },
+          "keyId": {
+            "type": "string",
+            "maxLength": 60
+          },
+          "channel": {
+            "type": "string",
+            "maxLength": 30
+          },
+          "activeCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "updateServerUrl",
+          "updateChannel",
+          "updateAutoInstall",
+          "downloadUrl",
+          "latestVersion",
+          "sha256",
+          "size",
+          "signature",
+          "keyId",
+          "channel",
+          "activeCount"
+        ],
+        "additionalProperties": false
+      },
+      "response_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "message"
+        ],
+        "additionalProperties": false
+      },
+      "capabilities": [],
+      "timeout_ms": 240000,
+      "contract_hash": "1512ad1daec88db1c18c5c375bf68a13ef64f03d43ef342aaa52a4e40bfd71f6"
+    }
+  ]
+}
