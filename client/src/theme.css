@@ -1,0 +1,59 @@
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px; --text-xs--line-height: 16px;
+  --text-sm: 14px; --text-sm--line-height: 20px;
+  --text-base: 16px; --text-base--line-height: 24px;
+  --text-lg: 18px; --text-lg--line-height: 28px;
+  --text-xl: 20px; --text-xl--line-height: 28px;
+  --text-2xl: 24px; --text-2xl--line-height: 32px;
+  --text-3xl: 30px; --text-3xl--line-height: 36px;
+}
+
+:root {
+  color-scheme: light dark;
+  --bg: #f4f6fb;
+  --surface: #ffffff;
+  --surface2: #eef1f8;
+  --text: #1a2233;
+  --dim: #6b7686;
+  --border: #e2e7f0;
+  --accent: #2563eb;
+  --on-accent: #ffffff;
+  --navy: #16233f;
+  --radius: 12px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface2);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1220; --surface: #161e30; --surface2: #1e2942;
+    --text: #e8edf7; --dim: #93a0b8; --border: #27334d;
+    --accent: #3b82f6; --on-accent: #ffffff; --navy: #0a1122;
+  }
+}
+body { font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; }
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) { min-height: 2.25rem; }
+}
+.num { font-variant-numeric: tabular-nums; }
+.scrollthin::-webkit-scrollbar { width: 6px; height: 6px; }
+.scrollthin::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+
+/* 手机端手感：横滑 chips 不露滚动条、点按无高亮、切换不闪白 */
+.scrollx-hide { scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+.scrollx-hide::-webkit-scrollbar { display: none; }
+@media (max-width: 767px) {
+  body { -webkit-tap-highlight-color: transparent; }
+  main { animation: view-in .16s ease-out; }
+  /* iOS 聚焦自动放大：手机端所有输入框统一 16px（知识库导入/设置/工单/话术/客户抽屉标签备注等），桌面端不变 */
+  input:not([type="checkbox"]):not([type="radio"]):not([type="color"]), textarea, select { font-size: 16px !important; }
+}
+@keyframes view-in { from { opacity: .55; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  main { animation: none; }
+}
