@@ -30,7 +30,7 @@ import { drizzle } from "drizzle-orm/bun-sqlite";
 import { z } from "zod";
 import { createHash, createHmac } from "node:crypto";
 import {
-  cpSync, createReadStream,
+  chmodSync, createReadStream, createWriteStream,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -40,7 +40,8 @@ import {
   statfsSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, extname, join, resolve, sep } from "node:path";
+import { dirname, extname, join, relative, resolve, sep } from "node:path";
+import { createGzip } from "node:zlib";
 import { Actions, drainSearchIndexDb } from "./actions";
 import { updateHandlers } from "./privileged";
 import { createPrivilegedExecutor, type Ctx, type PrivilegedContract } from "./sdk";
@@ -86,7 +87,10 @@ const RATE_VISITOR_SENSITIVE = envInt("RATE_LIMIT_VISITOR_SENSITIVE_PER_MIN", 12
 const BACKUP_ENABLED = envBool("BACKUP_ENABLED", true);
 const BACKUP_INTERVAL_HOURS = envInt("BACKUP_INTERVAL_HOURS", 24, 1, 24 * 30);
 const BACKUP_KEEP = envInt("BACKUP_KEEP", 7, 1, 365);
-const BACKUP_BLOBS = envBool("BACKUP_BLOBS", false);
+/* v2.0.0：备份默认包含上传文件 blobs（打成 .tar.gz 与数据库备份同
+   时间戳配对，本地保留与 S3 异地同步都包含）；BACKUP_BLOBS=false
+   可关（只备数据库，恢复后头像/聊天图片会缺失）。 */
+const BACKUP_BLOBS = envBool("BACKUP_BLOBS", true);
 /* v1.9.0 备份异地同步：S3 兼容对象存储（AWS S3 / MinIO / 阿里云 OSS /
    腾讯云 COS 等）。endpoint/bucket/accessKey/secretKey 四项全填才启用，
    全不填如实关闭（只本地备份），填一半启动报错指明缺哪项。密钥只从
@@ -140,11 +144,26 @@ if (configErrors.length) {
 }
 
 // ---------- 结构化日志（JSON 行，方便 PM2/日志系统采集；LOG_FORMAT=text 切回人读） ----------
+/* 日志脱敏：错误信息里可能带上游 URL 参数、签名或密钥（支付/更新/
+   对象存储等），落日志与 /health 前统一打码，绝不记录明文密钥。 */
+function redactSecrets(text: string): string {
+  return text
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1***")
+    .replace(/((?:api[_-]?key|secret|password|passwd|token|signature|authorization|access[_-]?key(?:[_-]?id)?)\s*[:=]\s*)[^\s&,;"']+/gi, "$1***")
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "***")
+    .replace(/(AWS4-HMAC-SHA256\s+Credential=)[^,\s]+/gi, "$1***");
+}
 function log(level: "info" | "warn" | "error", msg: string, fields?: Record<string, unknown>) {
+  const safeFields = fields
+    ? Object.fromEntries(Object.entries(fields).map(([k, v]) =>
+      [k, typeof v === "string" ? redactSecrets(v) : v]))
+    : undefined;
   if (LOG_FORMAT === "text") {
-    console.log(`[juzhong ${new Date().toISOString()}] ${level} ${msg}`, fields ?? "");
+    console.log(`[juzhong ${new Date().toISOString()}] ${level} ${redactSecrets(msg)}`, safeFields ?? "");
   } else {
-    console.log(JSON.stringify({ ts: new Date().toISOString(), level, msg, ...fields }));
+    console.log(JSON.stringify({
+      ts: new Date().toISOString(), level, msg: redactSecrets(msg), ...safeFields,
+    }));
   }
 }
 
@@ -246,10 +265,15 @@ const MIME_BY_EXT: Record<string, string> = {
   ".gif": "image/gif",
 };
 function safeBlobPath(key: string): string {
-  if (!key || key.includes("..") || key.startsWith("/") || key.includes("\\")) {
+  if (!key || key.includes("..") || key.startsWith("/") || key.includes("\\")
+    || key.includes("\0")) {
     throw new Error("非法的 blob key");
   }
-  return join(BLOBS_DIR, ...key.split("/"));
+  const full = resolve(join(BLOBS_DIR, ...key.split("/")));
+  if (full !== BLOBS_DIR && !full.startsWith(BLOBS_DIR + sep)) {
+    throw new Error("非法的 blob key");
+  }
+  return full;
 }
 const blobs: Ctx["blobs"] = {
   async put(key, data, options) {
@@ -386,7 +410,9 @@ const READ_ONLY = new Set([
   "previewKnowledgeImport", "previewKnowledgeFileImport", "demoSummary",
   "testHttpTool", "getPayStatus", "getPayConfig", "listChatTransfers",
   "listTransactions", "listAfterSales", "listLedger", "exportLedgerCsv",
+  "getFundsSummary",
   "listCallHistory", "getCallSignals", "searchAll",
+  "listBlocklist", "listInternalNotes",
 ]);
 const locks = new Map<string, Promise<unknown>>();
 function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -440,8 +466,11 @@ const AUTH_ACTIONS = new Set([
 ]);
 /* 访客高频动作（发消息/心跳，多访客共用出口 IP 时量大）与低频敏感动作
    （建会话/领令牌/回应邀请，防刷）分开限流 */
-const VISITOR_ACTIONS = new Set(["visitorSend", "visitorHeartbeat"]);
-const VISITOR_SENSITIVE_ACTIONS = new Set(["visitorStart", "respondInvite", "getVisitorToken"]);
+const VISITOR_ACTIONS = new Set(["visitorSend", "visitorHeartbeat", "sendImageMessage"]);
+const VISITOR_SENSITIVE_ACTIONS = new Set([
+  "visitorStart", "respondInvite", "getVisitorToken",
+  "createChatTransfer", "claimChatTransfer", "returnChatTransfer",
+]);
 const rateBuckets = new Map<string, { windowStart: number; count: number }>();
 function rateLimit(ip: string, action: string): { ok: boolean; retryAfterSec: number } {
   const limit = AUTH_ACTIONS.has(action) ? RATE_AUTH
@@ -475,10 +504,17 @@ function clientIp(req: Request, server: any): string {
   // 本机 Nginx 反代时对端是 loopback，X-Forwarded-For 只能由本机代理写入，可信；
   // 直连部署时对端是真实 IP，忽略可伪造的 XFF（除非显式 TRUST_PROXY=true）
   if (TRUST_PROXY || peerIsLoopback) {
-    const xff = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
-    if (xff) return xff;
-    const real = req.headers.get("x-real-ip")?.trim();
+    // 本机 Nginx 配置 X-Real-IP 为 $remote_addr（覆写，不可伪造）优先；
+    // X-Forwarded-For 是追加式（$proxy_add_x_forwarded_for），首项可由
+    // 客户端伪造绕过限流，只能取最后一跳（本机代理写入的真实地址）。
+    const validIp = (v: string | undefined): string =>
+      v && v.length <= 45 && /^[0-9a-fA-F.:]+$/.test(v) ? v : "";
+    const real = validIp(req.headers.get("x-real-ip")?.trim());
     if (real) return real;
+    const hops = (req.headers.get("x-forwarded-for") ?? "")
+      .split(",").map((h) => h.trim()).filter(Boolean);
+    const last = validIp(hops[hops.length - 1]);
+    if (last) return last;
   }
   return peer || "unknown";
 }
@@ -486,11 +522,104 @@ function clientIp(req: Request, server: any): string {
 // ---------- 自动备份（VACUUM INTO 在线一致性备份，保留最近 N 份） ----------
 const BACKUP_DIR = join(DATA_DIR, "backups");
 let lastBackupAt: string | null = null;
+let lastBlobsBackupAt: string | null = null;
 function listBackups(): string[] {
   if (!existsSync(BACKUP_DIR)) return [];
   return readdirSync(BACKUP_DIR).filter((f) => /^juzhong-\d{8}-\d{6}\.db$/.test(f)).sort();
 }
-function runBackup(reason: string) {
+function listBlobBackups(): string[] {
+  if (!existsSync(BACKUP_DIR)) return [];
+  return readdirSync(BACKUP_DIR)
+    .filter((f) => /^juzhong-blobs-\d{8}-\d{6}\.tar\.gz$/.test(f)).sort();
+}
+/* v2.0.0：把 data/blobs/ 打成 ustar.gz（自研打包，不依赖系统 tar，
+   Windows/精简镜像也能跑）。条目路径为 blobs/<相对路径>，恢复时在
+   data/ 下解开即还原 data/blobs/。符号链接不跟随（防备份把数据目录
+   外的文件带出去），只打普通文件与目录。 */
+function tarHeader(name: string, size: number, type: "0" | "5", mtimeSec: number): Buffer {
+  const buf = Buffer.alloc(512, 0);
+  let prefix = "";
+  let field = name;
+  if (Buffer.byteLength(name) > 100) {
+    const idx = name.lastIndexOf("/", name.length - 2);
+    prefix = name.slice(0, idx);
+    field = name.slice(idx + 1);
+    if (Buffer.byteLength(field) > 100 || Buffer.byteLength(prefix) > 155) {
+      throw new Error(`备份文件路径过长，无法打包: ${name}`);
+    }
+  }
+  buf.write(field, 0, 100, "utf8");
+  buf.write(type === "5" ? "0000755\0" : "0000644\0", 100, 8, "ascii");
+  buf.write("0000000\0", 108, 8, "ascii");
+  buf.write("0000000\0", 116, 8, "ascii");
+  buf.write(size.toString(8).padStart(11, "0") + "\0", 124, 12, "ascii");
+  buf.write(mtimeSec.toString(8).padStart(11, "0") + "\0", 136, 12, "ascii");
+  buf.write("        ", 148, 8, "ascii");
+  buf.write(type, 156, 1, "ascii");
+  buf.write("ustar\0", 257, 6, "ascii");
+  buf.write("00", 263, 2, "ascii");
+  if (prefix) buf.write(prefix, 345, 155, "utf8");
+  let sum = 0;
+  for (const b of buf) sum += b;
+  buf.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, 8, "ascii");
+  return buf;
+}
+async function packBlobsTarGz(outFile: string): Promise<{ files: number; bytes: number }> {
+  const entries: { abs: string; name: string; isDir: boolean; size: number; mtimeSec: number }[] = [];
+  const walk = (dir: string) => {
+    for (const name of readdirSync(dir).sort()) {
+      const abs = join(dir, name);
+      const st = statSync(abs);
+      const rel = relative(BLOBS_DIR, abs).split(sep).join("/");
+      if (st.isDirectory()) {
+        entries.push({ abs, name: `blobs/${rel}/`, isDir: true, size: 0,
+          mtimeSec: Math.floor(st.mtimeMs / 1000) });
+        walk(abs);
+      } else if (st.isFile()) {
+        entries.push({ abs, name: `blobs/${rel}`, isDir: false, size: st.size,
+          mtimeSec: Math.floor(st.mtimeMs / 1000) });
+      }
+    }
+  };
+  if (existsSync(BLOBS_DIR)) walk(BLOBS_DIR);
+  const tmpFile = `${outFile}.tmp`;
+  const gzip = createGzip({ level: 6 });
+  const out = createWriteStream(tmpFile, { mode: 0o600 });
+  const done = new Promise<void>((resolveDone, rejectDone) => {
+    out.on("finish", resolveDone);
+    out.on("error", rejectDone);
+    gzip.on("error", rejectDone);
+  });
+  gzip.pipe(out);
+  const write = async (chunk: Buffer) => {
+    if (!gzip.write(chunk)) await new Promise((r) => gzip.once("drain", r));
+  };
+  let files = 0;
+  let bytes = 0;
+  for (const e of entries) {
+    await write(tarHeader(e.name, e.isDir ? 0 : e.size, e.isDir ? "5" : "0", e.mtimeSec));
+    if (!e.isDir) {
+      files++;
+      bytes += e.size;
+      for await (const chunk of createReadStream(e.abs)) {
+        await write(chunk as Buffer);
+      }
+      const pad = (512 - (e.size % 512)) % 512;
+      if (pad) await write(Buffer.alloc(pad, 0));
+    }
+  }
+  await write(Buffer.alloc(1024, 0)); // tar 结束双零块
+  gzip.end();
+  await done;
+  const { renameSync } = await import("node:fs");
+  renameSync(tmpFile, outFile);
+  try { chmodSync(outFile, 0o600); } catch { /* 非 POSIX 平台忽略 */ }
+  return { files, bytes };
+}
+let backupInFlight = false;
+async function runBackup(reason: string) {
+  if (backupInFlight) return;
+  backupInFlight = true;
   try {
     mkdirSync(BACKUP_DIR, { recursive: true });
     const stamp = new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
@@ -498,19 +627,43 @@ function runBackup(reason: string) {
     if (!existsSync(file)) {
       sqlite.exec(`VACUUM INTO '${file.replace(/'/g, "''")}'`);
     }
-    if (BACKUP_BLOBS && existsSync(BLOBS_DIR)) {
-      cpSync(BLOBS_DIR, join(BACKUP_DIR, `blobs-${stamp}`), { recursive: true });
+    // 备份含账号哈希与渠道密钥，只给属主读写
+    try { chmodSync(file, 0o600); } catch { /* 非 POSIX 平台忽略 */ }
+    let blobsFile: string | null = null;
+    let blobsInfo: { files: number; bytes: number } | null = null;
+    if (BACKUP_BLOBS) {
+      blobsFile = join(BACKUP_DIR, `juzhong-blobs-${stamp}.tar.gz`);
+      if (!existsSync(blobsFile)) {
+        blobsInfo = await packBlobsTarGz(blobsFile);
+      }
+      lastBlobsBackupAt = new Date().toISOString();
     }
     lastBackupAt = new Date().toISOString();
     const all = listBackups();
     for (const old of all.slice(0, Math.max(0, all.length - BACKUP_KEEP))) {
       rmSync(join(BACKUP_DIR, old), { force: true });
-      rmSync(join(BACKUP_DIR, `blobs-${old.slice(8, 23)}`), { recursive: true, force: true });
+      const oldStamp = old.slice(8, 23);
+      rmSync(join(BACKUP_DIR, `juzhong-blobs-${oldStamp}.tar.gz`), { force: true });
+      // v1.9.0 及以前 BACKUP_BLOBS 的目录式拷贝一并轮转清理
+      rmSync(join(BACKUP_DIR, `blobs-${oldStamp}`), { recursive: true, force: true });
     }
-    log("info", "数据库备份完成", { reason, file, kept: Math.min(all.length, BACKUP_KEEP) });
-    uploadBackupRemote(file);
+    // blobs 包与数据库同保留份数（单独轮转，防时间戳错位时无限积压）
+    const blobAll = listBlobBackups();
+    for (const old of blobAll.slice(0, Math.max(0, blobAll.length - BACKUP_KEEP))) {
+      rmSync(join(BACKUP_DIR, old), { force: true });
+    }
+    log("info", "数据库备份完成", {
+      reason, file, kept: Math.min(all.length, BACKUP_KEEP),
+      blobs: BACKUP_BLOBS
+        ? { file: blobsFile, files: blobsInfo?.files ?? null, bytes: blobsInfo?.bytes ?? null }
+        : "关（BACKUP_BLOBS=false）",
+    });
+    uploadBackupRemote(file, "db");
+    if (blobsFile) uploadBackupRemote(blobsFile, "blobs");
   } catch (e) {
     log("error", "数据库备份失败", { reason, error: (e as Error).message });
+  } finally {
+    backupInFlight = false;
   }
 }
 /* v1.9.0 备份异地同步：本地备份成功后自动上传到 S3 兼容存储。
@@ -525,12 +678,19 @@ const remoteBackup = {
   lastUploadKey: "",
   lastError: "",
   attempts: 0,
+  // v2.0.0：blobs 包异地同步状态（与数据库分开记，任一失败不掩盖另一个）
+  blobs: {
+    pending: false,
+    lastUploadAt: null as string | null,
+    lastUploadKey: "",
+    lastError: "",
+  },
 };
 let remoteUploadChain: Promise<void> = Promise.resolve();
-function uploadBackupRemote(file: string) {
+function uploadBackupRemote(file: string, kind: "db" | "blobs" = "db") {
   if (!BACKUP_S3_CONFIGURED) return;
   remoteUploadChain = remoteUploadChain
-    .then(() => doUploadBackupRemote(file))
+    .then(() => doUploadBackupRemote(file, kind))
     .catch(() => { /* doUpload 内部已记录状态与日志 */ });
 }
 async function sha256FileHex(file: string): Promise<string> {
@@ -538,7 +698,7 @@ async function sha256FileHex(file: string): Promise<string> {
   for await (const chunk of createReadStream(file)) hash.update(chunk as Buffer);
   return hash.digest("hex");
 }
-async function doUploadBackupRemote(file: string) {
+async function doUploadBackupRemote(file: string, kind: "db" | "blobs" = "db") {
   const key = BACKUP_S3_PREFIX + file.split(/[\\/]/).pop();
   const size = statSync(file).size;
   const payloadHash = await sha256FileHex(file);
@@ -548,6 +708,7 @@ async function doUploadBackupRemote(file: string) {
     ? `${BACKUP_S3_ENDPOINT}/${encodeURIComponent(BACKUP_S3_BUCKET)}/${encodedKey}`
     : `${endpoint.protocol}//${BACKUP_S3_BUCKET}.${endpoint.host}${endpoint.pathname.replace(/\/$/, "")}/${encodedKey}`;
   remoteBackup.pending = true;
+  if (kind === "blobs") remoteBackup.blobs.pending = true;
   remoteBackup.attempts = 0;
   let lastError = "";
   try {
@@ -584,17 +745,24 @@ async function doUploadBackupRemote(file: string) {
               + `SignedHeaders=${signedHeaders}, Signature=${signature}`,
             "x-amz-content-sha256": payloadHash,
             "x-amz-date": amzDate,
-            "content-type": "application/octet-stream",
+            "content-type": kind === "blobs"
+              ? "application/gzip" : "application/octet-stream",
             "content-length": String(size),
           },
           body: Bun.file(file),
           signal: AbortSignal.timeout(BACKUP_S3_TIMEOUT_MS),
         });
         if (res.ok) {
-          remoteBackup.lastUploadAt = new Date().toISOString();
-          remoteBackup.lastUploadKey = key;
-          remoteBackup.lastError = "";
-          log("info", "备份已同步到异地存储", { key, bytes: size, attempt });
+          if (kind === "blobs") {
+            remoteBackup.blobs.lastUploadAt = new Date().toISOString();
+            remoteBackup.blobs.lastUploadKey = key;
+            remoteBackup.blobs.lastError = "";
+          } else {
+            remoteBackup.lastUploadAt = new Date().toISOString();
+            remoteBackup.lastUploadKey = key;
+            remoteBackup.lastError = "";
+          }
+          log("info", "备份已同步到异地存储", { key, kind, bytes: size, attempt });
           return;
         }
         const detail = (await res.text().catch(() => "")).slice(0, 200);
@@ -611,11 +779,13 @@ async function doUploadBackupRemote(file: string) {
         await new Promise((r) => setTimeout(r, delay));
       }
     }
-    remoteBackup.lastError = lastError;
+    if (kind === "blobs") remoteBackup.blobs.lastError = redactSecrets(lastError);
+    else remoteBackup.lastError = redactSecrets(lastError);
     log("error", "备份异地同步失败（本地备份不受影响）",
-      { key, attempts: remoteBackup.attempts, error: lastError });
+      { key, kind, attempts: remoteBackup.attempts, error: lastError });
   } finally {
     remoteBackup.pending = false;
+    if (kind === "blobs") remoteBackup.blobs.pending = false;
   }
 }
 if (BACKUP_ENABLED) {
@@ -625,13 +795,21 @@ if (BACKUP_ENABLED) {
     ? Date.now() - statSync(join(BACKUP_DIR, newest)).mtimeMs
     : Infinity;
   if (newest) lastBackupAt = new Date(statSync(join(BACKUP_DIR, newest)).mtimeMs).toISOString();
-  if (newestAgeMs > BACKUP_INTERVAL_HOURS * 3600000) {
-    setTimeout(() => runBackup("startup"), 15000).unref?.();
+  const blobBackups = listBlobBackups();
+  const newestBlobs = blobBackups[blobBackups.length - 1];
+  if (newestBlobs) {
+    lastBlobsBackupAt = new Date(statSync(join(BACKUP_DIR, newestBlobs)).mtimeMs).toISOString();
   }
-  setInterval(() => runBackup("schedule"), BACKUP_INTERVAL_HOURS * 3600000).unref?.();
+  if (newestAgeMs > BACKUP_INTERVAL_HOURS * 3600000) {
+    setTimeout(() => void runBackup("startup"), 15000).unref?.();
+  }
+  setInterval(() => void runBackup("schedule"), BACKUP_INTERVAL_HOURS * 3600000).unref?.();
   // 刚配好异地同步时不必等下一次定时备份：启动后先把最新一份本地备份传上去
   if (BACKUP_S3_CONFIGURED && newest) {
-    setTimeout(() => uploadBackupRemote(join(BACKUP_DIR, newest)), 5000).unref?.();
+    setTimeout(() => uploadBackupRemote(join(BACKUP_DIR, newest), "db"), 5000).unref?.();
+  }
+  if (BACKUP_S3_CONFIGURED && BACKUP_BLOBS && newestBlobs) {
+    setTimeout(() => uploadBackupRemote(join(BACKUP_DIR, newestBlobs), "blobs"), 6000).unref?.();
   }
 } else if (BACKUP_S3_CONFIGURED) {
   log("warn", "已配置备份异地同步但 BACKUP_ENABLED=false，本地备份关闭则无可同步");
@@ -659,6 +837,9 @@ const STATIC_MIME: Record<string, string> = {
 const SECURITY_HEADERS = {
   "x-content-type-options": "nosniff",
   "referrer-policy": "strict-origin-when-cross-origin",
+  // 通话需要同源摄像头/麦克风；定位等一律关。未加 X-Frame-Options/CSP
+  // frame-ancestors，避免破坏 SDK 在客户站点的嵌入。
+  "permissions-policy": "camera=(self), microphone=(self), geolocation=()",
 };
 function serveFile(file: string, immutable: boolean): Response {
   const ext = extname(file).toLowerCase();
@@ -701,7 +882,15 @@ function healthBody() {
     disk: { dataDirFreeBytes: diskFreeBytes },
     memory: { rssBytes: process.memoryUsage().rss },
     sse: { enabled: SSE_ENABLED, clients: sseClients.size },
-    backup: { enabled: BACKUP_ENABLED, lastBackupAt, retained: listBackups().length, keep: BACKUP_KEEP, remote: { ...remoteBackup } },
+    backup: {
+      enabled: BACKUP_ENABLED, lastBackupAt, retained: listBackups().length,
+      keep: BACKUP_KEEP,
+      blobs: {
+        enabled: BACKUP_BLOBS, lastBackupAt: lastBlobsBackupAt,
+        retained: listBlobBackups().length,
+      },
+      remote: { ...remoteBackup, blobs: { ...remoteBackup.blobs } },
+    },
     inFlight,
   };
 }
@@ -710,6 +899,8 @@ function healthBody() {
 const server = Bun.serve({
   port: PORT,
   hostname: HOST,
+  // 无 Content-Length 的分块请求也受上限约束，防超大请求体占内存
+  maxRequestBodySize: MAX_BODY_BYTES,
   async fetch(req, srv) {
     const url = new URL(req.url);
     const path = url.pathname;
@@ -727,11 +918,23 @@ const server = Bun.serve({
       if (sseClients.size >= 500) {
         return Response.json({ error: "SSE 连接数已满，请使用轮询" }, { status: 503, headers: SECURITY_HEADERS });
       }
-      // 鉴权：客服会话令牌或访客令牌任一存在即可订阅「有变更」信号（不带业务数据）；
-      // 令牌只做存在性检查，真正的业务数据仍走 /actions 的完整鉴权
-      const hasToken = Boolean(url.searchParams.get("token") || url.searchParams.get("visitorToken"));
-      if (!hasToken) {
-        return Response.json({ error: "缺少令牌" }, { status: 401, headers: SECURITY_HEADERS });
+      // 鉴权：客服会话令牌或访客令牌须真实有效（查库比对哈希+未过期）
+      // 才能订阅「有变更」信号；信号不带业务数据，但不再接受任意字符串。
+      const token = url.searchParams.get("token") ?? "";
+      const visitorToken = url.searchParams.get("visitorToken") ?? "";
+      const tokenOk = (table: string, value: string): boolean => {
+        if (!value) return false;
+        try {
+          const id = createHash("sha256").update(value).digest("hex");
+          const row = sqlite.query(
+            `SELECT expires_at FROM ${table} WHERE id = ?`).get(id) as
+            { expires_at: number } | null;
+          return Boolean(row && row.expires_at > Date.now());
+        } catch { return false; }
+      };
+      if (!tokenOk("sessions", token) && !tokenOk("visitor_tokens", visitorToken)) {
+        return Response.json({ error: "令牌无效或已过期" },
+          { status: 401, headers: SECURITY_HEADERS });
       }
       let controller: ReadableStreamDefaultController<Uint8Array>;
       let heartbeat: ReturnType<typeof setInterval>;
@@ -821,13 +1024,19 @@ const server = Bun.serve({
         if (!existsSync(file) || !statSync(file).isFile()) {
           return new Response("Not found", { status: 404, headers: SECURITY_HEADERS });
         }
-        let contentType = MIME_BY_EXT[extname(key).toLowerCase()] || "application/octet-stream";
-        try {
-          const meta = JSON.parse(readFileSync(file + ".meta.json", "utf8"));
-          if (meta.contentType) contentType = meta.contentType;
-        } catch { /* 无 meta 时用扩展名判断 */ }
+        // 只按图片类型下发：meta 里的 contentType 不可信（文件可被替换），
+        // 非图片一律 octet-stream + 附件下载；CSP sandbox 中和任何
+        // 伪装成图片的 HTML/SVG 在本域执行脚本的可能。
+        const byExt = MIME_BY_EXT[extname(key).toLowerCase()];
+        const contentType = byExt || "application/octet-stream";
         return new Response(Bun.file(file), {
-          headers: { ...SECURITY_HEADERS, "content-type": contentType, "cache-control": "public, max-age=86400" },
+          headers: {
+            ...SECURITY_HEADERS,
+            "content-type": contentType,
+            "content-security-policy": "sandbox",
+            ...(byExt ? {} : { "content-disposition": "attachment" }),
+            "cache-control": "private, max-age=86400",
+          },
         });
       } catch {
         return new Response("Not found", { status: 404, headers: SECURITY_HEADERS });

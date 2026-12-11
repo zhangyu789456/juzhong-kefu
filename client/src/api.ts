@@ -98,15 +98,16 @@ type ListCache = {
 const listCaches = new Map<string, ListCache>();
 
 export async function listConversationsSync(
-  args: { bucket?: "mine" | "waiting" | "all" | "snoozed" | "closed"; tag?: string } = {},
+  args: { bucket?: "mine" | "waiting" | "all" | "snoozed" | "closed"; tag?: string; starredOnly?: boolean } = {},
 ): Promise<ConvListResult> {
   const bucket = args.bucket ?? "all";
   const tag = args.tag ?? "";
-  const key = `${storedSessionToken()}|${bucket}|${tag}`;
+  const key = `${storedSessionToken()}|${bucket}|${tag}|${args.starredOnly ? "starred" : ""}`;
   let cache = listCaches.get(key);
   const full = !cache || Date.now() - cache.lastFull > FULL_REFRESH_MS;
   const res = await api.listConversations({
-    bucket, tag, sinceUpdatedAt: full ? 0 : (cache?.since ?? 0),
+    bucket, tag, starredOnly: args.starredOnly ?? false,
+    sinceUpdatedAt: full ? 0 : (cache?.since ?? 0),
     includeSearchText: full,
   });
   if (!res.sync) { // 老服务端：无增量协议，原样返回
@@ -132,7 +133,8 @@ export async function listConversationsSync(
   }
   cache.since = res.sync.serverTime;
   const conversations = [...cache.rows.values()]
-    .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : b.id - a.id))
+    .sort((a, b) => (Number(b.pinned) - Number(a.pinned))
+      || (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : b.id - a.id))
     .slice(0, 200);
   return { conversations, removedIds: [], sync: res.sync };
 }

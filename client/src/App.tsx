@@ -408,6 +408,46 @@ function Empty({ text, action, image, imageAlt }: { text: string; action?: React
     </div>
   );
 }
+/* 统一加载骨架：列表/卡片加载时占位，避免纯文字闪烁与布局跳动 */
+function SkeletonRows({ rows = 4, label = "正在加载…" }: { rows?: number; label?: string }) {
+  return (
+    <div role="status" aria-label={label} className="space-y-2.5 p-4">
+      {Array.from({ length: rows }).map((_, i) => (
+        <div key={i} aria-hidden className="flex items-center gap-3">
+          <span className="skeleton h-10 w-10 shrink-0 rounded-full" />
+          <span className="min-w-0 flex-1 space-y-1.5">
+            <span className="skeleton block h-3.5 w-2/5 rounded" />
+            <span className="skeleton block h-3 w-4/5 rounded" />
+          </span>
+        </div>
+      ))}
+      <span className="sr-only">{label}</span>
+    </div>
+  );
+}
+/* 统一错误态：说明 + 重试按钮，各页面不再各写一句灰字 */
+function ErrorState({ text, onRetry }: { text: string; onRetry?: () => void }) {
+  return (
+    <div role="alert" className="flex flex-col items-center gap-3 px-6 py-10 text-center">
+      <span aria-hidden className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--danger)]/10 text-lg font-bold text-[var(--danger)]">!</span>
+      <p className="text-sm text-[var(--dim)]">{text}</p>
+      {onRetry && <button className={ghostCls} onClick={onRetry}>重试</button>}
+    </div>
+  );
+}
+/* 引用回复的输入区提示条：显示被引用内容，可取消 */
+type QuoteTarget = { id: number; body: string; senderName: string };
+function QuoteBar({ quote, onCancel }: { quote: QuoteTarget; onCancel: () => void }) {
+  return (
+    <div className="mb-2 flex items-start gap-2 rounded-lg border-l-[3px] border-[var(--accent)] bg-[var(--surface2)] px-3 py-2 text-[13px]">
+      <span className="min-w-0 flex-1">
+        <span className="font-medium text-[var(--dim)]">引用 {quote.senderName}：</span>
+        <span className="break-words">{quote.body}</span>
+      </span>
+      <button aria-label="取消引用" className="shrink-0 px-1 text-base leading-none text-[var(--dim)]" onClick={onCancel}>×</button>
+    </div>
+  );
+}
 /* 两步确认删除，避免误删（iframe 里不能用 confirm） */
 function ConfirmDelete({ label, onConfirm }: { label?: string; onConfirm: () => void }) {
   const { t } = useLocale();
@@ -1493,10 +1533,12 @@ function LoginPage({ status, statusLoading, onLogin }: {
 
           <p className="mt-6 text-center text-sm text-[var(--dim)]">
             {mode === "login" ? (
-              <>{t.loginNoAccount}
-                <button type="button" className="ml-1 font-semibold text-[var(--accent)]"
-                  onClick={() => switchMode("register")}>{t.loginRegister}</button>
-              </>
+              status?.allowOpenRegistration ? (
+                <>{t.loginNoAccount}
+                  <button type="button" className="ml-1 font-semibold text-[var(--accent)]"
+                    onClick={() => switchMode("register")}>{t.loginRegister}</button>
+                </>
+              ) : null
             ) : (
               <>{mode === "register" ? t.registerHasAccount : ""}
                 <button type="button" className="ml-1 font-semibold text-[var(--accent)]"
@@ -2119,9 +2161,10 @@ function timeDividerLabel(iso: string, locale: Locale): string {
    图片消息圆角缩略图点开放大；转账/红包卡片按时间并入聊天流。 */
 function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective = "agent",
   visitorName = "", transfers = [], transferBusy = false, onClaimTransfer, onReturnTransfer,
-  pendingImages = [] }: {
+  pendingImages = [], onQuote, onRecall }: {
   messages: Msg[]; agentLabel: string; threadKey?: number | null;
   toast?: (t: string) => void; onRetry?: (messageId: number) => void;
+  onQuote?: (q: QuoteTarget) => void; onRecall?: (messageId: number) => void;
   perspective?: "agent" | "visitor"; visitorName?: string;
   transfers?: ChatTransfer[]; transferBusy?: boolean;
   onClaimTransfer?: (id: number) => void; onReturnTransfer?: (id: number) => void;
@@ -2242,7 +2285,11 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                     {senderName(m)} · {fmtTime(m.createdAt, locale)}
                   </p>
                 )}
-                {m.kind === "image" && m.imageUrl ? (
+                {m.recalledAt ? (
+                  <p className={`rounded-2xl border border-dashed border-[var(--border)] px-3.5 py-2.5 text-sm italic text-[var(--dim)] ${own ? "rounded-br-md" : "rounded-bl-md"}`}>
+                    {own ? "你撤回了一条消息" : "对方撤回了一条消息"}
+                  </p>
+                ) : m.kind === "image" && m.imageUrl ? (
                   sticker ? (
                     <img src={sticker} alt="小聚表情" width={112} height={112} loading="lazy"
                       className={`h-28 w-28 rounded-2xl bg-white object-cover shadow-sm ${own ? "ml-auto" : ""}`} />
@@ -2266,6 +2313,12 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                       own
                         ? "rounded-2xl rounded-br-md bg-[var(--accent)]/12 text-[var(--text)]"
                         : "rounded-2xl rounded-bl-md border border-[var(--border)] bg-[var(--surface)] shadow-sm"}`}>
+                    {m.quotedMessageId != null && (
+                      <span className="mb-1.5 block rounded-lg border-l-[3px] border-[var(--accent)]/60 bg-black/[0.04] px-2.5 py-1.5 text-xs leading-relaxed text-[var(--dim)] dark:bg-white/[0.06]">
+                        {m.quotedSender === "visitor" ? (visitorName || t.visitor)
+                          : m.quotedSender === "ai" ? t.aiAgent : agentLabel}：{m.quotedBody}
+                      </span>
+                    )}
                     {m.body}
                   </div>
                 )}
@@ -2296,6 +2349,26 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                       aria-label={t.copyOrder(orderNo)} onClick={() => copyOrder(orderNo)}>
                       {t.docsCopy}
                     </button>
+                  </p>
+                )}
+                {!m.recalledAt && (onQuote || onRecall) && (
+                  <p className={`mt-1 flex items-center gap-2 text-[11px] text-[var(--dim)] ${own ? "justify-end" : ""}`}>
+                    {onQuote && (
+                      <button className="rounded-full px-1.5 py-0.5 font-medium hover:bg-[var(--surface2)] hover:text-[var(--accent)]"
+                        aria-label={`引用这条消息：${(m.kind === "image" ? "[图片]" : m.body).slice(0, 20)}`}
+                        onClick={() => onQuote({
+                          id: m.id,
+                          body: (m.kind === "image" ? "[图片]" : m.body).slice(0, 200),
+                          senderName: senderName(m),
+                        })}>引用</button>
+                    )}
+                    {onRecall
+                      && (perspective === "visitor" ? m.sender === "visitor" : m.sender === "agent")
+                      && Date.now() - new Date(m.createdAt).getTime() < 5 * 60 * 1000 && (
+                      <button className="rounded-full px-1.5 py-0.5 font-medium hover:bg-[var(--surface2)] hover:text-[var(--danger)]"
+                        aria-label="撤回这条消息（发送后 5 分钟内）"
+                        onClick={() => onRecall(m.id)}>撤回</button>
+                    )}
                   </p>
                 )}
                 {m.deliveryStatus === "failed" && (
@@ -2360,6 +2433,7 @@ function useImageSender(conversationId: number | null, role: "visitor" | "agent"
           const { dataBase64, mimeType } = await fileToBase64(file);
           await api.sendImageMessage({
             conversationId, senderRole: role, dataBase64,
+            visitorToken: role === "visitor" ? storedVisitorToken(conversationId) : "",
             mimeType: mimeType as "image/jpeg" | "image/png" | "image/webp" | "image/gif",
           });
           setPending((list) => list.filter((x) => x.id !== id));
@@ -2376,7 +2450,10 @@ function useImageSender(conversationId: number | null, role: "visitor" | "agent"
   };
   const sendSticker = (key: StickerKey) => {
     if (conversationId == null) return;
-    void api.sendImageMessage({ conversationId, senderRole: role, sticker: key })
+    void api.sendImageMessage({
+      conversationId, senderRole: role, sticker: key,
+      visitorToken: role === "visitor" ? storedVisitorToken(conversationId) : "",
+    })
       .then(() => invalidate())
       .catch((e: unknown) => toast(e instanceof Error && e.message ? e.message : "表情发送失败，请重试"));
   };
@@ -2411,6 +2488,8 @@ function ComposerTools({ conversationId, role, peerName, toast, invalidate, imag
     mutationFn: (kind: "transfer" | "redpacket") => api.createChatTransfer({
       conversationId: conversationId ?? 0, kind,
       amount: Number(amount), message: message.trim(), senderRole: role,
+      visitorToken: role === "visitor"
+        ? storedVisitorToken(conversationId ?? 0) : "",
     }),
     onSuccess: (_r, kind) => {
       toast(kind === "redpacket" ? "红包已发出，等待对方领取" : "转账已发出，等待对方领取");
@@ -2986,8 +3065,8 @@ function CallHistory({ conversationId }: { conversationId: number }) {
   return (
     <div>
       <p className="mb-2 text-xs font-semibold text-[var(--dim)]">通话记录</p>
-      {q.isLoading ? <p className="text-sm text-[var(--dim)]">通话记录加载中…</p>
-        : q.isError ? <p className="text-sm text-[var(--dim)]">通话记录加载失败，请稍后重试。</p>
+      {q.isLoading ? <p role="status" className="text-sm text-[var(--dim)]">通话记录加载中…</p>
+        : q.isError ? <p role="alert" className="text-sm text-[var(--danger)]">通话记录加载失败。<button className="ml-1 font-medium underline" onClick={() => void q.refetch()}>重试</button></p>
         : (q.data?.items.length ?? 0) === 0
           ? <p className="text-sm text-[var(--dim)]">暂无通话记录，可在会话顶栏发起语音或视频通话。</p>
           : (
@@ -3331,6 +3410,9 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const bucket: ConvBucket = (CONV_BUCKETS as readonly string[]).includes(filter)
     ? filter as ConvBucket : "all";
   const [tagFilter, setTagFilter] = useState("");
+  const [starredOnly, setStarredOnly] = useState(false);
+  const [quote, setQuote] = useState<QuoteTarget | null>(null);
+  useEffect(() => { setQuote(null); }, [selected]);
   // 转接面板 / 拒绝转接原因 / AI 建议浮层
   const [showTransfer, setShowTransfer] = useState(false);
   const [rejecting, setRejecting] = useState(false);
@@ -3590,8 +3672,8 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   });
   // 分桶列表：bucket + tag 走服务端筛选，渠道/关键词/演示开关在前端叠加（与计数同口径）
   const bucketQ = useQuery({
-    queryKey: ["conversations", bucket, tagFilter],
-    queryFn: () => listConversationsSync({ bucket, tag: tagFilter }),
+    queryKey: ["conversations", bucket, tagFilter, starredOnly],
+    queryFn: () => listConversationsSync({ bucket, tag: tagFilter, starredOnly }),
     refetchInterval: messagePollInterval(pageVisible, true),
     refetchIntervalInBackground: true,
   });
@@ -3628,11 +3710,13 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
     mutationFn: (v: { body: string; confirmSensitive?: boolean }) => api.agentSend({
       conversationId: selected ?? 0, body: v.body, agentName: currentUser.agentName, simulateFailure,
       confirmSensitive: v.confirmSensitive ?? false,
+      quotedMessageId: quote?.id ?? 0,
     }),
     onSuccess: (r, v) => {
       if (r.needConfirm) { setSensitiveAlert({ hits: r.hits, body: v.body }); return; }
       setSensitiveAlert(null);
       setDraft("");
+      setQuote(null);
       if (!r.delivered) toast(t.notDelivered(r.failureReason));
       invalidate();
     },
@@ -3647,6 +3731,13 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
     mutationFn: (messageId: number) => api.retryMessage({ messageId, simulateFailure }),
     onSuccess: (r) => { toast(r.delivered ? t.accepted : t.notDelivered(r.failureReason)); invalidate(); },
     onError: () => toast(t.sendFail),
+  });
+  const recall = useMutation({
+    mutationFn: (messageId: number) => api.recallMessage({
+      messageId, conversationId: selected ?? 0,
+    }),
+    onSuccess: () => { toast("消息已撤回"); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "撤回失败，请重试"),
   });
   const update = useMutation({
     mutationFn: (args: Parameters<typeof api.updateConversation>[0]) => api.updateConversation(args),
@@ -3764,7 +3855,8 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const inBucket = (c: Conv, b: ConvBucket) => b === "all" ? true
     : b === "mine" ? c.assignee === currentUser.agentName && c.status !== "closed"
     : c.status === b;
-  const bucketRows = bucketQ.data?.conversations ?? conversations.filter((c) => inBucket(c, bucket));
+  const bucketRows = bucketQ.data?.conversations
+    ?? conversations.filter((c) => inBucket(c, bucket) && (!starredOnly || c.starred));
   const filtered = bucketRows.filter((c) =>
     (showDemo || !c.isDemo) && channelMatches(channelFilter, c.channel) &&
     (!tagFilter || splitTags(c.tags).includes(tagFilter)) &&
@@ -3870,6 +3962,11 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
         <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfGroup}</dt><dd>{conv.routingGroup || t.pfNotSet}</dd></div>
         <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfSource}</dt><dd className="max-w-[55%] truncate">{conv.sourcePage || "—"}</dd></div>
         <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfSatisfaction}</dt><dd>{conv.satisfaction ? `${"★".repeat(conv.satisfaction)} ${conv.satisfaction}/5` : t.pfNotRated}</dd></div>
+        {conv.satisfactionComment && (
+          <div className="rounded-lg bg-[var(--surface2)] px-3 py-2 text-[13px] leading-relaxed">
+            <span className="text-[var(--dim)]">访客留言：</span>{conv.satisfactionComment}
+          </div>
+        )}
         <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfStart}</dt><dd>{fmtTime(conv.createdAt, locale)}</dd></div>
       </dl>
       <Field label="会员等级">
@@ -3900,7 +3997,9 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
           </ul>
         </div>
       )}
+      <InternalNotes conversationId={conv.id} settings={settings} currentUser={currentUser} toast={toast} invalidate={invalidate} />
       <button className={`${ghostCls} w-full`} disabled={toTicket.isPending} onClick={() => toTicket.mutate(conv)}>{t.toTicket}</button>
+      <BlockVisitorPanel conv={conv} toast={toast} invalidate={invalidate} />
       <div>
         <p className="mb-2 text-xs font-medium text-[var(--dim)]">{t.extDemo}</p>
         <iframe title={t.extTitle} sandbox="allow-scripts" className="h-36 w-full rounded-lg border border-[var(--border)] bg-white"
@@ -4047,6 +4146,13 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                   className={`shrink-0 rounded-full px-2.5 py-1 text-xs ${channelFilter === k ? "bg-[var(--navy)] font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}>{label}</button>
               ))}
             </div>
+            <div className="flex items-center gap-1.5">
+              <button aria-pressed={starredOnly} onClick={() => setStarredOnly(!starredOnly)}
+                className={`shrink-0 rounded-full px-2.5 py-1 text-xs max-md:min-h-9 max-md:px-3 max-md:text-[13px] ${starredOnly ? "bg-amber-500 font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}>
+                ★ 星标{starredOnly ? " ×" : ""}
+              </button>
+              <span className="text-[11px] text-[var(--dim)]">置顶会话排在列表最前</span>
+            </div>
             {/* 标签筛选：chips 从当前会话标签自动汇总，点选筛选、再点取消 */}
             {tagChips.length > 0 && (
               <div className="scrollx-hide -mx-1 flex gap-1.5 overflow-x-auto px-1" role="group" aria-label="按标签筛选对话">
@@ -4083,9 +4189,10 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
               <span className="pb-2">{refreshing ? t.refreshing : pull > 42 ? t.releaseRefresh : pull > 4 ? t.pullRefresh : ""}</span>
             </div>
             {bucketQ.isLoading && !bucketQ.data ? (
-              <p className="px-4 py-10 text-center text-sm text-[var(--dim)]">正在加载对话…</p>
+              <SkeletonRows rows={6} label="正在加载对话…" />
             ) : filtered.length === 0 ? (
               <Empty image={emptyChatPng} imageAlt="小聚聊天空状态" text={conversations.length === 0 ? t.noConv
+                : starredOnly ? "还没有星标对话。在会话顶部点 ☆ 即可星标，方便回头跟进。"
                 : tagFilter ? `没有带「${tagFilter}」标签的对话，点标签可取消筛选。`
                 : !showDemo && demoCount > 0 && visibleConversations.length === 0 && !search ? t.noRealConvDemoHidden
                 : t.noConvFilter}
@@ -4105,6 +4212,8 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                   <span className="flex items-baseline gap-2">
                     <span className="truncate text-[15px] font-semibold sm:text-sm">{c.visitorName}</span>
                     <MemberBadge settings={settings} name={c.visitorName} memberId={c.memberId} />
+                    {c.pinned && <span aria-label="已置顶" title="已置顶" className="shrink-0 text-[11px] font-semibold text-[var(--accent)]">置顶</span>}
+                    {c.starred && <span aria-label="已星标" title="已星标" className="shrink-0 text-[13px] leading-none text-amber-500">★</span>}
                     {c.priority === "紧急" && <Pill tone="red">紧急</Pill>}
                     {c.priority === "高" && <Pill tone="amber">高优先级</Pill>}
                     <span className="hidden shrink-0 rounded px-1 text-[10px] font-medium text-white sm:inline" style={{ background: STATUS_COLOR[c.status] }}>{t.status[c.status]}</span>
@@ -4169,6 +4278,20 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                   <p className="truncate text-xs text-[var(--dim)]">{t.channels[conv.channel] ?? conv.channel}{conv.assignee ? ` · ${t.handlingBy(conv.assignee)}` : ""}</p>
                 </div>
                 <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+                  <button aria-label={conv.pinned ? "取消置顶" : "置顶会话"} aria-pressed={conv.pinned}
+                    title={conv.pinned ? "取消置顶" : "置顶会话"}
+                    className={`flex h-9 shrink-0 items-center justify-center rounded-full border px-2.5 text-xs font-medium ${conv.pinned ? "border-[var(--accent)] bg-[var(--accent)]/10 text-[var(--accent)]" : "border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}
+                    onClick={() => update.mutate({ id: conv.id, pinned: !conv.pinned },
+                      { onSuccess: () => toast(conv.pinned ? "已取消置顶" : "会话已置顶") })}>
+                    置顶
+                  </button>
+                  <button aria-label={conv.starred ? "取消星标" : "星标会话"} aria-pressed={conv.starred}
+                    title={conv.starred ? "取消星标" : "星标会话"}
+                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full border text-base ${conv.starred ? "border-amber-400 bg-amber-500/10 text-amber-500" : "border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}
+                    onClick={() => update.mutate({ id: conv.id, starred: !conv.starred },
+                      { onSuccess: () => toast(conv.starred ? "已取消星标" : "会话已星标") })}>
+                    {conv.starred ? "★" : "☆"}
+                  </button>
                   <button aria-label="语音通话" title="语音通话" disabled={occupiedByOther}
                     className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--accent)] disabled:opacity-45"
                     onClick={() => setCallRequest({ type: "voice", nonce: Date.now() })}>
@@ -4434,7 +4557,9 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                 transferBusy={claimTransfer.isPending || returnTransfer.isPending}
                 onClaimTransfer={(id) => claimTransfer.mutate(id)}
                 onReturnTransfer={(id) => returnTransfer.mutate(id)}
-                pendingImages={imageSender.pending} />
+                pendingImages={imageSender.pending}
+                onQuote={(q) => setQuote(q)}
+                onRecall={(id) => recall.mutate(id)} />
               <div ref={composerKb.ref} style={composerKb.inset ? { paddingBottom: `calc(${composerKb.inset}px + 0.75rem)` } : undefined}
                 className="shrink-0 border-t border-[var(--border)] bg-[var(--surface)] p-3 pb-safe max-md:px-3 max-md:pt-2">
                 <ComposerTools conversationId={conv.id} role="agent" peerName={conv.visitorName}
@@ -4570,6 +4695,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                     <option value="platform">{t.simulatePlatform}</option>
                   </select>
                 </div>
+                {quote && <QuoteBar quote={quote} onCancel={() => setQuote(null)} />}
                 <div className="flex items-end gap-2">
                   <button className={`${ghostCls} max-md:hidden`} disabled={occupiedByOther} onClick={() => setShowPhrases(!showPhrases)} aria-expanded={showPhrases}>{t.phrases}</button>
                   <textarea {...FIELDS.agentSend.body} aria-label={t.replyAria} className={`${inputCls} max-h-28 flex-1 resize-none max-md:h-11 max-md:rounded-full max-md:border-transparent max-md:bg-[var(--surface2)] max-md:px-4 max-md:py-2.5 max-md:text-base`} rows={2} value={draft}
@@ -4683,6 +4809,186 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   );
 }
 
+
+/* 内部备注：只对客服可见（访客端永不下发）；输入 @客服姓名 对方收站内通知。
+   点姓名 chip 直接插入 @，避免打错名字导致通知发不出。 */
+function InternalNotes({ conversationId, settings, currentUser, toast, invalidate }: {
+  conversationId: number; settings: Settings; currentUser: CurrentUser;
+  toast: (t: string) => void; invalidate: () => void;
+}) {
+  const { locale } = useLocale();
+  const [body, setBody] = useState("");
+  const q = useQuery({
+    queryKey: ["internalNotes", conversationId],
+    queryFn: () => api.listInternalNotes({ conversationId }),
+    refetchInterval: 10000,
+  });
+  const add = useMutation({
+    mutationFn: () => api.addInternalNote({ conversationId, body: body.trim() }),
+    onSuccess: (r) => {
+      setBody("");
+      toast(r.mentions.length ? `内部备注已保存，已通知 ${r.mentions.join("、")}` : "内部备注已保存");
+      invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "保存失败，请重试"),
+  });
+  const del = useMutation({
+    mutationFn: (id: number) => api.deleteInternalNote({ id }),
+    onSuccess: () => { toast("内部备注已删除"); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "删除失败，请重试"),
+  });
+  const colleagues = settings.agents.filter((a) => a.name !== currentUser.agentName);
+  return (
+    <section aria-label="内部备注" className="rounded-xl border border-dashed border-[var(--border)] p-3">
+      <p className="flex items-center gap-2 text-xs font-semibold text-[var(--dim)]">
+        内部备注<Pill tone="gray">访客不可见</Pill>
+      </p>
+      {q.isLoading ? (
+        <p role="status" className="mt-2 text-[13px] text-[var(--dim)]">正在加载内部备注…</p>
+      ) : q.isError ? (
+        <p role="alert" className="mt-2 text-[13px] text-[var(--danger)]">
+          内部备注加载失败。<button className="ml-1 font-medium underline" onClick={() => void q.refetch()}>重试</button>
+        </p>
+      ) : (q.data?.items.length ?? 0) === 0 ? (
+        <p className="mt-2 text-[13px] text-[var(--dim)]">暂无内部备注。记录跟进要点，或 @同事 请他协助。</p>
+      ) : (
+        <ul className="mt-2 space-y-2">
+          {q.data?.items.map((n) => (
+            <li key={n.id} className="rounded-lg bg-[var(--surface2)] px-3 py-2 text-[13px] leading-relaxed">
+              <span className="font-medium">{n.author}</span>
+              <span className="ml-1.5 text-[11px] text-[var(--dim)] num">{fmtTime(n.createdAt, locale)}</span>
+              {(currentUser.role === "admin" || n.author === currentUser.agentName) && (
+                <button aria-label="删除这条内部备注" className="float-right px-1 text-[var(--dim)] hover:text-[var(--danger)]"
+                  disabled={del.isPending} onClick={() => del.mutate(n.id)}>×</button>
+              )}
+              <span className="mt-0.5 block whitespace-pre-wrap break-words">{n.body}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {colleagues.length > 0 && (
+        <div className="mt-2.5 flex flex-wrap gap-1.5" aria-label="提及同事">
+          {colleagues.map((a) => (
+            <button key={a.name} className="rounded-full bg-[var(--accent)]/10 px-2 py-0.5 text-xs font-medium text-[var(--accent)]"
+              onClick={() => setBody((prev) => `${prev}${prev && !prev.endsWith(" ") ? " " : ""}@${a.name} `)}>
+              @{a.name}
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="mt-2 flex items-end gap-2">
+        <textarea aria-label="内部备注内容" className={`${inputCls} resize-none`} rows={2}
+          placeholder="写给同事看的备注，如：@同事 请帮忙核对订单"
+          value={body} onChange={(e) => setBody(e.target.value)} />
+        <button className={`${btnCls} shrink-0`} disabled={!body.trim() || add.isPending}
+          onClick={() => add.mutate()}>{add.isPending ? "保存中…" : "添加"}</button>
+      </div>
+    </section>
+  );
+}
+
+/* 拉黑访客（防骚扰）：两步确认 + 原因 + 时长。优先按会员标识/联系方式拦截，
+   两者都没有时按访客名拦截并明确提示误拦风险。解除在设置「访客黑名单」。 */
+function BlockVisitorPanel({ conv, toast, invalidate }: {
+  conv: Conv; toast: (t: string) => void; invalidate: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [reason, setReason] = useState("");
+  const [days, setDays] = useState(30);
+  const nameOnly = !conv.memberId.trim() && !conv.contact.trim();
+  const block = useMutation({
+    mutationFn: () => api.blockVisitor({ conversationId: conv.id, reason: reason.trim(), days }),
+    onSuccess: (r) => {
+      setOpen(false); setReason("");
+      toast(r.nameOnly
+        ? "已按访客名加入黑名单（同名访客可能被误拦，可在设置里解除）"
+        : "已加入黑名单，该访客不能再发起咨询");
+      invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "操作失败，请重试"),
+  });
+  if (!open) {
+    return (
+      <button className="w-full rounded-lg border border-[var(--danger)]/40 px-3 py-2 text-sm font-medium text-[var(--danger)]"
+        onClick={() => setOpen(true)}>拉黑该访客（防骚扰）</button>
+    );
+  }
+  return (
+    <section aria-label="拉黑该访客" className="space-y-2.5 rounded-xl border border-[var(--danger)]/40 bg-[var(--danger)]/5 p-3">
+      <p className="text-sm font-semibold text-[var(--danger)]">拉黑「{conv.visitorName}」？</p>
+      <p className="text-[13px] leading-relaxed text-[var(--dim)]">
+        {nameOnly
+          ? "该访客没有会员标识和联系方式，只能按访客名拦截，同名的其他访客也可能被拦。建议先让对方留下联系方式再拉黑。"
+          : `将按${conv.memberId.trim() ? "会员标识" : ""}${conv.memberId.trim() && conv.contact.trim() ? "与" : ""}${conv.contact.trim() ? "联系方式" : ""}拦截；被拦截后不能再发起对话，也不能在本会话发消息。`}
+        管理员可在设置「访客黑名单」里解除。
+      </p>
+      <Field label="拉黑原因（选填，内部可见）">
+        <input aria-label="拉黑原因" className={inputCls} placeholder="如：多次辱骂客服"
+          value={reason} onChange={(e) => setReason(e.target.value)} />
+      </Field>
+      <Field label="拦截时长">
+        <select aria-label="拦截时长" className={inputCls} value={days}
+          onChange={(e) => setDays(Number(e.target.value))}>
+          <option value={7}>7 天</option>
+          <option value={30}>30 天</option>
+          <option value={90}>90 天</option>
+          <option value={0}>长期</option>
+        </select>
+      </Field>
+      <div className="flex gap-2">
+        <button className="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+          disabled={block.isPending} onClick={() => block.mutate()}>
+          {block.isPending ? "处理中…" : "确认拉黑"}
+        </button>
+        <button className={ghostCls} onClick={() => setOpen(false)}>取消</button>
+      </div>
+    </section>
+  );
+}
+
+/* 设置页黑名单管理：全员可看，解除仅管理员 */
+function BlocklistSettings({ currentUser, toast, invalidate }: {
+  currentUser: CurrentUser; toast: (t: string) => void; invalidate: () => void;
+}) {
+  const { locale } = useLocale();
+  const q = useQuery({ queryKey: ["blocklist"], queryFn: () => api.listBlocklist({}) });
+  const unblock = useMutation({
+    mutationFn: (id: number) => api.unblockVisitor({ id }),
+    onSuccess: () => { toast("已解除拦截，该访客可重新咨询"); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "解除失败，请重试"),
+  });
+  const typeLabel = { member: "会员标识", contact: "联系方式", name: "访客名" } as const;
+  if (q.isLoading) return <SkeletonRows rows={3} label="正在加载黑名单…" />;
+  if (q.isError) return <ErrorState text="黑名单加载失败，请检查网络后重试。" onRetry={() => void q.refetch()} />;
+  const items = q.data?.items ?? [];
+  if (items.length === 0) {
+    return <Empty text="黑名单是空的。在工作台客户档案里点「拉黑该访客」即可拦截骚扰访客，被拦截者不能再发起咨询。" />;
+  }
+  return (
+    <ul className="divide-y divide-[var(--border)]">
+      {items.map((item) => (
+        <li key={item.id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 py-3">
+          <span className="min-w-0 flex-1">
+            <span className="flex flex-wrap items-center gap-2 text-sm font-medium">
+              {item.displayName || item.blockKey}
+              <Pill tone={item.keyType === "name" ? "amber" : "red"}>按{typeLabel[item.keyType]}拦截</Pill>
+            </span>
+            <span className="mt-0.5 block truncate text-xs text-[var(--dim)]">
+              {item.blockKey}{item.reason ? ` · ${item.reason}` : ""}
+              {item.createdBy ? ` · ${item.createdBy} 操作` : ""}
+              {` · ${fmtTime(item.createdAt, locale)}`}
+              {item.expiresAt ? ` · ${fmtTime(item.expiresAt, locale)} 到期` : " · 长期"}
+            </span>
+          </span>
+          {currentUser.role === "admin"
+            ? <button className={ghostCls} disabled={unblock.isPending} onClick={() => unblock.mutate(item.id)}>解除拦截</button>
+            : <span className="text-xs text-[var(--dim)]">解除需管理员</span>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function ProfileEditor({ conv, onSave }: { conv: Conv; onSave: (tags: string, note: string) => void }) {
   const { t } = useLocale();
   const [tags, setTags] = useState(conv.tags);
@@ -4720,20 +5026,32 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
   const [showLeave, setShowLeave] = useState(false);
   const [leaveText, setLeaveText] = useState("");
   const [rated, setRated] = useState(false);
+  const [rateScore, setRateScore] = useState(0);
+  const [rateComment, setRateComment] = useState("");
+  const [quote, setQuote] = useState<QuoteTarget | null>(null);
   const [callRequest, setCallRequest] = useState<CallRequest>(null);
   const imageSender = useImageSender(convId, "visitor", toast, invalidate);
   const transfersQ = useQuery({
     queryKey: ["chatTransfers", convId], enabled: convId != null,
-    queryFn: () => api.listChatTransfers({ conversationId: convId ?? 0 }),
+    queryFn: () => api.listChatTransfers({
+      conversationId: convId ?? 0,
+      visitorToken: storedVisitorToken(convId ?? 0),
+    }),
     refetchInterval: 3000, refetchIntervalInBackground: true,
   });
   const claimTransfer = useMutation({
-    mutationFn: (id: number) => api.claimChatTransfer({ transferId: id, claimerRole: "visitor" }),
+    mutationFn: (id: number) => api.claimChatTransfer({
+      transferId: id, claimerRole: "visitor",
+      visitorToken: storedVisitorToken(convId ?? 0),
+    }),
     onSuccess: () => { toast("已领取，等待打款到账"); invalidate(); },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "领取失败，请重试"),
   });
   const returnTransfer = useMutation({
-    mutationFn: (id: number) => api.returnChatTransfer({ transferId: id, role: "visitor" }),
+    mutationFn: (id: number) => api.returnChatTransfer({
+      transferId: id, role: "visitor",
+      visitorToken: storedVisitorToken(convId ?? 0),
+    }),
     onSuccess: () => { toast("已退回"); invalidate(); },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "退回失败，请重试"),
   });
@@ -4817,17 +5135,23 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [detailQ.isSuccess, convId]);
-  /* 访客通话令牌：老对话（v1.7.0 之前创建）本地没有令牌时补领一次；
-     新对话由 visitorStart 直接签发。补领失败不影响文字聊天。 */
+  /* 访客令牌：老对话（从未签发）本地没有令牌时补领一次；令牌过期
+     （详情拉取失败）时出示原令牌轮换续期。新对话由 visitorStart 签发。 */
   useEffect(() => {
-    if (convId == null || storedVisitorToken(convId)) return;
+    if (convId == null) return;
+    const stored = storedVisitorToken(convId);
+    if (stored && !detailQ.isError) return;
     let cancelled = false;
-    void api.getVisitorToken({ conversationId: convId }).then((r) => {
-      if (!cancelled && r.visitorToken) saveVisitorToken(convId, r.visitorToken);
-    }).catch(() => { /* 已发放/对话不存在时静默，通话会明确提示 */ });
+    void api.getVisitorToken({ conversationId: convId, visitorToken: stored })
+      .then((r) => {
+        if (!cancelled && r.visitorToken) {
+          saveVisitorToken(convId, r.visitorToken);
+          invalidate();
+        }
+      }).catch(() => { /* 凭证丢失/对话不存在时静默，发送会明确提示 */ });
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [convId]);
+  }, [convId, detailQ.isError]);
   const prevAssignee = useRef("");
   useEffect(() => {
     const a = conv?.assignee ?? "";
@@ -4861,12 +5185,23 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
       if (r.visitorToken) saveVisitorToken(r.id, r.visitorToken);
       emit("conversation:start", String(r.id)); emit("session:started", String(r.id)); invalidate();
     },
-    onError: () => toast(t.startFail),
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : t.startFail),
   });
   const send = useMutation({
-    mutationFn: (body: string) => api.visitorSend({ conversationId: convId ?? 0, body }),
-    onSuccess: (_r, body) => { emit("message", body.slice(0, 40)); invalidate(); },
-    onError: () => toast(t.sendFail),
+    mutationFn: (body: string) => api.visitorSend({
+      conversationId: convId ?? 0, body, quotedMessageId: quote?.id ?? 0,
+      visitorToken: storedVisitorToken(convId ?? 0),
+    }),
+    onSuccess: (_r, body) => { emit("message", body.slice(0, 40)); setQuote(null); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : t.sendFail),
+  });
+  const recall = useMutation({
+    mutationFn: (messageId: number) => api.recallMessage({
+      messageId, conversationId: convId ?? 0,
+      visitorToken: storedVisitorToken(convId ?? 0),
+    }),
+    onSuccess: () => { toast("消息已撤回"); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "撤回失败，请重试"),
   });
   const doSend = (text: string) => {
     if (!text.trim()) { toast(t.enterMsg); return; }
@@ -4875,17 +5210,27 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
     send.mutate(text.trim());
   };
   const endConv = useMutation({
-    mutationFn: () => api.updateConversation({ id: convId ?? 0, status: "closed" }),
+    mutationFn: () => api.updateConversation({
+      id: convId ?? 0, status: "closed",
+      visitorToken: storedVisitorToken(convId ?? 0),
+    }),
     onSuccess: () => { emit("conversation:end"); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : t.opFail),
   });
   const rate = useMutation({
-    mutationFn: (n: number) => api.updateConversation({ id: convId ?? 0, satisfaction: n }),
+    mutationFn: () => api.updateConversation({
+      id: convId ?? 0, satisfaction: rateScore,
+      satisfactionComment: rateComment.trim(),
+      visitorToken: storedVisitorToken(convId ?? 0),
+    }),
     onSuccess: () => { setRated(true); emit("rating:submitted"); toast(t.thanksRate); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : t.opFail),
   });
   const leave = useMutation({
     mutationFn: () => api.saveTicket({
       title: t.leaveTitle(name.trim() || t.defaultVisitorName), description: leaveText, contact,
       priority: "普通", status: "待处理", conversationId: convId,
+      visitorToken: storedVisitorToken(convId ?? 0),
     }),
     onSuccess: () => { setShowLeave(false); setLeaveText(""); emit("form:submitted", "留言表单"); toast(t.leaveSubmitted); invalidate(); },
     onError: () => toast(t.leaveFail),
@@ -4992,7 +5337,9 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                   transferBusy={claimTransfer.isPending || returnTransfer.isPending}
                   onClaimTransfer={(id) => claimTransfer.mutate(id)}
                   onReturnTransfer={(id) => returnTransfer.mutate(id)}
-                  pendingImages={imageSender.pending} />
+                  pendingImages={imageSender.pending}
+                  onQuote={(q) => setQuote(q)}
+                  onRecall={(id) => recall.mutate(id)} />
                 <div className={`shrink-0 border-t p-3 pb-safe-offset-3 max-md:px-3.5 ${dark ? "border-white/10" : "border-gray-100"}`}>
                   {send.isPending && <p role="status" className="mb-2 text-xs opacity-70">{t.aiReplying(settings.aiName)}</p>}
                   <ComposerTools conversationId={convId} role="visitor" peerName={conv?.assignee || t.agentFallback}
@@ -5014,13 +5361,26 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                     ))}
                   </div>
                   {conv?.status === "closed" && !rated && conv.satisfaction == null && (
-                    <div className="mb-2 flex items-center gap-1 text-sm">
-                      <span className="mr-1 text-xs opacity-70">{t.rateLabel}</span>
-                      {[1, 2, 3, 4, 5].map((n) => (
-                        <button key={n} aria-label={t.rateAria(n)} className="px-0.5 text-lg text-amber-400" onClick={() => rate.mutate(n)}>★</button>
-                      ))}
+                    <div className="mb-2 space-y-2 rounded-xl bg-[var(--surface2)] p-3">
+                      <div className="flex items-center gap-1 text-sm" role="radiogroup" aria-label={t.rateLabel}>
+                        <span className="mr-1 text-xs opacity-70">{t.rateLabel}</span>
+                        {[1, 2, 3, 4, 5].map((n) => (
+                          <button key={n} role="radio" aria-checked={rateScore === n} aria-label={t.rateAria(n)}
+                            className={`px-0.5 text-xl ${n <= rateScore ? "text-amber-400" : "text-[var(--dim)]/40"}`}
+                            onClick={() => setRateScore(n)}>★</button>
+                        ))}
+                        {rateScore > 0 && <span className="ml-1 text-xs text-[var(--dim)] num">{rateScore}/5</span>}
+                      </div>
+                      <input aria-label="评价留言（选填）" className={inputCls} maxLength={300}
+                        placeholder="一句话评价（选填），如：回复很快，问题解决了"
+                        value={rateComment} onChange={(e) => setRateComment(e.target.value)} />
+                      <button className={`${btnCls} w-full`} disabled={rateScore === 0 || rate.isPending}
+                        onClick={() => rate.mutate()}>
+                        {rate.isPending ? "提交中…" : "提交评价"}
+                      </button>
                     </div>
                   )}
+                  {quote && <QuoteBar quote={quote} onCancel={() => setQuote(null)} />}
                   <div className="flex items-end gap-2">
                     <textarea {...FIELDS.visitorSend.body} aria-label={t.inputMsgAria} className={`${inputCls} max-h-24 flex-1 resize-none max-md:h-11 max-md:rounded-full max-md:px-4 max-md:py-2.5 max-md:text-base ${dark ? "!bg-[#27334d] !text-white" : ""}`} rows={2}
                       value={draft} placeholder={send.isPending ? t.aiReplyingPh : t.inputMsgPh}
@@ -5443,7 +5803,9 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
       )}
       <div className="mt-4 space-y-2">
         {q.isLoading
-          ? <p className="py-10 text-center text-sm text-[var(--dim)]">{t.kbLoading}</p>
+          ? <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)]"><SkeletonRows rows={5} label={t.kbLoading} /></div>
+          : q.isError
+          ? <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)]"><ErrorState text="知识库加载失败，请检查网络后重试。" onRetry={() => void q.refetch()} /></div>
           : items.length === 0
           ? <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
               <Empty image={emptyKnowledgeImg} imageAlt="在图书馆查阅书籍" text={(q.data?.items.length ?? 0) === 0 ? t.kbEmpty : t.kbNoMatch}
@@ -5581,7 +5943,9 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
       )}
       <div className="mt-4 space-y-2">
         {q.isLoading
-          ? <p className="py-10 text-center text-sm text-[var(--dim)]">正在加载工单…</p>
+          ? <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)]"><SkeletonRows rows={5} label="正在加载工单…" /></div>
+          : q.isError
+          ? <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)]"><ErrorState text="工单加载失败，请检查网络后重试。" onRetry={() => void q.refetch()} /></div>
           : items.length === 0
           ? <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)]"><Empty image={emptyTicketPng} imageAlt="小聚工单空状态" text={(q.data?.items.length ?? 0) === 0 ? "暂无工单。访客留言会自动生成工单，也可点右上角新建。" : demoCount > 0 && !showDemo && items.length === 0 && (q.data?.items ?? []).every((t) => t.isDemo) ? "暂无真实工单，演示工单已默认隐藏，勾选上方「显示演示工单」可查看。" : "没有符合筛选的工单。"} /></div>
           : items.map((t) => (
@@ -5822,6 +6186,7 @@ function Customers({ settings, conversations, open, toast, invalidate }: {
                 </span>
                 <span className="num">{t.custConvs(r.list.length)} · {fmtTime(r.latest.updatedAt, locale)}</span>
                 {r.latest.satisfaction != null && <span className="text-amber-500">{"★".repeat(r.latest.satisfaction)}</span>}
+                {r.latest.satisfactionComment && <span className="max-w-44 truncate" title={r.latest.satisfactionComment}>「{r.latest.satisfactionComment}」</span>}
               </span>
               <button className={`${ghostCls} shrink-0`} aria-expanded={timelineKey === r.key}
                 aria-label={`查看${r.name}的时间线`}
@@ -5930,12 +6295,13 @@ function VisitorMonitor({ toast, invalidate, openConversation }: {
         </select>
       </div>
       {visitorsQ.isError ? (
-        <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 text-center text-sm text-[var(--dim)]">
-          {t.vmLoadFail}
-          <button className={`${btnCls} ml-3`} onClick={() => void visitorsQ.refetch()}>{t.reload}</button>
+        <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+          <ErrorState text={t.vmLoadFail} onRetry={() => void visitorsQ.refetch()} />
         </div>
       ) : visitorsQ.isPending ? (
-        <p className="mt-4 px-1 text-sm text-[var(--dim)]">{t.loading}</p>
+        <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+          <SkeletonRows rows={4} label={t.loading} />
+        </div>
       ) : shown.length === 0 ? (
         <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)]">
           <Empty image={mascotMainImg} imageAlt="小聚" text={t.vmEmpty} />
@@ -6082,9 +6448,8 @@ function Stats({ currentUser }: { currentUser: CurrentUser }) {
         <div className="ml-auto">{rangeSwitch}</div>
       </div>
       {q.isError
-        ? <div className="px-6 py-16 text-center"><p className="text-sm text-[var(--dim)]">{t.statsLoadFail}</p>
-            <button className={`${btnCls} mt-4`} onClick={() => void q.refetch()}>{t.retry}</button></div>
-        : <p className="px-6 py-16 text-center text-sm text-[var(--dim)]">{t.statsLoading}</p>}
+        ? <ErrorState text={t.statsLoadFail} onRetry={() => void q.refetch()} />
+        : <SkeletonRows rows={6} label={t.statsLoading} />}
     </div>
   );
   // 核心指标卡：本期值 + 上期值 + 环比（百分比与绝对差值）+ 分母/样本数
@@ -7033,6 +7398,15 @@ function Funds({ currentUser, toast, invalidate }: {
   const afterQ = useQuery({ queryKey: ["afterSales"], queryFn: () => api.listAfterSales({}), refetchInterval: 10000 });
   const ledgerQ = useQuery({ queryKey: ["ledger"], queryFn: () => api.listLedger({}), refetchInterval: 10000 });
   const payQ = useQuery({ queryKey: ["payConfig"], queryFn: () => api.getPayConfig({}) });
+  /* 资金汇总（v2.0.0 getFundsSummary，预聚合全量口径，不受列表截断） */
+  const [summaryRange, setSummaryRange] = useState<"all" | "7d" | "30d">("all");
+  const summaryFrom = summaryRange === "all" ? ""
+    : new Date(Date.now() - (summaryRange === "7d" ? 7 : 30) * 86400000).toISOString();
+  const summaryQ = useQuery({
+    queryKey: ["fundsSummary", summaryRange],
+    queryFn: () => api.getFundsSummary({ from: summaryFrom, to: "" }),
+    refetchInterval: 10000,
+  });
   const transactions = txQ.data?.items ?? [];
   const afterSales = afterQ.data?.items ?? [];
   const ledgerItems = ledgerQ.data?.items ?? [];
@@ -7162,12 +7536,9 @@ function Funds({ currentUser, toast, invalidate }: {
     { key: "tx", label: "交易记录" }, { key: "after", label: "售后单" },
     { key: "ledger", label: "资金账本" }, { key: "pay", label: "支付配置" },
   ];
-  const loadingText = (label: string) => <p className="px-4 py-10 text-center text-sm text-[var(--dim)]">{label}加载中…</p>;
+  const loadingText = (label: string) => <SkeletonRows rows={4} label={`${label}加载中…`} />;
   const errorText = (label: string, retry: () => void) => (
-    <div className="px-4 py-10 text-center text-sm text-[var(--dim)]">
-      <p>{label}加载失败，请稍后重试。</p>
-      <button className={`${btnCls} mt-3`} onClick={retry}>重新加载</button>
-    </div>
+    <ErrorState text={`${label}加载失败，请稍后重试。`} onRetry={retry} />
   );
   return (
     <div className="mx-auto max-w-5xl px-4 pb-12 pt-safe">
@@ -7182,6 +7553,74 @@ function Funds({ currentUser, toast, invalidate }: {
         </div>
         <img src={guideTransferImg} alt="小聚资金流转引导图" className="hidden h-20 w-32 shrink-0 rounded-2xl object-cover sm:block" loading="lazy" />
       </div>
+      <section aria-label="资金汇总" className="mt-4 overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
+        <div className="flex flex-wrap items-center gap-2 px-4 pt-4">
+          <h2 className="min-w-0 flex-1 font-semibold">资金汇总</h2>
+          {([["all", "全部"], ["7d", "近 7 天"], ["30d", "近 30 天"]] as const).map(([key, label]) => (
+            <button key={key} aria-pressed={summaryRange === key} onClick={() => setSummaryRange(key)}
+              className={`min-h-9 rounded-full px-3 py-1.5 text-xs ${summaryRange === key ? "bg-[var(--accent)] font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}>
+              {label}
+            </button>
+          ))}
+        </div>
+        {summaryQ.isLoading ? loadingText("资金汇总")
+          : summaryQ.isError ? errorText("资金汇总", () => void summaryQ.refetch())
+          : !summaryQ.data || (summaryQ.data.totals.transactionCount === 0
+              && summaryQ.data.afterSales.length === 0 && summaryQ.data.ledger.length === 0
+              && summaryQ.data.chatTransfers.length === 0)
+            ? <Empty image={emptyStatsPng} imageAlt="小聚数据空状态" text="该范围内暂无资金数据。新增订单、售后、转账或红包后，汇总会出现在这里。" />
+            : (() => {
+              const d = summaryQ.data;
+              const txLabel = (v: string) => TX_STATUS_META[v as Transaction["status"]]?.label ?? v;
+              const afterLabel = (v: string) => AFTERSALE_STATUS_META[v as AfterSale["status"]]?.label ?? v;
+              const ledgerLabel = (v: string) => LEDGER_TYPE_LABEL[v as LedgerItem["refType"]] ?? v;
+              const chatStatus: Record<string, string> = {
+                pending: "待领取", claimed: "已领取", returned: "已退回",
+                expired: "已过期", paid: "已支付", failed: "失败",
+              };
+              const cards: { title: string; headline: string; sub: string; rows: string[] }[] = [
+                {
+                  title: "订单",
+                  headline: yuan(d.totals.transactionAmountCents),
+                  sub: `共 ${d.totals.transactionCount} 笔`,
+                  rows: d.transactions.map((x) => `${txLabel(x.status)} ${x.count} 笔 · ${yuan(x.amountCents)}`),
+                },
+                {
+                  title: "售后（已完成）",
+                  headline: yuan(d.totals.afterSaleCompletedCents),
+                  sub: `共 ${d.afterSales.reduce((a, x) => a + x.count, 0)} 单`,
+                  rows: d.afterSales.map((x) => `${x.type === "refund" ? "退款" : x.type === "deduction" ? "扣款" : x.type}·${afterLabel(x.status)} ${x.count} 单 · ${yuan(x.amountCents)}`),
+                },
+                {
+                  title: "账本（已完成）",
+                  headline: `入 ${yuan(d.totals.ledgerInCompletedCents)} / 出 ${yuan(d.totals.ledgerOutCompletedCents)}`,
+                  sub: `共 ${d.ledger.reduce((a, x) => a + x.count, 0)} 条`,
+                  rows: d.ledger.map((x) => `${ledgerLabel(x.refType)}·${x.direction === "in" ? "入账" : "出账"}·${afterLabel(x.status)} ${x.count} 条 · ${yuan(x.amountCents)}`),
+                },
+                {
+                  title: "聊天转账/红包（已支付）",
+                  headline: yuan(d.totals.chatTransferPaidCents),
+                  sub: `共 ${d.chatTransfers.reduce((a, x) => a + x.count, 0)} 笔`,
+                  rows: d.chatTransfers.map((x) => `${x.kind === "redpacket" ? "红包" : "转账"}·${chatStatus[x.status] ?? x.status} ${x.count} 笔 · ${yuan(x.amountCents)}`),
+                },
+              ];
+              return (
+                <div className="grid gap-3 p-4 sm:grid-cols-2">
+                  {cards.map((card) => (
+                    <div key={card.title} className="rounded-xl bg-[var(--surface2)] p-3.5">
+                      <p className="text-xs text-[var(--dim)]">{card.title} · {card.sub}</p>
+                      <p className="num mt-1 text-lg font-bold">{card.headline}</p>
+                      {card.rows.length === 0
+                        ? <p className="mt-1.5 text-xs text-[var(--dim)]">暂无记录</p>
+                        : <ul className="mt-1.5 space-y-0.5 text-xs leading-relaxed text-[var(--dim)]">
+                            {card.rows.map((row) => <li key={row}>{row}</li>)}
+                          </ul>}
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
+      </section>
       <div className="scrollx-hide mt-4 flex gap-1.5 overflow-x-auto" role="tablist" aria-label="交易资金分区">
         {tabs.map((item) => (
           <button key={item.key} role="tab" aria-selected={tab === item.key} onClick={() => setTab(item.key)}
@@ -7505,7 +7944,7 @@ function Funds({ currentUser, toast, invalidate }: {
 }
 
 /* ---------------- 设置 ---------------- */
-type SettingsGroupKey = "basic" | "security" | "channels" | "team" | "skillGroups" | "accounts" | "quickLogin" | "members" | "sla" | "macros" | "triggers" | "tools" | "phrases" | "demo" | "update";
+type SettingsGroupKey = "basic" | "security" | "channels" | "team" | "skillGroups" | "accounts" | "quickLogin" | "members" | "sla" | "macros" | "triggers" | "tools" | "phrases" | "demo" | "update" | "blocklist";
 const SETTINGS_GROUPS: { key: SettingsGroupKey; label: string }[] = [
   { key: "basic", label: "基础与聊天窗口" },
   { key: "security", label: "个人 · 账号与安全" },
@@ -7521,6 +7960,7 @@ const SETTINGS_GROUPS: { key: SettingsGroupKey; label: string }[] = [
   { key: "tools", label: "AI HTTP 工具" },
   { key: "demo", label: "演示数据" },
   { key: "phrases", label: "快捷话术" },
+  { key: "blocklist", label: "访客黑名单" },
   { key: "update", label: "检查更新" },
 ];
 
@@ -8174,9 +8614,27 @@ function QuickLoginSettings({ form, setForm, settings, header, toast, invalidate
       {header}
       <p className="text-sm leading-relaxed text-[var(--dim)]">
         开关即时生效：关闭的渠道不会出现在登录页。凭证改完点「保存本组」；
-        渠道开启但凭证未配齐时，登录页点击图标会提示未配置。第三方首次登录会自动在成员管理中
-        建一条普通客服成员（可改名、改角色），并遵守坐席上限与角色权限。
+        渠道开启但凭证未配齐时，登录页点击图标会提示未配置。
       </p>
+      <div className="flex flex-wrap items-center gap-3 rounded-2xl bg-[var(--surface2)] p-4">
+        <div className="min-w-0 flex-1">
+          <p className="flex flex-wrap items-center gap-1.5 font-semibold">
+            开放注册
+            {statusBadge(form.allowOpenRegistration, "已开启", "已关闭（推荐）")}
+          </p>
+          <p className="mt-0.5 text-[13px] leading-relaxed text-[var(--dim)]">
+            关闭时陌生人不能自助注册为客服，微信/QQ 首次快捷登录也不会自动开通成员，
+            请在成员管理中建号；开启后注册/首次快捷登录即开通普通客服。改完点「保存本组」生效。
+          </p>
+        </div>
+        <button role="switch" aria-checked={form.allowOpenRegistration}
+          aria-label="开放注册开关"
+          onClick={() => setForm({ ...form, allowOpenRegistration: !form.allowOpenRegistration })}
+          className={`relative h-7 w-12 shrink-0 rounded-full transition-colors ${
+            form.allowOpenRegistration ? "bg-[var(--accent)]" : "bg-gray-300 dark:bg-gray-600"}`}>
+          <span aria-hidden className={`absolute top-0.5 h-6 w-6 rounded-full bg-white shadow transition-all ${form.allowOpenRegistration ? "left-[22px]" : "left-0.5"}`} />
+        </button>
+      </div>
 
       <div className="space-y-3 rounded-2xl bg-[var(--surface2)] p-4">
         {channelHeader("wechat", "微信",
@@ -9111,6 +9569,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
     macros: false,
     triggers: false,
     update: false,
+    blocklist: false,
   };
   const dirtyGroups = SETTINGS_GROUPS.filter((g) => dirty[g.key]);
   const anyDirty = dirtyGroups.length > 0;
@@ -9649,6 +10108,12 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
             <li className="text-sm text-[var(--dim)]">暂无{PHRASE_SCOPE_LABEL[phraseScopeFilter === "personal" ? "personal" : "team"]}，在上方新建时把范围选为{phraseScopeFilter === "personal" ? "「个人话术」" : "「团队话术」"}即可。</li>
           )}
         </ul>
+      </section>
+
+      <section id="settings-blocklist" aria-label="访客黑名单" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
+        {groupHeader("blocklist", "访客黑名单", false)}
+        <p className="text-sm text-[var(--dim)]">被拦截的访客不能再发起对话或继续发消息，访客侧只看到统一提示。在工作台客户档案里拉黑；解除拦截仅管理员。</p>
+        <BlocklistSettings currentUser={currentUser} toast={toast} invalidate={invalidate} />
       </section>
 
       <section id="settings-update" aria-label="检查更新" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">

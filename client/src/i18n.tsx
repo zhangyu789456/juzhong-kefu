@@ -391,9 +391,10 @@ const ZH = {
   docsIntroBefore: "这是",
   docsIntroMid: "自己的接入文档：网页一段 script 引入，再用 ",
   docsIntroAfter: " 命令对象控制聊天窗口。本系统不提供服务端 API、不提供消息回调，服务器不能主动调用客服系统；APP 离线通知当前未提供。",
-  docsVersion: "文档版本 1.9.0 · 更新日期 2026-12-11",
+  docsVersion: "文档版本 2.0.0 · 更新日期 2026-12-11",
   docsChangelogTitle: "变更记录",
   docsChangelog: [
+    "2.0.0（2026-12-11）：质检/资金预聚合与资金汇总页；黑名单、引用撤回、内部备注 @同事、置顶星标、满意度留言；安全加固（访客动作需 visitorToken、开放注册默认关、上传魔数/CSV 注入/SSE/SSRF 防护）；备份默认含上传文件 blobs 并异地双对象同步。行为变更：开放注册默认关、访客动作需令牌、备份含 blobs（可关）。",
     "1.9.0（2026-12-11）：统计预聚合（口径不变、数据量大时不再全表扫描）、跨会话/工单/知识库全文检索（中文分词索引）、备份异地同步到 S3 兼容存储（.env 配置后自动上传）；旧客户端协议不变。",
     "1.8.0（2026-12-11）：底层架构优化——核心表索引、并发模型重做、轮询增量同步、限流与超时、结构化日志、健康检查细化、自动备份、优雅停机、可选 SSE 实时通知（默认关）；SDK 契约不变。",
     "1.7.0（2026-12-10）：访客通话令牌鉴权；会话占用与抢接；实时访客监控与主动邀请；触发器三段式自动化（事件→条件→动作）与执行日志；智能质检全量（敏感词库、抽检规则、复核评分、报表导出）；知识库文档导入（txt/md/docx/pdf 解析预览、去重后确认导入）。",
@@ -1108,9 +1109,10 @@ const EN: Strings = {
   docsIntroBefore: "This is the integration guide for ",
   docsIntroMid: ": add one script tag to your web page, then control the chat window with the ",
   docsIntroAfter: " command objects. There is no server API and no message callback — your server cannot call the support system directly, and app offline notifications are not currently provided.",
-  docsVersion: "Docs version 1.9.0 · Updated 2026-12-11",
+  docsVersion: "Docs version 2.0.0 · Updated 2026-12-11",
   docsChangelogTitle: "Changelog",
   docsChangelog: [
+    "2.0.0 (2026-12-11): pre-aggregated quality/funds reporting with a funds summary; blocklist, quote/recall, internal notes with @mentions, pin/star, satisfaction comments; security hardening (visitorToken required for visitor actions, open registration off by default, upload magic-byte/CSV-injection/SSE/SSRF guards); backups now include uploaded blobs with dual-object off-site sync. Behaviour changes: open registration off by default, visitor actions need a token, backups include blobs (can be disabled).",
     "1.9.0 (2026-12-11): pre-aggregated statistics (same definitions, no full-table scans at scale), full-text search across conversations/tickets/knowledge base (Chinese-segmented index), and off-site backup sync to S3-compatible storage (auto-upload once configured in .env); old client protocol unchanged.",
     "1.8.0 (2026-12-11): architecture upgrade — core table indexes, a new concurrency model, incremental polling sync, rate limiting and timeouts, structured logs, detailed health checks, automatic backups, graceful shutdown, and optional SSE live notifications (off by default); the SDK contract is unchanged.",
     "1.7.0 (2026-12-10): visitor call tokens; conversation occupancy and takeover; live visitor monitoring with invites; trigger-based automation (event \u2192 conditions \u2192 actions) with execution logs; full quality inspection (sensitive-word library, sampling rules, review scores, reports with CSV export); knowledge-base document import from txt/md/docx/pdf with preview and deduplication.",

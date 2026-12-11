@@ -30,6 +30,11 @@ export const conversations = sqliteTable("conversations", {
   tags: text("tags").notNull().default(""),
   note: text("note").notNull().default(""),
   satisfaction: integer("satisfaction"),
+  // 满意度留言（迁移 0024）：访客评分时可选填的一句话评价
+  satisfactionComment: text("satisfaction_comment").notNull().default(""),
+  // 置顶/星标（迁移 0024）：团队共享标记，置顶会话在列表排最前
+  pinned: integer("pinned").notNull().default(0),
+  starred: integer("starred").notNull().default(0),
   sourcePage: text("source_page").notNull().default(""),
   // 指定技能组单独存放，不再塞进客户备注 note
   routingGroup: text("routing_group").notNull().default(""),
@@ -65,6 +70,13 @@ export const messages = sqliteTable("messages", {
   failureReason: text("failure_reason").notNull().default(""),
   // AI 回答依据来源（如「知识库：退款政策」）；未命中知识条目时为空字符串，不编造来源
   sourceRef: text("source_ref").notNull().default(""),
+  // 引用回复（迁移 0024）：被引用消息 id + 发送时快照（正文截断/发送方），
+  // 原消息被撤回时快照一并清空，不留已撤回内容
+  quotedMessageId: integer("quoted_message_id"),
+  quotedBody: text("quoted_body").notNull().default(""),
+  quotedSender: text("quoted_sender").notNull().default(""),
+  // 撤回时间（迁移 0024）：非空表示已撤回，正文已清空、只显示「已撤回」
+  recalledAt: integer("recalled_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 
@@ -511,7 +523,7 @@ export const agentNotifications = sqliteTable("agent_notifications", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   agentName: text("agent_name").notNull(),
   conversationId: integer("conversation_id"),
-  type: text("type", { enum: ["takeover", "released"] }).notNull(),
+  type: text("type", { enum: ["takeover", "released", "mention"] }).notNull(),
   title: text("title").notNull(),
   body: text("body").notNull().default(""),
   isRead: integer("is_read").notNull().default(0),
@@ -557,5 +569,29 @@ export const triggerLogs = sqliteTable("trigger_logs", {
   matchedConditions: text("matched_conditions").notNull().default(""),
   actions: text("actions").notNull().default("[]"),
   status: text("status", { enum: ["success", "partial", "failed"] }).notNull().default("success"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 访客黑名单（迁移 0024）：防骚扰拦截。key_type=member/contact/name，
+// block_key 为归一化值（去空白、联系方式小写）；expires_at 空=长期。
+export const visitorBlocklist = sqliteTable("visitor_blocklist", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  keyType: text("key_type", { enum: ["member", "contact", "name"] }).notNull().default("name"),
+  blockKey: text("block_key").notNull(),
+  displayName: text("display_name").notNull().default(""),
+  reason: text("reason").notNull().default(""),
+  createdBy: text("created_by").notNull().default(""),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 会话内部备注（迁移 0024）：只对客服可见；mentions 为被 @ 的客服姓名
+// （逗号分隔），被 @ 者经 agent_notifications 收到站内通知。
+export const internalNotes = sqliteTable("internal_notes", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  conversationId: integer("conversation_id").notNull(),
+  author: text("author").notNull().default(""),
+  body: text("body").notNull(),
+  mentions: text("mentions").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });

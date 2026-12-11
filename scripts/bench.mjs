@@ -9,7 +9,8 @@
  * 种子（幂等）：200 个进行中对话 × 每对话 100 条消息 + 100 条知识库，
  * 直接写 SQLite（只用于压测库，切勿对生产库执行）。
  * 负载：20 坐席每 3 秒轮询对话列表+详情、每 6 秒回复一条；
- *       50 访客每 2 秒发一条消息、每 3 秒轮询详情。
+ *       50 访客每 2 秒发一条消息（v2.0.0 带 visitorToken）、每 3 秒轮询详情；
+ *       5 路每 5 秒轮换全文检索/统计/资金汇总/质检报表。
  * 输出：各动作请求数/错误数/p50/p95/平均响应字节，及总吞吐与总流量。
  * --incremental 时轮询带增量游标（v1.8.0+），与全量轮询对比流量。
  */
@@ -54,6 +55,8 @@ const CONVS = 200, MSGS_PER_CONV = 100, AGENTS = 20, VISITORS = 50;
   } else {
     console.log(`[seed] 已有 ${n} 个对话，跳过种子`);
   }
+  // v2.0.0：访客令牌只签发一次，压测重跑前清掉旧令牌以便重新补发（仅压测库）
+  try { db.exec("DELETE FROM visitor_tokens"); } catch { /* 老库无此表 */ }
   db.close();
 }
 
@@ -74,7 +77,7 @@ async function call(action, args) {
     const text = await res.text();
     const ms = performance.now() - t0;
     let data = null, ok = res.ok;
-    try { const j = JSON.parse(text); data = j.data ?? null; if (j.error) ok = false; } catch { ok = false; }
+    try { const j = JSON.parse(text); data = j.data ?? null; if (j.error) { ok = false; if (!call.seenErr?.has(action)) { (call.seenErr ??= new Set()).add(action); console.log(`[err] ${action}: ${res.status} ${j.error}`); } } } catch { ok = false; }
     record(action, ms, text.length, ok);
     return data;
   } catch {
@@ -135,10 +138,13 @@ async function agentLoop(idx) {
 async function visitorLoop(idx) {
   await sleep(jitter());
   const cid = convIds[idx % convIds.length];
+  // v2.0.0 访客动作须带 visitorToken：种子对话从未签发，先补发一次
+  const tk = await call("getVisitorToken", { conversationId: cid, visitorToken: "" });
+  const visitorToken = tk?.visitorToken ?? "";
   let cursor = 0, tick = 0;
   while (Date.now() < deadline) {
     const t0 = Date.now();
-    await call("visitorSend", { conversationId: cid, body: `访客${idx}追问：我的订单到哪一步了？（${tick}）` });
+    await call("visitorSend", { conversationId: cid, visitorToken, body: `访客${idx}追问：我的订单到哪一步了？（${tick}）` });
     if (tick % 2 === 0 || tick === 0) {
       const dArgs = { sessionToken: token, id: cid };
       if (INCREMENTAL && cursor) dArgs.sinceMessageId = cursor;
@@ -150,10 +156,25 @@ async function visitorLoop(idx) {
   }
 }
 
+async function queryLoop(idx) {
+  await sleep(jitter());
+  let tick = idx;
+  while (Date.now() < deadline) {
+    const t0 = Date.now();
+    const pick = tick++ % 4;
+    if (pick === 0) await call("searchAll", { sessionToken: token, keyword: "退款" });
+    else if (pick === 1) await call("stats", { sessionToken: token, range: "30d", timeZone: "Asia/Shanghai" });
+    else if (pick === 2) await call("getFundsSummary", { sessionToken: token, from: "", to: "" });
+    else await call("getQualityReport", { sessionToken: token, agent: "", group: "", from: "", to: "" });
+    await sleep(Math.max(0, 5000 - (Date.now() - t0)));
+  }
+}
+
 const t0 = Date.now();
 await Promise.all([
   ...Array.from({ length: AGENTS }, (_, i) => agentLoop(i)),
   ...Array.from({ length: VISITORS }, (_, i) => visitorLoop(i)),
+  ...Array.from({ length: 5 }, (_, i) => queryLoop(i)),
 ]);
 const elapsed = (Date.now() - t0) / 1000;
 const pct = (arr, p) => {
@@ -161,7 +182,7 @@ const pct = (arr, p) => {
   return s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))] ?? 0;
 };
 let totalN = 0, totalErr = 0, totalBytes = 0;
-console.log(`\n=== ${LABEL}（${elapsed.toFixed(1)}s，${AGENTS} 坐席轮询 + ${VISITORS} 访客发消息）===`);
+console.log(`\n=== ${LABEL}（${elapsed.toFixed(1)}s，${AGENTS} 坐席轮询 + ${VISITORS} 访客发消息 + 5 路搜索/统计）===`);
 console.log("action            n     err   p50ms   p95ms   avgKB");
 for (const [action, s] of [...stats.entries()].sort()) {
   totalN += s.n; totalErr += s.err; totalBytes += s.bytes;
