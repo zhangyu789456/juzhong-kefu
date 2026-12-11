@@ -7,7 +7,7 @@
 // `verbatimModuleSyntax: true`, dropping `type` is a compile error.
 
 import type { Actions } from "../../server/src/actions";
-import { createActionClient } from "./sdk-client";
+import { createActionClient, type ApiResponse } from "./sdk-client";
 
 /* 登录会话令牌：记住登录时存 localStorage（刷新/重开保持），
    不记住时存 sessionStorage（关标签页失效）。每次动作请求自动带上，
@@ -79,3 +79,122 @@ export const api = new Proxy(rawApi, {
 //
 // They are defined in "./sdk-client".
 export type { ApiRequest, ApiResponse } from "./sdk-client";
+
+/* ================= v1.8.0 增量同步层 =================
+   轮询不再每次全量拉取：对话列表带 sinceUpdatedAt 只收变更行，
+   对话详情带 sinceMessageId/sinceEventId 只收新消息/新事件，
+   本地按 id 合并后返回与全量相同的形状，页面代码无感知。
+   每 30 秒强制全量校准一次（覆盖删除、占用状态随时间变化、消息状态编辑等
+   增量带不到的变更）；老服务端不返回 sync 字段时自动退回全量行为。 */
+type ConvListResult = ApiResponse<typeof api, "listConversations">;
+type ConvDetailResult = ApiResponse<typeof api, "getConversation">;
+const FULL_REFRESH_MS = 30000;
+
+type ListCache = {
+  rows: Map<number, ConvListResult["conversations"][number]>;
+  since: number;
+  lastFull: number;
+};
+const listCaches = new Map<string, ListCache>();
+
+export async function listConversationsSync(
+  args: { bucket?: "mine" | "waiting" | "all" | "snoozed" | "closed"; tag?: string } = {},
+): Promise<ConvListResult> {
+  const bucket = args.bucket ?? "all";
+  const tag = args.tag ?? "";
+  const key = `${storedSessionToken()}|${bucket}|${tag}`;
+  let cache = listCaches.get(key);
+  const full = !cache || Date.now() - cache.lastFull > FULL_REFRESH_MS;
+  const res = await api.listConversations({
+    bucket, tag, sinceUpdatedAt: full ? 0 : (cache?.since ?? 0),
+    includeSearchText: full,
+  });
+  if (!res.sync) { // 老服务端：无增量协议，原样返回
+    listCaches.delete(key);
+    return res;
+  }
+  if (!full && res.sync.truncated) { // 变更太多被截断：强制全量重拉
+    listCaches.delete(key);
+    return listConversationsSync(args);
+  }
+  if (full || !cache) {
+    cache = { rows: new Map(), since: 0, lastFull: Date.now() };
+    listCaches.set(key, cache);
+  }
+  for (const id of res.removedIds ?? []) cache.rows.delete(id);
+  for (const c of res.conversations) {
+    const old = cache.rows.get(c.id);
+    // 增量行不带 searchText：保留旧值并拼上最新消息，本地搜索不丢内容
+    if (old && !c.searchText) {
+      c.searchText = `${old.searchText} ${c.lastMessage}`.slice(-4000);
+    }
+    cache.rows.set(c.id, c);
+  }
+  cache.since = res.sync.serverTime;
+  const conversations = [...cache.rows.values()]
+    .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : b.id - a.id))
+    .slice(0, 200);
+  return { conversations, removedIds: [], sync: res.sync };
+}
+
+type DetailCache = {
+  messages: Map<number, ConvDetailResult["messages"][number]>;
+  events: Map<number, ConvDetailResult["events"][number]>;
+  lastMessageId: number;
+  lastEventId: number;
+  lastFull: number;
+};
+const detailCaches = new Map<string, DetailCache>();
+
+export async function getConversationSync(
+  id: number,
+  visitorToken = "",
+): Promise<ConvDetailResult> {
+  const key = `${storedSessionToken()}|${visitorToken}|${id}`;
+  let cache = detailCaches.get(key);
+  const full = !cache || Date.now() - cache.lastFull > FULL_REFRESH_MS;
+  const res = await api.getConversation({
+    id,
+    visitorToken,
+    sinceMessageId: full ? 0 : (cache?.lastMessageId ?? 0),
+    sinceEventId: full ? 0 : (cache?.lastEventId ?? 0),
+  });
+  if (!res.sync || !res.conversation) {
+    detailCaches.delete(key);
+    return res;
+  }
+  if (full || !cache) {
+    cache = { messages: new Map(), events: new Map(), lastMessageId: 0, lastEventId: 0, lastFull: Date.now() };
+    detailCaches.set(key, cache);
+  }
+  for (const m of res.messages) cache.messages.set(m.id, m);
+  for (const e of res.events) cache.events.set(e.id, e);
+  cache.lastMessageId = Math.max(cache.lastMessageId, res.sync.lastMessageId);
+  cache.lastEventId = Math.max(cache.lastEventId, res.sync.lastEventId);
+  const messages = [...cache.messages.values()].sort((a, b) => a.id - b.id).slice(-1000);
+  const events = [...cache.events.values()].sort((a, b) => b.id - a.id).slice(0, 100);
+  return { ...res, messages, events };
+}
+
+/* SSE 实时通知（服务端 SSE_ENABLED=true 才有；默认关时连接直接失败并关闭，
+   轮询照常）。连上后收到 invalidate 立即刷新，轮询间隔可放宽（见 App）。 */
+let sseConnected = false;
+export function isSseConnected(): boolean { return sseConnected; }
+export function connectSse(onInvalidate: () => void): () => void {
+  const token = storedSessionToken();
+  if (!token || typeof EventSource === "undefined") return () => {};
+  const es = new EventSource(`./events?token=${encodeURIComponent(token)}`);
+  let opened = false;
+  let errors = 0;
+  es.addEventListener("ready", () => { opened = true; sseConnected = true; });
+  es.addEventListener("invalidate", () => onInvalidate());
+  es.onerror = () => {
+    errors++;
+    // 从未连上（服务端未开启 SSE）或连续失败：关闭，不让 EventSource 无限重连
+    if (!opened || errors > 3) {
+      sseConnected = false;
+      es.close();
+    }
+  };
+  return () => { sseConnected = false; es.close(); };
+}

@@ -1,5 +1,5 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "./sdk";
-import { and, asc, desc, eq, inArray, lt } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, lt, sql } from "drizzle-orm";
 import { updateContracts } from "./privileged";
 import * as schema from "./schema";
 import {
@@ -233,11 +233,18 @@ const defaultSettings: Settings = {
   occupancyTimeoutMinutes: 10,
 };
 
+/* v1.8.0：设置缓存。loadSettings 在几乎每个动作里被调用（轮询路径多次），
+   原实现每次都 JSON.parse + zod 全量校验整份设置。按原始 JSON 串比对缓存，
+   命中直接克隆返回；persistSettings 写入时失效。克隆防调用方就地改坏缓存。 */
+let settingsCache: { raw: string; parsed: Settings } | null = null;
 async function loadSettings(ctx: Ctx): Promise<Settings> {
   const db = ctx.db<typeof schema>();
   const rows = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
   const row = rows[0];
-  if (!row) return defaultSettings;
+  if (!row) return structuredClone(defaultSettings);
+  if (settingsCache && settingsCache.raw === row.data) {
+    return structuredClone(settingsCache.parsed);
+  }
   try {
     const raw = JSON.parse(row.data) as Record<string, unknown>;
     if (Array.isArray(raw.agents)) {
@@ -247,16 +254,18 @@ async function loadSettings(ctx: Ctx): Promise<Settings> {
       });
     }
     const parsed = settingsSchema.safeParse({ ...defaultSettings, ...raw });
-    if (!parsed.success) return defaultSettings;
+    if (!parsed.success) return structuredClone(defaultSettings);
     // 支付配置以 settings 表三列为准（loadPayConfig），JSON 里不存密钥、也不作数
     parsed.data.payProvider = "none";
     parsed.data.payMerchantId = "";
     parsed.data.payApiKey = "";
     parsed.data.hasPayApiKey = false;
     // 旧默认名「在线客服」是占位名，统一显示为品牌名「聚众客服」；用户自设的其他名称不受影响
-    return parsed.data.brandName === "在线客服" ? { ...parsed.data, brandName: "聚众客服" } : parsed.data;
+    const result = parsed.data.brandName === "在线客服" ? { ...parsed.data, brandName: "聚众客服" } : parsed.data;
+    settingsCache = { raw: row.data, parsed: result };
+    return structuredClone(result);
   } catch {
-    return defaultSettings;
+    return structuredClone(defaultSettings);
   }
 }
 
@@ -266,6 +275,7 @@ async function persistSettings(ctx: Ctx, s: Settings) {
   const existing = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
   if (existing[0]) await db.update(schema.settings).set({ data }).where(eq(schema.settings.id, 1));
   else await db.insert(schema.settings).values({ id: 1, data });
+  settingsCache = null; // v1.8.0：写入后失效设置缓存
 }
 
 /* 账号安全：登录密码只存 PBKDF2-SHA256 哈希（随机盐 + 12 万次迭代），
@@ -344,10 +354,14 @@ return bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
 }
 /* 账号表为空时内置默认管理员（真实建行、密码哈希存库），关联第一位坐席姓名，
 这样接待/工单/话术的既有归属口径不变。已有账号时不重复创建。 */
+/* v1.8.0：确认过账号表非空后进程内缓存，requireAuth 不再每次多查一遍；
+   账号被全部删除的极端情况重启即恢复（删除动作本身要求登录，不会删到空后继续用）。 */
+let defaultAdminEnsured = false;
 async function ensureDefaultAdmin(ctx: Ctx): Promise<void> {
+if (defaultAdminEnsured) return;
 const db = ctx.db<typeof schema>();
 const existing = await db.select({ id: schema.accounts.id}).from(schema.accounts).limit(1);
-if (existing.length > 0) return;
+if (existing.length > 0) { defaultAdminEnsured = true; return; }
 const s = await loadSettings(ctx);
 await db.insert(schema.accounts).values({
 username: DEFAULT_ADMIN_USERNAME,
@@ -361,13 +375,17 @@ agentName: s.agents[0]?.name?? "管理员",
 phone: s.accountPhone,
 email: s.accountEmail,
 });
+defaultAdminEnsured = true;
 }
 async function findAccountByLogin(ctx: Ctx, login: string): Promise<AccountRow | null> {
 const db = ctx.db<typeof schema>();
 const value = login.trim();
-const rows = await db.select().from(schema.accounts).limit(500);
 const lower = value.toLowerCase();
-return rows.find((a) => a.username.toLowerCase() === lower || a.phone === value || a.email.toLowerCase() === lower)?? null;
+/* v1.8.0：按用户名/手机/邮箱走索引查（0022 迁移补了 phone/email 索引），
+   不再把账号表拉 500 行到内存里逐个比对。 */
+const rows = await db.select().from(schema.accounts).where(
+sql`lower(${schema.accounts.username}) = ${lower} OR ${schema.accounts.phone} = ${value} OR lower(${schema.accounts.email}) = ${lower}`).limit(1);
+return rows[0] ?? null;
 }
 async function createSession(ctx: Ctx, accountId: number, remember: boolean): Promise<string> {
 const db = ctx.db<typeof schema>();
@@ -411,7 +429,11 @@ if (account.mustChangePassword === 1 &&!opts.allowMustChange) {
 throw new Error("首次登录请先修改初始密码");
 }
 if (opts.admin && account.role!== "admin") throw new Error("只有管理员可以进行此操作");
+/* v1.8.0：lastSeenAt 节流——原实现每个已登录请求（含 3 秒轮询）都写一次库，
+   是轮询路径上最频繁的写。60 秒内只写一次，语义（最近活跃）不受影响。 */
+if (Date.now() - session.lastSeenAt.getTime() > 60000) {
 await db.update(schema.sessions).set({ lastSeenAt: new Date()}).where(eq(schema.sessions.id, session.id));
+}
 return account;
 }
 async function optionalAuth(ctx: Ctx, sessionToken: string): Promise<AccountRow | null> {
@@ -491,6 +513,9 @@ async function expireStaleInvites(ctx: Ctx, now: number, visitorId?: string): Pr
 /* 超过 3 分钟无心跳的访客视为离开：记离开事件、其待回应邀请过期、删会话行。
    历史只留在 visitor_events，之后仍可凭 visitor_id 查历史访问记录。 */
 async function pruneOfflineVisitors(ctx: Ctx, now: number): Promise<void> {
+  return throttledLazyScan("pruneVisitors", () => pruneOfflineVisitorsInner(ctx, now), undefined);
+}
+async function pruneOfflineVisitorsInner(ctx: Ctx, now: number): Promise<void> {
   const db = ctx.db<typeof schema>();
   const stale = await db.select().from(schema.visitorSessions)
     .where(lt(schema.visitorSessions.lastSeenAt, new Date(now - VISITOR_OFFLINE_AFTER_MS))).limit(200);
@@ -1085,13 +1110,26 @@ const SENSITIVE_WORDS = [
   "私下转账", "加私人微信", "刷单返利", "博彩", "fuck", "shit", "bitch", "bastard",
 ];
 type SensitiveWordRow = { word: string; category: string };
+/* v1.8.0：敏感词表进程内缓存 10 秒（每条消息发送都要查一次，原实现直查库）；
+   词表增删改动作主动失效，管理员改完立即生效。 */
+let sensitiveWordsCache: { at: number; words: SensitiveWordRow[] } | null = null;
+function invalidateSensitiveWordsCache() { sensitiveWordsCache = null; }
 async function loadSensitiveWords(ctx: Ctx): Promise<SensitiveWordRow[]> {
+  if (sensitiveWordsCache && Date.now() - sensitiveWordsCache.at < 10000) {
+    return sensitiveWordsCache.words;
+  }
+  let words: SensitiveWordRow[];
   try {
     const db = ctx.db<typeof schema>();
     const rows = await db.select().from(schema.sensitiveWords).where(eq(schema.sensitiveWords.enabled, 1));
-    if (rows.length) return rows.map((r) => ({ word: r.word, category: r.category }));
-  } catch { /* 迁移未应用时回落内置词表 */ }
-  return SENSITIVE_WORDS.map((w) => ({ word: w, category: "内置" }));
+    words = rows.length
+      ? rows.map((r) => ({ word: r.word, category: r.category }))
+      : SENSITIVE_WORDS.map((w) => ({ word: w, category: "内置" }));
+  } catch { /* 迁移未应用时回落内置词表 */
+    words = SENSITIVE_WORDS.map((w) => ({ word: w, category: "内置" }));
+  }
+  sensitiveWordsCache = { at: Date.now(), words };
+  return words;
 }
 function matchSensitiveWords(words: SensitiveWordRow[], text: string): SensitiveWordRow[] {
   const lower = text.toLowerCase();
@@ -1325,7 +1363,26 @@ function ticketSlaState(t: typeof schema.tickets.$inferSelect, now = Date.now())
 }
 
 /* 会话暂停懒回流：已暂停且到期时间已过的会话，读取列表时自动恢复等待中并清空到期时间 */
+/* v1.8.0：懒扫描节流。暂停回流/等待超时/占用释放/访客离线清理原先在每次
+   列表轮询（每坐席每 3 秒）时全量扫一遍，多坐席时重复劳动且互相排队。
+   改为进程内每 3 秒最多真跑一次（并发调用共享同一次执行），
+   语义延迟上限 3 秒，与轮询周期同量级，不影响功能口径。 */
+const lazyScanState = new Map<string, { at: number; running: Promise<unknown> | null; last: unknown }>();
+function throttledLazyScan<T>(key: string, fn: () => Promise<T>, fallback: T): Promise<T> {
+  const now = Date.now();
+  const st = lazyScanState.get(key) ?? { at: 0, running: null, last: fallback };
+  lazyScanState.set(key, st);
+  if (st.running) return st.running as Promise<T>;
+  if (now - st.at < 3000) return Promise.resolve(st.last as T);
+  st.at = now;
+  st.running = fn().then((r) => { st.last = r; st.running = null; return r; },
+    (e) => { st.running = null; throw e; });
+  return st.running as Promise<T>;
+}
 async function reflowExpiredSnoozes(ctx: Ctx) {
+  return throttledLazyScan("reflow", () => reflowExpiredSnoozesInner(ctx), undefined);
+}
+async function reflowExpiredSnoozesInner(ctx: Ctx) {
   const db = ctx.db<typeof schema>();
   const rows = await db.select().from(schema.conversations)
     .where(eq(schema.conversations.status, "snoozed")).limit(500);
@@ -1428,6 +1485,9 @@ async function releaseStaleForConversation(ctx: Ctx, conv: ConvRow, s: Settings,
 }
 /* 批量懒释放：列表读取时扫一遍进行中的会话（与暂停回流同一口径）。 */
 async function releaseStaleOccupancy(ctx: Ctx): Promise<number[]> {
+  return throttledLazyScan("releaseStale", () => releaseStaleOccupancyInner(ctx), [] as number[]);
+}
+async function releaseStaleOccupancyInner(ctx: Ctx): Promise<number[]> {
   const db = ctx.db<typeof schema>();
   const s = await loadSettings(ctx);
   const activity = await agentActivityMap(ctx);
@@ -1908,8 +1968,19 @@ function assertCanAccept(s: Settings) {
 }
 /* 系统内置版本清单（自有文案）：当前版本、更新时间与历史更新记录。
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
-const CURRENT_VERSION_DATE = "2026-12-10";
+const CURRENT_VERSION_DATE = "2026-12-11";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "1.8.0", date: "2026-12-11",
+    notes: [
+      "底层架构优化：核心表补齐索引、请求并发模型重做（只读并行/按会话分锁），多坐席多访客下响应大幅提速",
+      "轮询增量同步：对话列表与详情只拉变更，流量与服务端负载显著下降；旧客户端全量协议保持兼容",
+      "请求限流与动作超时、结构化日志、健康检查细化（DB/磁盘/备份状态）、配置启动校验",
+      "自动备份：数据库定时一致性备份到 data/backups 并保留最近多份，恢复步骤见 README",
+      "优雅停机：PM2 重启时等待在途请求收尾再退出；可选 SSE 实时通知（默认关，.env 开启）",
+      "访客可凭与对话绑定的令牌读取自己的对话（内部字段不下发）；超过 500 条的对话详情改为返回最近 500 条",
+    ],
+  },
   {
     version: "1.7.0", date: "2026-12-10",
     notes: [
@@ -2951,6 +3022,9 @@ return { fired, didAutoReply, firedRules};
 wait_timeout 事件；同一轮等待只触发一次（dedupe_key 锚定等待起始时间）。
 与暂停回流同一机制、无定时任务：工作台 3 秒轮询即会带起扫描。 */
 async function checkWaitTimeouts(ctx: Ctx): Promise<void> {
+return throttledLazyScan("waitTimeouts", () => checkWaitTimeoutsInner(ctx), undefined);
+}
+async function checkWaitTimeoutsInner(ctx: Ctx): Promise<void> {
 const db = ctx.db<typeof schema>();
 const rules = await db.select().from(schema.triggerRules)
 .where(eq(schema.triggerRules.enabled, 1))
@@ -4089,13 +4163,20 @@ export const Actions = {
   }),
 
   listConversations: defineAction({
-    description: "列出对话（含最后一条消息预览），按最近更新倒序；bucket 可筛 mine 我负责的/waiting 等待中/all 全部/snoozed 已暂停/closed 已关闭，tag 按标签筛选；已暂停到期的会话读取时自动回流等待中",
+    description: "列出对话（含最后一条消息预览），按最近更新倒序；bucket 可筛 mine 我负责的/waiting 等待中/all 全部/snoozed 已暂停/closed 已关闭，tag 按标签筛选；已暂停到期的会话读取时自动回流等待中。v1.8.0 增量同步：传 sinceUpdatedAt（上次响应的 sync.serverTime）只返回此后变更的对话与移出当前筛选的 removedIds，客户端本地合并；不传或传 0 为全量（旧客户端行为不变）",
     request: z.object({
       sessionToken: sessionTokenField,
       bucket: z.enum(["mine", "waiting", "all", "snoozed", "closed"]).default("all"),
       tag: z.string().trim().max(60).default(""),
+      sinceUpdatedAt: z.number().int().min(0).default(0),
+      // 增量客户端可关掉 searchText（本地保留旧值拼接），省下每行最多 4000 字
+      includeSearchText: z.boolean().default(true),
     }),
-    response: z.object({ conversations: z.array(convOut) }),
+    response: z.object({
+      conversations: z.array(convOut),
+      removedIds: z.array(z.number()).optional(),
+      sync: z.object({ serverTime: z.number(), full: z.boolean(), truncated: z.boolean() }).optional(),
+    }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken);
       await reflowExpiredSnoozes(ctx);
@@ -4104,83 +4185,158 @@ export const Actions = {
       // 占用过期懒释放：离线/超时无操作的接待人先释放，会话回等待队列再列出
       await releaseStaleOccupancy(ctx);
       const db = ctx.db<typeof schema>();
-      let rows = await db.select().from(schema.conversations).orderBy(desc(schema.conversations.updatedAt)).limit(200);
-      if (args.bucket === "mine") rows = rows.filter((r) => r.assignee === authUser.agentName && r.status !== "closed");
-      else if (args.bucket === "waiting") rows = rows.filter((r) => r.status === "waiting");
-      else if (args.bucket === "snoozed") rows = rows.filter((r) => r.status === "snoozed");
-      else if (args.bucket === "closed") rows = rows.filter((r) => r.status === "closed");
-      if (args.tag) {
-        rows = rows.filter((r) => r.tags.split(/[,，、\s]+/).map((x) => x.trim()).includes(args.tag));
-      }
+      const incremental = args.sinceUpdatedAt > 0;
+      // serverTime 在查询前取：查询期间发生的变更 updatedAt >= serverTime，
+      // 下一轮增量（>= since）必能带上，不丢变更；重叠行客户端按 id 合并无害
+      const serverTime = Date.now();
+      const changed = incremental
+        ? await db.select().from(schema.conversations)
+          .where(sql`${schema.conversations.updatedAt} >= ${args.sinceUpdatedAt}`)
+          .orderBy(desc(schema.conversations.updatedAt)).limit(201)
+        : await db.select().from(schema.conversations).orderBy(desc(schema.conversations.updatedAt)).limit(200);
+      const truncated = incremental && changed.length > 200;
+      const matches = (r: ConvRow) => {
+        if (args.bucket === "mine" && !(r.assignee === authUser.agentName && r.status !== "closed")) return false;
+        if (args.bucket === "waiting" && r.status !== "waiting") return false;
+        if (args.bucket === "snoozed" && r.status !== "snoozed") return false;
+        if (args.bucket === "closed" && r.status !== "closed") return false;
+        if (args.tag && !r.tags.split(/[,，、\s]+/).map((x) => x.trim()).includes(args.tag)) return false;
+        return true;
+      };
+      const rows = changed.filter(matches).slice(0, 200);
+      // 增量模式下变更后已不属于当前筛选的对话，通知客户端从本地列表移除
+      const removedIds = incremental ? changed.filter((r) => !matches(r)).map((r) => r.id) : [];
       const rowIds = rows.map((r) => r.id);
+      // 只取预览/搜索需要的列，不再整行拉取（v1.8.0）
       const msgs = rowIds.length
-        ? await db.select().from(schema.messages)
+        ? await db.select({
+            id: schema.messages.id, conversationId: schema.messages.conversationId,
+            body: schema.messages.body, sourceRef: schema.messages.sourceRef,
+          }).from(schema.messages)
           .where(inArray(schema.messages.conversationId, rowIds))
           .orderBy(desc(schema.messages.id)).limit(1000)
         : [];
       const last = new Map<number, string>();
       const lastSource = new Map<number, string>();
       const searchParts = new Map<number, string[]>();
+      const searchLen = new Map<number, number>();
       for (const m of msgs) {
         // 消息按 id 倒序，每条会话第一次遇到的就是最后一条，其 source_ref 即预览来源
         if (!last.has(m.conversationId)) { last.set(m.conversationId, m.body); lastSource.set(m.conversationId, m.sourceRef); }
-        const parts = searchParts.get(m.conversationId) ?? [];
-        if (parts.join(" ").length < 4000) parts.push(m.body);
-        searchParts.set(m.conversationId, parts);
+        // v1.8.0：长度计数增量维护，原实现每条消息都 join 一遍算长度（平方级）
+        const len = searchLen.get(m.conversationId) ?? 0;
+        if (len < 4000) {
+          const parts = searchParts.get(m.conversationId) ?? [];
+          parts.push(m.body);
+          searchParts.set(m.conversationId, parts);
+          searchLen.set(m.conversationId, len + m.body.length + 1);
+        }
       }
       // 上面的批量查询有 1000 条上限：消息量大时个别会话的最后一条可能不在其中，
       // 逐条补查这些会话的真实最后一条，保证预览正文与来源（lastMessageSourceRef）不丢
       for (const r of rows) {
         if (last.has(r.id)) continue;
-        const latest = (await db.select().from(schema.messages)
+        const latest = (await db.select({
+            body: schema.messages.body, sourceRef: schema.messages.sourceRef,
+          }).from(schema.messages)
           .where(eq(schema.messages.conversationId, r.id))
           .orderBy(desc(schema.messages.id)).limit(1))[0];
         if (latest) { last.set(r.id, latest.body); lastSource.set(r.id, latest.sourceRef); }
       }
       const s = await loadSettings(ctx);
       const activity = await agentActivityMap(ctx);
-      return { conversations: rows.map((r) => convToOut(r, last.get(r.id) ?? "", [s.welcome, s.offlineMessage], (searchParts.get(r.id) ?? []).join(" "), lastSource.get(r.id) ?? "", occupancyOf(r, s, activity))) };
+      return {
+        conversations: rows.map((r) => convToOut(r, last.get(r.id) ?? "", [s.welcome, s.offlineMessage], args.includeSearchText ? (searchParts.get(r.id) ?? []).join(" ") : "", lastSource.get(r.id) ?? "", occupancyOf(r, s, activity))),
+        removedIds,
+        sync: { serverTime, full: !incremental, truncated },
+      };
     },
   }),
 
   getConversation: defineAction({
-    description: "读取单个对话及其全部消息；latestTransfer 为最近一条待接手转接的交接卡片（原因/摘要/待办/转出方/目标组或人/客户标签），无待接手转接时为 null；events 为会话占用/抢接事件时间线（接入/抢接/释放），按时间倒序",
+    description: "读取单个对话及其全部消息；latestTransfer 为最近一条待接手转接的交接卡片（原因/摘要/待办/转出方/目标组或人/客户标签），无待接手转接时为 null；events 为会话占用/抢接事件时间线（接入/抢接/释放），按时间倒序。v1.8.0 增量同步：传 sinceMessageId/sinceEventId 只返回更新的消息/事件（响应 sync 给出最新游标），不传为全量（旧客户端不变）；访客可凭 visitorToken（与对话绑定的通话令牌）读自己的对话，此时不下发内部字段/事件/交接卡片",
     request: z.object({
-      sessionToken: sessionTokenField, id: z.number().int().positive() }),
-    response: z.object({ conversation: convOut.nullable(), messages: z.array(msgOut), latestTransfer: transferOut.extend({ customerTags: z.string() }).nullable(), events: z.array(conversationEventOut) }),
+      sessionToken: sessionTokenField, id: z.number().int().positive(),
+      visitorToken: visitorTokenField,
+      sinceMessageId: z.number().int().min(0).default(0),
+      sinceEventId: z.number().int().min(0).default(0),
+    }),
+    response: z.object({
+      conversation: convOut.nullable(), messages: z.array(msgOut),
+      latestTransfer: transferOut.extend({ customerTags: z.string() }).nullable(),
+      events: z.array(conversationEventOut),
+      sync: z.object({ lastMessageId: z.number(), lastEventId: z.number(), full: z.boolean() }).optional(),
+    }),
     async handler(ctx, args) {
-      await requireAuth(ctx, args.sessionToken);
+      // 鉴权：带会话令牌走客服登录校验（含强制改密拦截，报错口径不变）；
+      // 无会话时访客凭与对话绑定的令牌读自己的对话
+      const visitorMode = !args.sessionToken;
+      if (visitorMode) await requireVisitorToken(ctx, args.id, args.visitorToken);
+      else await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.conversations).where(eq(schema.conversations.id, args.id));
       let row = rows[0];
-      if (!row) return { conversation: null, messages: [], latestTransfer: null, events: [] };
+      if (!row) return { conversation: null, messages: [], latestTransfer: null, events: [], sync: { lastMessageId: 0, lastEventId: 0, full: args.sinceMessageId === 0 } };
       // 打开会话时先做本会话的占用过期检查，过期占用释放后再读
-      const s0 = await loadSettings(ctx);
-      const act0 = await agentActivityMap(ctx);
-      if (await releaseStaleForConversation(ctx, row, s0, act0)) {
-        row = (await db.select().from(schema.conversations).where(eq(schema.conversations.id, args.id)))[0] ?? row;
-      }
-      const msgs = await db.select().from(schema.messages)
-        .where(eq(schema.messages.conversationId, args.id)).orderBy(asc(schema.messages.id)).limit(500);
       const s = await loadSettings(ctx);
       const activity = await agentActivityMap(ctx);
-      const events = (await db.select().from(schema.conversationEvents)
-        .where(eq(schema.conversationEvents.conversationId, args.id))
+      if (await releaseStaleForConversation(ctx, row, s, activity)) {
+        row = (await db.select().from(schema.conversations).where(eq(schema.conversations.id, args.id)))[0] ?? row;
+      }
+      const incremental = args.sinceMessageId > 0;
+      /* 全量取最近 500 条再正序（v1.8.0 修正：原实现正序 limit 500，
+         超过 500 条的对话永远看不到最新消息） */
+      const msgs = incremental
+        ? await db.select().from(schema.messages)
+          .where(and(eq(schema.messages.conversationId, args.id), gt(schema.messages.id, args.sinceMessageId)))
+          .orderBy(asc(schema.messages.id)).limit(500)
+        : (await db.select().from(schema.messages)
+          .where(eq(schema.messages.conversationId, args.id)).orderBy(desc(schema.messages.id)).limit(500)).reverse();
+      // 增量时新消息可能为空，预览取真实最后一条；游标取当前最大消息 id
+      let lastBody = msgs[msgs.length - 1]?.body ?? "";
+      let lastSource = msgs[msgs.length - 1]?.sourceRef ?? "";
+      let lastMessageId = msgs[msgs.length - 1]?.id ?? args.sinceMessageId;
+      if (incremental && msgs.length === 0) {
+        const latest = (await db.select({
+            id: schema.messages.id, body: schema.messages.body, sourceRef: schema.messages.sourceRef,
+          }).from(schema.messages)
+          .where(eq(schema.messages.conversationId, args.id))
+          .orderBy(desc(schema.messages.id)).limit(1))[0];
+        if (latest) { lastBody = latest.body; lastSource = latest.sourceRef; lastMessageId = latest.id; }
+      }
+      const events = visitorMode ? [] : (await db.select().from(schema.conversationEvents)
+        .where(args.sinceEventId > 0
+          ? and(eq(schema.conversationEvents.conversationId, args.id), gt(schema.conversationEvents.id, args.sinceEventId))
+          : eq(schema.conversationEvents.conversationId, args.id))
         .orderBy(desc(schema.conversationEvents.id)).limit(100)).map(conversationEventToOut);
-      // 交接卡片：最近一条待接手的转接记录全文 + 客户标签，接手前先看卡片
-      const pending = (await db.select().from(schema.transferRecords)
+      const lastEventId = events.length
+        ? Math.max(args.sinceEventId, ...events.map((e) => e.id))
+        : args.sinceEventId;
+      // 交接卡片：最近一条待接手的转接记录全文 + 客户标签，接手前先看卡片（访客不下发）
+      const pending = visitorMode ? undefined : (await db.select().from(schema.transferRecords)
         .where(and(eq(schema.transferRecords.conversationId, args.id), eq(schema.transferRecords.status, "pending")))
         .orderBy(desc(schema.transferRecords.id)).limit(1))[0];
+      const conv = convToOut(row, lastBody, [s.welcome, s.offlineMessage], "", lastSource,
+        visitorMode ? null : occupancyOf(row, s, activity));
+      if (visitorMode) {
+        // 访客只看自己的对话：内部备注/标签/转人工摘要/AI 摘要/联系方式不下发
+        conv.note = ""; conv.tags = ""; conv.contact = ""; conv.memberId = "";
+        conv.handoffQuestion = ""; conv.handoffAiAnswer = ""; conv.handoffReason = "";
+        conv.handoffAt = null; conv.aiSummary = ""; conv.aiSummaryUpdatedAt = null;
+      }
       return {
         latestTransfer: pending ? { ...transferToOut(pending), customerTags: row.tags } : null,
-        conversation: convToOut(row, msgs[msgs.length - 1]?.body ?? "", [s.welcome, s.offlineMessage], "", msgs[msgs.length - 1]?.sourceRef ?? "", occupancyOf(row, s, activity)),
+        conversation: conv,
         messages: msgs.map((m) => ({
           id: m.id, conversationId: m.conversationId, sender: m.sender, body: m.body,
           kind: m.kind, imageUrl: m.imageUrl,
           deliveryStatus: m.deliveryStatus, failureReason: m.failureReason,
-          sourceRef: m.sourceRef, sensitiveHits: m.sensitiveHits, createdAt: m.createdAt.toISOString(),
+          sourceRef: visitorMode ? "" : m.sourceRef,
+          sensitiveHits: visitorMode ? "" : m.sensitiveHits,
+          createdAt: m.createdAt.toISOString(),
         })),
         events,
+        sync: { lastMessageId, lastEventId, full: !incremental },
       };
     },
   }),
@@ -4447,7 +4603,7 @@ export const Actions = {
       }
       if (conv.status === "closed") {
         const handoff = await buildHandoff(ctx, conv.id, args.body, "访客在已结束对话中继续留言，重新转人工");
-        await db.update(schema.conversations).set({ status: "waiting", unread: conv.unread + 1, handledAt: null, updatedAt: new Date(), ...handoff })
+        await db.update(schema.conversations).set({ status: "waiting", unread: sql`${schema.conversations.unread} + 1`, handledAt: null, updatedAt: new Date(), ...handoff })
           .where(eq(schema.conversations.id, conv.id));
         await addMessage(ctx, conv.id, "system", "对话已重新开启，等待客服接入");
         // 触发器：收到访客消息事件（已重新开启的会话上跑）
@@ -4471,7 +4627,7 @@ export const Actions = {
         } : {};
         // 暂停中的对话访客又发消息：立即唤醒回等待中，不让消息被暂停埋住
         const wake = conv.status === "snoozed" ? { status: "waiting" as const, snoozedUntil: null, handledAt: null } : {};
-        await db.update(schema.conversations).set({ unread: conv.unread + 1, updatedAt: new Date(), ...fillHandoff, ...wake })
+        await db.update(schema.conversations).set({ unread: sql`${schema.conversations.unread} + 1`, updatedAt: new Date(), ...fillHandoff, ...wake })
           .where(eq(schema.conversations.id, conv.id));
         // 触发器：收到访客消息事件（状态更新后的会话上跑，不覆盖上面的状态变更）
         const freshNonBot = (await db.select().from(schema.conversations)
@@ -4562,7 +4718,7 @@ export const Actions = {
             const hit = relevant[0];
             if (hit) {
               sourceRef = `知识库：${hit.question}`;
-              await db.update(schema.knowledge).set({ hits: hit.hits + 1 }).where(eq(schema.knowledge.id, hit.id));
+              await db.update(schema.knowledge).set({ hits: sql`${schema.knowledge.hits} + 1` }).where(eq(schema.knowledge.id, hit.id));
             }
           }
         } catch {
@@ -4570,7 +4726,7 @@ export const Actions = {
           if (hit) {
             reply = hit.answer;
             sourceRef = `知识库：${hit.question}`;
-            await db.update(schema.knowledge).set({ hits: hit.hits + 1 }).where(eq(schema.knowledge.id, hit.id));
+            await db.update(schema.knowledge).set({ hits: sql`${schema.knowledge.hits} + 1` }).where(eq(schema.knowledge.id, hit.id));
           } else {
             transfer = true;
             handoffReason = isComplaint ? "访客投诉或情绪激动" : "AI 答不上来（知识库无相关内容）";
@@ -4583,7 +4739,7 @@ export const Actions = {
         if (!triggerRun.didAutoReply) {
           await addMessage(ctx, conv.id, "ai", reply || "好的，正在为您转接人工客服，请稍候。");
         }
-        await db.update(schema.conversations).set({ status: "waiting", unread: conv.unread + 1, updatedAt: new Date(), ...handoff })
+        await db.update(schema.conversations).set({ status: "waiting", unread: sql`${schema.conversations.unread} + 1`, updatedAt: new Date(), ...handoff })
           .where(eq(schema.conversations.id, conv.id));
         await addMessage(ctx, conv.id, "system", "已转人工，等待客服接入");
         // 触发器：转人工事件
@@ -6521,13 +6677,15 @@ export const Actions = {
         await db.update(schema.sensitiveWords)
           .set({ word: args.word, category: args.category || "违规" })
           .where(eq(schema.sensitiveWords.id, args.id));
+        invalidateSensitiveWordsCache();
         ctx.invalidateQueries();
         return { id: args.id };
       }
       const inserted = await db.insert(schema.sensitiveWords).values({
         word: args.word, category: args.category || "违规", enabled: 1, createdBy: authUser.agentName,
       }).returning({ id: schema.sensitiveWords.id });
-      ctx.invalidateQueries();
+      invalidateSensitiveWordsCache();
+        ctx.invalidateQueries();
       return { id: inserted[0]?.id ?? 0 };
     },
   }),
@@ -6544,7 +6702,8 @@ export const Actions = {
       if (!row) throw new Error("敏感词不存在");
       await db.update(schema.sensitiveWords).set({ enabled: args.enabled ? 1 : 0 })
         .where(eq(schema.sensitiveWords.id, args.id));
-      ctx.invalidateQueries();
+      invalidateSensitiveWordsCache();
+        ctx.invalidateQueries();
       return { ok: true };
     },
   }),
@@ -6557,7 +6716,8 @@ export const Actions = {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
       await db.delete(schema.sensitiveWords).where(eq(schema.sensitiveWords.id, args.id));
-      ctx.invalidateQueries();
+      invalidateSensitiveWordsCache();
+        ctx.invalidateQueries();
       return { ok: true };
     },
   }),
@@ -7554,12 +7714,12 @@ sendImageMessage: defineAction({
     const messageId = await addMessage(ctx, conv.id, "visitor", body, undefined, "", { kind: "image", imageUrl });
     if (conv.status === "closed") {
       const handoff = await buildHandoff(ctx, conv.id, body, "访客在已结束对话中继续留言，重新转人工");
-      await db.update(schema.conversations).set({ status: "waiting", unread: conv.unread + 1, handledAt: null, updatedAt: new Date(), ...handoff })
+      await db.update(schema.conversations).set({ status: "waiting", unread: sql`${schema.conversations.unread} + 1`, handledAt: null, updatedAt: new Date(), ...handoff })
         .where(eq(schema.conversations.id, conv.id));
       await addMessage(ctx, conv.id, "system", "对话已重新开启，等待客服接入");
     } else {
       const wake = conv.status === "snoozed" ? { status: "waiting" as const, snoozedUntil: null, handledAt: null } : {};
-      await db.update(schema.conversations).set({ unread: conv.unread + 1, updatedAt: new Date(), ...wake })
+      await db.update(schema.conversations).set({ unread: sql`${schema.conversations.unread} + 1`, updatedAt: new Date(), ...wake })
         .where(eq(schema.conversations.id, conv.id));
     }
     ctx.invalidateQueries();

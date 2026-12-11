@@ -10,30 +10,32 @@
  *   GET  /assets/*    -> 前端静态资源
  *   POST /actions     -> {action, args} / {data} | {error}
  *   GET  /blobs/<key> -> 上传的头像/图片（本地 data/blobs/）
- *   GET  /health      -> {ok:true, version}
+ *   GET  /health      -> {ok, version, ...}（含 DB/磁盘/备份细项，ok/version 兼容旧探活）
+ *   GET  /events      -> SSE 变更通知（可选，SSE_ENABLED=true 才开启，默认关）
  *
  * 环境变量（见 .env.example，Bun 会自动读取工作目录下的 .env）：
- *   PORT            监听端口，默认 3000（Nginx 反代到它）
- *   HOST            监听地址，默认 0.0.0.0；只走 Nginx 时可设 127.0.0.1
- *   DATA_DIR        数据目录，默认 ./data（含 juzhong.db 与 blobs/），
- *                   git pull 升级不碰它
- *   MIGRATIONS_DIR  数据库迁移 SQL 目录，默认 ./migrations（构建时由 drizzle/ 生成）
- *   PUBLIC_DIR      前端静态目录，默认 ./public（构建产物）
- *   LLM_BASE_URL / LLM_API_KEY / LLM_MODEL
- *                   大模型接口（OpenAI 兼容的 /chat/completions）；不配时
- *                   AI 自动降级为知识库关键词匹配+转人工
- *   LLM_TIMEOUT_MS  大模型调用超时毫秒，默认 30000
+ *   PORT / HOST / DATA_DIR / MIGRATIONS_DIR / PUBLIC_DIR
+ *   LLM_BASE_URL / LLM_API_KEY / LLM_MODEL / LLM_TIMEOUT_MS
+ *   RATE_LIMIT_*_PER_MIN   请求限流（0=关闭该类）
+ *   ACTION_TIMEOUT_MS      单个动作超时（默认 60000）
+ *   BACKUP_ENABLED / BACKUP_INTERVAL_HOURS / BACKUP_KEEP / BACKUP_BLOBS
+ *   SSE_ENABLED            SSE 实时通知开关（默认 false，轮询照常兜底）
+ *   TRUST_PROXY            信任 X-Forwarded-For 取真实 IP（本机 Nginx 反代时自动信任）
+ *   LOG_FORMAT             json（默认，结构化）| text
+ * 配置不合法时启动直接报错退出并指明哪一项，不带病运行。
  */
 import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { z } from "zod";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   readFileSync,
   readdirSync,
   rmSync,
   statSync,
+  statfsSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, extname, join, resolve, sep } from "node:path";
@@ -42,8 +44,28 @@ import { updateHandlers } from "./privileged";
 import { createPrivilegedExecutor, type Ctx, type PrivilegedContract } from "./sdk";
 import { CURRENT_VERSION } from "./update-core";
 
+// ---------- 配置校验（启动时一次性校验，报错清晰、直接退出） ----------
+const configErrors: string[] = [];
+function envInt(name: string, dflt: number, min: number, max: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return dflt;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    configErrors.push(`${name}=${raw} 不合法，应为 ${min}–${max} 的整数`);
+    return dflt;
+  }
+  return n;
+}
+function envBool(name: string, dflt: boolean): boolean {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return dflt;
+  if (/^(1|true|yes|on)$/i.test(raw.trim())) return true;
+  if (/^(0|false|no|off)$/i.test(raw.trim())) return false;
+  configErrors.push(`${name}=${raw} 不合法，应为 true/false`);
+  return dflt;
+}
 const VERSION = CURRENT_VERSION;
-const PORT = Number(process.env.PORT || 3000);
+const PORT = envInt("PORT", 3000, 1, 65535);
 const HOST = process.env.HOST || "0.0.0.0";
 const DATA_DIR = resolve(process.env.DATA_DIR || "./data");
 const DB_PATH = join(DATA_DIR, "juzhong.db");
@@ -53,18 +75,58 @@ const PUBLIC_DIR = resolve(process.env.PUBLIC_DIR || "./public");
 const LLM_BASE_URL = (process.env.LLM_BASE_URL || "").replace(/\/$/, "");
 const LLM_API_KEY = process.env.LLM_API_KEY || "";
 const LLM_MODEL = process.env.LLM_MODEL || "";
-const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS || 30000);
+const LLM_TIMEOUT_MS = envInt("LLM_TIMEOUT_MS", 30000, 1000, 600000);
+const ACTION_TIMEOUT_MS = envInt("ACTION_TIMEOUT_MS", 60000, 1000, 600000);
+const RATE_GENERAL = envInt("RATE_LIMIT_GENERAL_PER_MIN", 3000, 0, 1000000);
+const RATE_AUTH = envInt("RATE_LIMIT_AUTH_PER_MIN", 60, 0, 1000000);
+const RATE_VISITOR = envInt("RATE_LIMIT_VISITOR_PER_MIN", 3000, 0, 1000000);
+const RATE_VISITOR_SENSITIVE = envInt("RATE_LIMIT_VISITOR_SENSITIVE_PER_MIN", 120, 0, 1000000);
+const BACKUP_ENABLED = envBool("BACKUP_ENABLED", true);
+const BACKUP_INTERVAL_HOURS = envInt("BACKUP_INTERVAL_HOURS", 24, 1, 24 * 30);
+const BACKUP_KEEP = envInt("BACKUP_KEEP", 7, 1, 365);
+const BACKUP_BLOBS = envBool("BACKUP_BLOBS", false);
+const SSE_ENABLED = envBool("SSE_ENABLED", false);
+const TRUST_PROXY = envBool("TRUST_PROXY", false);
+const LOG_FORMAT = (process.env.LOG_FORMAT || "json").toLowerCase();
+if (!["json", "text"].includes(LOG_FORMAT)) configErrors.push(`LOG_FORMAT=${LOG_FORMAT} 不合法，应为 json 或 text`);
+if (LLM_BASE_URL && !/^https?:\/\//.test(LLM_BASE_URL)) {
+  configErrors.push(`LLM_BASE_URL=${LLM_BASE_URL} 不合法，应以 http:// 或 https:// 开头`);
+}
+const llmPartial = [LLM_BASE_URL, LLM_API_KEY, LLM_MODEL].filter(Boolean).length;
+if (llmPartial > 0 && llmPartial < 3) {
+  configErrors.push("大模型配置不完整：LLM_BASE_URL / LLM_API_KEY / LLM_MODEL 需同时填写，或全部留空（留空时 AI 降级为知识库关键词匹配）");
+}
 const MAX_BODY_BYTES = 10 * 1024 * 1024; // 头像/图片 base64 上限约 3MB，留足余量
+if (configErrors.length) {
+  for (const e of configErrors) console.error(`[配置错误] ${e}`);
+  console.error("请修正 .env 后重新启动（参考 .env.example）。");
+  process.exit(1);
+}
 
-const log = (...a: unknown[]) => console.log(`[juzhong ${new Date().toISOString()}]`, ...a);
+// ---------- 结构化日志（JSON 行，方便 PM2/日志系统采集；LOG_FORMAT=text 切回人读） ----------
+function log(level: "info" | "warn" | "error", msg: string, fields?: Record<string, unknown>) {
+  if (LOG_FORMAT === "text") {
+    console.log(`[juzhong ${new Date().toISOString()}] ${level} ${msg}`, fields ?? "");
+  } else {
+    console.log(JSON.stringify({ ts: new Date().toISOString(), level, msg, ...fields }));
+  }
+}
 
 // ---------- 数据目录与数据库初始化（迁移启动时自动跑，幂等） ----------
 mkdirSync(DATA_DIR, { recursive: true });
 mkdirSync(BLOBS_DIR, { recursive: true });
 
 const sqlite = new Database(DB_PATH);
+/* v1.8.0 SQLite 调优：WAL + synchronous=NORMAL（WAL 下断电不丢已提交事务，
+   仅极端断电可能丢最后数秒未 checkpoint 的事务；原 FULL 每写一次 fsync，
+   轮询路径的每次写都要等磁盘，是单请求几十毫秒的主要来源）。
+   cache/temp/mmap 提升读性能；busy_timeout 防并发写直接报错。 */
 sqlite.exec("PRAGMA journal_mode=WAL;");
+sqlite.exec("PRAGMA synchronous=NORMAL;");
 sqlite.exec("PRAGMA busy_timeout=5000;");
+sqlite.exec("PRAGMA cache_size=-64000;");
+sqlite.exec("PRAGMA temp_store=MEMORY;");
+sqlite.exec("PRAGMA mmap_size=268435456;");
 sqlite.exec(
   "CREATE TABLE IF NOT EXISTS __migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL);",
 );
@@ -72,33 +134,44 @@ const applied = new Set<string>(
   (sqlite.query("SELECT name FROM __migrations").all() as { name: string }[]).map((r) => r.name),
 );
 if (!existsSync(MIGRATIONS_DIR)) {
-  log(`[migrate] 迁移目录不存在: ${MIGRATIONS_DIR}（请先 bun run build）`);
+  log("warn", "迁移目录不存在，请先 bun run build", { dir: MIGRATIONS_DIR });
 } else {
   for (const file of readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith(".sql")).sort()) {
     if (applied.has(file)) continue;
     const sql = readFileSync(join(MIGRATIONS_DIR, file), "utf8");
     let failed = false;
-    for (const stmt of sql.split("--> statement-breakpoint")) {
-      const s = stmt.trim();
-      if (!s) continue;
-      try {
-        sqlite.exec(s);
-      } catch (e) {
-        // DROP TABLE 在全新库上会报错（表本就不存在），忽略；
-        // 其他语句失败则本轮不标记已应用，下次启动重试
-        if (/^\s*DROP\s+TABLE/i.test(s)) {
-          log(`[migrate] ${file}: 忽略 ${s.slice(0, 40)}`);
-        } else {
-          failed = true;
-          log(`[migrate] ${file} 失败: ${(e as Error).message} | 语句: ${s.slice(0, 120)}`);
+    /* v1.8.0：每个迁移文件在一个事务里执行——要么全成要么全回滚，
+       不再出现半应用后重试又撞「列已存在」的死局；同时大幅减少 fsync。 */
+    sqlite.exec("BEGIN");
+    try {
+      for (const stmt of sql.split("--> statement-breakpoint")) {
+        const s = stmt.trim();
+        if (!s) continue;
+        try {
+          sqlite.exec(s);
+        } catch (e) {
+          // DROP TABLE 在全新库上会报错（表本就不存在），忽略；
+          // 其他语句失败则整文件回滚，下次启动重试
+          if (/^\s*DROP\s+TABLE/i.test(s)) {
+            log("info", "迁移忽略不存在的 DROP TABLE", { file, stmt: s.slice(0, 40) });
+          } else {
+            failed = true;
+            log("error", "迁移语句失败，整文件回滚", { file, error: (e as Error).message, stmt: s.slice(0, 120) });
+            break;
+          }
         }
       }
-    }
-    if (!failed) {
-      sqlite.query("INSERT INTO __migrations (name, applied_at) VALUES (?, ?)").run(file, Date.now());
-      log(`[migrate] 已应用 ${file}`);
-    } else {
-      log(`[migrate] ${file} 未完全成功，下次启动将重试`);
+      if (!failed) {
+        sqlite.query("INSERT INTO __migrations (name, applied_at) VALUES (?, ?)").run(file, Date.now());
+        sqlite.exec("COMMIT");
+        log("info", "已应用迁移", { file });
+      } else {
+        sqlite.exec("ROLLBACK");
+        log("error", "迁移未完全成功，下次启动将重试", { file });
+      }
+    } catch (e) {
+      try { sqlite.exec("ROLLBACK"); } catch { /* 已回滚 */ }
+      log("error", "迁移事务异常，下次启动将重试", { file, error: (e as Error).message });
     }
   }
 }
@@ -208,25 +281,71 @@ const privilegedTransport = async (contract: PrivilegedContract, parsedArgs: unk
   return handler(parsedArgs);
 };
 
+// ---------- SSE 实时通知（可选开关，默认关；只发「有变更」信号不带业务数据） ----------
+const sseClients = new Set<ReadableStreamDefaultController<Uint8Array>>();
+let sseCoalesce: ReturnType<typeof setTimeout> | null = null;
+function broadcastInvalidate() {
+  if (!SSE_ENABLED || sseClients.size === 0 || sseCoalesce) return;
+  // 250ms 合并窗口：一批连续写入只推一条，避免客户端被通知风暴打爆
+  sseCoalesce = setTimeout(() => {
+    sseCoalesce = null;
+    const payload = new TextEncoder().encode(`event: invalidate\ndata: {"at":${Date.now()}}\n\n`);
+    for (const c of sseClients) {
+      try { c.enqueue(payload); } catch { sseClients.delete(c); }
+    }
+  }, 250);
+}
+
 // ---------- Action 分发（与前端 ./actions 协议一致） ----------
 function makeCtx(declared: readonly PrivilegedContract[] | undefined): Ctx {
   return {
     db: () => db,
     blobs,
     inference,
-    invalidateQueries: () => {}, // 独立部署无跨客户端推送；前端轮询兜底
+    invalidateQueries: broadcastInvalidate, // SSE 开启时推变更信号；关闭时为空操作，前端轮询兜底
     ...createPrivilegedExecutor(declared, privilegedTransport),
   };
 }
 
-// SQLite 写操作串行化，避免并发写冲突
-let queue: Promise<unknown> = Promise.resolve();
-function withLock<T>(fn: () => Promise<T>): Promise<T> {
-  const run = queue.then(fn, fn);
-  queue = run.catch(() => {});
+/* v1.8.0 并发模型（原实现：一把全局锁串行化全部动作，一次 AI 调用或一个
+   慢列表就能堵住所有人）：
+   - 只读动作不加锁，完全并行（SQLite 单连接语句级原子，读不互相阻塞）；
+   - 带 conversationId/id 的写动作按会话分锁：同一会话的读-改-写仍串行
+     （未读数/占用/状态口径不变），不同会话互不等待，AI 调用只堵自己会话；
+   - 其余写动作（账号/设置/资金/知识库等）走全局写锁，保住校验-写入原子性。 */
+const READ_ONLY = new Set([
+  "authStatus", "getSession", "getSettings", "getVersionInfo", "checkUpdate",
+  "listAccounts", "listAccountEvents", "mySummary", "listConversations",
+  "listVisitors", "getVisitorHistory", "listSkillGroups", "listTransfers",
+  "listConversationEvents", "listOccupancy", "listNotifications",
+  "listKnowledge", "listKnowledgeImports", "listPhrases", "listTickets",
+  "listMacros", "listTriggerRules", "listTriggerLogs", "getCustomerTimeline",
+  "suggestReply", "polishReply", "getAiQuality", "getAiInsights",
+  "listSensitiveWords", "listSensitiveLogs", "listQaSampleRules",
+  "listQaQueue", "getQualityReport", "exportQualityReportCsv", "stats",
+  "previewKnowledgeImport", "previewKnowledgeFileImport", "demoSummary",
+  "testHttpTool", "getPayStatus", "getPayConfig", "listChatTransfers",
+  "listTransactions", "listAfterSales", "listLedger", "exportLedgerCsv",
+  "listCallHistory", "getCallSignals",
+]);
+const locks = new Map<string, Promise<unknown>>();
+function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = locks.get(key) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.catch(() => {});
+  locks.set(key, tail);
+  void tail.then(() => { if (locks.get(key) === tail) locks.delete(key); });
   return run;
 }
+function lockKeyFor(actionName: string, args: any): string | null {
+  if (READ_ONLY.has(actionName)) return null;
+  const convId = Number(args?.conversationId ?? (actionName === "getConversation" || actionName === "updateConversation" ? args?.id : NaN));
+  if (Number.isInteger(convId) && convId > 0) return `conv:${convId}`;
+  if (actionName === "getConversation") return null; // id 不合法时让校验报错，不占锁
+  return "write";
+}
 
+let inFlight = 0;
 async function dispatch(actionName: string, args: unknown) {
   const def: any = (Actions as Record<string, any>)[actionName];
   if (!def || typeof def.handler !== "function" || !def.request || !def.response) {
@@ -235,8 +354,115 @@ async function dispatch(actionName: string, args: unknown) {
     throw err;
   }
   const parsedArgs = def.request.parse(args ?? {});
-  const result = await withLock(() => def.handler(makeCtx(def.privileged), parsedArgs));
-  return def.response.parse(result);
+  const key = lockKeyFor(actionName, parsedArgs);
+  const exec = () => def.handler(makeCtx(def.privileged), parsedArgs);
+  const run = key ? withLock(key, exec) : exec();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err: any = new Error(`接口执行超时（>${ACTION_TIMEOUT_MS}ms），请稍后重试`);
+      err.status = 504;
+      reject(err);
+    }, ACTION_TIMEOUT_MS);
+  });
+  try {
+    const result = await Promise.race([run, timeout]);
+    return def.response.parse(result);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------- 请求限流（按 IP 分三类固定窗口；0=关闭） ----------
+const AUTH_ACTIONS = new Set([
+  "login", "register", "loginWithCode", "sendVerificationCode",
+  "resetPasswordWithCode", "quickLogin", "wechatLoginExchange", "verifyAccountPassword",
+]);
+/* 访客高频动作（发消息/心跳，多访客共用出口 IP 时量大）与低频敏感动作
+   （建会话/领令牌/回应邀请，防刷）分开限流 */
+const VISITOR_ACTIONS = new Set(["visitorSend", "visitorHeartbeat"]);
+const VISITOR_SENSITIVE_ACTIONS = new Set(["visitorStart", "respondInvite", "getVisitorToken"]);
+const rateBuckets = new Map<string, { windowStart: number; count: number }>();
+function rateLimit(ip: string, action: string): { ok: boolean; retryAfterSec: number } {
+  const limit = AUTH_ACTIONS.has(action) ? RATE_AUTH
+    : VISITOR_SENSITIVE_ACTIONS.has(action) ? RATE_VISITOR_SENSITIVE
+    : VISITOR_ACTIONS.has(action) ? RATE_VISITOR : RATE_GENERAL;
+  if (!limit) return { ok: true, retryAfterSec: 0 };
+  const cls = AUTH_ACTIONS.has(action) ? "auth"
+    : VISITOR_SENSITIVE_ACTIONS.has(action) ? "visitor-sensitive"
+    : VISITOR_ACTIONS.has(action) ? "visitor" : "general";
+  const key = `${ip}|${cls}`;
+  const now = Date.now();
+  let b = rateBuckets.get(key);
+  if (!b || now - b.windowStart >= 60000) {
+    b = { windowStart: now, count: 0 };
+    rateBuckets.set(key, b);
+  }
+  b.count++;
+  if (b.count > limit) {
+    return { ok: false, retryAfterSec: Math.max(1, Math.ceil((b.windowStart + 60000 - now) / 1000)) };
+  }
+  return { ok: true, retryAfterSec: 0 };
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, b] of rateBuckets) if (now - b.windowStart >= 120000) rateBuckets.delete(k);
+}, 60000).unref?.();
+
+function clientIp(req: Request, server: any): string {
+  const peer: string = server?.requestIP?.(req)?.address ?? "";
+  const peerIsLoopback = peer === "127.0.0.1" || peer === "::1" || peer === "::ffff:127.0.0.1";
+  // 本机 Nginx 反代时对端是 loopback，X-Forwarded-For 只能由本机代理写入，可信；
+  // 直连部署时对端是真实 IP，忽略可伪造的 XFF（除非显式 TRUST_PROXY=true）
+  if (TRUST_PROXY || peerIsLoopback) {
+    const xff = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+    if (xff) return xff;
+    const real = req.headers.get("x-real-ip")?.trim();
+    if (real) return real;
+  }
+  return peer || "unknown";
+}
+
+// ---------- 自动备份（VACUUM INTO 在线一致性备份，保留最近 N 份） ----------
+const BACKUP_DIR = join(DATA_DIR, "backups");
+let lastBackupAt: string | null = null;
+function listBackups(): string[] {
+  if (!existsSync(BACKUP_DIR)) return [];
+  return readdirSync(BACKUP_DIR).filter((f) => /^juzhong-\d{8}-\d{6}\.db$/.test(f)).sort();
+}
+function runBackup(reason: string) {
+  try {
+    mkdirSync(BACKUP_DIR, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+    const file = join(BACKUP_DIR, `juzhong-${stamp}.db`);
+    if (!existsSync(file)) {
+      sqlite.exec(`VACUUM INTO '${file.replace(/'/g, "''")}'`);
+    }
+    if (BACKUP_BLOBS && existsSync(BLOBS_DIR)) {
+      cpSync(BLOBS_DIR, join(BACKUP_DIR, `blobs-${stamp}`), { recursive: true });
+    }
+    lastBackupAt = new Date().toISOString();
+    const all = listBackups();
+    for (const old of all.slice(0, Math.max(0, all.length - BACKUP_KEEP))) {
+      rmSync(join(BACKUP_DIR, old), { force: true });
+      rmSync(join(BACKUP_DIR, `blobs-${old.slice(8, 23)}`), { recursive: true, force: true });
+    }
+    log("info", "数据库备份完成", { reason, file, kept: Math.min(all.length, BACKUP_KEEP) });
+  } catch (e) {
+    log("error", "数据库备份失败", { reason, error: (e as Error).message });
+  }
+}
+if (BACKUP_ENABLED) {
+  const existing = listBackups();
+  const newest = existing[existing.length - 1];
+  const newestAgeMs = newest
+    ? Date.now() - statSync(join(BACKUP_DIR, newest)).mtimeMs
+    : Infinity;
+  if (newest) lastBackupAt = new Date(statSync(join(BACKUP_DIR, newest)).mtimeMs).toISOString();
+  if (newestAgeMs > BACKUP_INTERVAL_HOURS * 3600000) {
+    setTimeout(() => runBackup("startup"), 15000).unref?.();
+  }
+  setInterval(() => runBackup("schedule"), BACKUP_INTERVAL_HOURS * 3600000).unref?.();
 }
 
 // ---------- 静态文件 ----------
@@ -258,10 +484,15 @@ const STATIC_MIME: Record<string, string> = {
   ".ttf": "font/ttf",
   ".txt": "text/plain; charset=utf-8",
 };
+const SECURITY_HEADERS = {
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "strict-origin-when-cross-origin",
+};
 function serveFile(file: string, immutable: boolean): Response {
   const ext = extname(file).toLowerCase();
   return new Response(Bun.file(file), {
     headers: {
+      ...SECURITY_HEADERS,
       "content-type": STATIC_MIME[ext] || "application/octet-stream",
       "cache-control": immutable ? "public, max-age=31536000, immutable" : "no-cache",
     },
@@ -274,46 +505,140 @@ function safePublicPath(urlPath: string): string | null {
   return full;
 }
 
+// ---------- 健康检查（ok/version 兼容旧探活，细项供运维排查） ----------
+const startedAt = Date.now();
+function healthBody() {
+  let dbOk = false;
+  let migrations = 0;
+  try {
+    sqlite.query("SELECT 1").get();
+    dbOk = true;
+    migrations = (sqlite.query("SELECT COUNT(*) AS c FROM __migrations").get() as { c: number }).c;
+  } catch { /* dbOk 保持 false */ }
+  const sizeOf = (f: string) => { try { return statSync(f).size; } catch { return 0; } };
+  let diskFreeBytes: number | null = null;
+  try {
+    const st = statfsSync(DATA_DIR);
+    diskFreeBytes = st.bavail * st.bsize;
+  } catch { /* 某些平台不支持 statfs，留 null 不编造 */ }
+  return {
+    ok: dbOk,
+    version: VERSION,
+    uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
+    db: { ok: dbOk, sizeBytes: sizeOf(DB_PATH), walBytes: sizeOf(DB_PATH + "-wal"), migrations },
+    disk: { dataDirFreeBytes: diskFreeBytes },
+    memory: { rssBytes: process.memoryUsage().rss },
+    sse: { enabled: SSE_ENABLED, clients: sseClients.size },
+    backup: { enabled: BACKUP_ENABLED, lastBackupAt, retained: listBackups().length, keep: BACKUP_KEEP },
+    inFlight,
+  };
+}
+
 // ---------- HTTP 服务 ----------
-Bun.serve({
+const server = Bun.serve({
   port: PORT,
   hostname: HOST,
-  async fetch(req) {
+  async fetch(req, srv) {
     const url = new URL(req.url);
     const path = url.pathname;
 
     if (path === "/health") {
-      return Response.json({ ok: true, version: VERSION });
+      const body = healthBody();
+      return Response.json(body, { status: body.ok ? 200 : 503, headers: SECURITY_HEADERS });
+    }
+
+    if (path === "/events") {
+      if (!SSE_ENABLED) {
+        return Response.json({ error: "SSE 未开启（服务端 SSE_ENABLED=false），请使用轮询" },
+          { status: 404, headers: SECURITY_HEADERS });
+      }
+      if (sseClients.size >= 500) {
+        return Response.json({ error: "SSE 连接数已满，请使用轮询" }, { status: 503, headers: SECURITY_HEADERS });
+      }
+      // 鉴权：客服会话令牌或访客令牌任一存在即可订阅「有变更」信号（不带业务数据）；
+      // 令牌只做存在性检查，真正的业务数据仍走 /actions 的完整鉴权
+      const hasToken = Boolean(url.searchParams.get("token") || url.searchParams.get("visitorToken"));
+      if (!hasToken) {
+        return Response.json({ error: "缺少令牌" }, { status: 401, headers: SECURITY_HEADERS });
+      }
+      let controller: ReadableStreamDefaultController<Uint8Array>;
+      let heartbeat: ReturnType<typeof setInterval>;
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          controller = c;
+          sseClients.add(c);
+          c.enqueue(new TextEncoder().encode(`event: ready\ndata: {"version":"${VERSION}"}\n\n`));
+          heartbeat = setInterval(() => {
+            try { c.enqueue(new TextEncoder().encode(": ping\n\n")); }
+            catch { clearInterval(heartbeat); sseClients.delete(c); }
+          }, 25000);
+        },
+        cancel() {
+          clearInterval(heartbeat);
+          sseClients.delete(controller);
+        },
+      });
+      return new Response(stream, {
+        headers: {
+          ...SECURITY_HEADERS,
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
+          connection: "keep-alive",
+          "x-accel-buffering": "no",
+        },
+      });
     }
 
     if (path === "/actions") {
       if (req.method !== "POST") {
-        return Response.json({ error: "只支持 POST" }, { status: 405 });
+        return Response.json({ error: "只支持 POST" }, { status: 405, headers: SECURITY_HEADERS });
+      }
+      const declaredLen = Number(req.headers.get("content-length") || 0);
+      if (declaredLen > MAX_BODY_BYTES) {
+        return Response.json({ error: "请求体过大" }, { status: 413, headers: SECURITY_HEADERS });
       }
       let bodyText: string;
       try {
         bodyText = await req.text();
       } catch {
-        return Response.json({ error: "读取请求失败" }, { status: 400 });
+        return Response.json({ error: "读取请求失败" }, { status: 400, headers: SECURITY_HEADERS });
       }
       if (bodyText.length > MAX_BODY_BYTES) {
-        return Response.json({ error: "请求体过大" }, { status: 413 });
+        return Response.json({ error: "请求体过大" }, { status: 413, headers: SECURITY_HEADERS });
       }
       let body: any;
       try {
         body = JSON.parse(bodyText || "{}");
       } catch {
-        return Response.json({ error: "请求不是合法 JSON" }, { status: 400 });
+        return Response.json({ error: "请求不是合法 JSON" }, { status: 400, headers: SECURITY_HEADERS });
       }
+      const actionName = String(body.action || "");
+      const ip = clientIp(req, srv);
+      const rl = rateLimit(ip, actionName);
+      if (!rl.ok) {
+        log("warn", "请求被限流", { action: actionName, ip, retryAfterSec: rl.retryAfterSec });
+        return Response.json(
+          { error: `请求过于频繁，请 ${rl.retryAfterSec} 秒后再试` },
+          { status: 429, headers: { ...SECURITY_HEADERS, "retry-after": String(rl.retryAfterSec) } },
+        );
+      }
+      const t0 = performance.now();
+      inFlight++;
       try {
-        const data = await dispatch(String(body.action || ""), body.args ?? {});
-        return Response.json({ data });
+        const data = await dispatch(actionName, body.args ?? {});
+        const ms = performance.now() - t0;
+        if (ms > 1000) log("warn", "慢动作", { action: actionName, ms: Math.round(ms) });
+        return Response.json({ data }, { headers: SECURITY_HEADERS });
       } catch (e: any) {
-        const msg = e?.issues
+        const isZod = Array.isArray(e?.issues);
+        const msg = isZod
           ? `参数校验失败: ${e.issues.map((i: any) => `${i.path?.join(".") || ""} ${i.message}`).join("; ")}`
           : e?.message || "接口执行失败";
-        log(`[actions] ${body.action} 失败: ${msg}`);
-        return Response.json({ error: msg }, { status: e?.status || 500 });
+        log("error", "动作执行失败", { action: actionName, error: msg, ms: Math.round(performance.now() - t0) });
+        return Response.json({ error: msg },
+          { status: e?.status || (isZod ? 400 : 500), headers: SECURITY_HEADERS });
+      } finally {
+        inFlight--;
       }
     }
 
@@ -322,7 +647,7 @@ Bun.serve({
       try {
         const file = safeBlobPath(key);
         if (!existsSync(file) || !statSync(file).isFile()) {
-          return new Response("Not found", { status: 404 });
+          return new Response("Not found", { status: 404, headers: SECURITY_HEADERS });
         }
         let contentType = MIME_BY_EXT[extname(key).toLowerCase()] || "application/octet-stream";
         try {
@@ -330,10 +655,10 @@ Bun.serve({
           if (meta.contentType) contentType = meta.contentType;
         } catch { /* 无 meta 时用扩展名判断 */ }
         return new Response(Bun.file(file), {
-          headers: { "content-type": contentType, "cache-control": "public, max-age=86400" },
+          headers: { ...SECURITY_HEADERS, "content-type": contentType, "cache-control": "public, max-age=86400" },
         });
       } catch {
-        return new Response("Not found", { status: 404 });
+        return new Response("Not found", { status: 404, headers: SECURITY_HEADERS });
       }
     }
 
@@ -346,11 +671,35 @@ Bun.serve({
     if (existsSync(index)) {
       return serveFile(index, false);
     }
-    return new Response("前端文件缺失，请先执行 bun run build", { status: 500 });
+    return new Response("前端文件缺失，请先执行 bun run build", { status: 500, headers: SECURITY_HEADERS });
   },
 });
 
-log(`聚众客服 v${VERSION} 已启动: http://${HOST}:${PORT}`);
-log(`数据目录: ${DATA_DIR} | 数据库: ${DB_PATH}`);
-log(`大模型: ${LLM_API_KEY && LLM_BASE_URL && LLM_MODEL ? `已配置 (${LLM_MODEL})` : "未配置，AI 将降级为知识库关键词匹配+转人工"}`);
-log(`接口: POST /actions | 健康检查: GET /health`);
+// ---------- 优雅停机（PM2 restart/stop 发 SIGINT/SIGTERM 时等在途请求收尾） ----------
+let shuttingDown = false;
+async function shutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log("info", "收到停机信号，等待在途请求收尾", { signal, inFlight });
+  server.stop(false); // 不再接新连接，在途请求继续
+  const deadline = Date.now() + 10000;
+  while (inFlight > 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  try { sqlite.exec("PRAGMA wal_checkpoint(TRUNCATE);"); } catch { /* 忽略 */ }
+  try { sqlite.close(); } catch { /* 忽略 */ }
+  log("info", "已优雅停机", { signal, remainingInFlight: inFlight });
+  process.exit(0);
+}
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));
+
+log("info", `聚众客服 v${VERSION} 已启动`, { host: HOST, port: PORT, dataDir: DATA_DIR });
+log("info", LLM_API_KEY && LLM_BASE_URL && LLM_MODEL
+  ? `大模型已配置 (${LLM_MODEL})`
+  : "大模型未配置，AI 将降级为知识库关键词匹配+转人工");
+log("info", "运行参数", {
+  sse: SSE_ENABLED, backup: BACKUP_ENABLED ? `每 ${BACKUP_INTERVAL_HOURS} 小时保留 ${BACKUP_KEEP} 份` : "关",
+  rateLimitPerMin: { general: RATE_GENERAL, auth: RATE_AUTH, visitor: RATE_VISITOR, visitorSensitive: RATE_VISITOR_SENSITIVE },
+  actionTimeoutMs: ACTION_TIMEOUT_MS,
+});

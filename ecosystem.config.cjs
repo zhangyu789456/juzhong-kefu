@@ -19,6 +19,8 @@ module.exports = {
       max_restarts: 5,
       restart_delay: 3000,
       max_memory_restart: "512M",
+      // 优雅停机：给在途请求收尾时间（运行器收到信号后等最多 10 秒）
+      kill_timeout: 15000,
       env: {
         PORT: 3000,
         DATA_DIR: "./data",

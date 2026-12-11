@@ -39,7 +39,7 @@ import guideTransferImg from "./assets/guide-transfer.png";
 import { qqLogoImg, wechatLogoImg } from "./assets/brand-logos";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { api, type ApiResponse, storedSessionToken, saveSessionToken, clearSessionToken, storedVisitorToken, saveVisitorToken, clearVisitorToken } from "./api";
+import { api, type ApiResponse, storedSessionToken, saveSessionToken, clearSessionToken, storedVisitorToken, saveVisitorToken, clearVisitorToken, listConversationsSync, getConversationSync, connectSse, isSseConnected } from "./api";
 import type { Actions } from "../../server/src/actions";
 import { LanguageSwitch, LocaleContext, LOCALE_STORAGE_KEY, STRINGS, normalizeLocale, storedLocale, useLocale, type Locale } from "./i18n";
 const FIELDS = actionFields<typeof Actions>();
@@ -199,6 +199,8 @@ function usePageVisible(): boolean {
   return visible;
 }
 function messagePollInterval(pageVisible: boolean, conversationVisible: boolean): number {
+  // v1.8.0：SSE 已连接时变更由通知驱动立即刷新，轮询放宽为兜底（15s/30s）
+  if (isSseConnected()) return pageVisible && conversationVisible ? 15000 : 30000;
   return pageVisible && conversationVisible ? MESSAGE_POLL_VISIBLE_MS : MESSAGE_POLL_BACKGROUND_MS;
 }
 /* 从不可见切回可见时立即拉取一次（查询库默认切回不自动拉取）。
@@ -562,6 +564,16 @@ export function App() {
   });
   const currentUser: CurrentUser | null = sessionQ.data?.user ?? null;
   const authed = Boolean(currentUser && !currentUser.mustChangePassword);
+  // v1.8.0 SSE 实时通知（可选）：连上后有变更立即刷新列表/详情/通知/工单
+  useEffect(() => {
+    if (!authed) return;
+    return connectSse(() => {
+      void qc.invalidateQueries({ queryKey: ["conversations"] });
+      void qc.invalidateQueries({ queryKey: ["conversation"] });
+      void qc.invalidateQueries({ queryKey: ["serverNotifications"] });
+      void qc.invalidateQueries({ queryKey: ["tickets"] });
+    });
+  }, [authed, qc]);
   const isAdmin = currentUser?.role === "admin";
   useEffect(() => {
     if (sessionToken && sessionQ.isSuccess && !sessionQ.data.user) {
@@ -596,7 +608,7 @@ export function App() {
   const pageVisible = usePageVisible();
   const convListVisible = pageVisible && view === "workbench";
   const convsQ = useQuery({
-    queryKey: ["conversations"], queryFn: () => api.listConversations({}), enabled: authed,
+    queryKey: ["conversations"], queryFn: () => listConversationsSync({}), enabled: authed,
     refetchInterval: messagePollInterval(pageVisible, view === "workbench"),
     refetchIntervalInBackground: true,
   });
@@ -3503,7 +3515,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const detailVisible = pageVisible && selected != null;
   const detailQ = useQuery({
     queryKey: ["conversation", selected], enabled: selected != null,
-    queryFn: () => api.getConversation({ id: selected ?? 0 }),
+    queryFn: () => getConversationSync(selected ?? 0),
     refetchInterval: messagePollInterval(pageVisible, selected != null),
     refetchIntervalInBackground: true,
   });
@@ -3577,7 +3589,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   // 分桶列表：bucket + tag 走服务端筛选，渠道/关键词/演示开关在前端叠加（与计数同口径）
   const bucketQ = useQuery({
     queryKey: ["conversations", bucket, tagFilter],
-    queryFn: () => api.listConversations({ bucket, tag: tagFilter }),
+    queryFn: () => listConversationsSync({ bucket, tag: tagFilter }),
     refetchInterval: messagePollInterval(pageVisible, true),
     refetchIntervalInBackground: true,
   });
@@ -4680,7 +4692,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
   const detailVisible = pageVisible && sdk.open && convId != null;
   const detailQ = useQuery({
     queryKey: ["conversation", convId], enabled: convId != null,
-    queryFn: () => api.getConversation({ id: convId ?? 0 }),
+    queryFn: () => getConversationSync(convId ?? 0, storedVisitorToken(convId ?? 0)),
     refetchInterval: messagePollInterval(pageVisible, sdk.open),
     refetchIntervalInBackground: true,
   });
@@ -9022,7 +9034,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
 
   const phrasesQ = useQuery({ queryKey: ["phrases"], queryFn: () => api.listPhrases({}) });
   // 坐席当前接待量：接待中（active）的真实对话按接待客服计数
-  const seatConvsQ = useQuery({ queryKey: ["conversations"], queryFn: () => api.listConversations({}) });
+  const seatConvsQ = useQuery({ queryKey: ["conversations"], queryFn: () => listConversationsSync({}) });
   const seatLoad = (name: string) => (seatConvsQ.data?.conversations ?? [])
     .filter((c) => !c.isDemo && c.status === "active" && c.assignee === name).length;
   const allPhrases = phrasesQ.data?.items ?? [];

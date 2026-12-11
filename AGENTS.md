@@ -22,3 +22,9 @@
 - `bun run typecheck` 前后端都要过。
 - 改完在干净目录模拟 clone：`bun install && bun run build` 后启动，
   验 `/health` 返回版本 JSON、登录、访客发消息、客服回复、重启后数据还在。
+
+## 架构约定（v1.8.0）
+- 并发：只读动作并行、写按会话分锁、其余全局写锁（`runner.ts` 的 `READ_ONLY`/`lockKeyFor`）；新增动作时判断是否只读并登记，写动作尽量带 conversationId。
+- 轮询增量协议：listConversations/getConversation 的 since 参数与 sync 游标是兼容契约，不传参必须保持全量行为，旧客户端靠它。
+- 限流/备份/SSE/日志格式走 `.env`（见 `.env.example`），配置校验在 runner 启动处，新增环境变量同步加校验与模板说明。
+- 压测脚本 `scripts/bench.mjs`，种子禁止对生产库执行。

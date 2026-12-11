@@ -391,9 +391,10 @@ const ZH = {
   docsIntroBefore: "这是",
   docsIntroMid: "自己的接入文档：网页一段 script 引入，再用 ",
   docsIntroAfter: " 命令对象控制聊天窗口。本系统不提供服务端 API、不提供消息回调，服务器不能主动调用客服系统；APP 离线通知当前未提供。",
-  docsVersion: "文档版本 1.7.0 · 更新日期 2026-12-10",
+  docsVersion: "文档版本 1.8.0 · 更新日期 2026-12-11",
   docsChangelogTitle: "变更记录",
   docsChangelog: [
+    "1.8.0（2026-12-11）：底层架构优化——核心表索引、并发模型重做、轮询增量同步、限流与超时、结构化日志、健康检查细化、自动备份、优雅停机、可选 SSE 实时通知（默认关）；SDK 契约不变。",
     "1.7.0（2026-12-10）：访客通话令牌鉴权；会话占用与抢接；实时访客监控与主动邀请；触发器三段式自动化（事件→条件→动作）与执行日志；智能质检全量（敏感词库、抽检规则、复核评分、报表导出）；知识库文档导入（txt/md/docx/pdf 解析预览、去重后确认导入）。",
     "1.6.0（2026-12-10）：访客窗新增音视频通话、小聚表情包、图片消息、转账与红包；新增交易资金页（交易记录/售后单/资金账本/支付配置）；聊天对话框 UI 升级。通话真机效果待验证，支付需自备商户号。",
     "1.4.0（2026-12-10）：登录页新增微信 / QQ 快捷登录，后台可分别开关并配置凭证；第三方首次登录自动建普通客服成员，真实建会话并遵守坐席上限与角色权限。",
@@ -1106,9 +1107,10 @@ const EN: Strings = {
   docsIntroBefore: "This is the integration guide for ",
   docsIntroMid: ": add one script tag to your web page, then control the chat window with the ",
   docsIntroAfter: " command objects. There is no server API and no message callback — your server cannot call the support system directly, and app offline notifications are not currently provided.",
-  docsVersion: "Docs version 1.7.0 · Updated 2026-12-10",
+  docsVersion: "Docs version 1.8.0 · Updated 2026-12-11",
   docsChangelogTitle: "Changelog",
   docsChangelog: [
+    "1.8.0 (2026-12-11): architecture upgrade — core table indexes, a new concurrency model, incremental polling sync, rate limiting and timeouts, structured logs, detailed health checks, automatic backups, graceful shutdown, and optional SSE live notifications (off by default); the SDK contract is unchanged.",
     "1.7.0 (2026-12-10): visitor call tokens; conversation occupancy and takeover; live visitor monitoring with invites; trigger-based automation (event \u2192 conditions \u2192 actions) with execution logs; full quality inspection (sensitive-word library, sampling rules, review scores, reports with CSV export); knowledge-base document import from txt/md/docx/pdf with preview and deduplication.",
     "1.6.0 (2026-12-10): voice/video calls, Xiaoju stickers, image messages, transfers and red packets in the visitor window; new Transactions & Funds page; redesigned chat dialog. Real-device call quality is pending verification; payments require your own merchant account.",
     "1.4.0 (2026-12-10): WeChat / QQ quick sign-in on the login page, with per-channel switches and credentials in Settings; a first third-party sign-in automatically creates an agent member, establishes a real session, and follows seat limits and role permissions.",
