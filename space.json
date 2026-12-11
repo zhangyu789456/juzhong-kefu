@@ -1,9 +1,0 @@
-{
-  "description": "聚众客服：独立开发的在线客服系统，含访客聊天窗、客服工作台、AI 知识库回复与转人工、知识库、工单和数据统计，JS SDK 为 window.juzhong / window.juzhongLink。",
-  "entry": "client/dist/index.html",
-  "managedCronJobs": [],
-  "name": "聚众客服",
-  "platformVersion": 33,
-  "runtime": "typescript",
-  "slug": "ke-fu-xi-tong"
-}
