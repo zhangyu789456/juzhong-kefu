@@ -1,6 +1,6 @@
-import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
+import { defineAction, z, type ActionsModule, type Ctx } from "./sdk";
 import { and, asc, desc, eq, inArray, lt } from "drizzle-orm";
-import { updateContracts } from "@space/privileged";
+import { updateContracts } from "./privileged";
 import * as schema from "./schema";
 import {
 CURRENT_VERSION, UPDATE_CHECK_FAILED, fetchUpdateCheck, validateUpdateUrl,

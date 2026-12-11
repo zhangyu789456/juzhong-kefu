@@ -1,0 +1,99 @@
+/**
+ * 聚众客服独立部署版 —— 前端本地 SDK（原创实现，替代托管平台运行时）。
+ *
+ * - createActionClient：把 api.xxx(args) 变成 POST ./actions {action, args}，
+ *   服务端返回 {data} 或 {error}；类型直接来自 server/src/actions.ts。
+ * - spaceQueryClient：React Query 客户端（轮询间隔由各查询自己声明）。
+ * - fileToBase64：文件转 base64（头像/图片上传）。
+ * - actionFields：给表单控件生成 name 属性的深层代理，
+ *   如 {...FIELDS.login.account} 展开为 {name: "login.account"}。
+ */
+import { QueryClient } from "@tanstack/react-query";
+import type { z } from "zod";
+import type { ActionDef } from "../../server/src/sdk";
+
+export const spaceQueryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      retry: 1,
+      refetchOnWindowFocus: true,
+    },
+  },
+});
+
+type ClientOf<T> = {
+  [K in keyof T]: T[K] extends ActionDef<infer Req, infer Res>
+    ? (args: z.input<Req>) => Promise<z.infer<Res>>
+    : never;
+};
+
+export type ApiRequest<T, K extends keyof T> = T[K] extends (args: infer A) => unknown ? A : never;
+export type ApiResponse<T, K extends keyof T> = T[K] extends (...args: any[]) => Promise<infer R> ? R : never;
+
+export function createActionClient<T extends Record<string, ActionDef<any, any>>>(): ClientOf<T> {
+  return new Proxy({} as ClientOf<T>, {
+    get(_target, prop) {
+      if (typeof prop !== "string") return undefined;
+      return async (args: Record<string, unknown> = {}) => {
+        let res: Response;
+        try {
+          res = await fetch("./actions", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ action: prop, args }),
+          });
+        } catch {
+          throw new Error("网络连接失败，请检查网络后重试");
+        }
+        let body: { data?: unknown; error?: string } = {};
+        try {
+          body = (await res.json()) as { data?: unknown; error?: string };
+        } catch {
+          throw new Error(`服务响应异常（HTTP ${res.status}）`);
+        }
+        if (!res.ok || body.error) {
+          throw new Error(body.error || `请求失败（HTTP ${res.status}）`);
+        }
+        return body.data;
+      };
+    },
+  });
+}
+
+export async function fileToBase64(file: File): Promise<{ dataBase64: string; mimeType: string }> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let bin = "";
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  return { dataBase64: btoa(bin), mimeType: file.type || "application/octet-stream" };
+}
+
+/**
+ * 表单字段名代理：任意深度的属性访问都返回一个可展开的 {name} 对象，
+ * 同时还能继续往下取嵌套字段。类型上放宽为 any，运行时行为如上所述。
+ */
+export function actionFields<T = unknown>(_typeHint?: T): any {
+  const make = (path: string): any =>
+    new Proxy(
+      { name: path },
+      {
+        get(target, prop) {
+          if (prop === "name") return target.name;
+          if (typeof prop !== "string") return undefined;
+          return make(path ? `${path}.${prop}` : prop);
+        },
+        ownKeys() {
+          return ["name"];
+        },
+        getOwnPropertyDescriptor(target, prop) {
+          if (prop === "name") {
+            return { enumerable: true, configurable: true, value: target.name };
+          }
+          return undefined;
+        },
+      },
+    );
+  return make("");
+}

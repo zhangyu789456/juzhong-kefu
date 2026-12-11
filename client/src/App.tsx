@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
-import { fileToBase64 } from "@hatch/space-sdk/client";
+import { actionFields, fileToBase64 } from "./sdk-client";
 import avatar1 from "./assets/avatar-1.jpg";
 import avatar2 from "./assets/avatar-2.jpg";
 import avatar3 from "./assets/avatar-3.jpg";
@@ -36,10 +36,10 @@ import callBgImg from "./assets/call-bg.png";
 import redpacketCoverImg from "./assets/redpacket-cover.png";
 import guideAiImg from "./assets/guide-ai.png";
 import guideTransferImg from "./assets/guide-transfer.png";
+import { qqLogoImg, wechatLogoImg } from "./assets/brand-logos";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { api, type ApiResponse, storedSessionToken, saveSessionToken, clearSessionToken, storedVisitorToken, saveVisitorToken, clearVisitorToken } from "./api";
-import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { LanguageSwitch, LocaleContext, LOCALE_STORAGE_KEY, STRINGS, normalizeLocale, storedLocale, useLocale, type Locale } from "./i18n";
 const FIELDS = actionFields<typeof Actions>();
@@ -1040,30 +1040,12 @@ function AuthField({ label, children }: { label: string; children: ReactNode }) 
 }
 type QuickLoginProvider = "wechat" | "qq";
 const QUICK_LOGIN_STATE_KEY = "juzhong-quick-login-state";
+/* 微信 / QQ 真实品牌标识图（透明底 PNG，随系统打包在 assets）：
+   微信为官方绿 #07C160 双气泡，QQ 为眨眼企鹅 + 红围巾；仅作快捷登录渠道识别。 */
 function QuickLoginIcon({ provider }: { provider: QuickLoginProvider }) {
-  if (provider === "wechat") {
-    return (
-      <svg aria-hidden viewBox="0 0 48 48" className="h-12 w-12 drop-shadow-sm">
-        <circle cx="24" cy="24" r="23" fill="#07c160" />
-        <path fill="#fff" d="M19.7 13.5c-6.2 0-11.2 4.2-11.2 9.4 0 3 1.7 5.6 4.3 7.2l-1 3.5 3.8-2c1.2.5 2.6.7 4.1.7.7 0 1.4-.1 2.1-.2-.3-.8-.4-1.7-.4-2.6 0-5 4.7-9 10.4-9 .5 0 1 0 1.5.1-1.7-4.1-7-7.1-13.6-7.1Z" />
-        <circle cx="15.7" cy="22.2" r="1.45" fill="#07c160" />
-        <circle cx="23.8" cy="22.2" r="1.45" fill="#07c160" />
-        <path fill="#fff" d="M31.8 23.2c-4.9 0-8.8 3.3-8.8 7.3 0 2.3 1.3 4.4 3.4 5.6l-.8 2.7 3-1.6c.9.4 2 .6 3.2.6 4.9 0 8.8-3.3 8.8-7.3s-3.9-7.3-8.8-7.3Z" />
-        <circle cx="28.6" cy="29.8" r="1.15" fill="#07c160" />
-        <circle cx="35" cy="29.8" r="1.15" fill="#07c160" />
-      </svg>
-    );
-  }
   return (
-    <svg aria-hidden viewBox="0 0 48 48" className="h-12 w-12 drop-shadow-sm">
-      <circle cx="24" cy="24" r="23" fill="#12b7f5" />
-      <path fill="#1f2937" d="M24 8.5c6.8 0 11.5 5.3 11.5 13 0 4.5-1.4 8.2-3.8 10.7 1.7.5 3 1.7 3.7 3.4.3.8-.3 1.6-1.1 1.5-1.7-.2-3.2-.8-4.4-1.8-1.7.8-3.7 1.2-5.9 1.2s-4.2-.4-5.9-1.2c-1.2 1-2.7 1.6-4.4 1.8-.8.1-1.4-.7-1.1-1.5.7-1.7 2-2.9 3.7-3.4-2.4-2.5-3.8-6.2-3.8-10.7 0-7.7 4.7-13 11.5-13Z" />
-      <ellipse cx="24" cy="27.5" rx="7.2" ry="9" fill="#fff" />
-      <circle cx="19.8" cy="19" r="1.55" fill="#fff" />
-      <circle cx="28.2" cy="19" r="1.55" fill="#fff" />
-      <path fill="#f59e0b" d="M21.8 22.2h4.4l-2.2 2.5-2.2-2.5Z" />
-      <path fill="#ef4444" d="M16.8 25.2c2.2 1.3 4.6 2 7.2 2s5-.7 7.2-2l-1.1 3.4c-1.9.9-4 1.3-6.1 1.3s-4.2-.4-6.1-1.3l-1.1-3.4Z" />
-    </svg>
+    <img src={provider === "wechat" ? wechatLogoImg : qqLogoImg} alt="" aria-hidden
+      className="h-12 w-12 object-contain" draggable={false} />
   );
 }
 function LoginPage({ status, statusLoading, onLogin }: {
@@ -4565,7 +4547,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
               确认后会话转由你处理；{takeoverPreview.currentAssignee} 会收到系统通知，访客会收到「已为您转接至 {currentUser.agentName} 客服」，交接记录写入会话记录。
             </p>
             <label className="mt-3 block text-xs font-medium text-[var(--dim)]" htmlFor="takeover-reason">抢接原因（选填）</label>
-            <input id="takeover-reason" className={`${inputCls} mt-1`} placeholder="如：原客服临时离开，我先接手"
+            <input id="takeover-reason" {...FIELDS.takeoverConversation.reason} className={`${inputCls} mt-1`} placeholder="如：原客服临时离开，我先接手"
               value={takeoverReason} onChange={(e) => setTakeoverReason(e.target.value)} />
             <div className="mt-4 flex justify-end gap-2">
               <button className={ghostCls} disabled={takeoverBusy} onClick={() => setTakeoverPreview(null)}>取消</button>
@@ -5149,18 +5131,8 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
     queryFn: () => api.listKnowledgeImports({}),
     enabled: showImport,
   });
-  const readFileAsBase64 = (f: File) => new Promise<string>((resolve, reject) => {
-    const r = new FileReader();
-    r.onload = () => {
-      const bytes = new Uint8Array(r.result as ArrayBuffer);
-      let bin = "";
-      const CHUNK = 0x8000;
-      for (let i = 0; i < bytes.length; i += CHUNK) bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
-      resolve(btoa(bin));
-    };
-    r.onerror = () => reject(new Error("read"));
-    r.readAsArrayBuffer(f);
-  });
+  const readFileAsBase64 = async (f: File): Promise<string> =>
+    (await fileToBase64(f)).dataBase64;
   const parseFile = useMutation({
     mutationFn: () => {
       if (!importFile) throw new Error("nofile");
@@ -6510,7 +6482,7 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
               </ul>
             )}
             <div className="mt-3 flex flex-wrap items-end gap-2">
-              <Field label="规则名称"><input className={inputCls} value={ruleName} onChange={(e) => setRuleName(e.target.value)} placeholder="如：随机抽检 10%" /></Field>
+              <Field label="规则名称"><input {...FIELDS.saveQaSampleRule.name} className={inputCls} value={ruleName} onChange={(e) => setRuleName(e.target.value)} placeholder="如：随机抽检 10%" /></Field>
               <Field label="规则类型">
                 <select className={inputCls} value={ruleType} onChange={(e) => setRuleType(e.target.value as QaRule["type"])}>
                   <option value="random">随机比例</option>
@@ -6519,21 +6491,21 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
                 </select>
               </Field>
               {ruleType === "random" && (
-                <Field label="抽检比例 %"><input className={inputCls} type="number" min={1} max={100} value={ruleRatio}
+                <Field label="抽检比例 %"><input {...FIELDS.saveQaSampleRule.ratio} className={inputCls} value={ruleRatio}
                   onChange={(e) => setRuleRatio(Math.max(1, Math.min(100, Number(e.target.value) || 10)))} /></Field>
               )}
               {ruleType === "agent" && (
-                <Field label="客服姓名"><input className={inputCls} value={ruleAgent} onChange={(e) => setRuleAgent(e.target.value)} placeholder="如：客服小李" /></Field>
+                <Field label="客服姓名"><input {...FIELDS.saveQaSampleRule.agentName} className={inputCls} value={ruleAgent} onChange={(e) => setRuleAgent(e.target.value)} placeholder="如：客服小李" /></Field>
               )}
               {ruleType === "tag" && (
-                <Field label="标签"><input className={inputCls} value={ruleTag} onChange={(e) => setRuleTag(e.target.value)} placeholder="如：投诉" /></Field>
+                <Field label="标签"><input {...FIELDS.saveQaSampleRule.tag} className={inputCls} value={ruleTag} onChange={(e) => setRuleTag(e.target.value)} placeholder="如：投诉" /></Field>
               )}
               <button className={btnCls} disabled={!ruleName.trim() || saveRule.isPending} onClick={() => saveRule.mutate()}>保存规则</button>
               <button className={ghostCls} disabled={runSampling.isPending || !rules.some((r) => r.enabled)}
                 onClick={() => runSampling.mutate(undefined)}>执行全部启用规则</button>
             </div>
             <div className="mt-3 flex flex-wrap items-end gap-2 border-t border-[var(--border)] pt-3">
-              <Field label="手动抽检（会话 ID）"><input className={inputCls} inputMode="numeric" value={manualConvId}
+              <Field label="手动抽检（会话 ID）"><input {...FIELDS.sampleConversation.conversationId} className={inputCls} inputMode="numeric" value={manualConvId}
                 onChange={(e) => setManualConvId(e.target.value.replace(/[^0-9]/g, ""))} placeholder="如：12" /></Field>
               <button className={ghostCls} disabled={!manualConvId || manualSample.isPending} onClick={() => manualSample.mutate()}>手动抽检</button>
             </div>
@@ -6626,8 +6598,8 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
                             </select>
                           </Field>
                           <Field label="复核评语（必填）">
-                            <input className={`${inputCls} w-64 max-w-full`} value={reviewComment}
-                              onChange={(e) => setReviewComment(e.target.value)} placeholder="如：回复切题但未确认客户是否满意" maxLength={500} />
+                            <input {...FIELDS.reviewQuality.comment} className={`${inputCls} w-64 max-w-full`} value={reviewComment}
+                              onChange={(e) => setReviewComment(e.target.value)} placeholder="如：回复切题但未确认客户是否满意" />
                           </Field>
                         </div>
                         <div className="mt-3 flex gap-2">
@@ -6772,9 +6744,9 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
             <h2 className="font-semibold">敏感词库</h2>
             <p className="mt-1 text-sm text-[var(--dim)]">规则匹配，不依赖大模型；客服发送前命中会弹提醒，访客消息命中在客服侧标红并记日志。</p>
             <div className="mt-3 flex flex-wrap items-end gap-2">
-              <Field label="敏感词"><input className={inputCls} value={newWord} onChange={(e) => setNewWord(e.target.value)}
-                placeholder="如：加私人微信" maxLength={20} /></Field>
-              <Field label="分类"><input className={inputCls} value={newCategory} onChange={(e) => setNewCategory(e.target.value)} maxLength={20} /></Field>
+              <Field label="敏感词"><input {...FIELDS.saveSensitiveWord.word} className={inputCls} value={newWord} onChange={(e) => setNewWord(e.target.value)}
+                placeholder="如：加私人微信" /></Field>
+              <Field label="分类"><input {...FIELDS.saveSensitiveWord.category} className={inputCls} value={newCategory} onChange={(e) => setNewCategory(e.target.value)} /></Field>
               <button className={btnCls} disabled={!newWord.trim() || saveWord.isPending} onClick={() => saveWord.mutate()}>添加敏感词</button>
               <button className={ghostCls} onClick={() => void wordsQ.refetch()}>刷新</button>
             </div>

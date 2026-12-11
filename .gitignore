@@ -1,11 +1,21 @@
+# 依赖与构建产物（git pull 后 bun install && bun run build 重新生成）
 node_modules/
+public/
+server.bundle.mjs
+migrations/
+server/dist/
 dist/
-dist-cvm/
-.space-build/
-.space-build-cvm/
-.harness/
-audits/
-app.db
+.bun-cache/
+.tsbuildinfo*
+server/.tsbuildinfo*
+client/.tsbuildinfo*
+
+# 运行时数据与密钥：升级时绝不覆盖、绝不入库
+data/
+.env
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
+
 .DS_Store

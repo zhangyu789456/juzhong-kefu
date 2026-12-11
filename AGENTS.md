@@ -1,23 +1,24 @@
-# Building this web artifact
+# AGENTS.md
 
-This directory is a web artifact — a TypeScript space: a React client in
-`client/`, server actions in `server/src/actions.ts`, the schema in
-`server/src/schema.ts`, and Drizzle SQL migrations in `drizzle/` (see
-`space.json` for its runtime and slug).
+聚众客服独立部署仓库（公开）。clone 后 `bun install && bun run build && bun run start`
+即可运行，不依赖任何托管平台；升级走 `git pull` + 重新构建 + 重启。
 
-Build, audit, and ship it only through the web-artifact tools your builder
-instructions describe. Do not hand-edit the built bundle under
-`~/workspace/ts-spaces/<slug>/.space-build/`, and do not `bun run build`:
-neither publishes the artifact.
+## 结构约定
 
-If you are not the builder subagent (for example, the main assistant landed
-here), do not build from this directory. List the existing artifacts and
-request a change by describing the edit — that spawns a builder to do the
-work.
+- 业务动作：`server/src/actions.ts`（全部接口）、`server/src/schema.ts`（表结构）、
+  `drizzle/`（迁移 SQL，新增迁移顺延编号，启动时自动执行且幂等）。
+- 本地 SDK 替代层：`server/src/sdk.ts`、`client/src/sdk-client.ts`，原创实现，
+  不要引入托管平台的 SDK 或本地绝对路径依赖。
+- 独立运行器：`server/src/runner.ts`，构建为根目录 `server.bundle.mjs`；
+  前端构建到 `public/`；迁移构建时复制到 `migrations/`。三者都是构建产物，不入库。
+- 在线更新宿主层：`server/src/privileged.ts`，依赖构建布局
+  （`server.bundle.mjs` + `public/` + `migrations/` 同目录），改布局时同步改它。
+- 运行时数据只放 `data/`，配置只放 `.env`，两者永不入库、升级不覆盖。
+- 微信/QQ 品牌图标内嵌在 `client/src/assets/brand-logos.ts`（base64），
+  原图在同目录 PNG；同步通道传不了二进制，改图标时重新生成内嵌文件。
 
-## This artifact's data
+## 验证
 
-This artifact's data lives in `~/workspace/ts-spaces/<slug>/app.db`, managed by
-the app. If you are the main agent, follow your own Artifacts instructions for
-reading and changing a web artifact's records. Do not run sqlite or scripts
-against `~/workspace/ts-spaces/<slug>/app.db`.
+- `bun run typecheck` 前后端都要过。
+- 改完在干净目录模拟 clone：`bun install && bun run build` 后启动，
+  验 `/health` 返回版本 JSON、登录、访客发消息、客服回复、重启后数据还在。

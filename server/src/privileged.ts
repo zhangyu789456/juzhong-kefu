@@ -2,7 +2,7 @@
    动作层只能经契约调用。托管环境里本模块在独立宿主进程中按次执行；
    部署包布局（server.bundle.mjs + migrations/ + public/）里随服务常驻，
    定时检查在模块加载时启动（非部署布局直接不启动）。 */
-import { definePrivilegedContracts, definePrivilegedHandlers, z } from "@hatch/space-sdk";
+import { definePrivilegedContracts, definePrivilegedHandlers, z } from "./sdk";
 import { execFile, spawn } from "node:child_process";
 import { createHash, verify } from "node:crypto";
 import { existsSync } from "node:fs";
