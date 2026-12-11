@@ -19,6 +19,7 @@
  *   RATE_LIMIT_*_PER_MIN   请求限流（0=关闭该类）
  *   ACTION_TIMEOUT_MS      单个动作超时（默认 60000）
  *   BACKUP_ENABLED / BACKUP_INTERVAL_HOURS / BACKUP_KEEP / BACKUP_BLOBS
+ *   BACKUP_S3_*         备份异地同步到 S3 兼容对象存储（可选，未配置只本地备份）
  *   SSE_ENABLED            SSE 实时通知开关（默认 false，轮询照常兜底）
  *   TRUST_PROXY            信任 X-Forwarded-For 取真实 IP（本机 Nginx 反代时自动信任）
  *   LOG_FORMAT             json（默认，结构化）| text
@@ -27,8 +28,9 @@
 import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { z } from "zod";
+import { createHash, createHmac } from "node:crypto";
 import {
-  cpSync,
+  cpSync, createReadStream,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -39,7 +41,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, extname, join, resolve, sep } from "node:path";
-import { Actions } from "./actions";
+import { Actions, drainSearchIndexDb } from "./actions";
 import { updateHandlers } from "./privileged";
 import { createPrivilegedExecutor, type Ctx, type PrivilegedContract } from "./sdk";
 import { CURRENT_VERSION } from "./update-core";
@@ -85,6 +87,40 @@ const BACKUP_ENABLED = envBool("BACKUP_ENABLED", true);
 const BACKUP_INTERVAL_HOURS = envInt("BACKUP_INTERVAL_HOURS", 24, 1, 24 * 30);
 const BACKUP_KEEP = envInt("BACKUP_KEEP", 7, 1, 365);
 const BACKUP_BLOBS = envBool("BACKUP_BLOBS", false);
+/* v1.9.0 备份异地同步：S3 兼容对象存储（AWS S3 / MinIO / 阿里云 OSS /
+   腾讯云 COS 等）。endpoint/bucket/accessKey/secretKey 四项全填才启用，
+   全不填如实关闭（只本地备份），填一半启动报错指明缺哪项。密钥只从
+   .env 读，绝不进日志/health/仓库。签名为自研 SigV4，不引 SDK。 */
+const BACKUP_S3_ENDPOINT = (process.env.BACKUP_S3_ENDPOINT || "").replace(/\/$/, "");
+const BACKUP_S3_BUCKET = (process.env.BACKUP_S3_BUCKET || "").trim();
+const BACKUP_S3_ACCESS_KEY_ID = (process.env.BACKUP_S3_ACCESS_KEY_ID || "").trim();
+const BACKUP_S3_SECRET_ACCESS_KEY = process.env.BACKUP_S3_SECRET_ACCESS_KEY || "";
+const BACKUP_S3_PREFIX = (process.env.BACKUP_S3_PREFIX || "juzhong-kefu/backups/")
+  .replace(/^\/+/, "");
+const BACKUP_S3_REGION = (process.env.BACKUP_S3_REGION || "us-east-1").trim();
+const BACKUP_S3_PATH_STYLE = envBool("BACKUP_S3_PATH_STYLE", true);
+const BACKUP_S3_RETRIES = envInt("BACKUP_S3_RETRIES", 3, 1, 10);
+const BACKUP_S3_RETRY_DELAY_MS = envInt("BACKUP_S3_RETRY_DELAY_MS", 5000, 0, 60000);
+const BACKUP_S3_TIMEOUT_MS = envInt("BACKUP_S3_TIMEOUT_MS", 120000, 1000, 3600000);
+const s3Parts: [string, string][] = [
+  ["BACKUP_S3_ENDPOINT", BACKUP_S3_ENDPOINT],
+  ["BACKUP_S3_BUCKET", BACKUP_S3_BUCKET],
+  ["BACKUP_S3_ACCESS_KEY_ID", BACKUP_S3_ACCESS_KEY_ID],
+  ["BACKUP_S3_SECRET_ACCESS_KEY", BACKUP_S3_SECRET_ACCESS_KEY],
+];
+const s3Filled = s3Parts.filter(([, v]) => v).length;
+const BACKUP_S3_CONFIGURED = s3Filled === s3Parts.length;
+if (s3Filled > 0 && !BACKUP_S3_CONFIGURED) {
+  configErrors.push(
+    `备份异地同步配置不完整：缺少 ${s3Parts.filter(([, v]) => !v).map(([k]) => k).join(" / ")}`
+    + "（四项全填启用异地同步，全部留空只本地备份）");
+}
+if (BACKUP_S3_ENDPOINT && !/^https?:\/\//.test(BACKUP_S3_ENDPOINT)) {
+  configErrors.push("BACKUP_S3_ENDPOINT 不合法，应以 http:// 或 https:// 开头");
+}
+if (BACKUP_S3_BUCKET && /[\s/]/.test(BACKUP_S3_BUCKET)) {
+  configErrors.push("BACKUP_S3_BUCKET 不合法，应为存储桶名称（不含空格和斜杠）");
+}
 const SSE_ENABLED = envBool("SSE_ENABLED", false);
 const TRUST_PROXY = envBool("TRUST_PROXY", false);
 const LOG_FORMAT = (process.env.LOG_FORMAT || "json").toLowerCase();
@@ -176,6 +212,30 @@ if (!existsSync(MIGRATIONS_DIR)) {
   }
 }
 const db: any = drizzle(sqlite);
+
+/* v1.9.0 全文检索索引维护：启动后后台分批排空 search_dirty（历史回填，
+   每批 2000 条、批间隔 50ms 不堵请求），之后每 30 秒排空增量；
+   searchAll 动作查询前也会排空，保证新写入立即可搜。 */
+{
+  let indexedTotal = 0;
+  const drainStep = () => {
+    try {
+      const n = drainSearchIndexDb(db, 2000);
+      indexedTotal += n;
+      if (n >= 2000) { setTimeout(drainStep, 50).unref?.(); return; }
+      if (indexedTotal > 0) {
+        log("info", "全文检索索引已更新", { indexed: indexedTotal });
+        indexedTotal = 0;
+      }
+    } catch (e) {
+      log("warn", "全文检索索引排空失败（搜索仍可查已有索引）",
+        { error: (e as Error).message });
+    }
+  };
+  setTimeout(drainStep, 1000).unref?.();
+  // 增量排空同样分批连排到空（大批量导入后不积压），30 秒一轮
+  setInterval(() => { drainStep(); }, 30000).unref?.();
+}
 
 // ---------- 文件存储（本地文件系统，替代托管平台 blob 服务） ----------
 const MIME_BY_EXT: Record<string, string> = {
@@ -326,7 +386,7 @@ const READ_ONLY = new Set([
   "previewKnowledgeImport", "previewKnowledgeFileImport", "demoSummary",
   "testHttpTool", "getPayStatus", "getPayConfig", "listChatTransfers",
   "listTransactions", "listAfterSales", "listLedger", "exportLedgerCsv",
-  "listCallHistory", "getCallSignals",
+  "listCallHistory", "getCallSignals", "searchAll",
 ]);
 const locks = new Map<string, Promise<unknown>>();
 function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -448,8 +508,114 @@ function runBackup(reason: string) {
       rmSync(join(BACKUP_DIR, `blobs-${old.slice(8, 23)}`), { recursive: true, force: true });
     }
     log("info", "数据库备份完成", { reason, file, kept: Math.min(all.length, BACKUP_KEEP) });
+    uploadBackupRemote(file);
   } catch (e) {
     log("error", "数据库备份失败", { reason, error: (e as Error).message });
+  }
+}
+/* v1.9.0 备份异地同步：本地备份成功后自动上传到 S3 兼容存储。
+   自研 SigV4 签名 PUT（不引重型 SDK），失败按指数退避重试
+   BACKUP_S3_RETRIES 次；状态进 /health 的 backup.remote，日志只记
+   对象 key 与错误摘要，绝不记录密钥/签名。未配置时如实关闭。 */
+const remoteBackup = {
+  configured: BACKUP_S3_CONFIGURED,
+  pending: false,
+  lastAttemptAt: null as string | null,
+  lastUploadAt: null as string | null,
+  lastUploadKey: "",
+  lastError: "",
+  attempts: 0,
+};
+let remoteUploadChain: Promise<void> = Promise.resolve();
+function uploadBackupRemote(file: string) {
+  if (!BACKUP_S3_CONFIGURED) return;
+  remoteUploadChain = remoteUploadChain
+    .then(() => doUploadBackupRemote(file))
+    .catch(() => { /* doUpload 内部已记录状态与日志 */ });
+}
+async function sha256FileHex(file: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(file)) hash.update(chunk as Buffer);
+  return hash.digest("hex");
+}
+async function doUploadBackupRemote(file: string) {
+  const key = BACKUP_S3_PREFIX + file.split(/[\\/]/).pop();
+  const size = statSync(file).size;
+  const payloadHash = await sha256FileHex(file);
+  const encodedKey = key.split("/").map(encodeURIComponent).join("/");
+  const endpoint = new URL(BACKUP_S3_ENDPOINT);
+  const url = BACKUP_S3_PATH_STYLE
+    ? `${BACKUP_S3_ENDPOINT}/${encodeURIComponent(BACKUP_S3_BUCKET)}/${encodedKey}`
+    : `${endpoint.protocol}//${BACKUP_S3_BUCKET}.${endpoint.host}${endpoint.pathname.replace(/\/$/, "")}/${encodedKey}`;
+  remoteBackup.pending = true;
+  remoteBackup.attempts = 0;
+  let lastError = "";
+  try {
+    for (let attempt = 1; attempt <= BACKUP_S3_RETRIES; attempt++) {
+      remoteBackup.attempts = attempt;
+      remoteBackup.lastAttemptAt = new Date().toISOString();
+      try {
+        const now = new Date();
+        const amzDate = now.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+        const dateStamp = amzDate.slice(0, 8);
+        const parsed = new URL(url);
+        const canonicalHeaders =
+          `host:${parsed.host}\nx-amz-content-sha256:${payloadHash}\nx-amz-date:${amzDate}\n`;
+        const signedHeaders = "host;x-amz-content-sha256;x-amz-date";
+        const canonicalRequest = [
+          "PUT", parsed.pathname, "", canonicalHeaders, signedHeaders, payloadHash,
+        ].join("\n");
+        const scope = `${dateStamp}/${BACKUP_S3_REGION}/s3/aws4_request`;
+        const stringToSign = [
+          "AWS4-HMAC-SHA256", amzDate, scope,
+          createHash("sha256").update(canonicalRequest).digest("hex"),
+        ].join("\n");
+        const hmac = (k: Buffer | string, data: string) =>
+          createHmac("sha256", k).update(data).digest();
+        const signingKey = hmac(
+          hmac(hmac(hmac(`AWS4${BACKUP_S3_SECRET_ACCESS_KEY}`, dateStamp),
+            BACKUP_S3_REGION), "s3"), "aws4_request");
+        const signature = createHmac("sha256", signingKey)
+          .update(stringToSign).digest("hex");
+        const res = await fetch(url, {
+          method: "PUT",
+          headers: {
+            authorization: `AWS4-HMAC-SHA256 Credential=${BACKUP_S3_ACCESS_KEY_ID}/${scope}, `
+              + `SignedHeaders=${signedHeaders}, Signature=${signature}`,
+            "x-amz-content-sha256": payloadHash,
+            "x-amz-date": amzDate,
+            "content-type": "application/octet-stream",
+            "content-length": String(size),
+          },
+          body: Bun.file(file),
+          signal: AbortSignal.timeout(BACKUP_S3_TIMEOUT_MS),
+        });
+        if (res.ok) {
+          remoteBackup.lastUploadAt = new Date().toISOString();
+          remoteBackup.lastUploadKey = key;
+          remoteBackup.lastError = "";
+          log("info", "备份已同步到异地存储", { key, bytes: size, attempt });
+          return;
+        }
+        const detail = (await res.text().catch(() => "")).slice(0, 200);
+        lastError = `HTTP ${res.status}${detail ? ` ${detail}` : ""}`;
+        // 4xx（鉴权/桶不存在等）重试无意义，立即停；429/408 与 5xx 重试
+        const retryable = res.status >= 500 || res.status === 429 || res.status === 408;
+        if (!retryable) break;
+      } catch (e) {
+        lastError = (e as Error).message;
+      }
+      if (attempt < BACKUP_S3_RETRIES) {
+        log("warn", "备份异地同步失败，稍后重试", { key, attempt, error: lastError });
+        const delay = Math.min(60000, BACKUP_S3_RETRY_DELAY_MS * 2 ** (attempt - 1));
+        await new Promise((r) => setTimeout(r, delay));
+      }
+    }
+    remoteBackup.lastError = lastError;
+    log("error", "备份异地同步失败（本地备份不受影响）",
+      { key, attempts: remoteBackup.attempts, error: lastError });
+  } finally {
+    remoteBackup.pending = false;
   }
 }
 if (BACKUP_ENABLED) {
@@ -463,6 +629,12 @@ if (BACKUP_ENABLED) {
     setTimeout(() => runBackup("startup"), 15000).unref?.();
   }
   setInterval(() => runBackup("schedule"), BACKUP_INTERVAL_HOURS * 3600000).unref?.();
+  // 刚配好异地同步时不必等下一次定时备份：启动后先把最新一份本地备份传上去
+  if (BACKUP_S3_CONFIGURED && newest) {
+    setTimeout(() => uploadBackupRemote(join(BACKUP_DIR, newest)), 5000).unref?.();
+  }
+} else if (BACKUP_S3_CONFIGURED) {
+  log("warn", "已配置备份异地同步但 BACKUP_ENABLED=false，本地备份关闭则无可同步");
 }
 
 // ---------- 静态文件 ----------
@@ -529,7 +701,7 @@ function healthBody() {
     disk: { dataDirFreeBytes: diskFreeBytes },
     memory: { rssBytes: process.memoryUsage().rss },
     sse: { enabled: SSE_ENABLED, clients: sseClients.size },
-    backup: { enabled: BACKUP_ENABLED, lastBackupAt, retained: listBackups().length, keep: BACKUP_KEEP },
+    backup: { enabled: BACKUP_ENABLED, lastBackupAt, retained: listBackups().length, keep: BACKUP_KEEP, remote: { ...remoteBackup } },
     inFlight,
   };
 }
@@ -686,6 +858,10 @@ async function shutdown(signal: string) {
   while (inFlight > 0 && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 100));
   }
+  await Promise.race([
+    remoteUploadChain,
+    new Promise((r) => setTimeout(r, 5000)),
+  ]);
   try { sqlite.exec("PRAGMA wal_checkpoint(TRUNCATE);"); } catch { /* 忽略 */ }
   try { sqlite.close(); } catch { /* 忽略 */ }
   log("info", "已优雅停机", { signal, remainingInFlight: inFlight });
@@ -700,6 +876,7 @@ log("info", LLM_API_KEY && LLM_BASE_URL && LLM_MODEL
   : "大模型未配置，AI 将降级为知识库关键词匹配+转人工");
 log("info", "运行参数", {
   sse: SSE_ENABLED, backup: BACKUP_ENABLED ? `每 ${BACKUP_INTERVAL_HOURS} 小时保留 ${BACKUP_KEEP} 份` : "关",
+  backupRemote: BACKUP_S3_CONFIGURED ? "S3 异地同步已配置" : "未配置（只本地备份）",
   rateLimitPerMin: { general: RATE_GENERAL, auth: RATE_AUTH, visitor: RATE_VISITOR, visitorSensitive: RATE_VISITOR_SENSITIVE },
   actionTimeoutMs: ACTION_TIMEOUT_MS,
 });

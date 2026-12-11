@@ -932,6 +932,7 @@ export function App() {
         ) : view === "workbench" ? (
           <Workbench conversations={conversations} settings={settings} currentUser={currentUser} selected={selectedConv} setSelected={setSelectedConv}
             goVisitor={() => navigate("visitor")} goSettings={() => navigate("settings")} goMine={() => navigate("mine")}
+            goTickets={() => navigate("tickets")} goKnowledge={() => navigate("knowledge")}
             notifications={allNotifications} setNotifications={setAllNotifications}
             liveAlert={liveAlert} setLiveAlert={setLiveAlert}
             toast={showToast} invalidate={invalidate} />
@@ -3281,9 +3282,10 @@ function TransferPanel({ conv, skillGroups, groupsLoading, candidates, onClose, 
 }
 
 /* ---------------- 工作台 ---------------- */
-function Workbench({ conversations, settings, currentUser, selected, setSelected, goVisitor, goSettings, goMine, notifications, setNotifications, liveAlert, setLiveAlert, toast, invalidate }: {
+function Workbench({ conversations, settings, currentUser, selected, setSelected, goVisitor, goSettings, goMine, goTickets, goKnowledge, notifications, setNotifications, liveAlert, setLiveAlert, toast, invalidate }: {
   conversations: Conv[]; settings: Settings; currentUser: CurrentUser; selected: number | null;
   setSelected: (id: number | null) => void; goVisitor: () => void; goSettings: () => void; goMine: () => void;
+  goTickets: () => void; goKnowledge: () => void;
   notifications: SysNotification[]; setNotifications: (list: SysNotification[]) => void;
   liveAlert: string; setLiveAlert: (v: string) => void;
   toast: (t: string) => void; invalidate: () => void;
@@ -3594,6 +3596,20 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
     refetchIntervalInBackground: true,
   });
   useRefetchOnVisible(pageVisible, () => { if (!bucketQ.isFetching) void bucketQ.refetch(); });
+  /* v1.9.0 全文检索：搜索框输入后防抖 350ms 查服务端 FTS 索引（跨全部
+     会话消息/工单/知识库，不再只过滤已加载对话的最近约 4000 字）；
+     列表本地过滤照常叠加，两者互不替代。 */
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(search.trim()), 350);
+    return () => clearTimeout(timer);
+  }, [search]);
+  const globalSearchQ = useQuery({
+    queryKey: ["globalSearch", debouncedSearch],
+    queryFn: () => api.searchAll({ keyword: debouncedSearch, limit: 20 }),
+    enabled: debouncedSearch.length > 0,
+    staleTime: 10000,
+  });
   // 宏与技能组（转接面板选组用）：全员可读，维护在设置页（管理员）
   const macrosQ = useQuery({ queryKey: ["macros"], queryFn: () => api.listMacros({}) });
   const macros = macrosQ.data?.items ?? [];
@@ -3982,6 +3998,42 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
               {online ? t.connectedLine(counts("waiting")) : t.offlineLine}
             </p>
             <input aria-label={t.searchConv} className={`${inputCls} max-md:h-10 max-md:rounded-full max-md:border-transparent max-md:bg-[var(--surface2)] max-md:px-4 max-md:text-base`} placeholder={t.searchConvPh} value={search} onChange={(e) => setSearch(e.target.value)} />
+            {search.trim() && (
+              <div aria-label="全文检索结果" className="rounded-xl border border-[var(--border)] bg-[var(--surface2)]/60 p-2">
+                <p role="status" className="px-1 pb-1 text-[11px] font-medium text-[var(--dim)]">
+                  全文检索（全部会话消息 / 工单 / 知识库）
+                  {globalSearchQ.isFetching ? " · 搜索中…"
+                    : globalSearchQ.data
+                      ? ` · ${globalSearchQ.data.total} 条${globalSearchQ.data.truncated ? "（结果较多，仅显示相关性靠前）" : ""}`
+                      : globalSearchQ.isError ? " · 搜索失败，请稍后重试" : ""}
+                </p>
+                {globalSearchQ.data && globalSearchQ.data.items.length === 0 && !globalSearchQ.isFetching && (
+                  <p className="px-1 py-2 text-xs text-[var(--dim)]">没有命中「{debouncedSearch}」的消息、工单或知识条目</p>
+                )}
+                <div className="scrollthin max-h-72 space-y-1 overflow-y-auto">
+                  {(globalSearchQ.data?.items ?? []).map((item) => (
+                    <button key={`${item.kind}-${item.id}`}
+                      onClick={() => {
+                        if (item.conversationId != null) setSelected(item.conversationId);
+                        else if (item.kind === "ticket") goTickets();
+                        else if (item.kind === "knowledge") goKnowledge();
+                      }}
+                      className="block w-full rounded-lg bg-[var(--surface)] px-2.5 py-2 text-left transition-colors hover:bg-[var(--surface2)]">
+                      <span className="flex items-center gap-1.5 text-xs font-semibold">
+                        <span className="shrink-0 rounded bg-[var(--accent)]/10 px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+                          {item.kind === "message" ? "消息" : item.kind === "ticket" ? "工单" : "知识库"}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate">{item.title}</span>
+                        {item.isDemo && <DemoBadge />}
+                        <span className="shrink-0 text-[10px] font-normal text-[var(--dim)] num">{fmtTime(item.createdAt, locale)}</span>
+                      </span>
+                      <span className="mt-0.5 block truncate text-xs text-[var(--dim)]">{item.snippet}</span>
+                      <span className="mt-0.5 block text-[10px] text-[var(--dim)]">{item.meta}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             {/* 分桶切换：桌面胶囊换行，移动端横向可滚动 */}
             <div className="scrollx-hide -mx-1 flex gap-1.5 overflow-x-auto px-1 md:flex-wrap md:overflow-visible" role="tablist" aria-label="对话分桶">
               {filterTabs.map(([k, label]) => (

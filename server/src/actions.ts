@@ -1971,6 +1971,15 @@ function assertCanAccept(s: Settings) {
 const CURRENT_VERSION_DATE = "2026-12-11";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
   {
+    version: "1.9.0", date: "2026-12-11",
+    notes: [
+      "统计预聚合：数据统计与「我的」数字改走预聚合表（写入时触发器增量维护、历史自动回填），口径与旧版逐项一致，数据量大时统计不再全表扫描，也不再受旧版拉取上限截断",
+      "全文检索：工作台搜索升级为跨全部会话消息/工单/知识库的全文检索（FTS5 索引 + 中文二元分词，2 字中文词可查），按相关性排序并显示命中片段，点击直达会话",
+      "备份异地同步：.env 配置 S3 兼容对象存储后，本地备份自动上传异地（失败自动重试，状态在 /health 可见）；未配置时如实只做本地备份",
+      "AI 数据洞察改为 SQL 聚合，不再受旧版 2000 条拉取上限截断；旧客户端协议不变",
+    ],
+  },
+  {
     version: "1.8.0", date: "2026-12-11",
     notes: [
       "底层架构优化：核心表补齐索引、请求并发模型重做（只读并行/按会话分锁），多坐席多访客下响应大幅提速",
@@ -3083,6 +3092,160 @@ throw new Error(`技能组「${a.group}」不存在`);
 }
 }
 
+/* ---- v1.9.0 全文检索（FTS5 + 自研中文分词）----
+   选型：SQLite FTS5 自带 trigram 分词要求关键词至少 3 个字符，「退款」
+   这类 2 字中文词查不到；unicode61 把整句中文当一个 token，同样查不到。
+   故索引文本先在 JS 层分词再喂 FTS5 unicode61：中文/假名/韩文按相邻
+   双字（bigram）+ 单字切分，英文/数字按词。查询同样切分后 AND 匹配，
+   再用原文子串校验过滤 bigram 散布造成的误报，排序用 bm25（标题加权）。
+   维护：迁移 0023 的触发器把消息/工单/知识库的增删改登记进 search_dirty
+   队列（任何写路径不漏），drainSearchIndexDb 分词写入 search_fts；
+   搜索动作查询前先排空，运行器启动后后台排空历史回填并定期排空。 */
+type RawDb = {
+  all: (q: unknown) => Record<string, unknown>[];
+  run: (q: unknown) => unknown;
+};
+function rawDb(ctx: Ctx): RawDb {
+  return ctx.db() as unknown as RawDb;
+}
+const SEARCH_KIND_CODE: Record<string, number> = { message: 0, ticket: 1, knowledge: 2 };
+const CJK_RUN_RE = /[぀-ヿ㐀-䶿一-鿿豈-﫿가-힯]+/g;
+function tokenizeForSearch(text: string): string {
+  const tokens: string[] = [];
+  const lower = text.toLowerCase();
+  for (const m of lower.matchAll(/[a-z0-9]+/g)) tokens.push(m[0]);
+  for (const m of lower.matchAll(CJK_RUN_RE)) {
+    const run = m[0];
+    for (let i = 0; i < run.length; i++) {
+      tokens.push(run.charAt(i));
+      if (i + 1 < run.length) tokens.push(run.slice(i, i + 2));
+    }
+  }
+  return tokens.join(" ");
+}
+/* 查询解析：按空白分词组，每组拆成英文词段/中文段；FTS 查询用 bigram
+   AND（英文词段用前缀匹配，如 ref 命中 refund），segments 用于原文
+   子串精确校验。无可检索段（如纯标点）时 ftsQuery 为空。 */
+function parseSearchQuery(keyword: string): { ftsQuery: string; segments: string[] } {
+  const ftsTokens: string[] = [];
+  const segments: string[] = [];
+  for (const term of keyword.toLowerCase().split(/\s+/).filter(Boolean)) {
+    for (const m of term.matchAll(/[a-z0-9]+/g)) {
+      segments.push(m[0]);
+      ftsTokens.push(m[0].length >= 2 ? `"${m[0]}"*` : `"${m[0]}"`);
+    }
+    for (const m of term.matchAll(CJK_RUN_RE)) {
+      const run = m[0];
+      segments.push(run);
+      if (run.length === 1) ftsTokens.push(`"${run}"`);
+      else for (let i = 0; i + 1 < run.length; i++) ftsTokens.push(`"${run.slice(i, i + 2)}"`);
+    }
+  }
+  return { ftsQuery: ftsTokens.join(" AND "), segments };
+}
+/* 排空 search_dirty 队列：认领（DELETE ... RETURNING 原子取走）后按 kind
+   批量回查原文、分词写入 search_fts；原文已删的只删索引行。FTS rowid
+   编码为 ref_id*4+kindCode，删除/替换走 rowid 直达，不全表扫描。
+   返回本次处理条数；limit 满额说明可能还有积压，调用方可继续排。 */
+export function drainSearchIndexDb(
+  db: RawDb, limit = 2000, newestFirst = false,
+): number {
+  const claimed = db.all(sql`
+    DELETE FROM search_dirty
+    WHERE (kind, ref_id) IN (
+      SELECT kind, ref_id FROM search_dirty
+      ORDER BY rowid ${newestFirst ? sql`DESC` : sql`ASC`} LIMIT ${limit})
+    RETURNING kind, ref_id`);
+  if (!claimed.length) return 0;
+  const byKind = new Map<string, number[]>();
+  for (const r of claimed) {
+    const kind = String(r.kind);
+    byKind.set(kind, [...(byKind.get(kind) ?? []), Number(r.ref_id)]);
+  }
+  const idList = (ids: number[]) => sql.join(ids.map((id) => sql`${id}`), sql`, `);
+  db.run(sql`BEGIN`);
+  try {
+    for (const [kind, ids] of byKind) {
+      const code = SEARCH_KIND_CODE[kind] ?? 0;
+      // 按编码 rowid 批量删旧行，再批量插入新分词文本
+      for (let i = 0; i < ids.length; i += 500) {
+        const chunk = ids.slice(i, i + 500);
+        db.run(sql`DELETE FROM search_fts
+          WHERE rowid IN (${idList(chunk.map((id) => id * 4 + code))})`);
+      }
+      const insertRows = (
+        rows: { rowid: number; refId: number; convId: number | null; title: string; body: string }[],
+      ) => {
+        for (let i = 0; i < rows.length; i += 200) {
+          const chunk = rows.slice(i, i + 200);
+          db.run(sql`INSERT INTO search_fts
+            (rowid, kind, ref_id, conversation_id, title, body) VALUES
+            ${sql.join(chunk.map((r) => sql`(${r.rowid}, ${kind}, ${r.refId},
+              ${r.convId}, ${r.title}, ${r.body})`), sql`, `)}`);
+        }
+      };
+      if (kind === "message") {
+        insertRows(db.all(sql`
+          SELECT id, conversation_id, body FROM messages WHERE id IN (${idList(ids)})`)
+          .map((r) => ({
+            rowid: Number(r.id) * 4 + code, refId: Number(r.id),
+            convId: Number(r.conversation_id), title: "",
+            body: tokenizeForSearch(String(r.body)),
+          })));
+      } else if (kind === "ticket") {
+        insertRows(db.all(sql`
+          SELECT id, conversation_id, title, description, contact, owner
+          FROM tickets WHERE id IN (${idList(ids)})`)
+          .map((r) => ({
+            rowid: Number(r.id) * 4 + code, refId: Number(r.id),
+            convId: r.conversation_id == null ? null : Number(r.conversation_id),
+            title: tokenizeForSearch(String(r.title)),
+            body: tokenizeForSearch(`${r.description} ${r.contact} ${r.owner}`),
+          })));
+      } else if (kind === "knowledge") {
+        insertRows(db.all(sql`
+          SELECT id, question, answer, category FROM knowledge WHERE id IN (${idList(ids)})`)
+          .map((r) => ({
+            rowid: Number(r.id) * 4 + code, refId: Number(r.id), convId: null,
+            title: tokenizeForSearch(String(r.question)),
+            body: tokenizeForSearch(`${r.answer} ${r.category}`),
+          })));
+      }
+    }
+    db.run(sql`COMMIT`);
+  } catch (e) {
+    try { db.run(sql`ROLLBACK`); } catch { /* 已回滚 */ }
+    // 认领后写入失败：把队列行放回，下次重试，不丢索引更新
+    for (const r of claimed) {
+      try {
+        db.run(sql`INSERT OR IGNORE INTO search_dirty (kind, ref_id)
+          VALUES (${String(r.kind)}, ${Number(r.ref_id)})`);
+      } catch { /* 队列表不可用时放弃，搜索仍可走已有索引 */ }
+    }
+    throw e;
+  }
+  return claimed.length;
+}
+/* 某时区某日（dayKey 为该日 UTC 零点毫秒）开始时刻对应的 UTC 毫秒。
+   预聚合桶为 15 分钟对齐，现代时区偏移同为 15 分钟整数倍，桶边界与
+   查看者时区的日期边界对齐，故统计范围可直接用桶范围过滤。 */
+function zonedDayStartUtc(dayKeyMs: number, timeZone: string): number {
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+  });
+  const offsetMs = (utcMs: number): number => {
+    const parts = fmt.formatToParts(new Date(utcMs));
+    const get = (t: string) => Number(parts.find((x) => x.type === t)?.value ?? 0);
+    const asUtc = Date.UTC(get("year"), get("month") - 1, get("day"),
+      get("hour"), get("minute"), get("second"));
+    return asUtc - Math.floor(utcMs / 1000) * 1000;
+  };
+  let start = dayKeyMs - offsetMs(dayKeyMs);
+  start = dayKeyMs - offsetMs(start);
+  return start;
+}
+
 export const Actions = {
   /* ---- 账号登录 / 注册 / 验证码 / 成员管理 ---- */
   authStatus: defineAction({
@@ -3901,54 +4064,42 @@ export const Actions = {
   }),
 
   mySummary: defineAction({
-    description: "「我的」页数字：今日接待（当天有客服发消息或接入记录的真实对话数）与待处理工单（未关闭的真实工单数），演示数据不计入",
+    description: "「我的」页数字：今日接待（当天有客服发消息或接入记录的真实对话数）与待处理工单（未关闭的真实工单数），演示数据不计入。v1.9.0 走预聚合表（stats_handled/stats_ticket_agg，触发器增量维护），口径与旧全表算法一致",
     request: z.object({
       sessionToken: sessionTokenField, timeZone: z.string().max(64).default("Asia/Shanghai") }),
     response: z.object({ todayHandled: z.number(), openTickets: z.number() }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken);
-      const db = ctx.db<typeof schema>();
+      const db = rawDb(ctx);
       let timeZone = args.timeZone;
       try { new Intl.DateTimeFormat("en-US", { timeZone }); } catch { timeZone = "Asia/Shanghai"; }
       const dayFmt = new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" });
-      const dayKey = (d: Date): number => {
-        const parts = dayFmt.formatToParts(d);
-        const get = (t: string) => Number(parts.find((x) => x.type === t)?.value ?? 0);
-        return Date.UTC(get("year"), get("month") - 1, get("day"));
-      };
-      const todayKey = dayKey(new Date());
-      const realConvs = (await db.select({
-        id: schema.conversations.id, isDemo: schema.conversations.isDemo, assignee: schema.conversations.assignee,
-      }).from(schema.conversations).limit(2000)).filter((c) => c.isDemo !== 1);
-      const realConvIds = new Set(realConvs.map((c) => c.id));
-      const assigneeOf = new Map(realConvs.map((c) => [c.id, c.assignee]));
+      const parts = dayFmt.formatToParts(new Date());
+      const get = (t: string) => Number(parts.find((x) => x.type === t)?.value ?? 0);
+      const todayKey = Date.UTC(get("year"), get("month") - 1, get("day"));
+      const fromUtc = zonedDayStartUtc(todayKey, timeZone);
+      const toUtc = zonedDayStartUtc(todayKey + 86400000, timeZone);
       const ownOnly = authUser.role !== "admin";
-      // 今日接待以实际接待记录为准：客服当日发送的消息，或当日接入的系统记录
-      // （updateConversation 接入时落「客服 X 已接入」）；对话创建日期不影响，
-      // 昨日创建、今日才接待的对话计入今日。AI/访客消息不算人工接待。
-      const msgs = await db.select({
-        conversationId: schema.messages.conversationId,
-        sender: schema.messages.sender, body: schema.messages.body, createdAt: schema.messages.createdAt,
-      }).from(schema.messages).limit(10000);
-      const handledToday = new Set<number>();
-      for (const m of msgs) {
-        if (!realConvIds.has(m.conversationId) || dayKey(m.createdAt) !== todayKey) continue;
-        if (ownOnly) {
-          // 普通客服只看自己的：自己接入记录，或自己接待对话里的客服消息
-          if ((m.sender === "system" && m.body === `客服 ${authUser.agentName} 已接入`)
-            || (m.sender === "agent" && assigneeOf.get(m.conversationId) === authUser.agentName)) {
-            handledToday.add(m.conversationId);
-          }
-        } else if (m.sender === "agent" || (m.sender === "system" && /^客服 .+ 已接入$/.test(m.body))) {
-          handledToday.add(m.conversationId);
-        }
-      }
-      const openTickets = (await db.select({
-        status: schema.tickets.status, isDemo: schema.tickets.isDemo, owner: schema.tickets.owner,
-      }).from(schema.tickets).limit(1000))
-        .filter((t) => t.isDemo !== 1 && t.status !== "已关闭"
-          && (!ownOnly || t.owner === authUser.agentName || t.owner === "")).length;
-      return { todayHandled: handledToday.size, openTickets };
+      // 今日接待以实际接待记录为准：客服当日发送的消息（归属按对话当前
+      // 接待人），或当日「客服 X 已接入」系统记录；对话创建日期不影响。
+      // stats_handled 由消息触发器按 15 分钟桶去重维护（见迁移 0023）。
+      const handledRow = ownOnly
+        ? db.all(sql`SELECT COUNT(DISTINCT h.conversation_id) AS c
+            FROM stats_handled h
+            LEFT JOIN stats_conv_facts f ON f.conv_id = h.conversation_id
+            WHERE h.is_demo = 0 AND h.bucket >= ${fromUtc} AND h.bucket < ${toUtc}
+              AND (h.agent_name = ${authUser.agentName}
+                OR (h.agent_name = '' AND f.assignee = ${authUser.agentName}))`)[0]
+        : db.all(sql`SELECT COUNT(DISTINCT conversation_id) AS c FROM stats_handled
+            WHERE is_demo = 0 AND bucket >= ${fromUtc} AND bucket < ${toUtc}`)[0];
+      const ticketRow = db.all(sql`SELECT COALESCE(SUM(ticket_count), 0) AS c
+        FROM stats_ticket_agg
+        WHERE is_demo = 0 AND status <> '已关闭'
+          ${ownOnly ? sql`AND (owner = ${authUser.agentName} OR owner = '')` : sql``}`)[0];
+      return {
+        todayHandled: Number(handledRow?.c ?? 0),
+        openTickets: Number(ticketRow?.c ?? 0),
+      };
     },
   }),
 
@@ -6567,7 +6718,7 @@ export const Actions = {
   }),
 
   getAiInsights: defineAction({
-    description: "AI 数据洞察（全部按真实数据计算，无数据返回空列表与 0）：高频问题排行（知识命中）、知识缺口（AI 答不上来转人工的问题）、AI 独立解决率、平均服务评分、情绪分布；演示数据不计入，普通客服只看自己的对话",
+    description: "AI 数据洞察（全部按真实数据计算，无数据返回空列表与 0）：高频问题排行（知识命中）、知识缺口（AI 答不上来转人工的问题）、AI 独立解决率、平均服务评分、情绪分布；演示数据不计入，普通客服只看自己的对话。v1.9.0 改为 SQL/预聚合表聚合，不再受旧版 2000 条拉取上限截断",
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
       topQuestions: z.array(z.object({
@@ -6582,50 +6733,61 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken);
-      const db = ctx.db<typeof schema>();
-      const kb = await db.select().from(schema.knowledge).limit(500);
+      const db = rawDb(ctx);
+      const ownOnly = authUser.role !== "admin";
       // 高频问题按 hits 排行：模板问答被真实访客命中同样是真实使用量，不按演示标记排除
-      const topQuestions = kb
-        .filter((k) => k.hits > 0)
-        .sort((a, b) => b.hits - a.hits || a.id - b.id)
-        .slice(0, 10)
-        .map((k) => ({ id: k.id, question: k.question, category: k.category, hits: k.hits }));
-      const convs = (await db.select().from(schema.conversations).limit(2000))
-        .filter((c) => c.isDemo !== 1
-          && (authUser.role === "admin" || c.assignee === authUser.agentName));
-      const gapCounts = new Map<string, number>();
-      for (const c of convs) {
-        if (!c.handoffReason.includes("AI 答不上来")) continue;
-        const q = c.handoffQuestion.trim();
-        if (q) gapCounts.set(q, (gapCounts.get(q) ?? 0) + 1);
-      }
-      const knowledgeGaps = [...gapCounts.entries()]
-        .map(([question, count]) => ({ question, count }))
+      const topQuestions = db.all(sql`
+        SELECT id, question, category, hits FROM knowledge
+        WHERE hits > 0 ORDER BY hits DESC, id ASC LIMIT 10`)
+        .map((k) => ({
+          id: Number(k.id), question: String(k.question),
+          category: String(k.category), hits: Number(k.hits),
+        }));
+      const knowledgeGaps = db.all(sql`
+        SELECT trim(handoff_question) AS question, COUNT(*) AS count
+        FROM conversations
+        WHERE is_demo = 0 AND handoff_reason LIKE '%AI 答不上来%'
+          AND trim(handoff_question) <> ''
+          ${ownOnly ? sql`AND assignee = ${authUser.agentName}` : sql``}
+        GROUP BY trim(handoff_question)`)
+        .map((r) => ({ question: String(r.question), count: Number(r.count) }))
         .sort((a, b) => b.count - a.count || a.question.localeCompare(b.question))
         .slice(0, 10);
-      const closed = convs.filter((c) => c.status === "closed");
-      const aiResolvedCount = closed.filter((c) => !c.assignee).length;
-      const convIds = new Set(convs.map((c) => c.id));
-      const qualityRows = (await db.select().from(schema.aiQuality).limit(2000))
-        .filter((q) => convIds.has(q.conversationId));
+      const closedRow = db.all(sql`
+        SELECT COALESCE(SUM(conv_count), 0) AS closed,
+          COALESCE(SUM(CASE WHEN assignee = '' THEN conv_count ELSE 0 END), 0) AS ai_resolved
+        FROM stats_conv_agg
+        WHERE is_demo = 0 AND status = 'closed'
+          ${ownOnly ? sql`AND assignee = ${authUser.agentName}` : sql``}`)[0];
+      const closedCount = Number(closedRow?.closed ?? 0);
+      const aiResolvedCount = Number(closedRow?.ai_resolved ?? 0);
       // 报表口径用最终分（复核分覆盖 AI 分，未复核用 AI 分），与质检报表一致
-      const effectiveScore = (q: (typeof qualityRows)[number]) => q.finalScore ?? q.qualityScore;
-      const scored = qualityRows.filter((q) => effectiveScore(q) != null);
-      const sentimentDistribution = { positive: 0, neutral: 0, negative: 0 };
-      for (const q of qualityRows) {
-        if (q.sentiment) sentimentDistribution[q.sentiment]++;
-      }
+      const qualityRow = db.all(sql`
+        SELECT COUNT(COALESCE(q.final_score, q.quality_score)) AS scored,
+          COALESCE(SUM(COALESCE(q.final_score, q.quality_score)), 0) AS score_sum,
+          COALESCE(SUM(q.sentiment = 'positive'), 0) AS positive,
+          COALESCE(SUM(q.sentiment = 'neutral'), 0) AS neutral,
+          COALESCE(SUM(q.sentiment = 'negative'), 0) AS negative
+        FROM ai_quality q
+        JOIN conversations c ON c.id = q.conversation_id
+        WHERE c.is_demo = 0
+          ${ownOnly ? sql`AND c.assignee = ${authUser.agentName}` : sql``}`)[0];
+      const qualityCount = Number(qualityRow?.scored ?? 0);
       return {
         topQuestions,
         knowledgeGaps,
-        aiResolvedRate: closed.length ? Math.round((aiResolvedCount / closed.length) * 100) : 0,
+        aiResolvedRate: closedCount ? Math.round((aiResolvedCount / closedCount) * 100) : 0,
         aiResolvedCount,
-        closedCount: closed.length,
-        avgQualityScore: scored.length
-          ? Math.round((scored.reduce((a, q) => a + (effectiveScore(q) ?? 0), 0) / scored.length) * 10) / 10
+        closedCount,
+        avgQualityScore: qualityCount
+          ? Math.round((Number(qualityRow?.score_sum ?? 0) / qualityCount) * 10) / 10
           : 0,
-        qualityCount: scored.length,
-        sentimentDistribution,
+        qualityCount,
+        sentimentDistribution: {
+          positive: Number(qualityRow?.positive ?? 0),
+          neutral: Number(qualityRow?.neutral ?? 0),
+          negative: Number(qualityRow?.negative ?? 0),
+        },
       };
     },
   }),
@@ -7175,7 +7337,7 @@ export const Actions = {
   }),
 
   stats: defineAction({
-    description: "客服数据统计：按时间范围（近7天/近30天/全部，按对话创建时间）统计总量、状态、渠道、满意度、AI 独立解决率、平均首次响应时长、转人工率与趋势，并给出核心指标与上一等长周期（今日对话与昨日）的环比：上期值、绝对差值、环比百分比与分母/样本数（演示数据不计入）",
+    description: "客服数据统计：按时间范围（近7天/近30天/全部，按对话创建时间）统计总量、状态、渠道、满意度、AI 独立解决率、平均首次响应时长、转人工率与趋势，并给出核心指标与上一等长周期（今日对话与昨日）的环比：上期值、绝对差值、环比百分比与分母/样本数（演示数据不计入）。v1.9.0 走预聚合表（stats_conv_agg/stats_ticket_agg 等，触发器写入时增量维护、迁移 0023 历史回填），口径与旧全表算法逐项一致，且不再受旧版 2000 对话/10000 消息拉取上限截断",
     request: z.object({
       sessionToken: sessionTokenField, range: z.enum(["7d", "30d", "all"]).default("7d"), timeZone: z.string().max(64).default("Asia/Shanghai") }),
     response: z.object({
@@ -7213,8 +7375,9 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken);
-      const db = ctx.db<typeof schema>();
-      // 日期按查看者时区（客户端传入）分桶，服务器时区不影响「今日/近7天」口径
+      const db = rawDb(ctx);
+      // 日期按查看者时区（客户端传入）分桶，服务器时区不影响「今日/近7天」口径。
+      // 预聚合桶为 15 分钟对齐，与查看者时区日期边界对齐（见迁移 0023）。
       let timeZone = args.timeZone;
       try { new Intl.DateTimeFormat("en-US", { timeZone }); } catch { timeZone = "Asia/Shanghai"; }
       const dayFmt = new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" });
@@ -7229,82 +7392,85 @@ export const Actions = {
       const rangeStartKey = rangeDays == null ? null : todayKey - (rangeDays - 1) * DAY;
       // 上期为紧邻本期之前的等长周期；全部范围没有上期（今日对话单独与昨日比）
       const prevStartKey = rangeStartKey == null || rangeDays == null ? null : rangeStartKey - rangeDays * DAY;
-      const inRange = (d: Date) => rangeStartKey == null || dayKey(d) >= rangeStartKey;
-      const inPrevRange = (d: Date) => prevStartKey != null && rangeStartKey != null
-        && dayKey(d) >= prevStartKey && dayKey(d) < rangeStartKey;
-      const allConvs = await db.select().from(schema.conversations).limit(2000);
-      // 普通客服只看自己的数据（自己接待的对话）；管理员看全部
-      const realConvs = allConvs.filter((c) => c.isDemo !== 1
-        && (authUser.role === "admin" || c.assignee === authUser.agentName));
-      const convs = realConvs.filter((c) => inRange(c.createdAt));
-      const prevConvs = prevStartKey == null ? null : realConvs.filter((c) => inPrevRange(c.createdAt));
-      const allMsgs = (await db.select({
-        id: schema.messages.id, conversationId: schema.messages.conversationId,
-        sender: schema.messages.sender, createdAt: schema.messages.createdAt,
-      }).from(schema.messages).limit(10000)).sort((a, b) => a.id - b.id);
-      const realTickets = (await db.select().from(schema.tickets).limit(1000))
-        .filter((t) => t.isDemo !== 1 && (authUser.role === "admin" || t.owner === authUser.agentName));
-      const tix = realTickets.filter((t) => inRange(t.createdAt));
-      const prevTix = prevStartKey == null ? null : realTickets.filter((t) => inPrevRange(t.createdAt));
+      const rangeStartUtc = rangeStartKey == null ? null : zonedDayStartUtc(rangeStartKey, timeZone);
+      const prevStartUtc = prevStartKey == null ? null : zonedDayStartUtc(prevStartKey, timeZone);
+      const ownOnly = authUser.role !== "admin";
+      // 普通客服只看自己的数据（自己接待的对话/自己负责的工单）；管理员看全部
+      const convScope = ownOnly ? sql`AND assignee = ${authUser.agentName}` : sql``;
+      const ticketScope = ownOnly ? sql`AND owner = ${authUser.agentName}` : sql``;
+      const bucketRange = (fromUtc: number | null, toUtc: number | null) => sql`
+        ${fromUtc == null ? sql`` : sql`AND bucket >= ${fromUtc}`}
+        ${toUtc == null ? sql`` : sql`AND bucket < ${toUtc}`}`;
 
-      // 单期指标计算，本期与上期共用同一口径：
-      // 状态/渠道/客服按对话创建时间归期、状态为当前状态；消息量为该期对话的消息数；
-      // 未结工单按工单创建时间归期。样本/分母见各指标 sample。
-      type ConvRow = (typeof realConvs)[number];
-      type TicketRow = (typeof realTickets)[number];
-      const computePeriod = (periodConvs: ConvRow[], periodTickets: TicketRow[]) => {
-        const ids = new Set(periodConvs.map((c) => c.id));
-        const periodMsgs = allMsgs.filter((m) => ids.has(m.conversationId));
-        const periodClosed = periodConvs.filter((c) => c.status === "closed");
-        const aiClosed = periodClosed.filter((c) => !c.assignee).length;
-        const rated = periodConvs.filter((c) => c.satisfaction != null);
-        // 首次响应：每条对话取访客首条消息，与其后第一条客服/AI 回复的时间差
-        // （欢迎语在访客发言之前，不算回复）；转人工：有转接记录、已指派客服或已有客服回复
-        const firstVisitorAt = new Map<number, number>();
-        const firstReplyAt = new Map<number, number>();
-        const agentReplied = new Set<number>();
-        for (const m of periodMsgs) {
-          if (m.sender === "visitor") {
-            if (!firstVisitorAt.has(m.conversationId)) firstVisitorAt.set(m.conversationId, m.createdAt.getTime());
-          } else if (m.sender === "ai" || m.sender === "agent") {
-            if (m.sender === "agent") agentReplied.add(m.conversationId);
-            if (firstVisitorAt.has(m.conversationId) && !firstReplyAt.has(m.conversationId)) {
-              firstReplyAt.set(m.conversationId, m.createdAt.getTime());
-            }
-          }
-        }
-        const responseSeconds: number[] = [];
-        for (const [convId, replyAt] of firstReplyAt) {
-          const visitorAt = firstVisitorAt.get(convId);
-          if (visitorAt != null && replyAt >= visitorAt) responseSeconds.push((replyAt - visitorAt) / 1000);
-        }
-        const handoff = periodConvs.filter((c) =>
-          c.handoffAt != null || c.handoffReason !== "" || c.assignee !== "" || agentReplied.has(c.id)).length;
-        const total = periodConvs.length;
+      // 单期指标，本期与上期共用同一口径：状态/渠道/客服按对话创建时间
+      // 归期、状态为当前状态；消息量为该期对话的消息数；未结工单按工单
+      // 创建时间归期。全部读预聚合表，不再全表拉取。
+      const computePeriod = (fromUtc: number | null, toUtc: number | null) => {
+        const convRows = db.all(sql`
+          SELECT channel, assignee, status,
+            SUM(conv_count) AS c, SUM(msg_count) AS m, SUM(handoff_count) AS h,
+            SUM(satisfaction_sum) AS ss, SUM(satisfaction_count) AS sc,
+            SUM(first_resp_sum_ms) AS frs, SUM(first_resp_count) AS frc,
+            SUM(member_id_count) AS mic
+          FROM stats_conv_agg
+          WHERE is_demo = 0 ${convScope} ${bucketRange(fromUtc, toUtc)}
+          GROUP BY channel, assignee, status`);
+        const ticketRows = db.all(sql`
+          SELECT status, SUM(ticket_count) AS c,
+            SUM(sla_resolved_count) AS sr, SUM(sla_ontime_count) AS so
+          FROM stats_ticket_agg
+          WHERE is_demo = 0 ${ticketScope} ${bucketRange(fromUtc, toUtc)}
+          GROUP BY status`);
+        const sum = (rows: Record<string, unknown>[], key: string) =>
+          rows.reduce((a, r) => a + Number(r[key] ?? 0), 0);
+        const byStatus = (status: string) =>
+          sum(convRows.filter((r) => r.status === status), "c");
+        const total = sum(convRows, "c");
+        const closed = byStatus("closed");
+        const aiClosed = sum(convRows.filter(
+          (r) => r.status === "closed" && r.assignee === ""), "c");
+        const handoff = sum(convRows, "h");
+        const satisfactionCount = sum(convRows, "sc");
+        const firstResponseCount = sum(convRows, "frc");
         return {
           total,
-          waiting: periodConvs.filter((c) => c.status === "waiting").length,
-          bot: periodConvs.filter((c) => c.status === "bot").length,
-          active: periodConvs.filter((c) => c.status === "active").length,
-          closed: periodClosed.length,
-          messageTotal: periodMsgs.length,
-          avgFirstResponseSeconds: responseSeconds.length
-            ? Math.round((responseSeconds.reduce((a, x) => a + x, 0) / responseSeconds.length) * 10) / 10
+          waiting: byStatus("waiting"),
+          bot: byStatus("bot"),
+          active: byStatus("active"),
+          closed,
+          messageTotal: sum(convRows, "m"),
+          avgFirstResponseSeconds: firstResponseCount
+            ? Math.round((sum(convRows, "frs") / 1000 / firstResponseCount) * 10) / 10
             : null,
-          firstResponseCount: responseSeconds.length,
+          firstResponseCount,
           handoffCount: handoff,
           handoffRate: total ? Math.round((handoff / total) * 1000) / 10 : 0,
-          aiResolvedRate: periodClosed.length ? Math.round((aiClosed / periodClosed.length) * 100) : 0,
-          satisfactionAvg: rated.length ? Math.round((rated.reduce((a, c) => a + (c.satisfaction ?? 0), 0) / rated.length) * 10) / 10 : 0,
-          satisfactionCount: rated.length,
-          ticketOpen: periodTickets.filter((t) => t.status === "待处理" || t.status === "处理中").length,
-          ticketTotal: periodTickets.length,
+          aiResolvedRate: closed ? Math.round((aiClosed / closed) * 100) : 0,
+          satisfactionAvg: satisfactionCount
+            ? Math.round((sum(convRows, "ss") / satisfactionCount) * 10) / 10 : 0,
+          satisfactionCount,
+          ticketOpen: sum(ticketRows.filter(
+            (r) => r.status === "待处理" || r.status === "处理中"), "c"),
+          ticketTotal: sum(ticketRows, "c"),
+          slaResolvedCount: sum(ticketRows, "sr"),
+          slaOntimeCount: sum(ticketRows, "so"),
+          memberIdCount: sum(convRows, "mic"),
+          convRows,
         };
       };
-      const cur = computePeriod(convs, tix);
-      const prev = prevConvs == null || prevTix == null ? null : computePeriod(prevConvs, prevTix);
-      const todayCount = realConvs.filter((c) => dayKey(c.createdAt) === todayKey).length;
-      const yesterdayCount = realConvs.filter((c) => dayKey(c.createdAt) === todayKey - DAY).length;
+      const cur = computePeriod(rangeStartUtc, null);
+      const prev = prevStartUtc == null || rangeStartUtc == null
+        ? null : computePeriod(prevStartUtc, rangeStartUtc);
+      const dayCount = (key: number): number => {
+        const fromUtc = zonedDayStartUtc(key, timeZone);
+        const toUtc = zonedDayStartUtc(key + DAY, timeZone);
+        const row = db.all(sql`
+          SELECT COALESCE(SUM(conv_count), 0) AS c FROM stats_conv_agg
+          WHERE is_demo = 0 ${convScope} AND bucket >= ${fromUtc} AND bucket < ${toUtc}`)[0];
+        return Number(row?.c ?? 0);
+      };
+      const todayCount = dayCount(todayKey);
+      const yesterdayCount = dayCount(todayKey - DAY);
 
       // 环比组装：上期为 0 时百分比无意义，只给绝对差值；无上期（全部范围）previous/delta/deltaPct 为 null
       const round1 = (x: number) => Math.round(x * 10) / 10;
@@ -7343,57 +7509,90 @@ export const Actions = {
       };
 
       const memberSettings = await loadSettings(ctx);
-      const levelOf = (name: string) => memberSettings.memberLevels[name] ?? 0;
-      const memberNames = Object.entries(memberSettings.memberLevels).filter(([, lv]) => lv > 0);
-      const memberConvs = convs.filter((c) => levelOf(c.visitorName) > 0 || c.memberId).length;
+      const memberNames = Object.entries(memberSettings.memberLevels)
+        .filter(([, lv]) => lv > 0).map(([name]) => name);
+      // 会员对话 = 带会员 ID 的对话（预聚合）+ 会员名单访客的无 ID 对话
+      // （按访客名索引查事实表，避免与前者重复计数；名单通常很小）
+      let memberNameConvs = 0;
+      if (memberNames.length) {
+        const row = db.all(sql`
+          SELECT COUNT(*) AS c FROM stats_conv_facts
+          WHERE is_demo = 0 AND has_member_id = 0
+            AND visitor_name IN (${sql.join(memberNames.map((n) => sql`${n}`), sql`, `)})
+            ${ownOnly ? sql`AND assignee = ${authUser.agentName}` : sql``}
+            ${rangeStartUtc == null ? sql`` : sql`AND bucket >= ${rangeStartUtc}`}`)[0];
+        memberNameConvs = Number(row?.c ?? 0);
+      }
+      const memberConvs = cur.memberIdCount + memberNameConvs;
+      const distinctRow = db.all(sql`
+        SELECT COUNT(DISTINCT visitor_name) AS c FROM stats_visitor_agg
+        WHERE is_demo = 0 AND conv_count > 0 ${convScope}`)[0];
       const memberStats = {
         totalMembers: memberNames.length,
         byLevel: memberSettings.memberLevelNames.map((name, level) => ({
           level, name,
           count: level === 0
-            ? new Set(realConvs.map((c) => c.visitorName)).size - memberNames.length
-            : memberNames.filter(([, lv]) => lv === level).length,
+            ? Number(distinctRow?.c ?? 0) - memberNames.length
+            : Object.values(memberSettings.memberLevels).filter((lv) => lv === level).length,
         })),
         memberConvs,
-        memberConvRate: convs.length ? Math.round((memberConvs / convs.length) * 1000) / 10 : 0,
+        memberConvRate: cur.total ? Math.round((memberConvs / cur.total) * 1000) / 10 : 0,
       };
       const channelMap = new Map<string, number>();
       const agentMap = new Map<string, number>();
-      for (const c of convs) {
-        channelMap.set(c.channel, (channelMap.get(c.channel) ?? 0) + 1);
-        if (c.assignee) agentMap.set(c.assignee, (agentMap.get(c.assignee) ?? 0) + 1);
+      for (const r of cur.convRows) {
+        const c = Number(r.c ?? 0);
+        if (c <= 0) continue;
+        channelMap.set(String(r.channel), (channelMap.get(String(r.channel)) ?? 0) + c);
+        if (r.assignee) {
+          agentMap.set(String(r.assignee), (agentMap.get(String(r.assignee)) ?? 0) + c);
+        }
       }
-      // 趋势与所选范围一致：近7/30天按日；全部按数据跨度选日/周/月分桶
+      // 趋势与所选范围一致：近7/30天按日；全部按数据跨度选日/周/月分桶。
+      // 桶计数先按查看者时区折算到日，再套用与旧版相同的分桶规则。
+      const trendRows = db.all(sql`
+        SELECT bucket, SUM(conv_count) AS c FROM stats_conv_agg
+        WHERE is_demo = 0 ${convScope}
+          ${rangeStartUtc == null ? sql`` : sql`AND bucket >= ${rangeStartUtc}`}
+        GROUP BY bucket`);
+      const dayCounts = new Map<number, number>();
+      for (const r of trendRows) {
+        const c = Number(r.c ?? 0);
+        if (c === 0) continue;
+        const key = dayKey(new Date(Number(r.bucket)));
+        dayCounts.set(key, (dayCounts.get(key) ?? 0) + c);
+      }
       const trend: { day: string; count: number }[] = [];
-      const convDayKeys = convs.map((c) => dayKey(c.createdAt));
       const dayLabel = (key: number) => { const d = new Date(key); return `${d.getUTCMonth() + 1}/${d.getUTCDate()}`; };
       if (args.range !== "all") {
         const days = args.range === "7d" ? 7 : 30;
         for (let i = days - 1; i >= 0; i--) {
-          const key = todayKey - i * 86400000;
-          trend.push({ day: dayLabel(key), count: convDayKeys.filter((k) => k === key).length });
+          const key = todayKey - i * DAY;
+          trend.push({ day: dayLabel(key), count: dayCounts.get(key) ?? 0 });
         }
-      } else if (convs.length === 0) {
+      } else if (cur.total === 0) {
         for (let i = 6; i >= 0; i--) {
-          trend.push({ day: dayLabel(todayKey - i * 86400000), count: 0 });
+          trend.push({ day: dayLabel(todayKey - i * DAY), count: 0 });
         }
       } else {
-        const earliestKey = Math.min(...convDayKeys);
-        const spanDays = Math.round((todayKey - earliestKey) / 86400000) + 1;
+        const earliestKey = Math.min(...[...dayCounts.keys()].filter(
+          (k) => (dayCounts.get(k) ?? 0) > 0));
+        const spanDays = Math.round((todayKey - earliestKey) / DAY) + 1;
+        const countBetween = (from: number, to: number) => {
+          let n = 0;
+          for (const [k, c] of dayCounts) if (k >= from && k < to) n += c;
+          return n;
+        };
         if (spanDays <= 62) {
           for (let i = 0; i < spanDays; i++) {
-            const key = earliestKey + i * 86400000;
-            trend.push({ day: dayLabel(key), count: convDayKeys.filter((k) => k === key).length });
+            const key = earliestKey + i * DAY;
+            trend.push({ day: dayLabel(key), count: dayCounts.get(key) ?? 0 });
           }
         } else if (spanDays <= 366) {
           const weeks = Math.ceil(spanDays / 7);
           for (let i = 0; i < weeks; i++) {
-            const from = earliestKey + i * 7 * 86400000;
-            const to = from + 7 * 86400000;
-            trend.push({
-              day: dayLabel(from),
-              count: convDayKeys.filter((k) => k >= from && k < to).length,
-            });
+            const from = earliestKey + i * 7 * DAY;
+            trend.push({ day: dayLabel(from), count: countBetween(from, from + 7 * DAY) });
           }
         } else {
           const first = new Date(earliestKey);
@@ -7402,14 +7601,27 @@ export const Actions = {
           while (y < last.getUTCFullYear() || (y === last.getUTCFullYear() && m <= last.getUTCMonth())) {
             const from = Date.UTC(y, m, 1);
             const to = Date.UTC(y, m + 1, 1);
-            trend.push({
-              day: `${y}/${m + 1}`,
-              count: convDayKeys.filter((k) => k >= from && k < to).length,
-            });
+            trend.push({ day: `${y}/${m + 1}`, count: countBetween(from, to) });
             m++; if (m > 11) { m = 0; y++; }
           }
         }
       }
+      // 通话：通话与所属对话都须在本期范围内（与旧口径一致），走事实表索引
+      const callRow = db.all(sql`
+        SELECT COUNT(*) AS total,
+          COALESCE(SUM(cf.status = 'missed'), 0) AS missed
+        FROM stats_call_facts cf
+        JOIN stats_conv_facts f ON f.conv_id = cf.conversation_id
+        WHERE f.is_demo = 0
+          ${ownOnly ? sql`AND f.assignee = ${authUser.agentName}` : sql``}
+          ${rangeStartUtc == null ? sql`` : sql`AND cf.bucket >= ${rangeStartUtc} AND f.bucket >= ${rangeStartUtc}`}`)[0];
+      // SLA 逾期未解决随当前时间变化，读工单事实表的最近截止时间（索引列）
+      const overdueRow = db.all(sql`
+        SELECT COUNT(*) AS c FROM stats_ticket_facts
+        WHERE is_demo = 0 AND overdue_deadline IS NOT NULL
+          AND overdue_deadline <= ${Date.now()}
+          ${ownOnly ? sql`AND owner = ${authUser.agentName}` : sql``}
+          ${rangeStartUtc == null ? sql`` : sql`AND bucket >= ${rangeStartUtc}`}`)[0];
       return {
         range: args.range,
         total: cur.total,
@@ -7427,29 +7639,150 @@ export const Actions = {
         handoffRate: cur.handoffRate,
         messageTotal: cur.messageTotal,
         ticketOpen: cur.ticketOpen,
-        ...await (async () => {
-          const convIds = new Set(convs.map((c) => c.id));
-          const calls = (await db.select().from(schema.callSessions).limit(5000))
-            .filter((c) => convIds.has(c.conversationId) && inRange(c.createdAt));
-          return {
-            callsTotal: calls.length,
-            callsMissed: calls.filter((c) => c.status === "missed").length,
-          };
-        })(),
-        ...(() => {
-          const resolved = tix.filter((t) => (t.status === "已解决" || t.status === "已关闭") && t.slaResolveDueAt);
-          const onTime = resolved.filter((t) => t.slaResolveDueAt && t.updatedAt.getTime() <= t.slaResolveDueAt.getTime()).length;
-          return {
-            slaResolveRate: resolved.length ? Math.round((onTime / resolved.length) * 1000) / 10 : null,
-            slaResolvedCount: resolved.length,
-            slaOverdueOpen: tix.filter((t) => t.status !== "已解决" && t.status !== "已关闭" && ticketSlaState(t) === "overdue").length,
-          };
-        })(),
+        callsTotal: Number(callRow?.total ?? 0),
+        callsMissed: Number(callRow?.missed ?? 0),
+        slaResolveRate: cur.slaResolvedCount
+          ? Math.round((cur.slaOntimeCount / cur.slaResolvedCount) * 1000) / 10 : null,
+        slaResolvedCount: cur.slaResolvedCount,
+        slaOverdueOpen: Number(overdueRow?.c ?? 0),
         memberStats,
-        byChannel: [...channelMap.entries()].map(([name, value]) => ({ name, value })),
+        byChannel: [...channelMap.entries()].map(([name, value]) => ({ name, value }))
+          .sort((a, b) => b.value - a.value || a.name.localeCompare(b.name)),
         trend,
-        byAgent: [...agentMap.entries()].map(([name, value]) => ({ name, value })).sort((a, b) => b.value - a.value),
+        byAgent: [...agentMap.entries()].map(([name, value]) => ({ name, value }))
+          .sort((a, b) => b.value - a.value || a.name.localeCompare(b.name)),
         comparisons,
+      };
+    },
+  }),
+
+  searchAll: defineAction({
+    description: "全文检索（v1.9.0）：跨全部会话消息、工单、知识库按关键词搜索，走 FTS5 索引（自研中文二元分词，2 字中文词可查；英文词前缀匹配），多词空格分隔为 AND，bm25 相关性排序（标题加权），结果带命中片段。替代旧版仅在已加载对话最近约 4000 字 searchText 里本地过滤。须登录；演示数据一并返回并以 isDemo 标记",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      keyword: z.string().trim().min(1).max(100),
+      kinds: z.array(z.enum(["message", "ticket", "knowledge"])).max(3)
+        .default(["message", "ticket", "knowledge"]),
+      limit: z.number().int().min(1).max(50).default(20),
+    }),
+    response: z.object({
+      keyword: z.string(),
+      total: z.number(),
+      truncated: z.boolean(),
+      items: z.array(z.object({
+        kind: z.enum(["message", "ticket", "knowledge"]),
+        id: z.number(),
+        conversationId: z.number().nullable(),
+        title: z.string(),
+        snippet: z.string(),
+        meta: z.string(),
+        isDemo: z.boolean(),
+        createdAt: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const db = rawDb(ctx);
+      const { ftsQuery, segments } = parseSearchQuery(args.keyword);
+      if (!ftsQuery || !args.kinds.length) {
+        return { keyword: args.keyword, total: 0, truncated: false, items: [] };
+      }
+      // 查询前排空索引队列最新一批，保证刚写入的消息/工单/知识立刻可搜；
+      // 历史回填的大积压由运行器后台持续排空，不拖慢本次搜索
+      try { drainSearchIndexDb(db, 2000, true); }
+      catch { /* 索引维护失败不阻断搜索，仍查已有索引 */ }
+      const CANDIDATES = 300;
+      const candidates = db.all(sql`
+        SELECT kind, ref_id, conversation_id,
+          bm25(search_fts, 0, 0, 0, 5.0, 1.0) AS rank
+        FROM search_fts
+        WHERE search_fts MATCH ${ftsQuery}
+          AND kind IN (${sql.join(args.kinds.map((k) => sql`${k}`), sql`, `)})
+        ORDER BY rank LIMIT ${CANDIDATES}`);
+      const idList = (ids: number[]) => sql.join(ids.map((id) => sql`${id}`), sql`, `);
+      const idsOf = (kind: string) => candidates
+        .filter((r) => r.kind === kind).map((r) => Number(r.ref_id));
+      const originals = new Map<string, Record<string, unknown>>();
+      const msgIds = idsOf("message");
+      if (msgIds.length) {
+        for (const r of db.all(sql`
+          SELECT m.id, m.conversation_id, m.sender, m.body, m.created_at,
+            c.visitor_name, c.is_demo
+          FROM messages m JOIN conversations c ON c.id = m.conversation_id
+          WHERE m.id IN (${idList(msgIds)})`)) {
+          originals.set(`message:${r.id}`, r);
+        }
+      }
+      const ticketIds = idsOf("ticket");
+      if (ticketIds.length) {
+        for (const r of db.all(sql`
+          SELECT id, conversation_id, title, description, contact, owner,
+            status, is_demo, created_at
+          FROM tickets WHERE id IN (${idList(ticketIds)})`)) {
+          originals.set(`ticket:${r.id}`, r);
+        }
+      }
+      const kbIds = idsOf("knowledge");
+      if (kbIds.length) {
+        for (const r of db.all(sql`
+          SELECT id, question, answer, category, enabled, is_demo, created_at
+          FROM knowledge WHERE id IN (${idList(kbIds)})`)) {
+          originals.set(`knowledge:${r.id}`, r);
+        }
+      }
+      const senderLabel: Record<string, string> = {
+        visitor: "访客", ai: "AI", agent: "客服", system: "系统",
+      };
+      const snippetOf = (text: string): string => {
+        const lower = text.toLowerCase();
+        let at = -1;
+        for (const seg of segments) {
+          const i = lower.indexOf(seg);
+          if (i >= 0 && (at < 0 || i < at)) at = i;
+        }
+        if (at < 0) return text.slice(0, 90);
+        const from = Math.max(0, at - 35);
+        const to = Math.min(text.length, at + 55);
+        return `${from > 0 ? "…" : ""}${text.slice(from, to)}${to < text.length ? "…" : ""}`;
+      };
+      const items: {
+        kind: "message" | "ticket" | "knowledge"; id: number;
+        conversationId: number | null; title: string; snippet: string;
+        meta: string; isDemo: boolean; createdAt: string;
+      }[] = [];
+      for (const cand of candidates) {
+        const kind = String(cand.kind) as "message" | "ticket" | "knowledge";
+        const row = originals.get(`${kind}:${cand.ref_id}`);
+        if (!row) continue; // 原文已删/所属会话已删，索引残留不下发
+        const title = kind === "message" ? String(row.visitor_name)
+          : kind === "ticket" ? String(row.title) : String(row.question);
+        const body = kind === "message" ? String(row.body)
+          : kind === "ticket"
+            ? `${row.description} ${row.contact} ${row.owner}`
+            : `${row.answer} ${row.category}`;
+        // 原文子串精确校验：过滤 bigram 散布在不同位置造成的误报
+        const haystack = `${title} ${body}`.toLowerCase();
+        if (!segments.every((seg) => haystack.includes(seg))) continue;
+        items.push({
+          kind,
+          id: Number(row.id),
+          conversationId: row.conversation_id == null ? null : Number(row.conversation_id),
+          title,
+          snippet: snippetOf(body.trim() || title),
+          meta: kind === "message"
+            ? `${senderLabel[String(row.sender)] ?? row.sender}消息`
+            : kind === "ticket"
+              ? `工单 · ${row.status}${row.owner ? ` · ${row.owner}` : ""}`
+              : `知识库 · ${row.category}${row.enabled === 1 ? "" : " · 已停用"}`,
+          isDemo: row.is_demo === 1,
+          createdAt: new Date(Number(row.created_at)).toISOString(),
+        });
+      }
+      return {
+        keyword: args.keyword,
+        total: items.length,
+        truncated: candidates.length >= CANDIDATES,
+        items: items.slice(0, args.limit),
       };
     },
   }),
