@@ -10,6 +10,7 @@ import {
   assertProFeature, deriveLicenceState, parseLicenceCode,
   type LicenceState, type ProFeature,
 } from "./licence-core";
+import { liveKitConfig, mintLiveKitToken } from "./livekit";
 
 const channelEnum = z.enum(["网站", "公众号", "小程序", "APP", "对话链接"]);
 const statusEnum = z.enum(["bot", "waiting", "active", "closed", "snoozed"]);
@@ -9970,6 +9971,30 @@ await addMessage(ctx, args.conversationId, "system",
 if (role === "agent" && authUser) await touchActivity(ctx, authUser.agentName);
 ctx.invalidateQueries();
 return { call: callToOut(row)};
+},
+}),
+
+getLiveKitToken: defineAction({
+description: "取 LiveKit 通话令牌：已配置 LIVEKIT_* 时返回房间令牌走 SFU/TURN，未配置返回 configured=false 前端回退 P2P；鉴权同通话动作",
+request: z.object({
+sessionToken: sessionTokenField,
+visitorToken: visitorTokenField,
+sessionId: z.number().int().positive(),
+}),
+response: z.object({
+configured: z.boolean(),
+url: z.string().default(""),
+token: z.string().default(""),
+room: z.string().default(""),
+}),
+async handler(ctx, args) {
+const call = await getCallRow(ctx, args.sessionId);
+const party = await authorizeCallAccess(ctx, call, args.sessionToken, args.visitorToken);
+const cfg = liveKitConfig();
+if (!cfg) return { configured: false, url: "", token: "", room: "" };
+const room = `juzhong-call-${call.id}`;
+const name = party === "agent" ? call.calleeName && call.callerRole === "visitor" ? call.calleeName : call.callerName : call.callerRole === "visitor" ? call.callerName : call.calleeName;
+return { configured: true, url: cfg.url, room, token: mintLiveKitToken(cfg, { room, identity: `${party}-${call.id}`, name }) };
 },
 }),
 

@@ -1,10 +1,10 @@
 {
   "name": "juzhong-kefu",
-  "version": "2.3.1",
+  "version": "2.4.0",
   "private": true,
   "description": "聚众客服：100% 独立开发的在线客服系统（访客聊天窗、客服工作台、AI 知识库回复与转人工、工单、数据统计），JS SDK 为 window.juzhong / window.juzhongLink。",
   "type": "module",
-  "packageManager": "bun@1.3.10",
+  "packageManager": "bun@1.4.4",
   "scripts": {
     "build": "bun run build:client && bun run build:server",
     "build:client": "bun ./client/build.mjs",
@@ -16,6 +16,7 @@
   "dependencies": {
     "@tanstack/react-query": "5.100.10",
     "drizzle-orm": "0.45.2",
+    "livekit-client": "2.26.3",
     "react": "19.2.5",
     "react-dom": "19.2.5",
     "recharts": "2.15.3",

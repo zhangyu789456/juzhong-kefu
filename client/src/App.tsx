@@ -2667,6 +2667,7 @@ function CallManager({ conversationId, role, peerName, toast, invalidate, reques
   const [waited, setWaited] = useState(0);
   const [error, setError] = useState("");
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  const lkRoomRef = useRef<{ disconnect: () => void } | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const remoteVideoRef = useRef<HTMLVideoElement>(null);
@@ -2687,6 +2688,8 @@ function CallManager({ conversationId, role, peerName, toast, invalidate, reques
     localStreamRef.current = null;
     pcRef.current?.close();
     pcRef.current = null;
+    lkRoomRef.current?.disconnect();
+    lkRoomRef.current = null;
     iceQueueRef.current = [];
   };
   const finishLocal = (message?: string) => {
@@ -2732,6 +2735,45 @@ function CallManager({ conversationId, role, peerName, toast, invalidate, reques
     };
     if (localVideoRef.current) localVideoRef.current.srcObject = stream;
     return pc;
+  };
+  /* LiveKit 通道：服务端配了 LIVEKIT_* 时媒体走 SFU/TURN；未配/失败返回 false 回退 P2P */
+  const connectLiveKit = async (record: CallRecord, stream: MediaStream): Promise<boolean> => {
+    try {
+      const info = await api.getLiveKitToken({ sessionId: record.id, ...callAuth() });
+      if (!info.configured) return false;
+      const { Room, RoomEvent, Track } = await import("livekit-client");
+      const room = new Room({ adaptiveStream: true, dynacast: true });
+      lkRoomRef.current = room;
+      room.on(RoomEvent.TrackSubscribed, (track) => {
+        const el = track.attach();
+        if (track.kind === Track.Kind.Video && remoteVideoRef.current) {
+          remoteVideoRef.current.srcObject = (el as HTMLVideoElement).srcObject;
+        } else {
+          el.style.display = "none";
+          el.dataset.juzhongLk = "1";
+          document.body.appendChild(el);
+          void (el as HTMLMediaElement).play?.().catch(() => {});
+        }
+      });
+      room.on(RoomEvent.TrackUnsubscribed, (track) => {
+        track.detach().forEach((el) => el.remove());
+      });
+      room.on(RoomEvent.Disconnected, () => {
+        document.querySelectorAll("[data-juzhong-lk]").forEach((el) => el.remove());
+      });
+      await room.connect(info.url, info.token);
+      for (const track of stream.getTracks()) {
+        await room.localParticipant.publishTrack(track, {
+          source: track.kind === "video" ? Track.Source.Camera : Track.Source.Microphone,
+        });
+      }
+      if (localVideoRef.current) localVideoRef.current.srcObject = stream;
+      return true;
+    } catch {
+      lkRoomRef.current?.disconnect();
+      lkRoomRef.current = null;
+      return false;
+    }
   };
   const applySignal = async (kind: string, payload: string, record: CallRecord) => {
     const pc = pcRef.current;
@@ -2779,13 +2821,15 @@ function CallManager({ conversationId, role, peerName, toast, invalidate, reques
       handledCallRef.current = record.id;
       cursorRef.current = 0;
       setCall(record); setPhase("outgoing"); setWaited(0);
-      const pc = setupPeer(record, stream);
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      await api.sendCallSignal({
-        sessionId: record.id, sender: role, kind: "offer",
-        payload: JSON.stringify(offer), ...callAuth(),
-      });
+      if (!(await connectLiveKit(record, stream))) {
+        const pc = setupPeer(record, stream);
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        await api.sendCallSignal({
+          sessionId: record.id, sender: role, kind: "offer",
+          payload: JSON.stringify(offer), ...callAuth(),
+        });
+      }
       invalidate();
     } catch (e) {
       cleanupMedia();
@@ -2812,7 +2856,7 @@ function CallManager({ conversationId, role, peerName, toast, invalidate, reques
       handledCallRef.current = record.id;
       cursorRef.current = 0;
       setCall(accepted); setPhase("active");
-      setupPeer(accepted, stream);
+      if (!(await connectLiveKit(accepted, stream))) setupPeer(accepted, stream);
       invalidate();
     } catch (e) {
       cleanupMedia();
@@ -3048,7 +3092,7 @@ function CallManager({ conversationId, role, peerName, toast, invalidate, reques
           )}
         </div>
         <p className="pb-2 text-center text-[11px] text-white/50">
-          通话经浏览器点对点连接；麦克风/摄像头受限时将如实提示
+          通话经 LiveKit 中继或浏览器点对点连接；麦克风/摄像头受限时将如实提示
         </p>
       </div>
     </div>

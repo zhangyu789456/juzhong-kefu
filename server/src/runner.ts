@@ -428,7 +428,7 @@ const READ_ONLY = new Set([
   "testHttpTool", "getPayStatus", "getPayConfig", "listChatTransfers",
   "listTransactions", "listAfterSales", "listLedger", "exportLedgerCsv",
   "getFundsSummary",
-  "listCallHistory", "getCallSignals", "searchAll",
+  "listCallHistory", "getCallSignals", "getLiveKitToken", "searchAll",
   "listBlocklist", "listInternalNotes", "getLicence",
   // v2.2.0：客户字段/客户管理/工作时间/上下线记录只读
   "listCustomerFieldDefs", "getCustomerFieldValues", "listCustomers",

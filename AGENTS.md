@@ -40,3 +40,5 @@
 - 知识库导入整批撤销（v2.3.0，迁移 0027）：confirmKnowledgeFileImport 逐条落 knowledge_import_items 快照（import 新增/overwrite 覆盖，before/after 内容口径=问题/答案/分类/启用/演示标记，命中数不回滚），detail_saved 区分旧记录（不可撤销、界面明示）；undoKnowledgeImport 仅管理员、倒序逐层还原，导入后人工改过（与 after 快照不一致）或已删的保留并计数，已撤销拒绝重复撤销；知识库非专业版功能，撤销不加档位拦截。改口径同步跑 `scripts/test-v230-kb-undo.mjs`。
 
 - v2.3.1 修复：visitorToken 缺失/伪造/过期经 visitorAuthError 带 status=401（runner 透传 e.status），不要退回普通 Error 变成 500；首份备份无历史备份时启动后 1 秒生成；package-lock.json 已 gitignore（包管理器为 bun，锁文件 bun.lock 入库）。
+
+- LiveKit 通话（v2.4.0）：`server/src/livekit.ts` 读 `.env` LIVEKIT_URL/API_KEY/API_SECRET（三项全填或全不填，密钥永不下发/日志），`getLiveKitToken` 鉴权同通话动作、令牌限定单房间 2 小时；前端 `livekit-client` 动态加载，配置了走 SFU/TURN、未配或连接失败回退 P2P。改口径跑 `scripts/test-livekit.mjs`。
