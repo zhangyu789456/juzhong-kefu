@@ -373,6 +373,15 @@ const ZH = {
   kbImportHistoryItem: (file: string, total: number, a: number, s: number, o: number, op: string) =>
     `「${file}」共 ${total} 条：新增 ${a} 条，跳过 ${s} 条，覆盖 ${o} 条 · 操作人 ${op}`,
   kbHistoryLoading: "正在加载导入记录…",
+  kbUndoImport: "撤销整批",
+  kbUndoImportConfirm: "确认撤销整批？",
+  kbUndoImportHint: "撤销将删除本批新增条目、把被覆盖条目还原为导入前内容；导入后被人工改过或已删除的条目会保留。",
+  kbUndoDone: (removed: number, restored: number, kept: number, gone: number) =>
+    `整批撤销完成：删除新增 ${removed} 条，还原覆盖 ${restored} 条${kept > 0 ? `，保留人工改动 ${kept} 条` : ""}${gone > 0 ? `，${gone} 条此前已删除` : ""}`,
+  kbUndoFail: "撤销失败，请重试",
+  kbUndoneBadge: (by: string, removed: number, restored: number, kept: number) =>
+    `已整批撤销（${by}）：删除 ${removed} 条、还原 ${restored} 条${kept > 0 ? `、保留 ${kept} 条` : ""}`,
+  kbLegacyNoUndo: "旧版本导入记录，未存条目快照，不可整批撤销",
   /* 工单 / 客户 / 设置 / 开发文档页标题区 */
   ticketsSubtitle: "访客留言自动生成工单，也可手动新建跟进。",
   customersSubtitle: "按访客汇总全部渠道对话，点开回到工作台接待。",
@@ -1092,6 +1101,15 @@ const EN: Strings = {
   kbImportHistoryItem: (file: string, total: number, a: number, s: number, o: number, op: string) =>
     `“${file}” — ${total} total: ${a} added, ${s} skipped, ${o} overwritten · by ${op}`,
   kbHistoryLoading: "Loading import history…",
+  kbUndoImport: "Undo batch",
+  kbUndoImportConfirm: "Confirm undo?",
+  kbUndoImportHint: "Undo deletes entries added by this batch and restores overwritten entries to their pre-import content. Entries edited or deleted since the import are kept as-is.",
+  kbUndoDone: (removed: number, restored: number, kept: number, gone: number) =>
+    `Batch undone: ${removed} added ${removed === 1 ? "entry" : "entries"} deleted, ${restored} restored${kept > 0 ? `, ${kept} manually edited kept` : ""}${gone > 0 ? `, ${gone} already deleted` : ""}`,
+  kbUndoFail: "Undo failed, please retry",
+  kbUndoneBadge: (by: string, removed: number, restored: number, kept: number) =>
+    `Batch undone by ${by}: ${removed} deleted, ${restored} restored${kept > 0 ? `, ${kept} kept` : ""}`,
+  kbLegacyNoUndo: "Imported by an older version without snapshots — batch undo unavailable",
   ticketsSubtitle: "Visitor messages become tickets automatically; you can also create follow-ups manually.",
   customersSubtitle: "Conversations from all channels grouped by visitor — tap one to return to the workbench.",
   custSearchAria: "Search customers",

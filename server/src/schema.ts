@@ -93,8 +93,11 @@ export const knowledge = sqliteTable("knowledge", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 
-// 知识库文档导入记录（迁移 0016）：每次文件导入记一条，含文件名、
-// 条目总数、新增/跳过/覆盖数、操作人与时间，供管理员查看历史。
+// 知识库文档导入记录（迁移 0019 建表、0027 整批撤销）：每次文件导入记
+// 一条，含文件名、条目总数、新增/跳过/覆盖数、操作人与时间；v2.3.0 起
+// 逐条快照存 knowledge_import_items，管理员可整批撤销（删本批新增、
+// 还原被覆盖条目，导入后人工改过/已删的保留并如实计数）。
+// detailSaved=0 为旧版本记录（未存快照），不可整批撤销。
 export const knowledgeImports = sqliteTable("knowledge_imports", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   fileName: text("file_name").notNull(),
@@ -103,6 +106,25 @@ export const knowledgeImports = sqliteTable("knowledge_imports", {
   skippedCount: integer("skipped_count").notNull().default(0),
   overwrittenCount: integer("overwritten_count").notNull().default(0),
   operator: text("operator").notNull().default(""),
+  detailSaved: integer("detail_saved").notNull().default(0),
+  undoneAt: integer("undone_at", { mode: "timestamp_ms" }),
+  undoneBy: text("undone_by").notNull().default(""),
+  undoRemovedCount: integer("undo_removed_count").notNull().default(0),
+  undoRestoredCount: integer("undo_restored_count").notNull().default(0),
+  undoKeptCount: integer("undo_kept_count").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 导入明细快照（迁移 0027）：action=import 本批新增 / overwrite 覆盖已有；
+// beforeJson 覆盖前快照（新增为空），afterJson 导入后快照，撤销时与当前
+// 内容比对判断是否被人工改过。跳过的条目不落明细。
+export const knowledgeImportItems = sqliteTable("knowledge_import_items", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  importId: integer("import_id").notNull(),
+  knowledgeId: integer("knowledge_id").notNull(),
+  action: text("action", { enum: ["import", "overwrite"] }).notNull(),
+  beforeJson: text("before_json").notNull().default(""),
+  afterJson: text("after_json").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 

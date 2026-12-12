@@ -6087,6 +6087,26 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
   });
   const patchFileEntry = (key: number, patch: Partial<FileEntry>) =>
     setFileEntries((prev) => prev.map((d) => (d.key === key ? { ...d, ...patch } : d)));
+  /* 整批撤销（v2.3.0）：两步确认（iframe 里不能用 confirm），服务端删本批
+     新增、还原被覆盖条目，导入后人工改过/已删的保留并如实计数 */
+  const [undoArmingId, setUndoArmingId] = useState<number | null>(null);
+  useEffect(() => {
+    if (undoArmingId === null) return;
+    const timer = setTimeout(() => setUndoArmingId(null), 4000);
+    return () => clearTimeout(timer);
+  }, [undoArmingId]);
+  const undoImport = useMutation({
+    mutationFn: (importId: number) => api.undoKnowledgeImport({ importId }),
+    onSuccess: (r) => {
+      setUndoArmingId(null);
+      toast(t.kbUndoDone(r.removed, r.restored, r.keptEdited, r.alreadyGone));
+      invalidate();
+    },
+    onError: (e) => {
+      setUndoArmingId(null);
+      toast(locale === "en" ? t.kbUndoFail : e instanceof Error && e.message ? e.message : t.kbUndoFail);
+    },
+  });
   return (
     <div className="mx-auto max-w-4xl px-4 pb-10 pt-safe">
       <div className="flex flex-wrap items-center gap-3 pt-5">
@@ -6215,17 +6235,37 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
               <h3 className="text-sm font-semibold">{t.kbImportHistory}</h3>
               {historyQ.isLoading
                 ? <p className="mt-2 text-sm text-[var(--dim)]">{t.kbHistoryLoading}</p>
+                : historyQ.isError
+                ? <p role="alert" className="mt-2 text-sm text-red-700 dark:text-red-300">{t.kbUndoFail}</p>
                 : (historyQ.data?.items.length ?? 0) === 0
                 ? <p className="mt-2 text-sm text-[var(--dim)]">{t.kbImportHistoryEmpty}</p>
                 : (
-                  <ul className="mt-2 space-y-1.5">
+                  <>
+                  <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">{t.kbUndoImportHint}</p>
+                  <ul className="mt-2 space-y-2">
                     {historyQ.data!.items.map((h) => (
-                      <li key={h.id} className="text-sm leading-relaxed text-[var(--dim)]">
-                        {t.kbImportHistoryItem(h.fileName, h.totalEntries, h.imported, h.skipped, h.overwritten, h.operator)}
-                        <span className="text-xs"> · {new Date(h.createdAt).toLocaleString(locale === "en" ? "en-US" : "zh-CN")}</span>
+                      <li key={h.id} className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm leading-relaxed text-[var(--dim)]">
+                        <span>
+                          {t.kbImportHistoryItem(h.fileName, h.totalEntries, h.imported, h.skipped, h.overwritten, h.operator)}
+                          <span className="text-xs"> · {new Date(h.createdAt).toLocaleString(locale === "en" ? "en-US" : "zh-CN")}</span>
+                        </span>
+                        {h.undoneAt
+                          ? <span className="rounded-full bg-[var(--surface2)] px-2 py-0.5 text-xs">{t.kbUndoneBadge(h.undoneBy, h.undoRemoved, h.undoRestored, h.undoKept)}</span>
+                          : h.canUndo
+                          ? (undoArmingId === h.id
+                            ? <button className="rounded-lg bg-red-600 px-3 py-1 text-xs font-medium text-white"
+                                disabled={undoImport.isPending}
+                                onClick={() => undoImport.mutate(h.id)}>{t.kbUndoImportConfirm}</button>
+                            : <button className={`${ghostCls} px-3 py-1 text-xs`}
+                                disabled={undoImport.isPending}
+                                onClick={() => setUndoArmingId(h.id)}>{t.kbUndoImport}</button>)
+                          : h.legacyNoSnapshot
+                          ? <span className="text-xs">{t.kbLegacyNoUndo}</span>
+                          : null}
                       </li>
                     ))}
                   </ul>
+                  </>
                 )}
             </div>
           )}

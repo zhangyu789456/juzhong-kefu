@@ -2611,6 +2611,14 @@ function assertCanAccept(s: Settings) {
 const CURRENT_VERSION_DATE = "2026-12-12";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
   {
+    version: "2.3.0", date: "2026-12-12",
+    notes: [
+      "知识库导入整批撤销：文档导入时逐条保存快照，导入记录可一键撤销整批——删掉本批新增条目、把被覆盖条目还原为导入前内容（二次确认，仅管理员）",
+      "撤销不误伤后续人工修改：导入后被改过或已删除的条目保留现状，撤销结果逐项计数（删除/还原/保留）并记在导入记录上；已撤销的记录不能重复撤销",
+      "旧版本导入记录未保存条目快照，界面明示不可整批撤销，请逐条删除或修改；本次升级后新导入的批次均可撤销",
+    ],
+  },
+  {
     version: "2.2.0", date: "2026-12-12",
     notes: [
       "客户管理：按会员标识/联系方式/访客名聚合客户列表与画像（历史会话、关联工单、满意度），关键词搜索全档位可用",
@@ -7509,6 +7517,11 @@ export const Actions = {
       const authUser = await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
       let imported = 0, skipped = 0, overwritten = 0;
+      // v2.3.0 整批撤销：逐条保存导入前/后快照（跳过的不落明细）。
+      // 快照只含内容口径（问题/答案/分类/启用/演示标记），命中数不回滚。
+      const snap = (r: { question: string; answer: string; category: string; enabled: number; isDemo: number }) =>
+        JSON.stringify({ question: r.question, answer: r.answer, category: r.category, enabled: r.enabled, isDemo: r.isDemo });
+      const details: { knowledgeId: number; action: "import" | "overwrite"; beforeJson: string; afterJson: string }[] = [];
       for (const item of args.items) {
         if (item.action === "skip") { skipped++; continue; }
         if (item.action === "overwrite" && item.duplicateOfId) {
@@ -7518,33 +7531,49 @@ export const Actions = {
               question: item.question, answer: item.answer, category: item.category,
               updatedAt: new Date(), isDemo: 0,
             }).where(eq(schema.knowledge.id, item.duplicateOfId));
+            details.push({
+              knowledgeId: existing.id, action: "overwrite", beforeJson: snap(existing),
+              afterJson: snap({ question: item.question, answer: item.answer, category: item.category, enabled: existing.enabled, isDemo: 0 }),
+            });
             overwritten++;
             continue;
           }
           // 目标条目已被删：退化为新增，不丢数据
         }
-        await db.insert(schema.knowledge).values({
+        const inserted = await db.insert(schema.knowledge).values({
           question: item.question, answer: item.answer, category: item.category, enabled: 1,
+        }).returning({ id: schema.knowledge.id });
+        details.push({
+          knowledgeId: inserted[0]?.id ?? 0, action: "import", beforeJson: "",
+          afterJson: snap({ question: item.question, answer: item.answer, category: item.category, enabled: 1, isDemo: 0 }),
         });
         imported++;
       }
       const rec = await db.insert(schema.knowledgeImports).values({
         fileName: args.fileName, totalEntries: args.items.length,
         importedCount: imported, skippedCount: skipped, overwrittenCount: overwritten,
-        operator: authUser.name,
+        operator: authUser.name, detailSaved: 1,
       }).returning({ id: schema.knowledgeImports.id });
+      const importId = rec[0]?.id ?? 0;
+      for (const d of details) {
+        if (!d.knowledgeId) continue;
+        await db.insert(schema.knowledgeImportItems).values({ importId, ...d });
+      }
       ctx.invalidateQueries();
-      return { importId: rec[0]?.id ?? 0, total: args.items.length, imported, skipped, overwritten };
+      return { importId, total: args.items.length, imported, skipped, overwritten };
     },
   }),
 
   listKnowledgeImports: defineAction({
-    description: "查看知识库文档导入记录（文件名、条目数、新增/跳过/覆盖数、操作人、时间）",
+    description: "查看知识库文档导入记录（文件名、条目数、新增/跳过/覆盖数、操作人、时间，及是否可整批撤销/撤销结果）",
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({ items: z.array(z.object({
       id: z.number(), fileName: z.string(), totalEntries: z.number(),
       imported: z.number(), skipped: z.number(), overwritten: z.number(),
       operator: z.string(), createdAt: z.string(),
+      canUndo: z.boolean(), legacyNoSnapshot: z.boolean(),
+      undoneAt: z.string().nullable(), undoneBy: z.string(),
+      undoRemoved: z.number(), undoRestored: z.number(), undoKept: z.number(),
     })) }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
@@ -7556,8 +7585,81 @@ export const Actions = {
           id: r.id, fileName: r.fileName, totalEntries: r.totalEntries,
           imported: r.importedCount, skipped: r.skippedCount, overwritten: r.overwrittenCount,
           operator: r.operator, createdAt: r.createdAt.toISOString(),
+          // 可撤销 = 存了快照、未撤销、且本批确有落库条目（全跳过的批次无可撤销内容）
+          canUndo: r.detailSaved === 1 && !r.undoneAt && r.importedCount + r.overwrittenCount > 0,
+          legacyNoSnapshot: r.detailSaved !== 1,
+          undoneAt: r.undoneAt ? r.undoneAt.toISOString() : null, undoneBy: r.undoneBy,
+          undoRemoved: r.undoRemovedCount, undoRestored: r.undoRestoredCount, undoKept: r.undoKeptCount,
         })),
       };
+    },
+  }),
+
+  undoKnowledgeImport: defineAction({
+    description: "整批撤销一次知识库文档导入：删除本批新增条目、把被覆盖条目还原为导入前内容；导入后被人工改过或已删除的条目保留现状并如实计数（仅管理员）",
+    request: z.object({
+      sessionToken: sessionTokenField, importId: z.number().int().positive() }),
+    response: z.object({
+      importId: z.number(), removed: z.number(), restored: z.number(),
+      keptEdited: z.number(), alreadyGone: z.number(),
+    }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db<typeof schema>();
+      const rec = (await db.select().from(schema.knowledgeImports)
+        .where(eq(schema.knowledgeImports.id, args.importId)))[0];
+      if (!rec) throw new Error("找不到这条导入记录，可能已被清理，未撤销任何条目");
+      if (rec.undoneAt) throw new Error("这批导入已经撤销过了，不能重复撤销");
+      if (rec.detailSaved !== 1) {
+        throw new Error("这条记录是旧版本导入的，未保存条目快照，无法整批撤销；请在知识库列表里逐条删除或修改");
+      }
+      const details = await db.select().from(schema.knowledgeImportItems)
+        .where(eq(schema.knowledgeImportItems.importId, args.importId))
+        .orderBy(desc(schema.knowledgeImportItems.id));
+      type Snap = { question: string; answer: string; category: string; enabled: number; isDemo: number };
+      const parseSnap = (raw: string): Snap | null => {
+        try {
+          const v = JSON.parse(raw) as Partial<Snap>;
+          if (typeof v.question !== "string" || typeof v.answer !== "string") return null;
+          return {
+            question: v.question, answer: v.answer,
+            category: typeof v.category === "string" && v.category ? v.category : "通用",
+            enabled: v.enabled === 0 ? 0 : 1, isDemo: v.isDemo === 1 ? 1 : 0,
+          };
+        } catch { return null; }
+      };
+      let removed = 0, restored = 0, keptEdited = 0, alreadyGone = 0;
+      // 倒序处理：同批多次覆盖同一条目时逐层还原到导入前
+      for (const d of details) {
+        const cur = (await db.select().from(schema.knowledge)
+          .where(eq(schema.knowledge.id, d.knowledgeId)))[0];
+        if (!cur) { alreadyGone++; continue; }
+        const after = parseSnap(d.afterJson);
+        // 导入后被人工改过（内容/分类/启用与导入后快照不一致）：保留现状，
+        // 不把人工修改一起回滚掉。命中数变化不算改动。
+        const edited = !after || cur.question !== after.question || cur.answer !== after.answer
+          || cur.category !== after.category || cur.enabled !== after.enabled;
+        if (edited) { keptEdited++; continue; }
+        if (d.action === "import") {
+          await db.delete(schema.knowledge).where(eq(schema.knowledge.id, d.knowledgeId));
+          removed++;
+        } else {
+          const before = parseSnap(d.beforeJson);
+          if (!before) { keptEdited++; continue; }
+          await db.update(schema.knowledge).set({
+            question: before.question, answer: before.answer, category: before.category,
+            enabled: before.enabled, isDemo: before.isDemo, updatedAt: new Date(),
+          }).where(eq(schema.knowledge.id, d.knowledgeId));
+          restored++;
+        }
+      }
+      await db.update(schema.knowledgeImports).set({
+        undoneAt: new Date(), undoneBy: authUser.name,
+        undoRemovedCount: removed, undoRestoredCount: restored,
+        undoKeptCount: keptEdited + alreadyGone,
+      }).where(eq(schema.knowledgeImports.id, args.importId));
+      ctx.invalidateQueries();
+      return { importId: args.importId, removed, restored, keptEdited, alreadyGone };
     },
   }),
 
