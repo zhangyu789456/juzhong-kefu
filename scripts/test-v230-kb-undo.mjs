@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * 聚众客服 v2.3.0 回归：知识库文档导入整批撤销（迁移 0027）。
+ * 聚众客服 v2.3.1 回归：知识库文档导入整批撤销（迁移 0027）。
  * 覆盖：导入快照落库、撤销删新增/还原覆盖、导入后人工改动保留、
  * 已删条目如实计数、旧版本记录不可撤销、重复撤销拒绝、权限
  * （仅管理员）、全跳过批次、覆盖目标已删退化新增后可撤销、重启幂等。
@@ -76,7 +76,7 @@ async function expectFail(name, promise, includes) {
 try {
   spawnServer();
   const health = await waitHealth();
-  check("health 版本为 2.3.0", health.version === "2.3.0", JSON.stringify(health));
+  check("health 版本为 2.3.1", health.version === "2.3.1", JSON.stringify(health));
 
   const login = await action("login", { account: "admin", password: "admin123456" });
   await action("changeAccountPassword", {
@@ -221,7 +221,7 @@ try {
   await stopServer();
   spawnServer();
   const health2 = await waitHealth();
-  check("重启后版本仍为 2.3.0（迁移幂等）", health2.version === "2.3.0");
+  check("重启后版本仍为 2.3.1（迁移幂等）", health2.version === "2.3.1");
   const login2 = await action("login", { account: "admin", password: "admin-pass-230" });
   history = (await action("listKnowledgeImports", { sessionToken: login2.sessionToken })).items;
   check("重启后导入/撤销记录持久",

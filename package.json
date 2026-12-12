@@ -1,6 +1,6 @@
 {
   "name": "juzhong-kefu",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "private": true,
   "description": "聚众客服：100% 独立开发的在线客服系统（访客聊天窗、客服工作台、AI 知识库回复与转人工、工单、数据统计），JS SDK 为 window.juzhong / window.juzhongLink。",
   "type": "module",

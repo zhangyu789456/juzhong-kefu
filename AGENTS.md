@@ -38,3 +38,5 @@
 - 慢客户端/超时（v2.2.0）：`BODY_READ_TIMEOUT_MS` 请求体读取总时限（408）、`SOCKET_IDLE_TIMEOUT_SEC` 连接空闲超时（SSE 心跳 15 秒保活）、同锁排队上限 200（503）；动作超时含排队，排队中已超时的动作轮到时跳过执行不落库（防 504 后重试重复副作用）；SSE 慢消费者背压（desiredSize<=0）直接断开靠轮询兜底。新增环境变量同步 `.env.example`。
 - 客户聚合上限口径：aggregateCustomers 在 SQL 层排除演示会话并只选聚合列（最近 2000 条非演示）；字段值只按聚合到的 customerKey 分块取、已填计数走 GROUP BY，禁止整表 limit 后内存过滤/计数（静默丢数据）；resolveCustomerKey 定向核实标识（与 customerKeyOf 优先级一致），不跑全量聚合。标准版关键词搜索不匹配字段值（等价按字段筛选，专业版口径）。
 - 知识库导入整批撤销（v2.3.0，迁移 0027）：confirmKnowledgeFileImport 逐条落 knowledge_import_items 快照（import 新增/overwrite 覆盖，before/after 内容口径=问题/答案/分类/启用/演示标记，命中数不回滚），detail_saved 区分旧记录（不可撤销、界面明示）；undoKnowledgeImport 仅管理员、倒序逐层还原，导入后人工改过（与 after 快照不一致）或已删的保留并计数，已撤销拒绝重复撤销；知识库非专业版功能，撤销不加档位拦截。改口径同步跑 `scripts/test-v230-kb-undo.mjs`。
+
+- v2.3.1 修复：visitorToken 缺失/伪造/过期经 visitorAuthError 带 status=401（runner 透传 e.status），不要退回普通 Error 变成 500；首份备份无历史备份时启动后 1 秒生成；package-lock.json 已 gitignore（包管理器为 bun，锁文件 bun.lock 入库）。

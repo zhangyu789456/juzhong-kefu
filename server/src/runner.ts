@@ -849,7 +849,7 @@ if (BACKUP_ENABLED) {
     lastBlobsBackupAt = new Date(statSync(join(BACKUP_DIR, newestBlobs)).mtimeMs).toISOString();
   }
   if (newestAgeMs > BACKUP_INTERVAL_HOURS * 3600000) {
-    setTimeout(() => void runBackup("startup"), 15000).unref?.();
+    setTimeout(() => void runBackup("startup"), newest ? 15000 : 1000).unref?.();
   }
   setInterval(() => void runBackup("schedule"), BACKUP_INTERVAL_HOURS * 3600000).unref?.();
   // 刚配好异地同步时不必等下一次定时备份：启动后先把最新一份本地备份传上去

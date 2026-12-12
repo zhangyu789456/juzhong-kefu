@@ -647,13 +647,18 @@ createdAt: now,
 });
 return token;
 }
+function visitorAuthError(message: string): Error & { status: number } {
+const e = new Error(message) as Error & { status: number };
+e.status = 401;
+return e;
+}
 async function requireVisitorToken(ctx: Ctx, conversationId: number, token: string): Promise<void> {
-if (!token) throw new Error("缺少访客通话凭证，请重新开始对话");
+if (!token) throw visitorAuthError("缺少访客通话凭证，请重新开始对话");
 const db = ctx.db<typeof schema>();
 const row = (await db.select().from(schema.visitorTokens)
 .where(eq(schema.visitorTokens.id, await sha256Hex(token))))[0];
 if (!row || row.conversationId !== conversationId) {
-throw new Error("访客通话凭证无效，请重新开始对话");
+throw visitorAuthError("访客通话凭证无效，请重新开始对话");
 }
 if (row.expiresAt.getTime() > Date.now()
 && row.expiresAt.getTime() - Date.now() < 24 * 3600 * 1000) {
@@ -664,7 +669,7 @@ await db.update(schema.visitorTokens)
 }
 if (row.expiresAt.getTime() <= Date.now()) {
 await db.delete(schema.visitorTokens).where(eq(schema.visitorTokens.id, row.id));
-throw new Error("访客通话凭证已过期，请重新开始对话");
+throw visitorAuthError("访客通话凭证已过期，请重新开始对话");
 }
 }
 /* ---- 实时访客监控（v1.7.0 Track 4）----
@@ -2610,6 +2615,14 @@ function assertCanAccept(s: Settings) {
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
 const CURRENT_VERSION_DATE = "2026-12-12";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "2.3.1", date: "2026-12-12",
+    notes: [
+      "修复伪造/过期访客凭证返回 HTTP 500：缺少、无效或过期的 visitorToken 一律返回 401，便于客户端识别需重新开始对话",
+      "首份自动备份在首次启动后约 1 秒内生成（此前等 15 秒），新部署更快有可恢复备份",
+      "仓库忽略 bun install 偶尔生成的 package-lock.json，避免误入库",
+    ],
+  },
   {
     version: "2.3.0", date: "2026-12-12",
     notes: [

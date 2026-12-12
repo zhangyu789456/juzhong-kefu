@@ -1,5 +1,6 @@
 # 依赖与构建产物（git pull 后 bun install && bun run build 重新生成）
 node_modules/
+package-lock.json
 public/
 server.bundle.mjs
 migrations/
