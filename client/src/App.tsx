@@ -426,9 +426,9 @@ function SkeletonRows({ rows = 4, label = "正在加载…" }: { rows?: number; 
   );
 }
 /* 统一错误态：说明 + 重试按钮，各页面不再各写一句灰字 */
-function ErrorState({ text, onRetry }: { text: string; onRetry?: () => void }) {
+function ErrorState({ text, onRetry, compact }: { text: string; onRetry?: () => void; compact?: boolean }) {
   return (
-    <div role="alert" className="flex flex-col items-center gap-3 px-6 py-10 text-center">
+    <div role="alert" className={`flex flex-col items-center gap-3 px-6 text-center ${compact ? "py-4" : "py-10"}`}>
       <span aria-hidden className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--danger)]/10 text-lg font-bold text-[var(--danger)]">!</span>
       <p className="text-sm text-[var(--dim)]">{text}</p>
       {onRetry && <button className={ghostCls} onClick={onRetry}>重试</button>}
@@ -988,7 +988,7 @@ export function App() {
         ) : view === "tickets" ? (
           <Tickets settings={settings} currentUser={currentUser} toast={showToast} invalidate={invalidate} />
         ) : view === "customers" ? (
-          <Customers settings={settings} conversations={conversations} toast={showToast} invalidate={invalidate} open={(id) => { setSelectedConv(id); navigate("workbench"); }} />
+          <Customers settings={settings} toast={showToast} invalidate={invalidate} open={(id) => { setSelectedConv(id); navigate("workbench"); }} />
         ) : view === "funds" ? (
           <Funds currentUser={currentUser} toast={showToast} invalidate={invalidate} />
         ) : view === "stats" ? (
@@ -3414,6 +3414,13 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
     ? filter as ConvBucket : "all";
   const [tagFilter, setTagFilter] = useState("");
   const [starredOnly, setStarredOnly] = useState(false);
+  // 会话批量操作（v2.2.0）：多选模式 + 批量关闭（二次确认）/打标签；
+  // 权限口径与服务端一致：管理员全部，普通客服仅自己接待的会话
+  const [batchMode, setBatchMode] = useState(false);
+  const [batchSelected, setBatchSelected] = useState<Set<number>>(new Set());
+  const [batchTagText, setBatchTagText] = useState("");
+  const [batchConfirmClose, setBatchConfirmClose] = useState(false);
+  const [batchResult, setBatchResult] = useState("");
   const [quote, setQuote] = useState<QuoteTarget | null>(null);
   useEffect(() => { setQuote(null); }, [selected]);
   // 转接面板 / 拒绝转接原因 / AI 建议浮层
@@ -3873,6 +3880,29 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
     return map;
   }, new Map<string, number>()).entries()]
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const canBatch = (c: Conv) => currentUser.role === "admin" || c.assignee === currentUser.agentName;
+  const batch = useMutation({
+    mutationFn: (args: { action: "close" | "addTags" }) => api.batchUpdateConversations({
+      ids: [...batchSelected], action: args.action, tags: batchTagText.trim(),
+    }),
+    onSuccess: (r, args) => {
+      const label = args.action === "close" ? "批量关闭" : "批量打标签";
+      const failText = r.failed.length
+        ? `，${r.failed.length} 个未处理（${r.failed.slice(0, 3).map((f) => `#${f.id} ${f.reason}`).join("；")}${r.failed.length > 3 ? "…" : ""}）`
+        : "";
+      setBatchResult(`${label}完成：成功 ${r.succeeded.length} 个${failText}`);
+      toast(`${label}：成功 ${r.succeeded.length} 个${r.failed.length ? `，失败 ${r.failed.length} 个` : ""}`);
+      setBatchSelected(new Set());
+      setBatchConfirmClose(false);
+      if (args.action === "addTags") setBatchTagText("");
+      invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "批量操作失败，请重试"),
+  });
+  const exitBatchMode = () => {
+    setBatchMode(false); setBatchSelected(new Set());
+    setBatchConfirmClose(false); setBatchResult("");
+  };
   // 顶栏待接入/AI 计数与侧栏、底栏角标同一口径：只算真实对话，不含演示数据
   const counts = (s: string) => conversations.filter((c) => !c.isDemo && c.status === s).length;
   // 手机与桌面同一组分桶：我的 / 等待中 / 全部 / 已暂停 / 已关闭（均带真实计数）
@@ -3981,6 +4011,8 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
       </Field>
       {conv.memberId && <p className="text-xs text-[var(--dim)]">会员标识：{conv.memberId}</p>}
       <ProfileEditor key={conv.id} conv={conv} onSave={(tags, note) => update.mutate({ id: conv.id, tags, note }, { onSuccess: () => toast(t.profileSaved) })} />
+      <CustomerFieldEditor key={`fields-${conv.id}`} conversationId={conv.id}
+        settings={settings} toast={toast} invalidate={invalidate} />
       {/* 会话关闭后显示 AI 摘要卡片；质检卡片常驻资料区，无记录显示暂无质检 */}
       {conv.status === "closed" && <AiSummaryCard conv={conv} toast={toast} invalidate={invalidate} />}
       <AiQualityCard conversationId={conv.id} />
@@ -4155,7 +4187,61 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                 ★ 星标{starredOnly ? " ×" : ""}
               </button>
               <span className="text-[11px] text-[var(--dim)]">置顶会话排在列表最前</span>
+              <button aria-pressed={batchMode}
+                className={`ml-auto shrink-0 rounded-full px-2.5 py-1 text-xs max-md:min-h-9 max-md:px-3 max-md:text-[13px] ${batchMode ? "bg-[var(--accent)] font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}
+                onClick={() => batchMode ? exitBatchMode() : setBatchMode(true)}>
+                {batchMode ? "退出批量" : "批量操作"}
+              </button>
             </div>
+            {batchMode && (
+              <div className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--surface2)]/60 p-2.5" aria-label="批量操作">
+                <p role="status" className="text-xs text-[var(--dim)]">
+                  已选 <span className="font-semibold text-[var(--text)] num">{batchSelected.size}</span> 个会话（单批最多 50 个）
+                  {currentUser.role !== "admin" && "（只能勾选自己接待的会话）"}
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  <button className={`${ghostCls} !px-2.5 !py-1 text-xs`}
+                    onClick={() => setBatchSelected(new Set(filtered.filter(canBatch).slice(0, 50).map((c) => c.id)))}>
+                    全选当前列表
+                  </button>
+                  <button className={`${ghostCls} !px-2.5 !py-1 text-xs`} disabled={batchSelected.size === 0}
+                    onClick={() => setBatchSelected(new Set())}>清空选择</button>
+                  <button className="rounded-lg bg-red-600 px-2.5 py-1 text-xs font-medium text-white disabled:opacity-50"
+                    disabled={batchSelected.size === 0 || batch.isPending}
+                    onClick={() => setBatchConfirmClose(true)}>
+                    批量关闭
+                  </button>
+                </div>
+                <div className="flex gap-1.5">
+                  <input aria-label="批量添加标签" maxLength={200} className={`${inputCls} min-w-0 !py-1.5 text-xs`}
+                    placeholder="标签，逗号分隔，如 已跟进，待回访"
+                    value={batchTagText} onChange={(e) => setBatchTagText(e.target.value)} />
+                  <button className={`${btnCls} shrink-0 !px-3 !py-1.5 text-xs`}
+                    disabled={batchSelected.size === 0 || !batchTagText.trim() || batch.isPending}
+                    onClick={() => batch.mutate({ action: "addTags" })}>
+                    {batch.isPending ? "处理中…" : "打标签"}
+                  </button>
+                </div>
+                {batchConfirmClose && (
+                  <div role="alert" className="space-y-2 rounded-lg bg-red-50 p-2.5 text-xs leading-relaxed text-red-800 dark:bg-red-500/10 dark:text-red-300">
+                    <p>
+                      确认关闭选中的 {batchSelected.size} 个会话吗？关闭后访客将收到对话结束提示，
+                      会话进入已关闭列表（访客再发消息会重新开启）。请核对勾选无误再确认。
+                    </p>
+                    <div className="flex gap-1.5">
+                      <button className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
+                        disabled={batch.isPending}
+                        onClick={() => batch.mutate({ action: "close" })}>
+                        {batch.isPending ? "关闭中…" : `确认关闭 ${batchSelected.size} 个会话`}
+                      </button>
+                      <button className={`${ghostCls} !px-2.5 !py-1.5 text-xs`}
+                        onClick={() => setBatchConfirmClose(false)}>取消</button>
+                    </div>
+                  </div>
+                )}
+                {batchResult && <p role="status" className="text-xs leading-relaxed text-[var(--dim)]">{batchResult}</p>}
+              </div>
+            )}
             {/* 标签筛选：chips 从当前会话标签自动汇总，点选筛选、再点取消 */}
             {tagChips.length > 0 && (
               <div className="scrollx-hide -mx-1 flex gap-1.5 overflow-x-auto px-1" role="group" aria-label="按标签筛选对话">
@@ -4205,8 +4291,22 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                     {currentUser.role === "admin" && <button className={ghostCls} disabled={demo.isPending} onClick={() => demo.mutate()}>{t.loadDemo}</button>}
                   </div>) : undefined} />
             ) : filtered.map((c) => (
-              <button key={c.id} onClick={() => setSelected(c.id)}
-                className={`flex w-full items-center gap-3 border-b border-[var(--border)] px-4 py-3 text-left transition-colors active:bg-[var(--surface2)] sm:items-start sm:px-3.5 sm:py-3 ${selected === c.id ? "bg-[var(--surface2)]" : ""}`}>
+              <div key={c.id} className={`flex items-center border-b border-[var(--border)] ${selected === c.id ? "bg-[var(--surface2)]" : ""}`}>
+              {batchMode && (
+                <label className="shrink-0 cursor-pointer py-3 pl-3 pr-1" title={canBatch(c) ? `选择${c.visitorName}的会话` : "只能操作自己接待的会话"}>
+                  <input type="checkbox" aria-label={`选择${c.visitorName}的会话`}
+                    className="h-5 w-5 accent-[var(--accent)] disabled:cursor-not-allowed"
+                    disabled={!canBatch(c)}
+                    checked={batchSelected.has(c.id)}
+                    onChange={(e) => setBatchSelected((prev) => {
+                      const next = new Set(prev);
+                      if (e.target.checked) next.add(c.id); else next.delete(c.id);
+                      return next;
+                    })} />
+                </label>
+              )}
+              <button onClick={() => setSelected(c.id)}
+                className={`flex min-w-0 flex-1 items-center gap-3 px-4 py-3 text-left transition-colors active:bg-[var(--surface2)] sm:items-start sm:px-3.5 sm:py-3`}>
                 <span className="relative shrink-0">
                   <Avatar name={c.visitorName} size={48} className="max-md:rounded-[14px]" />
                   {c.unread > 0 && <span className="absolute -right-1.5 -top-1.5 min-w-5 rounded-full bg-red-500 px-1 text-center text-[11px] font-bold leading-5 text-white num sm:hidden">{c.unread}</span>}
@@ -4246,6 +4346,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                 </span>
                 {c.unread > 0 && <span className="mt-1 hidden shrink-0 rounded-full bg-red-500 px-1.5 text-[11px] font-bold text-white num sm:block">{c.unread}</span>}
               </button>
+              </div>
             ))}
           </div>
         </section>
@@ -4992,6 +5093,372 @@ function BlocklistSettings({ currentUser, toast, invalidate }: {
   );
 }
 
+/* ---- 客户自定义字段（v2.2.0，专业版）----
+   工作台档案与客户详情共用的填写区：按字段类型渲染文本/单选/数字，
+   标准版置灰只读（存量值可见），管理员在设置「客户自定义字段」维护定义。 */
+type CustomerFieldDef = ApiResponse<typeof api, "listCustomerFieldDefs">["items"][number];
+const FIELD_TYPE_LABEL = { text: "文本", select: "单选", number: "数字" } as const;
+
+function CustomerFieldEditor({ conversationId, customerKey, settings, toast, invalidate }: {
+  conversationId?: number; customerKey?: string; settings: Settings;
+  toast: (t: string) => void; invalidate: () => void;
+}) {
+  const pro = settings.licence.proFeatures;
+  const q = useQuery({
+    queryKey: ["customerFieldValues", conversationId ?? customerKey ?? ""],
+    queryFn: () => api.getCustomerFieldValues({
+      conversationId, customerKey: customerKey ?? "",
+    }),
+  });
+  const [draft, setDraft] = useState<Record<string, string> | null>(null);
+  // 切换客户/会话必须丢弃未保存草稿，否则上一位客户的填写会串到
+  // 下一位客户身上保存（详情面板切换时组件不卸载）
+  useEffect(() => { setDraft(null); }, [conversationId, customerKey]);
+  const values = draft ?? q.data?.values ?? {};
+  const defs = (q.data?.defs ?? []).filter((d) => d.enabled);
+  const save = useMutation({
+    mutationFn: () => api.setCustomerFieldValues({
+      conversationId, customerKey: customerKey ?? "",
+      values: defs.map((d) => ({ fieldId: d.id, value: values[String(d.id)] ?? "" })),
+    }),
+    onSuccess: () => { setDraft(null); toast("客户字段已保存"); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "保存失败，请重试"),
+  });
+  if (q.isLoading) return <SkeletonRows rows={2} label="正在加载客户字段…" />;
+  if (q.isError) {
+    return <ErrorState compact text="客户字段加载失败，请检查网络后重试。" onRetry={() => void q.refetch()} />;
+  }
+  if (defs.length === 0) {
+    return (
+      <section aria-label="客户自定义字段" className="rounded-xl border border-dashed border-[var(--border)] p-3">
+        <p className="text-xs font-semibold text-[var(--dim)]">客户自定义字段</p>
+        <p className="mt-1 text-[13px] leading-relaxed text-[var(--dim)]">
+          {pro
+            ? "尚未定义字段。管理员可在设置「客户自定义字段」里添加（如公司、行业、客户等级），这里即可填写。"
+            : "客户自定义字段为专业版功能，升级后管理员可定义字段并在此填写。"}
+        </p>
+      </section>
+    );
+  }
+  return (
+    <section aria-label="客户自定义字段" className="space-y-2.5 rounded-xl border border-[var(--border)] p-3">
+      <p className="flex items-center gap-2 text-xs font-semibold text-[var(--dim)]">
+        客户自定义字段
+        {!pro && <Pill tone="amber">专业版</Pill>}
+      </p>
+      {!pro && (
+        <p className="text-[13px] leading-relaxed text-[var(--dim)]">
+          当前档位未包含填写功能，已有值只读展示；升级专业版后可编辑。
+        </p>
+      )}
+      {defs.map((d) => (
+        <Field key={d.id} label={d.name}>
+          {d.type === "select" ? (
+            <select aria-label={d.name} className={inputCls} disabled={!pro}
+              value={values[String(d.id)] ?? ""}
+              onChange={(e) => setDraft({ ...values, [String(d.id)]: e.target.value })}>
+              <option value="">未填写</option>
+              {d.options.map((o) => <option key={o} value={o}>{o}</option>)}
+            </select>
+          ) : (
+            <input aria-label={d.name} className={inputCls} disabled={!pro}
+              type={d.type === "number" ? "number" : "text"}
+              inputMode={d.type === "number" ? "decimal" : undefined}
+              step={d.type === "number" ? "any" : undefined}
+              maxLength={d.type === "text" ? 500 : undefined}
+              placeholder={d.type === "number" ? "填写数字" : `填写${d.name}`}
+              value={values[String(d.id)] ?? ""}
+              onChange={(e) => setDraft({ ...values, [String(d.id)]: e.target.value })} />
+          )}
+        </Field>
+      ))}
+      {pro && (
+        <button className={`${btnCls} w-full`} disabled={draft == null || save.isPending}
+          onClick={() => save.mutate()}>
+          {save.isPending ? "保存中…" : "保存客户字段"}
+        </button>
+      )}
+    </section>
+  );
+}
+
+/* 设置页：客户自定义字段定义管理（管理员，专业版置灰） */
+function CustomerFieldSettings({ settings, currentUser, toast, invalidate }: {
+  settings: Settings; currentUser: CurrentUser;
+  toast: (t: string) => void; invalidate: () => void;
+}) {
+  const pro = settings.licence.proFeatures;
+  const isAdmin = currentUser.role === "admin";
+  const q = useQuery({ queryKey: ["customerFieldDefs"], queryFn: () => api.listCustomerFieldDefs({}) });
+  const [form, setForm] = useState<{ id?: number; name: string; type: "text" | "select" | "number"; optionsText: string; enabled: boolean }>(
+    { name: "", type: "text", optionsText: "", enabled: true });
+  const [confirmDelete, setConfirmDelete] = useState<CustomerFieldDef | null>(null);
+  const save = useMutation({
+    mutationFn: () => api.saveCustomerFieldDef({
+      id: form.id, name: form.name.trim(), type: form.type,
+      options: form.optionsText.split(/[,，、\n]+/).map((x) => x.trim()).filter(Boolean),
+      enabled: form.enabled,
+    }),
+    onSuccess: () => {
+      toast(form.id ? "字段已保存" : "字段已添加，工作台客户档案与客户页即可填写");
+      setForm({ name: "", type: "text", optionsText: "", enabled: true });
+      invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "保存失败，请重试"),
+  });
+  const del = useMutation({
+    mutationFn: (id: number) => api.deleteCustomerFieldDef({ id }),
+    onSuccess: (r) => {
+      toast(`字段已删除（同时删除 ${r.deletedValues} 条填写值）`);
+      setConfirmDelete(null); invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "删除失败，请重试"),
+  });
+  if (!isAdmin) return <p className="text-sm text-[var(--dim)]">客户自定义字段仅管理员可维护，普通客服可在工作台客户档案里填写。</p>;
+  if (q.isLoading) return <SkeletonRows rows={3} label="正在加载字段定义…" />;
+  if (q.isError) return <ErrorState text="字段定义加载失败，请检查网络后重试。" onRetry={() => void q.refetch()} />;
+  const items = q.data?.items ?? [];
+  const locked = !pro;
+  return (
+    <div className="space-y-3">
+      <p className="text-sm leading-relaxed text-[var(--dim)]">
+        定义客户档案字段（文本/单选/数字，如公司、行业、年采购额），客服在工作台客户档案与客户管理页填写，
+        客户页可按字段筛选。{locked
+          ? "当前档位未包含此功能（专业版），以下为只读展示，升级后可维护。"
+          : "停用字段后不再展示填写，存量值保留；删除会同时删除全部填写值。"}
+      </p>
+      {items.length === 0
+        ? <Empty text="还没有自定义字段。在下方添加第一个字段，如「公司」文本、「客户等级」单选、「年采购额」数字。" />
+        : (
+          <ul className="divide-y divide-[var(--border)]">
+            {items.map((d) => (
+              <li key={d.id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 py-2.5">
+                <span className="min-w-0 flex-1">
+                  <span className="flex flex-wrap items-center gap-2 text-sm font-medium">
+                    {d.name}
+                    <Pill tone="blue">{FIELD_TYPE_LABEL[d.type]}</Pill>
+                    {!d.enabled && <Pill tone="gray">已停用</Pill>}
+                  </span>
+                  <span className="mt-0.5 block truncate text-xs text-[var(--dim)]">
+                    {d.type === "select" ? `选项：${d.options.join("、")}` : "自由填写"}
+                    {` · 已填 ${d.valueCount} 位客户`}
+                  </span>
+                </span>
+                <button className={ghostCls} disabled={locked}
+                  title={locked ? "专业版功能，升级后可维护" : undefined}
+                  onClick={() => setForm({
+                    id: d.id, name: d.name, type: d.type,
+                    optionsText: d.options.join("，"), enabled: d.enabled,
+                  })}>编辑</button>
+                <button className={ghostCls} disabled={locked}
+                  title={locked ? "专业版功能，升级后可维护" : undefined}
+                  onClick={() => setConfirmDelete(d)}>删除</button>
+              </li>
+            ))}
+          </ul>
+        )}
+      {confirmDelete && (
+        <div role="alert" className="space-y-2 rounded-xl bg-red-50 p-3 text-sm text-red-800 dark:bg-red-500/10 dark:text-red-300">
+          <p>确认删除字段「{confirmDelete.name}」吗？{confirmDelete.valueCount} 位客户的填写值将一并删除，不可恢复。只想暂时不用可选「停用」。</p>
+          <div className="flex flex-wrap gap-2">
+            <button className="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+              disabled={del.isPending} onClick={() => del.mutate(confirmDelete.id)}>
+              {del.isPending ? "删除中…" : "确认删除"}
+            </button>
+            <button className={ghostCls} onClick={() => setConfirmDelete(null)}>取消</button>
+          </div>
+        </div>
+      )}
+      {locked && (
+        <p role="status" className="flex flex-wrap items-center gap-2 rounded-xl bg-amber-50 px-3.5 py-2.5 text-sm text-amber-800 dark:bg-amber-500/10 dark:text-amber-300">
+          <Pill tone="amber">专业版</Pill>
+          当前档位未包含客户自定义字段，以下已置灰只读；升级专业版后可定义与维护。
+        </p>
+      )}
+      <div aria-disabled={locked || undefined}
+        className={`grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_120px_minmax(0,1fr)_auto] ${locked ? "opacity-50" : ""}`}>
+        <input aria-label="字段名称" className={`${inputCls} min-w-0`} placeholder="字段名称，如 公司" maxLength={30}
+          disabled={locked} value={form.name}
+          onChange={(e) => setForm({ ...form, name: e.target.value })} />
+        <select aria-label="字段类型" className={inputCls} disabled={locked} value={form.type}
+          onChange={(e) => setForm({ ...form, type: e.target.value as typeof form.type })}>
+          <option value="text">文本</option>
+          <option value="select">单选</option>
+          <option value="number">数字</option>
+        </select>
+        <input aria-label="单选选项" className={`${inputCls} min-w-0`} disabled={locked || form.type !== "select"}
+          placeholder={form.type === "select" ? "选项，逗号分隔，如 A级，B级，C级" : "单选时填写选项"}
+          value={form.optionsText}
+          onChange={(e) => setForm({ ...form, optionsText: e.target.value })} />
+        <span className="flex flex-wrap gap-2">
+          <button className={btnCls} disabled={locked || !form.name.trim() || save.isPending}
+            onClick={() => save.mutate()}>
+            {save.isPending ? "保存中…" : form.id ? "保存字段" : "添加字段"}
+          </button>
+          {form.id && (
+            <button className={ghostCls} disabled={locked}
+              onClick={() => setForm({ name: "", type: "text", optionsText: "", enabled: true })}>取消编辑</button>
+          )}
+        </span>
+      </div>
+      {form.id && (
+        <label className="flex items-center gap-2 text-sm text-[var(--dim)]">
+          <input type="checkbox" checked={form.enabled} disabled={locked}
+            onChange={(e) => setForm({ ...form, enabled: e.target.checked })} />
+          启用该字段（取消勾选为停用：不再展示填写，存量值保留）
+        </label>
+      )}
+    </div>
+  );
+}
+
+/* 设置页：工作时间/排班编辑（随设置分组保存）+ 当前状态 */
+const WEEKDAY_NAMES = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+function WorkHoursEditor({ form, setForm }: {
+  form: Settings; setForm: (s: Settings) => void;
+}) {
+  const wh = form.workHours;
+  const setWh = (patch: Partial<Settings["workHours"]>) =>
+    setForm({ ...form, workHours: { ...wh, ...patch } });
+  const setDay = (weekday: number, patch: Partial<Settings["workHours"]["days"][number]>) =>
+    setWh({ days: wh.days.map((d) => d.weekday === weekday ? { ...d, ...patch } : d) });
+  const statusQ = useQuery({
+    queryKey: ["workHoursStatus"], queryFn: () => api.getWorkHoursStatus({}),
+    refetchInterval: 60000,
+  });
+  const st = statusQ.data?.workHours;
+  return (
+    <div className="space-y-3">
+      <p className="text-sm leading-relaxed text-[var(--dim)]">
+        设置工作日时段后，非工作时间访客端会提示并把留言自动生成工单跟进，工作时间内照常接待。
+        关闭时全天视为工作时间。单日为一个连续时段（不支持跨夜班次）。
+      </p>
+      {statusQ.isLoading && <SkeletonRows rows={1} label="正在加载工作时间状态…" />}
+      {statusQ.isError && (
+        <ErrorState compact text="工作时间状态加载失败，排班仍可编辑保存。" onRetry={() => void statusQ.refetch()} />
+      )}
+      {st && (
+        <p role="status" className="rounded-xl bg-[var(--surface2)] px-3.5 py-2.5 text-sm">
+          {st.enabled
+            ? st.inHours
+              ? `当前为工作时间（${st.todayLabel}，时区 ${st.timezone}）`
+              : `当前不在工作时间（${st.todayLabel}${st.nextOpenLabel ? `，下次工作时间 ${st.nextOpenLabel}` : ""}，时区 ${st.timezone}），访客留言将自动转工单`
+            : "工作时间未启用：全天正常接待"}
+        </p>
+      )}
+      <label className="flex items-center gap-2 text-sm font-medium">
+        <input type="checkbox" checked={wh.enabled}
+          onChange={(e) => setWh({ enabled: e.target.checked })} />
+        启用工作时间
+      </label>
+      <div className={wh.enabled ? "space-y-2" : "space-y-2 opacity-50"}>
+        {[1, 2, 3, 4, 5, 6, 0].map((weekday) => {
+          const day = wh.days.find((d) => d.weekday === weekday)
+            ?? { weekday, enabled: false, start: "09:00", end: "18:00" };
+          return (
+            <div key={weekday} className="flex flex-wrap items-center gap-2">
+              <label className="flex w-20 shrink-0 items-center gap-2 py-1 text-sm font-medium sm:w-24">
+                <input type="checkbox" aria-label={`${WEEKDAY_NAMES[weekday]}为工作日`}
+                  checked={day.enabled} disabled={!wh.enabled}
+                  onChange={(e) => setDay(weekday, { enabled: e.target.checked })} />
+                {WEEKDAY_NAMES[weekday]}
+              </label>
+              <input type="time" aria-label={`${WEEKDAY_NAMES[weekday]}开始时间`}
+                className="min-w-[7.25rem] flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm text-[var(--text)] disabled:opacity-50 sm:flex-none"
+                value={day.start} disabled={!wh.enabled || !day.enabled}
+                onChange={(e) => setDay(weekday, { start: e.target.value })} />
+              <span className="text-sm text-[var(--dim)]">至</span>
+              <input type="time" aria-label={`${WEEKDAY_NAMES[weekday]}结束时间`}
+                className="min-w-[7.25rem] flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm text-[var(--text)] disabled:opacity-50 sm:flex-none"
+                value={day.end} disabled={!wh.enabled || !day.enabled}
+                onChange={(e) => setDay(weekday, { end: e.target.value })} />
+              {!day.enabled && <span className="text-xs text-[var(--dim)]">休息</span>}
+              {day.enabled && day.start >= day.end && (
+                <span className="text-xs font-medium text-[var(--danger)]">开始须早于结束</span>
+              )}
+            </div>
+          );
+        })}
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Field label="时区（IANA 名称）">
+            <input aria-label="工作时间时区" className={inputCls} value={wh.timezone}
+              disabled={!wh.enabled} placeholder="Asia/Shanghai"
+              onChange={(e) => setWh({ timezone: e.target.value })} />
+          </Field>
+          <Field label="非工作时间提示语">
+            <input aria-label="非工作时间提示语" className={inputCls} value={wh.offHoursMessage}
+              disabled={!wh.enabled} maxLength={300}
+              onChange={(e) => setWh({ offHoursMessage: e.target.value })} />
+          </Field>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* 设置页：坐席上下线记录（管理员） */
+function PresenceRecords({ currentUser }: { currentUser: CurrentUser }) {
+  const { locale } = useLocale();
+  const [agent, setAgent] = useState("");
+  const q = useQuery({
+    queryKey: ["presenceEvents", agent],
+    queryFn: () => api.listPresenceEvents({ agentName: agent, limit: 100 }),
+    enabled: currentUser.role === "admin",
+    refetchInterval: 30000,
+  });
+  if (currentUser.role !== "admin") {
+    return <p className="text-sm text-[var(--dim)]">坐席上下线记录仅管理员可查看。</p>;
+  }
+  if (q.isLoading) return <SkeletonRows rows={3} label="正在加载上下线记录…" />;
+  if (q.isError) return <ErrorState text="上下线记录加载失败，请检查网络后重试。" onRetry={() => void q.refetch()} />;
+  const presenceLabel = { online: "在线", busy: "忙碌", offline: "离线", none: "无坐席" } as const;
+  const sourceLabel: Record<string, string> = {
+    login: "登录上线", manual: "手动切换", logout: "退出登录",
+    forced: "管理员强制下线", settings: "设置页调整",
+  };
+  return (
+    <div className="space-y-3">
+      {(q.data?.summary.length ?? 0) === 0 && (
+        <p className="text-sm text-[var(--dim)]">暂无坐席，添加坐席后这里会汇总每位坐席的今日在岗时长。</p>
+      )}
+      <div className="flex flex-wrap gap-2">
+        {(q.data?.summary ?? []).map((s) => (
+          <button key={s.agentName} aria-pressed={agent === s.agentName}
+            className={`rounded-xl border px-3 py-2 text-left text-sm ${agent === s.agentName ? "border-[var(--accent)] bg-[var(--accent)]/10" : "border-[var(--border)] bg-[var(--surface2)]"}`}
+            onClick={() => setAgent(agent === s.agentName ? "" : s.agentName)}>
+            <span className="flex items-center gap-1.5 font-medium">
+              {s.agentName}
+              <Pill tone={s.currentPresence === "online" ? "green" : s.currentPresence === "busy" ? "amber" : "gray"}>
+                {presenceLabel[s.currentPresence]}
+              </Pill>
+            </span>
+            <span className="mt-0.5 block text-xs text-[var(--dim)] num">
+              今日在岗 {Math.floor(s.todayMinutes / 60)} 小时 {s.todayMinutes % 60} 分
+              {s.lastChangeAt ? ` · 最近变化 ${fmtTime(s.lastChangeAt, locale)}` : " · 今日无记录"}
+            </span>
+          </button>
+        ))}
+      </div>
+      {(q.data?.items.length ?? 0) === 0
+        ? <Empty text="暂无上下线记录。坐席登录、手动切换状态、退出或被强制下线时会自动记录。" />
+        : (
+          <ul className="divide-y divide-[var(--border)]">
+            {q.data?.items.map((e) => (
+              <li key={e.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-sm">
+                <span className="font-medium">{e.agentName}</span>
+                <Pill tone={e.presence === "online" ? "green" : e.presence === "busy" ? "amber" : "gray"}>
+                  {presenceLabel[e.presence]}
+                </Pill>
+                <span className="text-xs text-[var(--dim)]">{sourceLabel[e.source] ?? e.source}</span>
+                <span className="ml-auto text-xs text-[var(--dim)] num">{fmtTime(e.createdAt, locale)}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+    </div>
+  );
+}
+
 function ProfileEditor({ conv, onSave }: { conv: Conv; onSave: (tags: string, note: string) => void }) {
   const { t } = useLocale();
   const [tags, setTags] = useState(conv.tags);
@@ -5177,6 +5644,24 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
   useEffect(() => { if (sdk.presend) setDraft(sdk.presend); }, [sdk.presend]);
   useEffect(() => { if (sdk.visitorName) setName(sdk.visitorName); }, [sdk.visitorName]);
 
+  // 工作时间状态（v2.2.0）：非工作时间横幅提示 + 留言自动转工单
+  const workHoursQ = useQuery({
+    queryKey: ["workHoursStatus"], queryFn: () => api.getWorkHoursStatus({}),
+    refetchInterval: 60000,
+  });
+  const wh = workHoursQ.data?.workHours;
+  const offHours = Boolean(wh?.enabled && !wh.inHours);
+  const offHoursBanner = offHours && wh ? (
+    <div role="status" className="rounded-xl bg-amber-50 px-3 py-2.5 text-sm leading-relaxed text-amber-800 dark:bg-amber-500/10 dark:text-amber-300">
+      <p className="font-semibold">当前不在工作时间内</p>
+      <p>{wh.message}</p>
+      <p className="text-xs opacity-80">
+        {wh.todayLabel}{wh.nextOpenLabel ? ` · 下次工作时间 ${wh.nextOpenLabel}` : ""}
+        {wh.scheduleLabel ? ` · 工作时间：${wh.scheduleLabel}` : ""}
+      </p>
+      <p className="text-xs opacity-80">直接留言即可，系统会自动生成工单，客服会在工作时间处理。</p>
+    </div>
+  ) : null;
   const start = useMutation({
     mutationFn: () => api.visitorStart({
       visitorName: name.trim() || t.defaultVisitorName, contact, channel,
@@ -5195,7 +5680,10 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
       conversationId: convId ?? 0, body, quotedMessageId: quote?.id ?? 0,
       visitorToken: storedVisitorToken(convId ?? 0),
     }),
-    onSuccess: (_r, body) => { emit("message", body.slice(0, 40)); setQuote(null); invalidate(); },
+    onSuccess: (r, body) => {
+      emit("message", body.slice(0, 40)); setQuote(null); invalidate();
+      if (r.offHours && r.ticketId) toast(`留言已收到，已生成工单 #${r.ticketId}，工作时间尽快处理`);
+    },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : t.sendFail),
   });
   const recall = useMutation({
@@ -5305,6 +5793,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
 
             {convId == null ? (
               <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 max-md:space-y-4 max-md:p-6">
+                {offHoursBanner}
                 <p className="text-sm leading-relaxed max-md:text-base max-md:leading-loose">{settings.welcome}</p>
                 <Field label={t.yourName}>
                   <input {...FIELDS.visitorStart.visitorName} aria-label={t.yourName} className={`${inputCls} max-md:h-11 max-md:rounded-xl max-md:text-base`} value={name} onChange={(e) => setName(e.target.value)} placeholder={t.yourNamePh} />
@@ -5334,6 +5823,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
               </div>
             ) : (
               <>
+                {offHoursBanner && <div className="shrink-0 px-3 pt-3">{offHoursBanner}</div>}
                 <Thread messages={messages} agentLabel={conv?.assignee || t.agentFallback} visitorName={conv?.visitorName ?? name}
                   threadKey={convId} toast={toast} perspective="visitor"
                   transfers={transfersQ.data?.items ?? []}
@@ -5956,6 +6446,7 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
               <div className="flex flex-wrap items-center gap-2">
                 <span className="rounded px-1.5 py-0.5 text-xs font-semibold text-white" style={{ background: priColor[t.priority] }}>{t.priority}</span>
                 <h2 className="font-semibold">{t.title}</h2>
+                {t.source === "off_hours" && <Pill tone="violet">非工作时间留言</Pill>}
                 {t.isDemo && <DemoBadge />}
                 <label className="sr-only" htmlFor={`ticket-status-${t.id}`}>工单状态</label>
                 <select id={`ticket-status-${t.id}`} aria-label={`修改工单状态 ${t.title}`}
@@ -6095,13 +6586,9 @@ function CustomerTimeline({ customerKey }: { customerKey: string }) {
   if (!customerKey) {
     return <p className="text-sm text-[var(--dim)]">该客户暂无联系方式或会员标识，无法汇总时间线。访客留下联系方式后，这里会按时间倒序展示其会话、工单与评价。</p>;
   }
-  if (q.isLoading) return <p className="text-sm text-[var(--dim)]">正在加载时间线…</p>;
+  if (q.isLoading) return <SkeletonRows rows={2} label="正在加载时间线…" />;
   if (q.isError) {
-    return (
-      <p className="text-sm text-[var(--dim)]">
-        时间线加载失败。<button className="font-medium text-[var(--accent)] underline" onClick={() => void q.refetch()}>重试</button>
-      </p>
-    );
+    return <ErrorState compact text="时间线加载失败，请检查网络后重试。" onRetry={() => void q.refetch()} />;
   }
   const events = q.data?.events ?? [];
   if (events.length === 0) return <p className="text-sm text-[var(--dim)]">暂无时间线事件。</p>;
@@ -6123,86 +6610,268 @@ function CustomerTimeline({ customerKey }: { customerKey: string }) {
   );
 }
 
-/* ---------------- 客户 ---------------- */
-function Customers({ settings, conversations, open, toast, invalidate }: {
-  settings: Settings; conversations: Conv[]; open: (id: number) => void;
+/* ---------------- 客户 ----------------
+   客户管理（v2.2.0）：服务端按客户标识聚合（会员标识 > 联系方式 > 访客名），
+   列表/搜索/按自定义字段筛选（专业版）/详情画像（历史会话、工单、
+   满意度、标签、字段填写）。 */
+function Customers({ settings, open, toast, invalidate }: {
+  settings: Settings; open: (id: number) => void;
   toast: (t: string) => void; invalidate: () => void;
 }) {
   const { t, locale } = useLocale();
+  const pro = settings.licence.proFeatures;
   const [search, setSearch] = useState("");
-  const [timelineKey, setTimelineKey] = useState<string | null>(null);
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(search.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+  const [fieldId, setFieldId] = useState(0);
+  const [fieldValue, setFieldValue] = useState("");
+  const [debouncedFieldValue, setDebouncedFieldValue] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedFieldValue(fieldValue.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [fieldValue]);
+  const [detailKey, setDetailKey] = useState<string | null>(null);
+  const defsQ = useQuery({ queryKey: ["customerFieldDefs"], queryFn: () => api.listCustomerFieldDefs({}) });
+  const defs = (defsQ.data?.items ?? []).filter((d) => d.enabled);
+  const filterDef = defs.find((d) => d.id === fieldId);
+  const listQ = useQuery({
+    queryKey: ["customers", debouncedSearch, fieldId, debouncedFieldValue],
+    queryFn: () => api.listCustomers({
+      search: debouncedSearch, fieldId, fieldValue: debouncedFieldValue, limit: 200,
+    }),
+  });
   const setMember = useMutation({
     mutationFn: (args: { name: string; level: number }) => api.setMemberLevel(args),
     onSuccess: () => { toast("会员等级已保存"); invalidate(); },
     onError: () => toast(t.opFail),
   });
-  const byName = useMemo(() => {
-    const map = new Map<string, Conv[]>();
-    for (const c of conversations) {
-      if (c.isDemo) continue;
-      const key = c.contact ? `${c.visitorName}|${c.contact}` : c.visitorName;
-      const arr = map.get(key) ?? [];
-      arr.push(c);
-      map.set(key, arr);
-    }
-    return [...map.entries()].map(([key, list]) => ({
-      key, name: (list[0] as Conv).visitorName, list, latest: list[0] as Conv,
-      unread: list.reduce((a, c) => a + c.unread, 0),
-    }));
-  }, [conversations]);
-  const rows = byName.filter((r) => !search || r.name.includes(search) || r.latest.tags.includes(search) || r.latest.contact.includes(search));
+  const rows = listQ.data?.items ?? [];
   return (
     <div className="mx-auto max-w-4xl px-4 pb-10 pt-safe">
       <div className="pt-5">
         <h1 className="text-xl font-bold">{t.navCustomers}</h1>
-        <p className="mt-1 text-sm text-[var(--dim)]">{t.customersSubtitle}</p>
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          按会员标识 / 联系方式聚合客户（都没有时按访客名，同名可能合并）。点「详情画像」看历史会话、工单、满意度与标签。
+        </p>
       </div>
-      <input aria-label={t.custSearchAria} className={`${inputCls} mt-4`} placeholder={t.custSearchPh} value={search} onChange={(e) => setSearch(e.target.value)} />
+      <input type="search" maxLength={80} aria-label={t.custSearchAria} className={`${inputCls} mt-4`} placeholder="搜索姓名、联系方式、会员标识、标签或字段值"
+        value={search} onChange={(e) => setSearch(e.target.value)} />
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        <label className="flex items-center gap-1.5 text-xs text-[var(--dim)]">
+          按字段筛选
+          <select aria-label="按自定义字段筛选" disabled={!pro || defs.length === 0}
+            className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm text-[var(--text)] disabled:opacity-50"
+            value={fieldId}
+            onChange={(e) => { setFieldId(Number(e.target.value)); setFieldValue(""); }}>
+            <option value={0}>全部字段</option>
+            {defs.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+          </select>
+        </label>
+        {filterDef?.type === "select" ? (
+          <select aria-label="字段筛选值" disabled={!pro}
+            className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm text-[var(--text)] disabled:opacity-50"
+            value={fieldValue} onChange={(e) => setFieldValue(e.target.value)}>
+            <option value="">全部选项</option>
+            {filterDef.options.map((o) => <option key={o} value={o}>{o}</option>)}
+          </select>
+        ) : filterDef ? (
+          <input aria-label="字段筛选值" disabled={!pro}
+            className="w-44 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm text-[var(--text)] disabled:opacity-50"
+            placeholder={filterDef.type === "number" ? "输入数字精确匹配" : "输入文字包含匹配"}
+            value={fieldValue} onChange={(e) => setFieldValue(e.target.value)} />
+        ) : null}
+        {!pro && (
+          <span className="flex items-center gap-1.5 text-xs text-[var(--dim)]">
+            <Pill tone="amber">专业版</Pill>按自定义字段筛选为专业版功能，当前档位已置灰
+          </span>
+        )}
+        {pro && defs.length === 0 && (
+          <span className="text-xs text-[var(--dim)]">管理员在设置「客户自定义字段」定义字段后可按字段筛选</span>
+        )}
+        {listQ.data && (
+          <span role="status" className="ml-auto text-xs text-[var(--dim)] num">
+            共 {listQ.data.total} 位客户{listQ.data.total > rows.length ? `（已显示前 ${rows.length} 位，请搜索缩小范围）` : ""}
+          </span>
+        )}
+      </div>
       <div className="mt-4 space-y-2">
-        {rows.length === 0
-          ? <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)]"><Empty image={emptyCustomerPng} imageAlt="小聚客户空状态" text={t.custEmpty} /></div>
-          : rows.map((r) => (
-            <div key={r.key}
-              className="flex w-full flex-wrap items-center gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 text-left">
-              <Avatar name={r.name} size={42} />
-              <button onClick={() => open(r.latest.id)} className="min-w-[130px] flex-1 basis-[40%] text-left" aria-label={`打开${r.name}的对话`}>
-                <span className="flex flex-wrap items-center gap-2 font-semibold">
-                  <span className="truncate">{r.name}</span>
-                  <MemberBadge settings={settings} name={r.name} memberId={r.latest.memberId} />
-                </span>
-                <span className="block truncate text-xs text-[var(--dim)]">
-                  {t.channels[r.latest.channel] ?? r.latest.channel} · {r.latest.contact || t.noContact}{r.latest.memberId ? ` · 会员标识 ${r.latest.memberId}` : ""}{r.latest.tags ? ` · ${t.custTags(r.latest.tags)}` : ""}
-                </span>
-              </button>
-              <label className="flex shrink-0 items-center gap-1.5 text-xs text-[var(--dim)]">
-                会员等级
-                <select aria-label={`${r.name}会员等级`} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm text-[var(--text)]"
-                  value={settings.memberLevels[r.name] ?? 0}
-                  onChange={(e) => setMember.mutate({ name: r.name, level: Number(e.target.value) })}>
-                  {settings.memberLevelNames.map((name, i) => <option key={i} value={i}>{name}</option>)}
-                </select>
-              </label>
-              <span className="flex shrink-0 flex-col items-end gap-1 text-right text-xs text-[var(--dim)]">
-                <span className="flex items-center gap-1.5">
-                  <span className="rounded px-1.5 py-0.5 text-[10px] font-medium text-white" style={{ background: STATUS_COLOR[r.latest.status] }}>{t.status[r.latest.status]}</span>
-                  {r.unread > 0 && <span className="rounded-full bg-red-500 px-1.5 text-[11px] font-bold text-white num">{r.unread}</span>}
-                </span>
-                <span className="num">{t.custConvs(r.list.length)} · {fmtTime(r.latest.updatedAt, locale)}</span>
-                {r.latest.satisfaction != null && <span className="text-amber-500">{"★".repeat(r.latest.satisfaction)}</span>}
-                {r.latest.satisfactionComment && <span className="max-w-44 truncate" title={r.latest.satisfactionComment}>「{r.latest.satisfactionComment}」</span>}
+        {listQ.isLoading ? (
+          <SkeletonRows rows={5} label="正在加载客户…" />
+        ) : listQ.isError ? (
+          <ErrorState text="客户列表加载失败，请检查网络后重试。" onRetry={() => void listQ.refetch()} />
+        ) : rows.length === 0 ? (
+          <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
+            <Empty image={emptyCustomerPng} imageAlt="小聚客户空状态"
+              text={debouncedSearch || fieldValue ? "没有符合条件的客户，换个关键词或清除字段筛选试试。" : t.custEmpty} />
+          </div>
+        ) : rows.map((r) => (
+          <div key={r.customerKey}
+            className="flex w-full flex-wrap items-center gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 text-left">
+            <Avatar name={r.name} size={42} />
+            <button onClick={() => open(r.latestConversationId)} className="min-w-0 flex-1 basis-[40%] text-left max-md:basis-[calc(100%-54px)]" aria-label={`打开${r.name}的对话`}>
+              <span className="flex flex-wrap items-center gap-2 font-semibold">
+                <span className="truncate">{r.name}</span>
+                <MemberBadge settings={settings} name={r.name} memberId={r.memberId} />
               </span>
-              <button className={`${ghostCls} shrink-0`} aria-expanded={timelineKey === r.key}
-                aria-label={`查看${r.name}的时间线`}
-                onClick={() => setTimelineKey(timelineKey === r.key ? null : r.key)}>
-                {timelineKey === r.key ? "收起时间线" : "时间线"}
-              </button>
-              {timelineKey === r.key && (
-                <div className="w-full basis-full border-t border-[var(--border)] pt-3">
-                  <h3 className="mb-2 text-sm font-semibold">{r.name} · 时间线</h3>
-                  <CustomerTimeline customerKey={r.latest.contact || r.latest.memberId} />
-                </div>
+              <span className="block truncate text-xs text-[var(--dim)]">
+                {t.channels[r.channel] ?? r.channel} · {r.contact || t.noContact}
+                {r.memberId ? ` · 会员标识 ${r.memberId}` : ""}
+                {r.tags.length ? ` · 标签 ${r.tags.join("、")}` : ""}
+              </span>
+              {Object.keys(r.fieldValues).length > 0 && (
+                <span className="mt-1 flex flex-wrap gap-1">
+                  {Object.entries(r.fieldValues).map(([fid, v]) => (
+                    <span key={fid} className="rounded-full bg-[var(--accent)]/10 px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]">
+                      {defs.find((d) => String(d.id) === fid)?.name ?? "字段"}：{v}
+                    </span>
+                  ))}
+                </span>
               )}
-            </div>))}
+            </button>
+            <label className="flex shrink-0 items-center gap-1.5 text-xs text-[var(--dim)]">
+              会员等级
+              <select aria-label={`${r.name}会员等级`} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm text-[var(--text)]"
+                value={settings.memberLevels[r.name] ?? 0}
+                onChange={(e) => setMember.mutate({ name: r.name, level: Number(e.target.value) })}>
+                {settings.memberLevelNames.map((name, i) => <option key={i} value={i}>{name}</option>)}
+              </select>
+            </label>
+            <span className="flex shrink-0 flex-col items-end gap-1 text-right text-xs text-[var(--dim)]">
+              <span className="flex items-center gap-1.5">
+                <span className="rounded px-1.5 py-0.5 text-[10px] font-medium text-white" style={{ background: STATUS_COLOR[r.latestStatus] }}>{t.status[r.latestStatus]}</span>
+                {r.unread > 0 && <span className="rounded-full bg-red-500 px-1.5 text-[11px] font-bold text-white num">{r.unread}</span>}
+              </span>
+              <span className="num">{t.custConvs(r.conversationCount)} · {fmtTime(r.lastActiveAt, locale)}</span>
+              {r.avgSatisfaction != null && (
+                <span className="text-amber-500 num">满意度 {r.avgSatisfaction}/5（{r.satisfactionCount} 次评价）</span>
+              )}
+            </span>
+            <button className={`${ghostCls} shrink-0`} aria-expanded={detailKey === r.customerKey}
+              aria-label={`查看${r.name}的详情画像`}
+              onClick={() => setDetailKey(detailKey === r.customerKey ? null : r.customerKey)}>
+              {detailKey === r.customerKey ? "收起详情" : "详情画像"}
+            </button>
+            {detailKey === r.customerKey && (
+              <CustomerProfilePanel customerKey={r.customerKey} settings={settings}
+                open={open} toast={toast} invalidate={invalidate} />
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* 客户详情画像：统计 + 字段填写 + 历史会话/工单/满意度 + 时间线 */
+function CustomerProfilePanel({ customerKey, settings, open, toast, invalidate }: {
+  customerKey: string; settings: Settings; open: (id: number) => void;
+  toast: (t: string) => void; invalidate: () => void;
+}) {
+  const { t, locale } = useLocale();
+  const q = useQuery({
+    queryKey: ["customerProfile", customerKey],
+    queryFn: () => api.getCustomerProfile({ customerKey }),
+  });
+  if (q.isLoading) {
+    return <div className="w-full basis-full border-t border-[var(--border)] pt-3"><SkeletonRows rows={3} label="正在加载客户画像…" /></div>;
+  }
+  if (q.isError || !q.data?.customer) {
+    return (
+      <div className="w-full basis-full border-t border-[var(--border)] pt-3">
+        <ErrorState text="客户画像加载失败，请重试。" onRetry={() => void q.refetch()} />
+      </div>
+    );
+  }
+  const c = q.data.customer;
+  const rated = q.data.conversations.filter((x) => x.satisfaction != null);
+  return (
+    <div className="w-full basis-full space-y-4 border-t border-[var(--border)] pt-3">
+      <div className="grid grid-cols-2 gap-2 text-center sm:grid-cols-4">
+        {([
+          ["历史会话", `${c.conversationCount} 次`],
+          ["工单", `${q.data.ticketCount} 个（待处理 ${q.data.openTicketCount}）`],
+          ["满意度", c.avgSatisfaction != null ? `${c.avgSatisfaction}/5 · ${c.satisfactionCount} 次` : "暂无评价"],
+          ["首次咨询", fmtTime(c.firstSeenAt, locale)],
+        ] as [string, string][]).map(([label, value]) => (
+          <div key={label} className="rounded-xl bg-[var(--surface2)] px-2 py-2.5">
+            <p className="text-[11px] font-medium text-[var(--dim)]">{label}</p>
+            <p className="mt-0.5 truncate text-sm font-semibold num" title={value}>{value}</p>
+          </div>
+        ))}
+      </div>
+      {c.tags.length > 0 && (
+        <p className="flex flex-wrap items-center gap-1.5 text-sm">
+          <span className="text-xs font-semibold text-[var(--dim)]">标签</span>
+          {c.tags.map((tag) => (
+            <span key={tag} className="rounded-full bg-[var(--accent)]/10 px-2 py-0.5 text-xs font-medium text-[var(--accent)]">{tag}</span>
+          ))}
+        </p>
+      )}
+      <CustomerFieldEditor key={customerKey} customerKey={customerKey} settings={settings}
+        toast={toast} invalidate={invalidate} />
+      <div>
+        <h3 className="mb-2 text-sm font-semibold">历史会话</h3>
+        {q.data.conversations.length === 0
+          ? <p className="text-sm text-[var(--dim)]">暂无历史会话。</p>
+          : (
+            <ul className="space-y-1.5">
+              {q.data.conversations.map((conv) => (
+                <li key={conv.id}>
+                  <button onClick={() => open(conv.id)}
+                    className="flex w-full flex-wrap items-center gap-x-2 gap-y-1 rounded-lg bg-[var(--surface2)] px-3 py-2 text-left text-sm hover:bg-[var(--surface)]">
+                    <span className="rounded px-1.5 py-0.5 text-[10px] font-medium text-white" style={{ background: STATUS_COLOR[conv.status] }}>
+                      {t.status[conv.status]}
+                    </span>
+                    <span>{t.channels[conv.channel] ?? conv.channel}</span>
+                    {conv.assignee && <span className="text-[var(--dim)]">接待 {conv.assignee}</span>}
+                    {conv.tags && <span className="truncate text-xs text-[var(--dim)]">{conv.tags}</span>}
+                    {conv.satisfaction != null && <span className="text-amber-500">{"★".repeat(conv.satisfaction)}</span>}
+                    <span className="ml-auto text-xs text-[var(--dim)] num">{fmtTime(conv.updatedAt, locale)}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+      </div>
+      <div>
+        <h3 className="mb-2 text-sm font-semibold">关联工单</h3>
+        {q.data.tickets.length === 0
+          ? <p className="text-sm text-[var(--dim)]">暂无关联工单。</p>
+          : (
+            <ul className="space-y-1.5">
+              {q.data.tickets.map((ticket) => (
+                <li key={ticket.id} className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg bg-[var(--surface2)] px-3 py-2 text-sm">
+                  <span className="min-w-0 flex-1 truncate font-medium">{ticket.title}</span>
+                  {ticket.source === "off_hours" && <Pill tone="violet">非工作时间留言</Pill>}
+                  <Pill tone={ticket.status === "已关闭" || ticket.status === "已解决" ? "gray" : "amber"}>{ticket.status}</Pill>
+                  <span className="text-xs text-[var(--dim)]">{ticket.priority}优先级{ticket.owner ? ` · ${ticket.owner}` : " · 未认领"}</span>
+                  <span className="text-xs text-[var(--dim)] num">{fmtTime(ticket.updatedAt, locale)}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+      </div>
+      {rated.length > 0 && (
+        <div>
+          <h3 className="mb-2 text-sm font-semibold">满意度评价</h3>
+          <ul className="space-y-1.5">
+            {rated.map((conv) => (
+              <li key={conv.id} className="rounded-lg bg-[var(--surface2)] px-3 py-2 text-sm">
+                <span className="text-amber-500">{"★".repeat(conv.satisfaction ?? 0)}</span>
+                <span className="ml-1.5 num">{conv.satisfaction}/5</span>
+                {conv.satisfactionComment && <span className="ml-2">「{conv.satisfactionComment}」</span>}
+                <span className="ml-2 text-xs text-[var(--dim)] num">{fmtTime(conv.updatedAt, locale)}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      <div>
+        <h3 className="mb-2 text-sm font-semibold">时间线</h3>
+        <CustomerTimeline customerKey={c.contact || c.memberId} />
       </div>
     </div>
   );
@@ -7947,7 +8616,7 @@ function Funds({ currentUser, toast, invalidate }: {
 }
 
 /* ---------------- 设置 ---------------- */
-type SettingsGroupKey = "licence" | "basic" | "security" | "channels" | "team" | "skillGroups" | "accounts" | "quickLogin" | "members" | "sla" | "macros" | "triggers" | "tools" | "phrases" | "demo" | "update" | "blocklist";
+type SettingsGroupKey = "licence" | "basic" | "security" | "channels" | "team" | "skillGroups" | "accounts" | "quickLogin" | "members" | "sla" | "macros" | "triggers" | "tools" | "phrases" | "demo" | "update" | "blocklist" | "customerFields" | "workHours";
 const SETTINGS_GROUPS: { key: SettingsGroupKey; label: string }[] = [
   { key: "basic", label: "基础与聊天窗口" },
   { key: "security", label: "个人 · 账号与安全" },
@@ -7963,6 +8632,8 @@ const SETTINGS_GROUPS: { key: SettingsGroupKey; label: string }[] = [
   { key: "tools", label: "AI HTTP 工具" },
   { key: "demo", label: "演示数据" },
   { key: "phrases", label: "快捷话术" },
+  { key: "customerFields", label: "客户自定义字段" },
+  { key: "workHours", label: "工作时间/排班" },
   { key: "blocklist", label: "访客黑名单" },
   { key: "licence", label: "授权与版本" },
   { key: "update", label: "检查更新" },
@@ -8007,7 +8678,7 @@ function LicencePanel({ settings, toast, invalidate }: {
       {lic.status === "trial" || lic.status === "trial_expired"
         ? row("试用剩余", lic.status === "trial" ? `${lic.trialDaysLeft} 天（全功能）` : "已结束") : null}
       <p className="text-sm text-[var(--dim)]">
-        专业版功能：技能组转接、语音/视频通话、红包转账与交易资金、自动化触发器、实时访客监控、AI 质检与洞察。
+        专业版功能：技能组转接、语音/视频通话、红包转账与交易资金、自动化触发器、实时访客监控、AI 质检与洞察、客户自定义字段（定义/填写/按字段筛选）。客户列表与详情画像、工作时间/排班、会话批量操作全档位可用。
         {lic.proFeatures ? "当前档位已包含。" : "当前档位未包含，入口已置灰，升级专业版后可用。"}
       </p>
       <Field label="录入授权码">
@@ -9561,6 +10232,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         qqAppKey: isForm && s.qqAppKey ? "•" : "",
       });
       case "members": return JSON.stringify(s.memberLevelNames);
+      case "workHours": return JSON.stringify(s.workHours);
       case "sla": return JSON.stringify(s.sla);
       case "tools": return JSON.stringify(s.httpTools.map((t) => ({ ...t, authValue: t.authValue ? "•" : "", hasAuth: undefined })));
       default: return "";
@@ -9598,6 +10270,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         next.occupancyTimeoutMinutes = settings.occupancyTimeoutMinutes;
       }
       if (clean("members")) next.memberLevelNames = settings.memberLevelNames;
+      if (clean("workHours")) next.workHours = settings.workHours;
       if (clean("sla")) next.sla = settings.sla;
       if (clean("tools")) next.httpTools = settings.httpTools;
       return next;
@@ -9638,6 +10311,8 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
     update: false,
     blocklist: false,
     licence: false,
+    customerFields: false,
+    workHours: groupSnapshot(form, "workHours", "") !== groupSnapshot(baseline, "workHours", ""),
   };
   const dirtyGroups = SETTINGS_GROUPS.filter((g) => dirty[g.key]);
   const anyDirty = dirtyGroups.length > 0;
@@ -9699,6 +10374,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         payload.returningCustomerFirst = form.returningCustomerFirst;
         payload.occupancyTimeoutMinutes = form.occupancyTimeoutMinutes;
       } else if (group === "members") payload.memberLevelNames = form.memberLevelNames;
+      else if (group === "workHours") payload.workHours = form.workHours;
       else if (group === "sla") payload.sla = form.sla;
       else if (group === "tools") payload.httpTools = form.httpTools;
       return api.saveSettings({ settings: payload });
@@ -9749,6 +10425,15 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
       }
       if (!(form.occupancyTimeoutMinutes >= 1 && form.occupancyTimeoutMinutes <= 120)) {
         toast("占用超时需为 1–120 分钟"); return;
+      }
+    }
+    if (group === "workHours" && form.workHours.enabled) {
+      if (!form.workHours.timezone.trim()) { toast("请填写工作时间时区，如 Asia/Shanghai"); return; }
+      if (form.workHours.days.some((d) => d.enabled && d.start >= d.end)) {
+        toast("工作时段开始时间须早于结束时间"); return;
+      }
+      if (!form.workHours.days.some((d) => d.enabled)) {
+        toast("至少设置一个工作日，或关闭工作时间"); return;
       }
     }
     if (group === "members" && form.memberLevelNames.some((n) => !n.trim())) {
@@ -10176,6 +10861,20 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
             <li className="text-sm text-[var(--dim)]">暂无{PHRASE_SCOPE_LABEL[phraseScopeFilter === "personal" ? "personal" : "team"]}，在上方新建时把范围选为{phraseScopeFilter === "personal" ? "「个人话术」" : "「团队话术」"}即可。</li>
           )}
         </ul>
+      </section>
+
+      <section id="settings-customerFields" aria-label="客户自定义字段" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
+        {groupHeader("customerFields", "客户自定义字段", false)}
+        <CustomerFieldSettings settings={settings} currentUser={currentUser} toast={toast} invalidate={invalidate} />
+      </section>
+
+      <section id="settings-workHours" aria-label="工作时间/排班" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
+        {groupHeader("workHours", "工作时间/排班")}
+        <WorkHoursEditor form={form} setForm={setForm} />
+        <div className="border-t border-[var(--border)] pt-3">
+          <h3 className="mb-2 text-sm font-semibold">坐席上下线记录</h3>
+          <PresenceRecords currentUser={currentUser} />
+        </div>
       </section>
 
       <section id="settings-blocklist" aria-label="访客黑名单" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">

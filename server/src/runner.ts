@@ -17,7 +17,9 @@
  *   PORT / HOST / DATA_DIR / MIGRATIONS_DIR / PUBLIC_DIR
  *   LLM_BASE_URL / LLM_API_KEY / LLM_MODEL / LLM_TIMEOUT_MS
  *   RATE_LIMIT_*_PER_MIN   请求限流（0=关闭该类）
- *   ACTION_TIMEOUT_MS      单个动作超时（默认 60000）
+ *   ACTION_TIMEOUT_MS      单个动作超时（默认 60000，含排队等待）
+ *   BODY_READ_TIMEOUT_MS   请求体读取超时（默认 30000，防慢客户端楔死）
+ *   SOCKET_IDLE_TIMEOUT_SEC 连接空闲超时秒（默认 60，SSE 心跳 15 秒保活）
  *   BACKUP_ENABLED / BACKUP_INTERVAL_HOURS / BACKUP_KEEP / BACKUP_BLOBS
  *   BACKUP_S3_*         备份异地同步到 S3 兼容对象存储（可选，未配置只本地备份）
  *   SSE_ENABLED            SSE 实时通知开关（默认 false，轮询照常兜底）
@@ -80,6 +82,12 @@ const LLM_API_KEY = process.env.LLM_API_KEY || "";
 const LLM_MODEL = process.env.LLM_MODEL || "";
 const LLM_TIMEOUT_MS = envInt("LLM_TIMEOUT_MS", 30000, 1000, 600000);
 const ACTION_TIMEOUT_MS = envInt("ACTION_TIMEOUT_MS", 60000, 1000, 600000);
+/* 慢客户端防护（v2.2.0 超时专项）：请求体 trickle 上传、连接空闲
+   不发不收都会长期占 socket 与内存。请求体读取设总时限，连接设
+   空闲时限（Bun idleTimeout 上限 255 秒）；SSE 心跳 15 秒一发，
+   正常订阅不会被空闲超时误杀。 */
+const BODY_READ_TIMEOUT_MS = envInt("BODY_READ_TIMEOUT_MS", 30000, 1000, 300000);
+const SOCKET_IDLE_TIMEOUT_SEC = envInt("SOCKET_IDLE_TIMEOUT_SEC", 60, 5, 255);
 const RATE_GENERAL = envInt("RATE_LIMIT_GENERAL_PER_MIN", 3000, 0, 1000000);
 const RATE_AUTH = envInt("RATE_LIMIT_AUTH_PER_MIN", 60, 0, 1000000);
 const RATE_VISITOR = envInt("RATE_LIMIT_VISITOR_PER_MIN", 3000, 0, 1000000);
@@ -375,6 +383,14 @@ function broadcastInvalidate() {
     sseCoalesce = null;
     const payload = new TextEncoder().encode(`event: invalidate\ndata: {"at":${Date.now()}}\n\n`);
     for (const c of sseClients) {
+      // 慢消费者背压：desiredSize<=0 说明上条还没被 socket 排空，
+      // 继续 enqueue 只会无界堆内存；直接断开该订阅，客户端靠
+      // 轮询兜底并可重连（EventSource 自动重连）。
+      if (c.desiredSize != null && c.desiredSize <= 0) {
+        sseClients.delete(c);
+        try { c.close(); } catch { /* 已断开 */ }
+        continue;
+      }
       try { c.enqueue(payload); } catch { sseClients.delete(c); }
     }
   }, 250);
@@ -414,14 +430,32 @@ const READ_ONLY = new Set([
   "getFundsSummary",
   "listCallHistory", "getCallSignals", "searchAll",
   "listBlocklist", "listInternalNotes", "getLicence",
+  // v2.2.0：客户字段/客户管理/工作时间/上下线记录只读
+  "listCustomerFieldDefs", "getCustomerFieldValues", "listCustomers",
+  "getCustomerProfile", "getWorkHoursStatus", "listPresenceEvents",
 ]);
 const locks = new Map<string, Promise<unknown>>();
+const lockDepths = new Map<string, number>();
+/* 同一锁排队上限：写动作在锁后排队时参数常驻内存，慢/恶意客户端
+   可无限堆积。超限直接 503 让客户端稍后重试，不再入队。 */
+const MAX_LOCK_QUEUE = 200;
 function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const depth = lockDepths.get(key) ?? 0;
+  if (depth >= MAX_LOCK_QUEUE) {
+    const err: any = new Error("服务繁忙（写队列已满），请稍后重试");
+    err.status = 503;
+    return Promise.reject(err);
+  }
+  lockDepths.set(key, depth + 1);
   const prev = locks.get(key) ?? Promise.resolve();
   const run = prev.then(fn, fn);
   const tail = run.catch(() => {});
   locks.set(key, tail);
-  void tail.then(() => { if (locks.get(key) === tail) locks.delete(key); });
+  void tail.then(() => {
+    if (locks.get(key) === tail) locks.delete(key);
+    const d = (lockDepths.get(key) ?? 1) - 1;
+    if (d <= 0) lockDepths.delete(key); else lockDepths.set(key, d);
+  });
   return run;
 }
 function lockKeyFor(actionName: string, args: any): string | null {
@@ -442,11 +476,24 @@ async function dispatch(actionName: string, args: unknown, requestHost = "") {
   }
   const parsedArgs = def.request.parse(args ?? {});
   const key = lockKeyFor(actionName, parsedArgs);
-  const exec = () => def.handler(makeCtx(def.privileged, requestHost), parsedArgs);
+  /* 超时口径含排队等待。关键：排队中已超时的动作轮到执行时直接
+     跳过不再落库——旧实现客户端已收到 504，动作却在锁释放后照常
+     执行，客户端重试即重复副作用（重复发消息/重复扣款类风险）。
+     已开始执行的动作无法安全中断，仍等它收尾释放锁。 */
+  let expired = false;
+  const exec = () => {
+    if (expired) {
+      const err: any = new Error(`接口执行超时（>${ACTION_TIMEOUT_MS}ms），请稍后重试`);
+      err.status = 504;
+      throw err;
+    }
+    return def.handler(makeCtx(def.privileged, requestHost), parsedArgs);
+  };
   const run = key ? withLock(key, exec) : exec();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
+      expired = true;
       const err: any = new Error(`接口执行超时（>${ACTION_TIMEOUT_MS}ms），请稍后重试`);
       err.status = 504;
       reject(err);
@@ -893,6 +940,7 @@ function healthBody() {
       remote: { ...remoteBackup, blobs: { ...remoteBackup.blobs } },
     },
     inFlight,
+    locks: { keys: locks.size, queued: [...lockDepths.values()].reduce((a, b) => a + b, 0) },
   };
 }
 
@@ -900,6 +948,8 @@ function healthBody() {
 const server = Bun.serve({
   port: PORT,
   hostname: HOST,
+  // 空闲连接超时：慢客户端占 socket 不活动到时限即断（SSE 靠 15 秒心跳保活）
+  idleTimeout: SOCKET_IDLE_TIMEOUT_SEC,
   // 无 Content-Length 的分块请求也受上限约束，防超大请求体占内存
   maxRequestBodySize: MAX_BODY_BYTES,
   async fetch(req, srv) {
@@ -945,9 +995,17 @@ const server = Bun.serve({
           sseClients.add(c);
           c.enqueue(new TextEncoder().encode(`event: ready\ndata: {"version":"${VERSION}"}\n\n`));
           heartbeat = setInterval(() => {
+            // 心跳 15 秒 < 空闲超时，正常订阅不被误杀；背压（慢消费者
+            // 连心跳都排不空）直接断开，防缓冲无界堆积
+            if (c.desiredSize != null && c.desiredSize <= 0) {
+              clearInterval(heartbeat);
+              sseClients.delete(c);
+              try { c.close(); } catch { /* 已断开 */ }
+              return;
+            }
             try { c.enqueue(new TextEncoder().encode(": ping\n\n")); }
             catch { clearInterval(heartbeat); sseClients.delete(c); }
-          }, 25000);
+          }, 15000);
         },
         cancel() {
           clearInterval(heartbeat);
@@ -975,9 +1033,21 @@ const server = Bun.serve({
       }
       let bodyText: string;
       try {
-        bodyText = await req.text();
-      } catch {
-        return Response.json({ error: "读取请求失败" }, { status: 400, headers: SECURITY_HEADERS });
+        // 请求体读取总时限：trickle 慢上传（每隔几秒发一字节）能绕过
+        // 空闲超时长期占连接与内存，超时直接 408 断开
+        bodyText = await Promise.race([
+          req.text(),
+          new Promise<string>((_, reject) => {
+            setTimeout(() => reject(new Error("body-read-timeout")),
+              BODY_READ_TIMEOUT_MS).unref?.();
+          }),
+        ]);
+      } catch (e) {
+        const timedOut = e instanceof Error && e.message === "body-read-timeout";
+        if (timedOut) log("warn", "请求体读取超时（慢客户端）", { ip: clientIp(req, srv) });
+        return Response.json(
+          { error: timedOut ? "请求发送超时，请检查网络后重试" : "读取请求失败" },
+          { status: timedOut ? 408 : 400, headers: SECURITY_HEADERS });
       }
       if (bodyText.length > MAX_BODY_BYTES) {
         return Response.json({ error: "请求体过大" }, { status: 413, headers: SECURITY_HEADERS });
@@ -1090,4 +1160,6 @@ log("info", "运行参数", {
   backupRemote: BACKUP_S3_CONFIGURED ? "S3 异地同步已配置" : "未配置（只本地备份）",
   rateLimitPerMin: { general: RATE_GENERAL, auth: RATE_AUTH, visitor: RATE_VISITOR, visitorSensitive: RATE_VISITOR_SENSITIVE },
   actionTimeoutMs: ACTION_TIMEOUT_MS,
+  bodyReadTimeoutMs: BODY_READ_TIMEOUT_MS,
+  socketIdleTimeoutSec: SOCKET_IDLE_TIMEOUT_SEC,
 });

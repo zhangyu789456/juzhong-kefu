@@ -29,6 +29,10 @@
   --info: #2563eb;
   --violet: #7c3aed;
   --radius: 12px;
+  --radius-sm: 8px;
+  --radius-lg: 16px;
+  --focus-ring: var(--accent);
+  --disabled-opacity: .5;
   --space-surface: var(--surface);
   --space-surface-alt: var(--surface2);
   --space-muted: var(--dim);
@@ -69,7 +73,7 @@ body { font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; }
 /* v2.0.0 UI 精修：统一焦点环 / 骨架屏 / 按压反馈 / 选区色。
    焦点环只在键盘导航时出现（:focus-visible），鼠标点击不打扰。 */
 :focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
   border-radius: 4px;
 }
@@ -81,6 +85,15 @@ input:focus-visible, textarea:focus-visible, select:focus-visible {
 button { transition: background-color .15s ease, color .15s ease, opacity .15s ease, transform .05s ease; }
 button:active:not(:disabled) { transform: scale(.985); }
 button:disabled { cursor: not-allowed; }
+/* 置灰一致性：禁用输入统一浅底+降透明（专业版置灰/停用字段/排班关闭
+   不再各浏览器各样）；复选框统一品牌色 */
+input:disabled, textarea:disabled, select:disabled {
+  background-color: var(--surface2);
+  color: var(--dim);
+  opacity: var(--disabled-opacity);
+  cursor: not-allowed;
+}
+input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
 ::selection { background: color-mix(in srgb, var(--accent) 25%, transparent); }
 /* 骨架屏微光（加载占位统一走 SkeletonRows） */
 .skeleton {

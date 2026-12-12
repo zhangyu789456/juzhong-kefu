@@ -161,11 +161,12 @@ async function queryLoop(idx) {
   let tick = idx;
   while (Date.now() < deadline) {
     const t0 = Date.now();
-    const pick = tick++ % 4;
+    const pick = tick++ % 5;
     if (pick === 0) await call("searchAll", { sessionToken: token, keyword: "退款" });
     else if (pick === 1) await call("stats", { sessionToken: token, range: "30d", timeZone: "Asia/Shanghai" });
     else if (pick === 2) await call("getFundsSummary", { sessionToken: token, from: "", to: "" });
-    else await call("getQualityReport", { sessionToken: token, agent: "", group: "", from: "", to: "" });
+    else if (pick === 3) await call("getQualityReport", { sessionToken: token, agent: "", group: "", from: "", to: "" });
+    else await call("listCustomers", { sessionToken: token, limit: 200 });
     await sleep(Math.max(0, 5000 - (Date.now() - t0)));
   }
 }

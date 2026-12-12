@@ -215,6 +215,10 @@ export function deriveLicenceState(opts: {
 /* 专业版功能清单（标准版/试用到期时服务端拦截、前端置灰） */
 export const PRO_FEATURES = [
   "skillGroups", "calls", "funds", "triggers", "visitorMonitor", "aiQa",
+  // v2.2.0：客户自定义字段与深度画像属 CRM 型高级能力，归专业版；
+  // 标准版保留基础客户列表/会员等级/标签，存量字段值只读可见不扣数据。
+  // 工作时间/排班与会话批量操作为基础运营能力，全档位可用。
+  "customerFields",
 ] as const;
 export type ProFeature = (typeof PRO_FEATURES)[number];
 export const PRO_FEATURE_LABELS: Record<ProFeature, string> = {
@@ -224,6 +228,7 @@ export const PRO_FEATURE_LABELS: Record<ProFeature, string> = {
   triggers: "自动化触发器",
   visitorMonitor: "实时访客监控",
   aiQa: "AI 质检与洞察",
+  customerFields: "客户自定义字段与深度画像",
 };
 export function assertProFeature(state: LicenceState, feature: ProFeature): void {
   if (!state.proFeatures) {

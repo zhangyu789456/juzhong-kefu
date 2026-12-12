@@ -130,6 +130,8 @@ export const tickets = sqliteTable("tickets", {
   conversationId: integer("conversation_id"),
   // 负责人姓名（团队成员之一），空字符串 = 未认领
   owner: text("owner").notNull().default(""),
+  // 工单来源（迁移 0026）：'' 普通 / off_hours 非工作时间留言自动转工单
+  source: text("source").notNull().default(""),
   // 演示标记：1=演示工单，工单列表默认隐藏、不进统计
   isDemo: integer("is_demo").notNull().default(0),
   // SLA：创建时按优先级与设置中的时限算出首次响应/解决到期时间；
@@ -593,5 +595,39 @@ export const internalNotes = sqliteTable("internal_notes", {
   author: text("author").notNull().default(""),
   body: text("body").notNull(),
   mentions: text("mentions").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 客户自定义字段定义（迁移 0026）：管理员维护，type=text/select/number，
+// select 的 options 为 JSON 字符串数组；enabled=0 不再展示填写，存量值保留。
+export const customerFieldDefs = sqliteTable("customer_field_defs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull(),
+  type: text("type", { enum: ["text", "select", "number"] }).notNull().default("text"),
+  options: text("options").notNull().default("[]"),
+  enabled: integer("enabled").notNull().default(1),
+  sortOrder: integer("sort_order").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 客户字段值（迁移 0026）：customer_key 与客户管理聚合口径一致
+// （member:<会员标识> / contact:<联系方式小写> / name:<访客名>）。
+export const customerFieldValues = sqliteTable("customer_field_values", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  customerKey: text("customer_key").notNull(),
+  fieldId: integer("field_id").notNull(),
+  value: text("value").notNull().default(""),
+  updatedBy: text("updated_by").notNull().default(""),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 坐席上下线记录（迁移 0026）：在线状态每次变化记一条，供排班核对与
+// 当日在线时长统计；source=login/manual/logout/forced/settings。
+export const presenceEvents = sqliteTable("presence_events", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  agentName: text("agent_name").notNull(),
+  presence: text("presence", { enum: ["online", "busy", "offline"] }).notNull(),
+  source: text("source").notNull().default("manual"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });

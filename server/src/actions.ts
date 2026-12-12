@@ -1,6 +1,6 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "./sdk";
 import { lookup } from "node:dns/promises";
-import { and, asc, desc, eq, gt, inArray, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, lt, ne, or, sql } from "drizzle-orm";
 import { updateContracts } from "./privileged";
 import * as schema from "./schema";
 import {
@@ -32,6 +32,28 @@ const httpTool = z.object({
   hasAuth: z.boolean().default(false),
   params: z.array(httpToolParam).max(10),
   enabled: z.boolean(),
+});
+
+/* 工作时间/排班（v2.2.0）：weekday 0=周日..6=周六，时区 IANA 名称；
+   单日单时段且 start<end。抽成独立 schema 供 saveSettings 做可选兼容
+   （旧客户端不带 workHours 保存时保留原排班，不重置为默认）。 */
+const workHoursInnerSchema = z.object({
+  enabled: z.boolean().default(false),
+  timezone: z.string().trim().min(1).max(60).default("Asia/Shanghai"),
+  offHoursMessage: z.string().trim().max(300).default("当前不在工作时间内，您的留言将自动生成工单，我们会在工作时间尽快处理。"),
+  days: z.array(z.object({
+    weekday: z.number().int().min(0).max(6),
+    enabled: z.boolean(),
+    start: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "开始时间格式应为 HH:MM"),
+    end: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "结束时间格式应为 HH:MM"),
+  }).refine((d) => !d.enabled || d.start < d.end, { message: "工作时段开始时间须早于结束时间" })).length(7),
+});
+const workHoursSchema = workHoursInnerSchema.default({
+  enabled: false, timezone: "Asia/Shanghai",
+  offHoursMessage: "当前不在工作时间内，您的留言将自动生成工单，我们会在工作时间尽快处理。",
+  days: [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({
+    weekday, enabled: weekday >= 1 && weekday <= 5, start: "09:00", end: "18:00",
+  })),
 });
 
 const settingsSchema = z.object({
@@ -151,6 +173,12 @@ const settingsSchema = z.object({
   // 微信/QQ 首次快捷登录也不能自动开通成员，管理员在成员管理里建号；
   // 开时恢复旧行为（注册即开通普通客服）。已有账号登录不受影响。
   allowOpenRegistration: z.boolean().default(false),
+  // 工作时间/排班（v2.2.0）：按星期配置工作日时段（weekday 0=周日..6=周六，
+  // 与 JS getDay 一致），时区为 IANA 名称；enabled 关闭时全天视为工作时间，
+  // 行为与旧版一致。非工作时间访客端提示 + 留言自动转工单（见 visitorSend）。
+  // 单日只支持一个连续时段且 start<end（不支持跨夜班次，夜班请拆到次日凌晨段
+  // 或关闭工作时间改用坐席在线状态）。
+  workHours: workHoursSchema,
   // 授权（v2.1.0）：licenceCode 只存服务端，getSettings 清空不下发；
   // trialStartedAt 首次启动写入；licence 为每次读取时验签推导的只读状态，
   // seatLimit 同样由授权推导，普通保存改不了（见 licence-core.ts）。
@@ -261,6 +289,13 @@ const defaultSettings: Settings = {
   },
   occupancyTimeoutMinutes: 10,
   allowOpenRegistration: false,
+  workHours: {
+    enabled: false, timezone: "Asia/Shanghai",
+    offHoursMessage: "当前不在工作时间内，您的留言将自动生成工单，我们会在工作时间尽快处理。",
+    days: [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({
+      weekday, enabled: weekday >= 1 && weekday <= 5, start: "09:00", end: "18:00",
+    })),
+  },
   licenceCode: "",
   hasLicenceCode: false,
   trialStartedAt: "",
@@ -336,6 +371,88 @@ async function requirePro(ctx: Ctx, feature: ProFeature): Promise<Settings> {
   const s = await loadSettings(ctx);
   assertProFeature(licenceOf(s), feature);
   return s;
+}
+
+/* ---- 工作时间/排班（v2.2.0）----
+   判定以设置中的 IANA 时区为准（服务器时区不影响结果）。enabled 关闭时
+   全天工作时间。nextOpenLabel 给访客看「下次工作时间」的人话描述。 */
+const WEEKDAY_LABELS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+type WorkHoursState = {
+  enabled: boolean; inHours: boolean; timezone: string;
+  message: string; todayLabel: string; nextOpenLabel: string;
+  scheduleLabel: string;
+};
+function zonedParts(timezone: string, now: Date): { weekday: number; minutes: number } {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: timezone, weekday: "short", hour: "2-digit", minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(now);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  const weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(get("weekday"));
+  return { weekday: Math.max(0, weekday), minutes: Number(get("hour")) * 60 + Number(get("minute")) };
+}
+function isValidTimezone(timezone: string): boolean {
+  try { new Intl.DateTimeFormat("en-US", { timeZone: timezone }); return true; }
+  catch { return false; }
+}
+function workHoursState(s: Settings, now = new Date()): WorkHoursState {
+  const wh = s.workHours;
+  const dayOf = (weekday: number) => wh.days.find((d) => d.weekday === weekday);
+  const scheduleLabel = wh.days
+    .filter((d) => d.enabled)
+    .sort((a, b) => ((a.weekday + 6) % 7) - ((b.weekday + 6) % 7))
+    .map((d) => `${WEEKDAY_LABELS[d.weekday]} ${d.start}–${d.end}`)
+    .join("；") || "未设置工作日";
+  if (!wh.enabled) {
+    return {
+      enabled: false, inHours: true, timezone: wh.timezone,
+      message: "", todayLabel: "", nextOpenLabel: "", scheduleLabel,
+    };
+  }
+  const tz = isValidTimezone(wh.timezone) ? wh.timezone : "Asia/Shanghai";
+  const { weekday, minutes } = zonedParts(tz, now);
+  const toMin = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
+  const today = dayOf(weekday);
+  const inHours = Boolean(today?.enabled
+    && minutes >= toMin(today.start) && minutes < toMin(today.end));
+  const todayLabel = today?.enabled
+    ? `今日（${WEEKDAY_LABELS[weekday]}）工作时间 ${today.start}–${today.end}`
+    : `今日（${WEEKDAY_LABELS[weekday]}）休息`;
+  let nextOpenLabel = "";
+  if (!inHours) {
+    // 今天还没开始则下次即今天开始；否则往后找最近一个工作日（最多 7 天）
+    if (today?.enabled && minutes < toMin(today.start)) {
+      nextOpenLabel = `今日 ${today.start}`;
+    } else {
+      for (let i = 1; i <= 7; i++) {
+        const d = dayOf((weekday + i) % 7);
+        if (d?.enabled) {
+          nextOpenLabel = `${i === 1 ? "明日" : WEEKDAY_LABELS[d.weekday]} ${d.start}`;
+          break;
+        }
+      }
+    }
+  }
+  return {
+    enabled: true, inHours, timezone: tz,
+    message: inHours ? "" : wh.offHoursMessage,
+    todayLabel, nextOpenLabel, scheduleLabel,
+  };
+}
+const workHoursOut = z.object({
+  enabled: z.boolean(), inHours: z.boolean(), timezone: z.string(),
+  message: z.string(), todayLabel: z.string(), nextOpenLabel: z.string(),
+  scheduleLabel: z.string(),
+});
+
+/* 坐席上下线记录（v2.2.0）：状态真正变化时才记一条，重复设置同状态不刷屏。 */
+async function recordPresence(
+  ctx: Ctx, agentName: string,
+  presence: "online" | "busy" | "offline", source: string,
+): Promise<void> {
+  if (!agentName) return;
+  const db = ctx.db<typeof schema>();
+  await db.insert(schema.presenceEvents).values({ agentName, presence, source });
 }
 
 async function persistSettings(ctx: Ctx, s: Settings) {
@@ -613,15 +730,19 @@ async function pruneOfflineVisitorsInner(ctx: Ctx, now: number): Promise<void> {
 async function createVisitorConversation(ctx: Ctx, args: {
   visitorName: string; contact?: string; channel: string; sourcePage?: string;
   routingGroup?: string; memberId?: string;
-}): Promise<{ id: number; status: "bot" | "waiting" | "active" | "closed" | "snoozed" }> {
+}): Promise<{ id: number; status: "bot" | "waiting" | "active" | "closed" | "snoozed"; workHours: WorkHoursState }> {
   await assertVisitorNotBlocked(ctx, {
     memberId: args.memberId, contact: args.contact, visitorName: args.visitorName,
   });
   const db = ctx.db<typeof schema>();
   const s = await loadSettings(ctx);
   const anyOnline = s.agents.some((a) => a.online);
+  const wh = workHoursState(s);
+  const offHours = wh.enabled && !wh.inHours;
   // always: AI 先接待；offline: 有客服在线直接转人工队列，没人在线才 AI 接待；off: 全部人工
-  const status = s.aiMode === "off" || (s.aiMode === "offline" && anyOnline) ? "waiting" : "bot";
+  // 非工作时间：先不进人工队列（bot 占位），访客留言时自动转工单并进等待队列
+  const status = offHours ? "bot"
+    : s.aiMode === "off" || (s.aiMode === "offline" && anyOnline) ? "waiting" : "bot";
   const inserted = await db.insert(schema.conversations).values({
     visitorName: args.visitorName, contact: args.contact ?? "", channel: args.channel,
     status,
@@ -638,13 +759,18 @@ async function createVisitorConversation(ctx: Ctx, args: {
   }).returning({ id: schema.conversations.id });
   const id = inserted[0]?.id;
   if (!id) throw new Error("创建对话失败");
-  await addMessage(ctx, id, status === "bot" ? "ai" : "system",
-    s.aiMode === "off" ? s.offlineMessage : status === "waiting" ? "已为您转接人工客服，请稍候。" : s.welcome);
+  if (offHours) {
+    await addMessage(ctx, id, "system",
+      `${wh.message}${wh.nextOpenLabel ? `下次工作时间：${wh.nextOpenLabel}。` : ""}您现在留言即可，我们会生成工单跟进。`);
+  } else {
+    await addMessage(ctx, id, status === "bot" ? "ai" : "system",
+      s.aiMode === "off" ? s.offlineMessage : status === "waiting" ? "已为您转接人工客服，请稍候。" : s.welcome);
+  }
   // 触发器：新会话创建事件（关键词条件无访客消息可匹配，不会命中）
   const newConv = (await db.select().from(schema.conversations)
     .where(eq(schema.conversations.id, id)))[0];
   if (newConv) await runTriggerRules(ctx, "conversation_created", newConv, {});
-  return { id, status };
+  return { id, status, workHours: wh };
 }
 /* 监控关联：访客从监控页之外自己点开对话时，把本次会话挂到访客行上，
    监控页即显示“已发起对话”；访客行不存在时静默跳过。 */
@@ -671,16 +797,19 @@ await persistSettings(ctx, {
 ...s, avatarUrls: {},
 agents: s.agents.map((a) => a.name === account.agentName? {...a, presence: "online" as const, online: true}: a),
 });
+await recordPresence(ctx, account.agentName, "online", "login");
 return { seatFull: false, onlineSeats: onlineSeats + 1, seatLimit: s.seatLimit};
 }
-async function setSeatPresence(ctx: Ctx, agentName: string, presence: "online" | "busy" | "offline") {
+async function setSeatPresence(ctx: Ctx, agentName: string, presence: "online" | "busy" | "offline", source = "manual") {
 const s = await loadSettings(ctx);
-if (!s.agents.some((a) => a.name === agentName)) return;
+const prev = s.agents.find((a) => a.name === agentName);
+if (!prev) return;
 await persistSettings(ctx, {
 ...s, avatarUrls: {},
 agents: s.agents.map((a) => a.name === agentName
 ? {...a, presence, online: a.enabled && presence!== "offline"}: a),
 });
+if (prev.presence !== presence) await recordPresence(ctx, agentName, presence, source);
 }
 /* 账号与坐席同步：新建账号时若坐席名单里没有同名坐席，自动补一个离线坐席；
 已有同名坐席则直接关联（老团队成员开账号即接上原坐席）。 */
@@ -1164,6 +1293,242 @@ async function assertVisitorNotBlocked(ctx: Ctx, keys: { memberId?: string; cont
   if (await findActiveBlock(ctx, keys)) throw new Error(BLOCKED_VISITOR_MESSAGE);
 }
 
+/* ---- 客户自定义字段与客户聚合（v2.2.0）----
+   客户标识口径：优先会员标识，其次联系方式（小写归一），都没有时按访客名
+   （同名访客会合并，与黑名单按名拦截同一 caveat，界面明示）。
+   字段定义/填写/按字段筛选为专业版；客户列表与画像全档位可读，
+   存量字段值在标准版只读展示，不扣数据。 */
+function customerKeyOf(c: { memberId: string; contact: string; visitorName: string }): string {
+  if (c.memberId.trim()) return `member:${c.memberId.trim()}`;
+  if (c.contact.trim()) return `contact:${c.contact.trim().toLowerCase()}`;
+  return `name:${c.visitorName.trim()}`;
+}
+type CustomerFieldDefRow = typeof schema.customerFieldDefs.$inferSelect;
+const customerFieldDefOut = z.object({
+  id: z.number(), name: z.string(),
+  type: z.enum(["text", "select", "number"]),
+  options: z.array(z.string()), enabled: z.boolean(), sortOrder: z.number(),
+  valueCount: z.number(),
+});
+function fieldDefOptions(row: CustomerFieldDefRow): string[] {
+  try {
+    const parsed = JSON.parse(row.options) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch { return []; }
+}
+async function listFieldDefs(ctx: Ctx): Promise<CustomerFieldDefRow[]> {
+  const db = ctx.db<typeof schema>();
+  return db.select().from(schema.customerFieldDefs)
+    .orderBy(asc(schema.customerFieldDefs.sortOrder), asc(schema.customerFieldDefs.id))
+    .limit(100);
+}
+/* 校验并规范化一个字段值；空串表示清空。数字存规范化数字串，
+   单选必须命中选项，文本截断校验长度。 */
+function normalizeFieldValue(def: CustomerFieldDefRow, raw: string): string {
+  const value = raw.trim();
+  if (!value) return "";
+  if (def.type === "number") {
+    const n = Number(value);
+    if (!Number.isFinite(n)) throw new Error(`「${def.name}」需填写数字`);
+    return String(n);
+  }
+  if (def.type === "select") {
+    if (!fieldDefOptions(def).includes(value)) {
+      throw new Error(`「${def.name}」请选择已有选项`);
+    }
+    return value;
+  }
+  if (value.length > 500) throw new Error(`「${def.name}」最多 500 字`);
+  return value;
+}
+/* 按客户标识聚合全部非演示会话（客户管理/画像共用）。会话量大时取最近
+   2000 条聚合，与客户时间线同一上限口径。演示会话在 SQL 层排除（旧实现
+   先 limit 2000 再过滤，演示会话更新时间靠前时会把真实客户挤出聚合，
+   客户列表直接变空）；只选聚合需要的列，不把 AI 摘要/转接摘要等大文本
+   整行读进内存。 */
+type CustomerConvRow = Pick<ConvRow,
+  "id" | "visitorName" | "contact" | "channel" | "status" | "assignee"
+  | "unread" | "tags" | "satisfaction" | "satisfactionComment" | "memberId"
+  | "createdAt" | "updatedAt">;
+async function aggregateCustomers(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const c = schema.conversations;
+  const convs = await db.select({
+    id: c.id, visitorName: c.visitorName, contact: c.contact,
+    channel: c.channel, status: c.status, assignee: c.assignee,
+    unread: c.unread, tags: c.tags, satisfaction: c.satisfaction,
+    satisfactionComment: c.satisfactionComment, memberId: c.memberId,
+    createdAt: c.createdAt, updatedAt: c.updatedAt,
+  }).from(c)
+    .where(ne(c.isDemo, 1))
+    .orderBy(desc(c.updatedAt), desc(c.id)).limit(2000);
+  const byKey = new Map<string, CustomerConvRow[]>();
+  for (const c of convs) {
+    const key = customerKeyOf(c);
+    const arr = byKey.get(key) ?? [];
+    arr.push(c);
+    byKey.set(key, arr);
+  }
+  return byKey;
+}
+function splitTagList(tags: string): string[] {
+  return tags.split(/[,，、\s]+/).map((x) => x.trim()).filter(Boolean);
+}
+function customerSummary(key: string, list: CustomerConvRow[], s: Settings) {
+  const latest = list[0] as CustomerConvRow;
+  const rated = list.filter((c) => c.satisfaction != null);
+  const tags = [...new Set(list.flatMap((c) => splitTagList(c.tags)))];
+  return {
+    customerKey: key,
+    name: latest.visitorName,
+    contact: list.find((c) => c.contact)?.contact ?? "",
+    memberId: list.find((c) => c.memberId)?.memberId ?? "",
+    channel: latest.channel,
+    memberLevel: s.memberLevels[latest.visitorName] ?? 0,
+    tags,
+    conversationCount: list.length,
+    openCount: list.filter((c) => c.status !== "closed").length,
+    unread: list.reduce((a, c) => a + c.unread, 0),
+    avgSatisfaction: rated.length
+      ? Math.round((rated.reduce((a, c) => a + (c.satisfaction ?? 0), 0) / rated.length) * 10) / 10
+      : null,
+    satisfactionCount: rated.length,
+    latestConversationId: latest.id,
+    latestStatus: latest.status,
+    firstSeenAt: list[list.length - 1]?.createdAt.toISOString() ?? latest.createdAt.toISOString(),
+    lastActiveAt: latest.updatedAt.toISOString(),
+  };
+}
+const customerSummaryOut = z.object({
+  customerKey: z.string(), name: z.string(), contact: z.string(),
+  memberId: z.string(), channel: z.string(), memberLevel: z.number(),
+  tags: z.array(z.string()), conversationCount: z.number(),
+  openCount: z.number(), unread: z.number(),
+  avgSatisfaction: z.number().nullable(), satisfactionCount: z.number(),
+  latestConversationId: z.number(), latestStatus: statusEnum,
+  firstSeenAt: z.string(), lastActiveAt: z.string(),
+  fieldValues: z.record(z.string(), z.string()),
+});
+/* 只按本次聚合到的客户标识取字段值（旧实现无参时整表 limit 5000，
+   值超过 5000 后客户列表的字段值/搜索/筛选静默丢数据）。keys 分块
+   查询避开 SQLite 变量数上限。 */
+async function fieldValuesByCustomer(ctx: Ctx, keys: string[]) {
+  const db = ctx.db<typeof schema>();
+  const v = schema.customerFieldValues;
+  const map = new Map<string, Record<string, string>>();
+  for (let i = 0; i < keys.length; i += 400) {
+    const rows = await db.select({
+      customerKey: v.customerKey, fieldId: v.fieldId, value: v.value,
+    }).from(v)
+      .where(and(inArray(v.customerKey, keys.slice(i, i + 400)), ne(v.value, "")));
+    for (const r of rows) {
+      const rec = map.get(r.customerKey) ?? {};
+      rec[String(r.fieldId)] = r.value;
+      map.set(r.customerKey, rec);
+    }
+  }
+  return map;
+}
+
+/* 定位客户：传 conversationId 时由会话推导标识（防伪造他人标识）；
+   直接传 customerKey 时按标识口径定向查一条非演示会话核实存在
+   （旧实现跑全量 2000 条聚合核实，客户不在最近 2000 条内就误报
+   「客户不存在」，且每次填写都全表聚合）。核实条件必须与
+   customerKeyOf 的优先级一致：contact 标识要求无会员标识，
+   name 标识要求两者皆空，否则该会话的真实标识不是所传值。 */
+async function resolveCustomerKey(
+  ctx: Ctx, args: { conversationId?: number; customerKey?: string },
+): Promise<string> {
+  const db = ctx.db<typeof schema>();
+  const c = schema.conversations;
+  const cols = {
+    visitorName: c.visitorName, contact: c.contact,
+    memberId: c.memberId, isDemo: c.isDemo,
+  };
+  if (args.conversationId) {
+    const conv = (await db.select(cols).from(c)
+      .where(eq(c.id, args.conversationId)))[0];
+    if (!conv) throw new Error("对话不存在");
+    if (conv.isDemo === 1) throw new Error("演示对话不能填写客户字段");
+    return customerKeyOf(conv);
+  }
+  const key = (args.customerKey ?? "").trim();
+  if (!key) throw new Error("缺少客户标识");
+  const sep = key.indexOf(":");
+  const kind = sep > 0 ? key.slice(0, sep) : "";
+  const value = sep > 0 ? key.slice(sep + 1) : "";
+  if (!value) throw new Error("客户不存在");
+  const cond = kind === "member"
+    ? sql`trim(${c.memberId}) = ${value}`
+    : kind === "contact"
+      ? sql`lower(trim(${c.contact})) = ${value} AND trim(${c.memberId}) = ''`
+      : kind === "name"
+        ? sql`trim(${c.visitorName}) = ${value} AND trim(${c.memberId}) = '' AND trim(${c.contact}) = ''`
+        : null;
+  if (!cond) throw new Error("客户不存在");
+  const conv = (await db.select(cols).from(c)
+    .where(and(ne(c.isDemo, 1), cond)).limit(1))[0];
+  if (!conv || customerKeyOf(conv) !== key) throw new Error("客户不存在");
+  return key;
+}
+/* 指定时区今日零点的 UTC 毫秒：先取该时区当前日期，再用时区偏移换算。 */
+function zonedDayStartMs(timezone: string, now: Date): number {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+  }).formatToParts(now);
+  const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? 0);
+  const asUtc = Date.UTC(get("year"), get("month") - 1, get("day"),
+    get("hour"), get("minute"), get("second"));
+  const offset = asUtc - Math.floor(now.getTime() / 1000) * 1000;
+  return Date.UTC(get("year"), get("month") - 1, get("day")) - offset;
+}
+
+/* 非工作时间留言转工单（v2.2.0）：同会话已有未关闭的 off_hours 工单则
+   追加留言到该工单（描述追加 + 处理记录），不重复建单；否则新建并按
+   普通优先级算 SLA。返回工单 id 与是否新建。 */
+async function offHoursTicket(
+  ctx: Ctx, conv: ConvRow, body: string, s: Settings,
+): Promise<{ ticketId: number; created: boolean }> {
+  const db = ctx.db<typeof schema>();
+  const existing = (await db.select().from(schema.tickets)
+    .where(and(eq(schema.tickets.conversationId, conv.id),
+      eq(schema.tickets.source, "off_hours")))
+    .orderBy(desc(schema.tickets.id)).limit(5))
+    .find((t) => t.status !== "已关闭" && t.status !== "已解决");
+  if (existing) {
+    const stamp = new Date().toLocaleString("zh-CN", { hour12: false });
+    await db.update(schema.tickets).set({
+      // 保留最新留言：超长时截掉最早部分并标注（旧实现 slice(0,6000)
+      // 把新留言直接截没，客服看不到访客最新补充）
+      description: (() => {
+        const next = `${existing.description}\n[${stamp}] ${body}`;
+        return next.length <= 6000 ? next
+          : `（较早留言已省略）\n${next.slice(next.length - 5980)}`;
+      })(),
+      updatedAt: new Date(),
+    }).where(eq(schema.tickets.id, existing.id));
+    await addTicketEvent(ctx, existing.id, "note", "系统",
+      `非工作时间留言追加：${body.slice(0, 200)}`);
+    return { ticketId: existing.id, created: false };
+  }
+  const inserted = await db.insert(schema.tickets).values({
+    title: `非工作时间留言 · ${conv.visitorName}`,
+    description: body.slice(0, 3000),
+    contact: conv.contact,
+    priority: "普通", status: "待处理",
+    conversationId: conv.id, source: "off_hours",
+    isDemo: conv.isDemo,
+    ...slaDueDates(s, "普通"),
+  }).returning({ id: schema.tickets.id });
+  const ticketId = inserted[0]?.id ?? 0;
+  if (ticketId) {
+    await addTicketEvent(ctx, ticketId, "create", "系统",
+      "非工作时间访客留言自动转工单");
+  }
+  return { ticketId, created: true };
+}
+
 /* 转人工摘要：原问题 + AI 已给过的答案 + 转接原因，随对话落库，刷新不丢。
    欢迎语/开场白问候语（访客开口前的，或访客打招呼后 AI 回的问候）和纯转接提示
    都不算「AI 已给答案」，没有实质答案写「未给出答案」。 */
@@ -1373,6 +1738,34 @@ async function runCloseAi(ctx: Ctx, conversationId: number): Promise<void> {
    先按私网段拦截，再做 DNS 解析校验全部 A/AAAA 结果为公网地址，
    防域名指向内网。残余风险：DNS rebinding 的 TOCTOU（校验后解析
    结果被换）无法在不锁定 IP 的情况下完全消除，已在报告中注明。 */
+/* 展开 IPv6 为 8 组 16 位整数；解析不了返回 null（调用方按不安全处理
+   的路径另行兜底）。支持 :: 压缩与末尾点分 IPv4。 */
+function expandIpv6Groups(v: string): number[] | null {
+  let addr = v;
+  const dotted = addr.match(/:(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (dotted) {
+    const [, a, b, c, d] = dotted.map(Number) as unknown as number[];
+    if ([a, b, c, d].some((n) => n! > 255)) return null;
+    addr = `${addr.slice(0, dotted.index)}:${((a! << 8) | b!).toString(16)}:${((c! << 8) | d!).toString(16)}`;
+  }
+  const halves = addr.split("::");
+  if (halves.length > 2) return null;
+  const parse = (part: string): number[] | null => {
+    if (!part) return [];
+    const out: number[] = [];
+    for (const g of part.split(":")) {
+      if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+      out.push(parseInt(g, 16));
+    }
+    return out;
+  };
+  const left = parse(halves[0] ?? "");
+  const right = halves.length === 2 ? parse(halves[1] ?? "") : [];
+  if (!left || !right) return null;
+  if (halves.length === 1) return left.length === 8 ? left : null;
+  if (left.length + right.length > 7) return null;
+  return [...left, ...Array(8 - left.length - right.length).fill(0), ...right];
+}
 function isPrivateIp(ip: string): boolean {
   const v = ip.toLowerCase().replace(/^\[|\]$/g, "");
   if (v.includes(":")) {
@@ -1382,7 +1775,21 @@ function isPrivateIp(ip: string): boolean {
     if (v.startsWith("ff")) return true; // 组播
     const mapped = v.match(/::ffff:(\d+\.\d+\.\d+\.\d+)$/);
     if (mapped) return isPrivateIp(mapped[1] as string);
-    return false;
+    // URL 解析器会把 ::ffff:127.0.0.1 规范化成十六进制组 ::ffff:7f00:1，
+    // 只认点分形式会被绕过；展开全部组后按嵌入的 IPv4 判定
+    const groups = expandIpv6Groups(v);
+    if (groups) {
+      const head = groups.slice(0, 5);
+      const embedded = `${groups[6]! >> 8}.${groups[6]! & 255}.${groups[7]! >> 8}.${groups[7]! & 255}`;
+      if (head.every((g) => g === 0) && groups[5] === 0xffff) {
+        return isPrivateIp(embedded); // IPv4 映射地址
+      }
+      if (groups.slice(0, 6).every((g) => g === 0)) {
+        return isPrivateIp(embedded); // ::a.b.c.d 兼容形式
+      }
+      return false;
+    }
+    return true; // 解析不了的 IPv6 按不安全处理
   }
   const parts = v.split(".").map(Number);
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
@@ -1412,6 +1819,32 @@ async function assertPublicHost(url: URL): Promise<void> {
   if (!records.length || records.some((r) => isPrivateIp(r.address))) {
     throw new Error("该域名解析到内网地址，不允许访问");
   }
+}
+/* 流式读取响应体并硬上限截断：旧实现 arrayBuffer() 全量读入内存后
+   才查大小，恶意/异常上游可用超大响应体打爆内存。超限返回 null
+   并取消流。 */
+async function readBodyCapped(res: Response, maxBytes: number): Promise<Uint8Array | null> {
+  if (!res.body) {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    return buf.byteLength > maxBytes ? null : buf;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+  return out;
 }
 type HttpToolT = z.infer<typeof httpTool>;
 type CustomerVars = { customer_id: string; customer_unique_id: string; customer_name: string; customer_tel: string; customer_email: string };
@@ -1473,8 +1906,8 @@ async function executeHttpTool(t: HttpToolT, args: Record<string, string | numbe
       current = next;
     }
     if (!res) throw new Error("no response");
-    const buf = await res.arrayBuffer();
-    if (buf.byteLength > 1024 * 1024) {
+    const buf = await readBodyCapped(res, 1024 * 1024);
+    if (!buf) {
       return { ok: false, status: res.status, body: "", truncated: false, error: "响应体超过 1MB，调用失败" };
     }
     let text = new TextDecoder().decode(buf);
@@ -1798,8 +2231,8 @@ async function fetchPublicPage(rawUrl: string): Promise<{ title: string; text: s
     if (contentType && !/text\/html|text\/plain|application\/xhtml\+xml|text\/markdown/.test(contentType)) {
       throw new Error("这个链接不是网页文本（可能是 PDF/Word 等文件），暂不支持二进制文件解析，请复制其中文本后用「粘贴文本」导入");
     }
-    const buf = await res.arrayBuffer();
-    if (buf.byteLength > 2 * 1024 * 1024) throw new Error("网页内容过大（超过 2MB），请改用粘贴文本分段导入，未生成任何草稿");
+    const buf = await readBodyCapped(res, 2 * 1024 * 1024);
+    if (!buf) throw new Error("网页内容过大（超过 2MB），请改用粘贴文本分段导入，未生成任何草稿");
     const raw = new TextDecoder().decode(buf);
     if (contentType.includes("text/plain") || contentType.includes("text/markdown")) {
       return { title: url.hostname, text: raw.trim() };
@@ -2177,6 +2610,16 @@ function assertCanAccept(s: Settings) {
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
 const CURRENT_VERSION_DATE = "2026-12-12";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "2.2.0", date: "2026-12-12",
+    notes: [
+      "客户管理：按会员标识/联系方式/访客名聚合客户列表与画像（历史会话、关联工单、满意度），关键词搜索全档位可用",
+      "客户自定义字段（专业版）：文本/单选/数字字段定义、客户档案填写、按字段筛选客户；标准版可读存量值，入口置灰且服务端拦截",
+      "工作时间：按星期排班与时区，非工作时间访客提示、留言自动生成工单（接待中会话豁免）；坐席上下线记录与今日在线时长",
+      "会话批量操作：多选批量关闭/打标签（二次确认，逐条成功失败明细，普通客服仅限自己接待的会话）",
+      "慢客户端防护：请求体读取超时、连接空闲超时、同锁排队上限与 SSE 背压断开，防慢连接拖垮服务",
+    ],
+  },
   {
     version: "2.1.0", date: "2026-12-12",
     notes: [
@@ -3023,7 +3466,7 @@ function qualityAggFromRows(rows: QualityAggRow[]): QualityAgg {
 /* CSV 单元格：引号转义 + 公式注入防护（以 = + - @ 或制表/回车开头的
    单元格在 Excel/WPS 打开时会被当公式执行，前置单引号中和）。 */
 function csvCell(v: string): string {
-  const safe = /^[=+\-@\t\r]/.test(v) ? `'${v}` : v;
+  const safe = /^[\s\uFEFF]*[=+\-@]/.test(v) || /^[\t\r]/.test(v) ? `'${v}` : v;
   return `"${safe.replace(/"/g, '""')}"`;
 }
 
@@ -3868,7 +4311,7 @@ export const Actions = {
         mustChangePassword: 0, failedAttempts: 0, lockedUntil: null, updatedAt: new Date(),
       }).where(eq(schema.accounts.id, account.id));
       await deleteAccountSessions(ctx, account.id);
-      await setSeatPresence(ctx, account.agentName, "offline");
+      await setSeatPresence(ctx, account.agentName, "offline", "logout");
       ctx.invalidateQueries();
       return { ok: true, message: "密码已重置，请用新密码登录" };
     },
@@ -3894,7 +4337,7 @@ export const Actions = {
         const db = ctx.db<typeof schema>();
         await db.delete(schema.sessions).where(eq(schema.sessions.id, await sha256Hex(args.sessionToken)));
       }
-      if (account) await setSeatPresence(ctx, account.agentName, "offline");
+      if (account) await setSeatPresence(ctx, account.agentName, "offline", "logout");
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -4063,7 +4506,7 @@ export const Actions = {
         mustChangePassword: 1, failedAttempts: 0, lockedUntil: null, updatedAt: new Date(),
       }).where(eq(schema.accounts.id, args.id));
       await deleteAccountSessions(ctx, args.id);
-      await setSeatPresence(ctx, target.agentName, "offline");
+      await setSeatPresence(ctx, target.agentName, "offline", "forced");
       await logAccountEvent(ctx, authUser.name, target.name, "重置密码", "旧会话已全部失效");
       ctx.invalidateQueries();
       return { ok: true };
@@ -4095,7 +4538,7 @@ export const Actions = {
         .where(eq(schema.accounts.id, args.id));
       if (!args.enabled) {
         await deleteAccountSessions(ctx, args.id);
-        await setSeatPresence(ctx, target.agentName, "offline");
+        await setSeatPresence(ctx, target.agentName, "offline", "forced");
       }
       await logAccountEvent(ctx, me.name, target.name, args.enabled ? "启用成员" : "停用成员",
         args.enabled ? "" : "现有会话已失效");
@@ -4132,7 +4575,7 @@ export const Actions = {
           agents: s.agents.filter((a) => a.name !== target.agentName),
         });
       } else {
-        await setSeatPresence(ctx, target.agentName, "offline");
+        await setSeatPresence(ctx, target.agentName, "offline", "forced");
       }
       ctx.invalidateQueries();
       return { ok: true };
@@ -4153,7 +4596,7 @@ export const Actions = {
       const target = (await db.select().from(schema.accounts).where(eq(schema.accounts.id, args.id)))[0];
       if (!target) throw new Error("成员不存在");
       await deleteAccountSessions(ctx, args.id);
-      await setSeatPresence(ctx, target.agentName, "offline");
+      await setSeatPresence(ctx, target.agentName, "offline", "forced");
       await logAccountEvent(ctx, me.name, target.name, "强制下线", "会话已失效，坐席已腾出");
       ctx.invalidateQueries();
       return { ok: true };
@@ -4221,7 +4664,9 @@ export const Actions = {
   saveSettings: defineAction({
     description: "保存客服系统设置",
     request: z.object({
-      sessionToken: sessionTokenField, settings: settingsSchema }),
+      sessionToken: sessionTokenField,
+      // workHours 可选：旧客户端（桌面/移动）不带此字段保存时保留原排班
+      settings: settingsSchema.extend({ workHours: workHoursInnerSchema.optional() }) }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken, { admin: true });
@@ -4229,6 +4674,7 @@ export const Actions = {
       const prev = await loadSettings(ctx);
       const merged = {
         ...args.settings,
+        workHours: args.settings.workHours ?? prev.workHours,
         hasWechatSecret: false,
         wechatAppSecret: args.settings.wechatAppSecret || prev.wechatAppSecret || "",
         hasQqAppKey: false,
@@ -4268,6 +4714,13 @@ export const Actions = {
       if (onlineSeats > merged.seatLimit) {
         throw new Error(`坐席已满：当前在线 ${onlineSeats} 人，已超过坐席上限 ${merged.seatLimit} 个，请先将不在岗的客服强制离线再上线`);
       }
+      if (!isValidTimezone(merged.workHours.timezone)) {
+        throw new Error("工作时间时区不合法，请填写 IANA 时区名称，如 Asia/Shanghai");
+      }
+      // 工作日去重校验：7 天各出现一次（zod 只保证条数）
+      if (new Set(merged.workHours.days.map((d) => d.weekday)).size !== 7) {
+        throw new Error("工作时间需包含周一到周日共 7 天的配置");
+      }
       merged.agents = merged.agents.map((a) => ({ ...a, online: a.enabled && a.presence !== "offline" }));
       // 管理员在坐席名单里把某人切到离线 = 强制下线：其登录会话立即失效（不踢自己）
       const forcedOffline = merged.agents
@@ -4283,6 +4736,14 @@ export const Actions = {
         const accountRows = await db.select().from(schema.accounts).limit(500);
         for (const row of accountRows) {
           if (forcedOffline.includes(row.agentName)) await deleteAccountSessions(ctx, row.id);
+        }
+      }
+      // 设置页调整坐席状态同样记上下线（被强制离线的记 forced，其余记 settings）
+      for (const a of merged.agents) {
+        const before = prev.agents.find((x) => x.name === a.name);
+        if (before && before.presence !== a.presence) {
+          await recordPresence(ctx, a.name, a.presence,
+            forcedOffline.includes(a.name) ? "forced" : "settings");
         }
       }
       ctx.invalidateQueries();
@@ -4921,7 +5382,7 @@ export const Actions = {
   }),
 
   visitorStart: defineAction({
-    description: "访客开启新对话，AI 发送欢迎语；同时签发与该对话绑定的访客通话令牌（明文只返回这一次，访客端凭它发起/接听通话）",
+    description: "访客开启新对话，AI 发送欢迎语（非工作时间改为非工作时间提示，留言自动转工单）；同时签发与该对话绑定的访客通话令牌（明文只返回这一次，访客端凭它发起/接听通话）；workHours 返回当前是否工作时间供访客端提示",
     request: z.object({
       visitorName: z.string().trim().min(1).max(40),
       contact: z.string().trim().max(80).default(""),
@@ -4932,16 +5393,16 @@ export const Actions = {
       // 实时访客监控关联：访客端 SDK 的访客标识，带上后监控页显示该访客已发起对话
       monitorVisitorId: z.string().trim().max(80).default(""),
     }),
-    response: z.object({ id: z.number(), visitorToken: z.string() }),
+    response: z.object({ id: z.number(), visitorToken: z.string(), workHours: workHoursOut }),
     async handler(ctx, args) {
-      const { id } = await createVisitorConversation(ctx, {
+      const { id, workHours } = await createVisitorConversation(ctx, {
         visitorName: args.visitorName, contact: args.contact, channel: args.channel,
         sourcePage: args.sourcePage, routingGroup: args.routingGroup, memberId: args.memberId,
       });
       const visitorToken = await issueVisitorToken(ctx, id);
       await linkVisitorSessionConversation(ctx, args.monitorVisitorId, id);
       ctx.invalidateQueries();
-      return { id, visitorToken };
+      return { id, visitorToken, workHours };
     },
   }),
 
@@ -5177,7 +5638,11 @@ export const Actions = {
       visitorToken: visitorTokenField,
       quotedMessageId: z.number().int().min(0).default(0),
     }),
-    response: z.object({ status: statusEnum }),
+    response: z.object({
+      status: statusEnum,
+      // 非工作时间留言转工单时 offHours=true 并带工单号，访客端据此提示
+      offHours: z.boolean(), ticketId: z.number().nullable(),
+    }),
     async handler(ctx, args) {
       await requireVisitorToken(ctx, args.conversationId, args.visitorToken);
       const db = ctx.db<typeof schema>();
@@ -5198,6 +5663,28 @@ export const Actions = {
           .where(eq(schema.messages.id, visitorMsgId));
         await logSensitiveHits(ctx, conv.id, visitorMsgId, "visitor", visitorHits, "flagged");
       }
+      /* 非工作时间（v2.2.0）：无人接待的会话留言自动转工单，不跑 AI/人工队列；
+         已有客服接待中（active）的会话不受影响，照常对话。 */
+      const whSettings = await loadSettings(ctx);
+      const wh = workHoursState(whSettings);
+      if (wh.enabled && !wh.inHours && conv.status !== "active") {
+        const { ticketId, created } = await offHoursTicket(ctx, conv, args.body, whSettings);
+        await db.update(schema.conversations).set({
+          status: "waiting", snoozedUntil: null, handledAt: null,
+          unread: sql`${schema.conversations.unread} + 1`, updatedAt: new Date(),
+          ...(conv.handoffQuestion ? {} : {
+            handoffQuestion: args.body.slice(0, 2000),
+            handoffAiAnswer: "未给出答案",
+            handoffReason: "非工作时间留言，已自动转工单",
+            handoffAt: new Date(),
+          }),
+        }).where(eq(schema.conversations.id, conv.id));
+        await addMessage(ctx, conv.id, "system", created
+          ? `已收到您的留言，并为您生成工单 #${ticketId}。${wh.nextOpenLabel ? `下次工作时间：${wh.nextOpenLabel}，` : ""}我们会尽快处理并回复。`
+          : `留言已追加到工单 #${ticketId}，我们会在工作时间一并处理。`);
+        ctx.invalidateQueries();
+        return { status: "waiting" as const, offHours: true, ticketId };
+      }
       if (conv.status === "closed") {
         const handoff = await buildHandoff(ctx, conv.id, args.body, "访客在已结束对话中继续留言，重新转人工");
         await db.update(schema.conversations).set({ status: "waiting", unread: sql`${schema.conversations.unread} + 1`, handledAt: null, updatedAt: new Date(), ...handoff })
@@ -5212,7 +5699,7 @@ export const Actions = {
           });
         }
         ctx.invalidateQueries();
-        return { status: "waiting" as const };
+        return { status: "waiting" as const, offHours: false, ticketId: null };
       }
       if (conv.status !== "bot") {
         // 直接进人工队列的对话，访客第一句话就是原问题，补齐摘要（已有摘要不覆盖）
@@ -5235,7 +5722,7 @@ export const Actions = {
           });
         }
         ctx.invalidateQueries();
-        return { status: conv.status === "snoozed" ? "waiting" as const : conv.status };
+        return { status: conv.status === "snoozed" ? "waiting" as const : conv.status, offHours: false, ticketId: null };
       }
       // 触发器：收到访客消息事件。自动回复会抑制本次 AI 回复（见下方守卫），
       // 但访客要求转人工时仍正常转人工。
@@ -5348,14 +5835,14 @@ export const Actions = {
           });
         }
         ctx.invalidateQueries();
-        return { status: "waiting" as const };
+        return { status: "waiting" as const, offHours: false, ticketId: null };
       }
       // 触发器已自动回复时不再追加 AI 回复
       if (!triggerRun.didAutoReply) {
         await addMessage(ctx, conv.id, "ai", reply || "好的，我来帮您看看。", undefined, sourceRef);
       }
       ctx.invalidateQueries();
-      return { status: "bot" as const };
+      return { status: "bot" as const, offHours: false, ticketId: null };
     },
   }),
 
@@ -5830,6 +6317,524 @@ export const Actions = {
       await db.delete(schema.internalNotes).where(eq(schema.internalNotes.id, args.id));
       ctx.invalidateQueries();
       return { ok: true };
+    },
+  }),
+
+  /* ---- v2.2.0：客户自定义字段 / 客户管理 / 工作时间 / 批量操作 ---- */
+  listCustomerFieldDefs: defineAction({
+    description: "列出客户自定义字段定义（文本/单选/数字）及每个字段已填客户数；全档位可读，定义与填写为专业版",
+    request: z.object({ sessionToken: sessionTokenField }),
+    response: z.object({ items: z.array(customerFieldDefOut), proFeatures: z.boolean() }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const s = await loadSettings(ctx);
+      const defs = await listFieldDefs(ctx);
+      const db = ctx.db<typeof schema>();
+      // 已填客户数走 GROUP BY 计数（旧实现整表读 5000 条在内存数，
+      // 超过后计数静默封顶 5000）
+      const v = schema.customerFieldValues;
+      const countRows = await db.select({
+        fieldId: v.fieldId, n: sql<number>`count(*)`,
+      }).from(v).where(ne(v.value, "")).groupBy(v.fieldId);
+      const counts = new Map(countRows.map((r) => [r.fieldId, Number(r.n)]));
+      return {
+        proFeatures: s.licence.proFeatures,
+        items: defs.map((d) => ({
+          id: d.id, name: d.name, type: d.type, options: fieldDefOptions(d),
+          enabled: d.enabled === 1, sortOrder: d.sortOrder,
+          valueCount: counts.get(d.id) ?? 0,
+        })),
+      };
+    },
+  }),
+
+  saveCustomerFieldDef: defineAction({
+    description: "新建或修改客户自定义字段（管理员，专业版）：文本/单选（须给选项）/数字；已有填写值时不能改类型；名称不可重复；最多 30 个字段",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      id: z.number().int().positive().optional(),
+      name: z.string().trim().min(1).max(30),
+      type: z.enum(["text", "select", "number"]),
+      options: z.array(z.string().trim().min(1).max(40)).max(30).default([]),
+      enabled: z.boolean().default(true),
+      sortOrder: z.number().int().min(0).max(999).default(0),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      await requirePro(ctx, "customerFields");
+      const db = ctx.db<typeof schema>();
+      const options = [...new Set(args.options.map((o) => o.trim()).filter(Boolean))];
+      if (args.type === "select" && options.length === 0) {
+        throw new Error("单选字段至少需要一个选项");
+      }
+      const defs = await listFieldDefs(ctx);
+      const clash = defs.find((d) => d.name.toLowerCase() === args.name.toLowerCase()
+        && d.id !== args.id);
+      if (clash) throw new Error(`已有名为「${args.name}」的字段`);
+      if (args.id) {
+        const existing = defs.find((d) => d.id === args.id);
+        if (!existing) throw new Error("字段不存在");
+        if (existing.type !== args.type) {
+          const filled = await db.select({ id: schema.customerFieldValues.id })
+            .from(schema.customerFieldValues)
+            .where(eq(schema.customerFieldValues.fieldId, args.id)).limit(1);
+          if (filled.length) throw new Error("该字段已有客户填写值，不能修改类型；可停用后新建字段");
+        }
+        if (args.type === "select") {
+          // 删掉已有客户在用的选项会让存量值变成「不在选项内」的孤儿值，
+          // 填写区下拉显示空白且再保存被拒；先拦下并指明是哪个选项
+          const used = await db.select({ value: schema.customerFieldValues.value })
+            .from(schema.customerFieldValues)
+            .where(and(eq(schema.customerFieldValues.fieldId, args.id),
+              ne(schema.customerFieldValues.value, "")))
+            .groupBy(schema.customerFieldValues.value).limit(100);
+          const orphan = used.find((u) => !options.includes(u.value));
+          if (orphan) {
+            throw new Error(`选项「${orphan.value}」已有客户填写，不能删除；可保留该选项或先改客户填写值`);
+          }
+        }
+        await db.update(schema.customerFieldDefs).set({
+          name: args.name, type: args.type,
+          options: JSON.stringify(args.type === "select" ? options : []),
+          enabled: args.enabled ? 1 : 0, sortOrder: args.sortOrder,
+          updatedAt: new Date(),
+        }).where(eq(schema.customerFieldDefs.id, args.id));
+        ctx.invalidateQueries();
+        return { id: args.id };
+      }
+      if (defs.length >= 30) throw new Error("自定义字段最多 30 个，请先删除不用的字段");
+      const inserted = await db.insert(schema.customerFieldDefs).values({
+        name: args.name, type: args.type,
+        options: JSON.stringify(args.type === "select" ? options : []),
+        enabled: args.enabled ? 1 : 0,
+        sortOrder: args.sortOrder || defs.length,
+      }).returning({ id: schema.customerFieldDefs.id });
+      ctx.invalidateQueries();
+      return { id: inserted[0]?.id ?? 0 };
+    },
+  }),
+
+  deleteCustomerFieldDef: defineAction({
+    description: "删除客户自定义字段及其全部填写值（管理员，专业版）；删除不可恢复，停用可保留存量值",
+    request: z.object({
+      sessionToken: sessionTokenField, id: z.number().int().positive(),
+    }),
+    response: z.object({ ok: z.boolean(), deletedValues: z.number() }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      await requirePro(ctx, "customerFields");
+      const db = ctx.db<typeof schema>();
+      const existing = (await db.select().from(schema.customerFieldDefs)
+        .where(eq(schema.customerFieldDefs.id, args.id)))[0];
+      if (!existing) throw new Error("字段不存在");
+      const counted = await db.select({ n: sql<number>`count(*)` })
+        .from(schema.customerFieldValues)
+        .where(eq(schema.customerFieldValues.fieldId, args.id));
+      await db.delete(schema.customerFieldValues)
+        .where(eq(schema.customerFieldValues.fieldId, args.id));
+      await db.delete(schema.customerFieldDefs)
+        .where(eq(schema.customerFieldDefs.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true, deletedValues: Number(counted[0]?.n ?? 0) };
+    },
+  }),
+
+  getCustomerFieldValues: defineAction({
+    description: "读取某客户的自定义字段定义与填写值（工作台档案/客户详情填写区）；传 conversationId 按会话推导客户，或直接传 customerKey",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      conversationId: z.number().int().positive().optional(),
+      customerKey: z.string().trim().max(200).default(""),
+    }),
+    response: z.object({
+      customerKey: z.string(),
+      defs: z.array(customerFieldDefOut),
+      values: z.record(z.string(), z.string()),
+      proFeatures: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const s = await loadSettings(ctx);
+      const key = await resolveCustomerKey(ctx, args);
+      const defs = await listFieldDefs(ctx);
+      const values = (await fieldValuesByCustomer(ctx, [key])).get(key) ?? {};
+      return {
+        customerKey: key, proFeatures: s.licence.proFeatures, values,
+        defs: defs.map((d) => ({
+          id: d.id, name: d.name, type: d.type, options: fieldDefOptions(d),
+          enabled: d.enabled === 1, sortOrder: d.sortOrder, valueCount: 0,
+        })),
+      };
+    },
+  }),
+
+  setCustomerFieldValues: defineAction({
+    description: "保存某客户的自定义字段值（专业版）：按字段类型校验（单选须命中选项、数字须为数字），空值清空该字段；传 conversationId 或 customerKey 定位客户",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      conversationId: z.number().int().positive().optional(),
+      customerKey: z.string().trim().max(200).default(""),
+      values: z.array(z.object({
+        fieldId: z.number().int().positive(),
+        value: z.string().max(500),
+      })).max(30),
+    }),
+    response: z.object({ ok: z.boolean(), customerKey: z.string() }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      await requirePro(ctx, "customerFields");
+      const key = await resolveCustomerKey(ctx, args);
+      const defs = await listFieldDefs(ctx);
+      const db = ctx.db<typeof schema>();
+      // 先全部校验再落库，避免半保存；同一字段重复提交直接拒绝
+      // （旧实现后一条覆盖前一条且可能撞唯一索引整批失败）
+      if (new Set(args.values.map((v) => v.fieldId)).size !== args.values.length) {
+        throw new Error("同一字段重复提交，请刷新后重试");
+      }
+      const normalized = args.values.map((v) => {
+        const def = defs.find((d) => d.id === v.fieldId);
+        if (!def) throw new Error("字段不存在或已删除，请刷新后重试");
+        const value = normalizeFieldValue(def, v.value);
+        if (value && def.enabled !== 1) {
+          throw new Error(`「${def.name}」已停用，不能填写；管理员启用后可继续填写`);
+        }
+        return { def, value };
+      });
+      for (const { def, value } of normalized) {
+        const existing = (await db.select({ id: schema.customerFieldValues.id })
+          .from(schema.customerFieldValues)
+          .where(and(eq(schema.customerFieldValues.customerKey, key),
+            eq(schema.customerFieldValues.fieldId, def.id))))[0];
+        if (!value) {
+          if (existing) {
+            await db.delete(schema.customerFieldValues)
+              .where(eq(schema.customerFieldValues.id, existing.id));
+          }
+        } else if (existing) {
+          await db.update(schema.customerFieldValues).set({
+            value, updatedBy: authUser.agentName, updatedAt: new Date(),
+          }).where(eq(schema.customerFieldValues.id, existing.id));
+        } else {
+          await db.insert(schema.customerFieldValues).values({
+            customerKey: key, fieldId: def.id, value,
+            updatedBy: authUser.agentName,
+          });
+        }
+      }
+      ctx.invalidateQueries();
+      return { ok: true, customerKey: key };
+    },
+  }),
+
+  listCustomers: defineAction({
+    description: "客户管理列表：按客户标识聚合全部非演示会话（会话数/未读/满意度均分/标签/会员等级/自定义字段值），支持关键词搜索（姓名/联系方式/会员标识/标签/字段值）与按自定义字段筛选（专业版）",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      search: z.string().trim().max(80).default(""),
+      fieldId: z.number().int().min(0).default(0),
+      fieldValue: z.string().trim().max(200).default(""),
+      limit: z.number().int().min(1).max(500).default(100),
+    }),
+    response: z.object({
+      items: z.array(customerSummaryOut), total: z.number(),
+      proFeatures: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const s = await loadSettings(ctx);
+      if (args.fieldId > 0) await requirePro(ctx, "customerFields");
+      const byKey = await aggregateCustomers(ctx);
+      const valuesMap = await fieldValuesByCustomer(ctx, [...byKey.keys()]);
+      const defs = await listFieldDefs(ctx);
+      const defName = new Map(defs.map((d) => [String(d.id), d.name]));
+      let items = [...byKey.entries()].map(([key, list]) => ({
+        ...customerSummary(key, list, s),
+        fieldValues: valuesMap.get(key) ?? {},
+      }));
+      if (args.fieldId > 0) {
+        const def = defs.find((d) => d.id === args.fieldId);
+        if (!def) throw new Error("筛选字段不存在");
+        if (args.fieldValue) {
+          const want = def.type === "number"
+            ? normalizeFieldValue(def, args.fieldValue) : args.fieldValue;
+          items = items.filter((it) => {
+            const v = it.fieldValues[String(args.fieldId)] ?? "";
+            return def.type === "text" ? v.includes(want) : v === want;
+          });
+        }
+      }
+      if (args.search) {
+        const q = args.search.toLowerCase();
+        items = items.filter((it) =>
+          it.name.toLowerCase().includes(q)
+          || it.contact.toLowerCase().includes(q)
+          || it.memberId.toLowerCase().includes(q)
+          || it.tags.some((t) => t.toLowerCase().includes(q))
+          // 按字段值搜索等价于按字段筛选，同样是专业版口径：
+          // 标准版存量值只读展示，但不能用搜索绕过筛选拦截
+          || (s.licence.proFeatures
+            && Object.entries(it.fieldValues).some(([fid, v]) =>
+              v.toLowerCase().includes(q)
+              || (defName.get(fid) ?? "").toLowerCase().includes(q))));
+      }
+      items.sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt));
+      return {
+        items: items.slice(0, args.limit), total: items.length,
+        proFeatures: s.licence.proFeatures,
+      };
+    },
+  }),
+
+  getCustomerProfile: defineAction({
+    description: "客户详情画像：基础信息/标签/会员等级/自定义字段值 + 历史会话、关联工单、满意度评价（含留言）与统计汇总",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      customerKey: z.string().trim().min(1).max(200),
+    }),
+    response: z.object({
+      customer: customerSummaryOut.nullable(),
+      conversations: z.array(z.object({
+        id: z.number(), status: statusEnum, channel: z.string(),
+        assignee: z.string(), tags: z.string(),
+        satisfaction: z.number().nullable(), satisfactionComment: z.string(),
+        createdAt: z.string(), updatedAt: z.string(),
+      })),
+      tickets: z.array(z.object({
+        id: z.number(), title: z.string(), status: z.string(),
+        priority: z.string(), owner: z.string(), source: z.string(),
+        createdAt: z.string(), updatedAt: z.string(),
+      })),
+      ticketCount: z.number(), openTicketCount: z.number(),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const s = await loadSettings(ctx);
+      const byKey = await aggregateCustomers(ctx);
+      const list = byKey.get(args.customerKey);
+      if (!list?.length) {
+        return { customer: null, conversations: [], tickets: [], ticketCount: 0, openTicketCount: 0 };
+      }
+      const db = ctx.db<typeof schema>();
+      const summary = customerSummary(args.customerKey, list, s);
+      // 关联工单定向查询（旧实现读最近 1000 张工单在内存过滤，
+      // 工单量大时该客户的旧工单静默漏查、计数也随之少报）
+      const tk = schema.tickets;
+      const ticketCond = and(ne(tk.isDemo, 1), or(
+        inArray(tk.conversationId, list.map((c) => c.id)),
+        ...(summary.contact ? [eq(tk.contact, summary.contact)] : []),
+      ));
+      const tickets = await db.select({
+        id: tk.id, title: tk.title, status: tk.status,
+        priority: tk.priority, owner: tk.owner, source: tk.source,
+        createdAt: tk.createdAt, updatedAt: tk.updatedAt,
+      }).from(tk).where(ticketCond)
+        .orderBy(desc(tk.updatedAt), desc(tk.id)).limit(50);
+      const ticketCounts = await db.select({
+        total: sql<number>`count(*)`,
+        open: sql<number>`sum(case when ${tk.status} not in ('已关闭', '已解决') then 1 else 0 end)`,
+      }).from(tk).where(ticketCond);
+      const values = (await fieldValuesByCustomer(ctx, [args.customerKey]))
+        .get(args.customerKey) ?? {};
+      return {
+        customer: { ...summary, fieldValues: values },
+        conversations: list.slice(0, 50).map((c) => ({
+          id: c.id, status: c.status, channel: c.channel,
+          assignee: c.assignee, tags: c.tags,
+          satisfaction: c.satisfaction,
+          satisfactionComment: c.satisfactionComment,
+          createdAt: c.createdAt.toISOString(),
+          updatedAt: c.updatedAt.toISOString(),
+        })),
+        tickets: tickets.map((t) => ({
+          id: t.id, title: t.title, status: t.status, priority: t.priority,
+          owner: t.owner, source: t.source,
+          createdAt: t.createdAt.toISOString(),
+          updatedAt: t.updatedAt.toISOString(),
+        })),
+        ticketCount: Number(ticketCounts[0]?.total ?? 0),
+        openTicketCount: Number(ticketCounts[0]?.open ?? 0),
+      };
+    },
+  }),
+
+  getWorkHoursStatus: defineAction({
+    description: "当前工作时间状态（访客端公开读取）：是否启用、现在是否工作时间、非工作时间提示语、今日时段与下次工作时间",
+    request: z.object({ sessionToken: sessionTokenField }),
+    response: z.object({ workHours: workHoursOut }),
+    async handler(ctx) {
+      const s = await loadSettings(ctx);
+      return { workHours: workHoursState(s) };
+    },
+  }),
+
+  listPresenceEvents: defineAction({
+    description: "坐席上下线记录（管理员）：最近状态变化明细（登录/手动/退出/强制/设置调整）与每位坐席今日在线时长汇总",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      agentName: z.string().trim().max(30).default(""),
+      limit: z.number().int().min(1).max(500).default(100),
+    }),
+    response: z.object({
+      items: z.array(z.object({
+        id: z.number(), agentName: z.string(),
+        presence: z.enum(["online", "busy", "offline"]),
+        source: z.string(), createdAt: z.string(),
+      })),
+      summary: z.array(z.object({
+        agentName: z.string(),
+        currentPresence: z.enum(["online", "busy", "offline", "none"]),
+        todayMinutes: z.number(), lastChangeAt: z.string().nullable(),
+      })),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db<typeof schema>();
+      const s = await loadSettings(ctx);
+      const rows = await db.select().from(schema.presenceEvents)
+        .where(args.agentName
+          ? eq(schema.presenceEvents.agentName, args.agentName)
+          : sql`1 = 1`)
+        .orderBy(desc(schema.presenceEvents.id)).limit(args.limit);
+      // 今日在线时长：以工作时间时区（未启用用 Asia/Shanghai）的今日零点为界，
+      // online/busy 视为在岗，区间累加；当前仍在岗的算到现在。
+      // 零点前最后一次状态单独按坐席定向取（旧实现读最近两天 5000 条
+      // 在内存算：事件量大时截断少算，零点前状态早于窗口时也误判）。
+      const tz = isValidTimezone(s.workHours.timezone) ? s.workHours.timezone : "Asia/Shanghai";
+      const now = new Date();
+      const dayStart = zonedDayStartMs(tz, now);
+      const pe = schema.presenceEvents;
+      const peCols = {
+        agentName: pe.agentName, presence: pe.presence, createdAt: pe.createdAt,
+      };
+      const todayRows = await db.select(peCols).from(pe)
+        .where(sql`${pe.createdAt} >= ${dayStart}`)
+        .orderBy(asc(pe.id)).limit(20000);
+      const beforeRows = await Promise.all(s.agents.map(async (a) => {
+        const last = (await db.select(peCols).from(pe)
+          .where(and(eq(pe.agentName, a.name), sql`${pe.createdAt} < ${dayStart}`))
+          .orderBy(desc(pe.id)).limit(1))[0];
+        return last ?? null;
+      }));
+      const byAgent = new Map<string, typeof todayRows>();
+      for (const r of todayRows) {
+        const arr = byAgent.get(r.agentName) ?? [];
+        arr.push(r);
+        byAgent.set(r.agentName, arr);
+      }
+      const summary = s.agents.map((a, i) => {
+        const events = byAgent.get(a.name) ?? [];
+        const before = beforeRows[i];
+        let minutes = 0;
+        let onSince: number | null = before && before.presence !== "offline"
+          ? dayStart : null;
+        for (const e of events) {
+          const at = e.createdAt.getTime();
+          if (e.presence !== "offline" && onSince == null) onSince = at;
+          if (e.presence === "offline" && onSince != null) {
+            minutes += (at - onSince) / 60000;
+            onSince = null;
+          }
+        }
+        if (onSince != null) minutes += (now.getTime() - onSince) / 60000;
+        const last = events[events.length - 1] ?? before;
+        return {
+          agentName: a.name, currentPresence: a.presence,
+          todayMinutes: Math.round(minutes),
+          lastChangeAt: last ? last.createdAt.toISOString() : null,
+        };
+      });
+      return {
+        items: rows.map((r) => ({
+          id: r.id, agentName: r.agentName, presence: r.presence,
+          source: r.source, createdAt: r.createdAt.toISOString(),
+        })),
+        summary,
+      };
+    },
+  }),
+
+  batchUpdateConversations: defineAction({
+    description: "会话批量操作：批量关闭或批量打标签（追加合并、去重）。权限：管理员可操作全部，普通客服只能操作自己接待的会话；逐条返回成功与失败原因，不因一条失败全批回滚。前端须二次确认防误关",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      ids: z.array(z.number().int().positive()).min(1).max(50),
+      action: z.enum(["close", "addTags"]),
+      tags: z.string().trim().max(200).default(""),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      succeeded: z.array(z.number()),
+      failed: z.array(z.object({ id: z.number(), reason: z.string() })),
+    }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const addTags = splitTagList(args.tags);
+      if (args.action === "addTags" && addTags.length === 0) {
+        throw new Error("请填写要添加的标签");
+      }
+      if (addTags.some((t) => t.length > 30)) {
+        throw new Error("单个标签最多 30 字");
+      }
+      const ids = [...new Set(args.ids)];
+      const cv = schema.conversations;
+      const rows = await db.select({
+        id: cv.id, assignee: cv.assignee, status: cv.status,
+        tags: cv.tags, isDemo: cv.isDemo,
+      }).from(cv).where(inArray(cv.id, ids));
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      const succeeded: number[] = [];
+      const failed: { id: number; reason: string }[] = [];
+      for (const id of ids) {
+        const conv = byId.get(id);
+        if (!conv) { failed.push({ id, reason: "对话不存在" }); continue; }
+        if (conv.isDemo === 1) {
+          failed.push({ id, reason: "演示会话不能批量操作" });
+          continue;
+        }
+        if (authUser.role !== "admin" && conv.assignee !== authUser.agentName) {
+          failed.push({
+            id,
+            reason: conv.assignee
+              ? `由 ${conv.assignee} 接待，只能操作自己接待的会话`
+              : "尚未分配接待客服，只能操作自己接待的会话",
+          });
+          continue;
+        }
+        // 逐条隔离失败：一条执行异常只记该条失败，不让整批抛错
+        // （旧实现中途抛错时已成功的也报失败，客服重试会重复操作）
+        try {
+          if (args.action === "close") {
+            if (conv.status === "closed") {
+              failed.push({ id, reason: "会话已关闭" });
+              continue;
+            }
+            await db.update(schema.conversations).set({
+              status: "closed", snoozedUntil: null, handledAt: null,
+              updatedAt: new Date(),
+            }).where(eq(schema.conversations.id, id));
+            await addMessage(ctx, id, "system", "对话已结束，感谢您的咨询");
+            await runCloseAi(ctx, id);
+            succeeded.push(id);
+          } else {
+            const merged = [...new Set([...splitTagList(conv.tags), ...addTags])];
+            const next = merged.join(",");
+            if (next.length > 200) {
+              failed.push({ id, reason: "标签总长度超过 200 字" });
+              continue;
+            }
+            await db.update(schema.conversations).set({
+              tags: next, updatedAt: new Date(),
+            }).where(eq(schema.conversations.id, id));
+            succeeded.push(id);
+          }
+        } catch {
+          failed.push({ id, reason: "操作失败，请单独打开该会话重试" });
+        }
+      }
+      ctx.invalidateQueries();
+      return { ok: failed.length === 0, succeeded, failed };
     },
   }),
 
@@ -6648,7 +7653,7 @@ export const Actions = {
       id: z.number(), title: z.string(), description: z.string(), contact: z.string(),
       priority: z.enum(["低", "普通", "高", "紧急"]),
       status: ticketStatusEnum,
-      conversationId: z.number().nullable(), owner: z.string(), isDemo: z.boolean(),
+      conversationId: z.number().nullable(), owner: z.string(), source: z.string(), isDemo: z.boolean(),
       sla: z.enum(["normal", "soon", "overdue"]),
       slaFirstResponseDueAt: z.string().nullable(), slaResolveDueAt: z.string().nullable(),
       slaFirstResponseAt: z.string().nullable(),
@@ -6672,7 +7677,7 @@ export const Actions = {
       }
       return { items: rows.map((r) => ({
         id: r.id, title: r.title, description: r.description, contact: r.contact,
-        priority: r.priority, status: r.status, conversationId: r.conversationId, owner: r.owner, isDemo: r.isDemo === 1,
+        priority: r.priority, status: r.status, conversationId: r.conversationId, owner: r.owner, source: r.source, isDemo: r.isDemo === 1,
         sla: ticketSlaState(r),
         slaFirstResponseDueAt: r.slaFirstResponseDueAt ? r.slaFirstResponseDueAt.toISOString() : null,
         slaResolveDueAt: r.slaResolveDueAt ? r.slaResolveDueAt.toISOString() : null,
