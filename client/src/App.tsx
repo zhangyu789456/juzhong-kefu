@@ -842,16 +842,17 @@ export function App() {
     onError: () => showToast("删除头像失败，请重试"),
   });
 
-  const nav: { key: View; label: string; icon: string; dot?: boolean }[] = [
+  const proLocked = settings ? !settings.licence.proFeatures : false;
+  const nav: { key: View; label: string; icon: string; dot?: boolean; pro?: boolean }[] = [
     { key: "workbench", label: t.navWorkbench, icon: "chat", dot: chatBadge > 0 },
-    { key: "visitors", label: t.navVisitors, icon: "eye" },
+    { key: "visitors", label: t.navVisitors, icon: "eye", pro: true },
     { key: "visitor", label: t.navVisitor, icon: "window" },
     { key: "knowledge", label: t.navKnowledge, icon: "book" },
     { key: "tickets", label: t.navTickets, icon: "ticket", dot: openTicketCount > 0 },
     { key: "customers", label: t.navCustomers, icon: "users" },
-    { key: "funds", label: "交易资金", icon: "wallet" },
+    { key: "funds", label: "交易资金", icon: "wallet", pro: true },
     { key: "stats", label: t.navStats, icon: "chart" },
-    { key: "qa", label: "质检中心", icon: "shield" },
+    { key: "qa", label: "质检中心", icon: "shield", pro: true },
     { key: "docs", label: t.navDocs, icon: "code" },
     { key: "settings", label: t.navSettings, icon: "gear" },
   ];
@@ -922,8 +923,10 @@ export function App() {
         <nav className="mt-4 flex-1 space-y-1 px-3" aria-label={t.mainNav}>
           {visibleNav.map((n) => (
             <button key={n.key} onClick={() => navigate(n.key)} aria-current={view === n.key}
-              className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-sm ${view === n.key ? "bg-white/15 font-semibold" : "text-white/70 hover:bg-white/10"}`}>
+              title={n.pro && proLocked ? "专业版功能，升级后可用" : undefined}
+              className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-sm ${view === n.key ? "bg-white/15 font-semibold" : "text-white/70 hover:bg-white/10"} ${n.pro && proLocked ? "opacity-45" : ""}`}>
               <Icon name={n.icon} size={19} />{n.label}
+              {n.pro && proLocked ? <span className="rounded-full bg-white/15 px-1.5 py-0.5 text-[10px]">专业版</span> : null}
               {n.dot ? <span aria-hidden className="ml-auto h-2 w-2 shrink-0 rounded-full bg-red-500" /> : null}
             </button>
           ))}
@@ -7944,7 +7947,7 @@ function Funds({ currentUser, toast, invalidate }: {
 }
 
 /* ---------------- 设置 ---------------- */
-type SettingsGroupKey = "basic" | "security" | "channels" | "team" | "skillGroups" | "accounts" | "quickLogin" | "members" | "sla" | "macros" | "triggers" | "tools" | "phrases" | "demo" | "update" | "blocklist";
+type SettingsGroupKey = "licence" | "basic" | "security" | "channels" | "team" | "skillGroups" | "accounts" | "quickLogin" | "members" | "sla" | "macros" | "triggers" | "tools" | "phrases" | "demo" | "update" | "blocklist";
 const SETTINGS_GROUPS: { key: SettingsGroupKey; label: string }[] = [
   { key: "basic", label: "基础与聊天窗口" },
   { key: "security", label: "个人 · 账号与安全" },
@@ -7961,8 +7964,72 @@ const SETTINGS_GROUPS: { key: SettingsGroupKey; label: string }[] = [
   { key: "demo", label: "演示数据" },
   { key: "phrases", label: "快捷话术" },
   { key: "blocklist", label: "访客黑名单" },
+  { key: "licence", label: "授权与版本" },
   { key: "update", label: "检查更新" },
 ];
+
+
+/* 授权与版本（v2.1.0）：档位/坐席/域名/维护到期只读展示，管理员粘贴
+   授权码录入；坐席上限由授权决定，设置页不再可改。 */
+function LicencePanel({ settings, toast, invalidate }: {
+  settings: Settings; toast: (t: string) => void; invalidate: () => void;
+}) {
+  const [code, setCode] = useState("");
+  const [error, setError] = useState("");
+  const lic = settings.licence;
+  const activate = useMutation({
+    mutationFn: () => api.activateLicence({ code: code.trim() }),
+    onSuccess: (r) => { toast(r.message); setCode(""); setError(""); invalidate(); },
+    onError: (e) => setError(e instanceof Error && e.message ? e.message : "授权录入失败，请核对授权码"),
+  });
+  const remove = useMutation({
+    mutationFn: () => api.removeLicence({}),
+    onSuccess: (r) => { toast(r.message); invalidate(); },
+    onError: (e) => setError(e instanceof Error && e.message ? e.message : "移除失败，请重试"),
+  });
+  const row = (label: string, value: string) => (
+    <div className="flex flex-wrap items-center gap-2 rounded-xl bg-[var(--surface2)] px-3.5 py-2.5">
+      <span className="w-24 shrink-0 text-sm font-medium">{label}</span>
+      <span className="min-w-0 flex-1 text-sm text-[var(--dim)]">{value}</span>
+    </div>
+  );
+  return (
+    <div className="space-y-2.5">
+      <p role="status" className={`rounded-xl px-3 py-2 text-sm font-medium ${
+        lic.status === "active" ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+        : lic.status === "trial" ? "bg-blue-500/10 text-blue-700 dark:text-blue-300"
+        : "bg-amber-500/10 text-amber-700 dark:text-amber-300"}`}>{lic.message}</p>
+      {row("当前档位", lic.tierLabel)}
+      {lic.customer ? row("授权客户", lic.customer) : null}
+      {row("坐席上限", lic.seatsUnlimited ? "不限（由授权决定）" : `${lic.seatLimit} 个（由授权决定，只读）`)}
+      {lic.domain ? row("绑定域名", lic.domain) : null}
+      {lic.maintenanceUntil ? row("维护到期", lic.maintenanceUntil.slice(0, 10) + (lic.maintenanceActive ? "" : "（已到期，停在线更新）")) : null}
+      {lic.status === "trial" || lic.status === "trial_expired"
+        ? row("试用剩余", lic.status === "trial" ? `${lic.trialDaysLeft} 天（全功能）` : "已结束") : null}
+      <p className="text-sm text-[var(--dim)]">
+        专业版功能：技能组转接、语音/视频通话、红包转账与交易资金、自动化触发器、实时访客监控、AI 质检与洞察。
+        {lic.proFeatures ? "当前档位已包含。" : "当前档位未包含，入口已置灰，升级专业版后可用。"}
+      </p>
+      <Field label="录入授权码">
+        <textarea aria-label="授权码" className={inputCls} rows={3} value={code}
+          placeholder="粘贴销售方签发的授权码（JZKF1.…）"
+          onChange={(e) => setCode(e.target.value)} />
+      </Field>
+      {error ? <p role="alert" className="text-sm font-medium text-[var(--danger)]">{error}</p> : null}
+      <div className="flex flex-wrap gap-2">
+        <button className={btnCls} disabled={!code.trim() || activate.isPending}
+          onClick={() => { setError(""); activate.mutate(); }}>
+          {activate.isPending ? "校验中…" : "录入并生效"}
+        </button>
+        {settings.hasLicenceCode ? (
+          <button className={ghostCls} disabled={remove.isPending} onClick={() => remove.mutate()}>
+            移除授权码
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+}
 
 /* 账号与安全（个人）：改手机号/邮箱/登录密码前先验证当前密码（服务端复验）。
    密码只存哈希；改密码后其他设备会话失效。 */
@@ -9570,6 +9637,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
     triggers: false,
     update: false,
     blocklist: false,
+    licence: false,
   };
   const dirtyGroups = SETTINGS_GROUPS.filter((g) => dirty[g.key]);
   const anyDirty = dirtyGroups.length > 0;
@@ -9867,14 +9935,14 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
               </p>
               {seatsFull && (
                 <p role="alert" className="rounded-xl bg-purple-500/10 px-3 py-2 text-sm font-medium text-purple-700 dark:text-purple-300">
-                  坐席已满：新客服能登录工作台但连不上对话。可将不在岗的客服「强制离线」腾出坐席，或调高坐席上限。
+                  坐席已满：新客服能登录工作台但连不上对话。可将不在岗的客服「强制离线」腾出坐席，或升级授权档位增加坐席。
                 </p>
               )}
               <div className="flex flex-wrap items-end gap-3">
                 <div className="w-36">
-                  <Field label="坐席上限">
-                    <input aria-label="坐席上限" type="number" min={1} max={50} className={inputCls} value={form.seatLimit}
-                      onChange={(e) => setForm({ ...form, seatLimit: Math.max(1, Math.min(50, Number(e.target.value) || 1)) })} />
+                  <Field label="坐席上限（授权决定）">
+                    <input aria-label="坐席上限" type="text" readOnly className={`${inputCls} opacity-70`}
+                      value={form.licence.seatsUnlimited ? "不限" : form.seatLimit} />
                   </Field>
                 </div>
                 <div className="w-44">
@@ -10114,6 +10182,11 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         {groupHeader("blocklist", "访客黑名单", false)}
         <p className="text-sm text-[var(--dim)]">被拦截的访客不能再发起对话或继续发消息，访客侧只看到统一提示。在工作台客户档案里拉黑；解除拦截仅管理员。</p>
         <BlocklistSettings currentUser={currentUser} toast={toast} invalidate={invalidate} />
+      </section>
+
+      <section id="settings-licence" aria-label="授权与版本" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
+        {groupHeader("licence", "授权与版本", false)}
+        <LicencePanel settings={settings} toast={toast} invalidate={invalidate} />
       </section>
 
       <section id="settings-update" aria-label="检查更新" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">

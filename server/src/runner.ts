@@ -381,8 +381,9 @@ function broadcastInvalidate() {
 }
 
 // ---------- Action 分发（与前端 ./actions 协议一致） ----------
-function makeCtx(declared: readonly PrivilegedContract[] | undefined): Ctx {
+function makeCtx(declared: readonly PrivilegedContract[] | undefined, requestHost = ""): Ctx {
   return {
+    requestHost,
     db: () => db,
     blobs,
     inference,
@@ -412,7 +413,7 @@ const READ_ONLY = new Set([
   "listTransactions", "listAfterSales", "listLedger", "exportLedgerCsv",
   "getFundsSummary",
   "listCallHistory", "getCallSignals", "searchAll",
-  "listBlocklist", "listInternalNotes",
+  "listBlocklist", "listInternalNotes", "getLicence",
 ]);
 const locks = new Map<string, Promise<unknown>>();
 function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -432,7 +433,7 @@ function lockKeyFor(actionName: string, args: any): string | null {
 }
 
 let inFlight = 0;
-async function dispatch(actionName: string, args: unknown) {
+async function dispatch(actionName: string, args: unknown, requestHost = "") {
   const def: any = (Actions as Record<string, any>)[actionName];
   if (!def || typeof def.handler !== "function" || !def.request || !def.response) {
     const err: any = new Error(`未知接口: ${actionName}`);
@@ -441,7 +442,7 @@ async function dispatch(actionName: string, args: unknown) {
   }
   const parsedArgs = def.request.parse(args ?? {});
   const key = lockKeyFor(actionName, parsedArgs);
-  const exec = () => def.handler(makeCtx(def.privileged), parsedArgs);
+  const exec = () => def.handler(makeCtx(def.privileged, requestHost), parsedArgs);
   const run = key ? withLock(key, exec) : exec();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise((_, reject) => {
@@ -1000,7 +1001,8 @@ const server = Bun.serve({
       const t0 = performance.now();
       inFlight++;
       try {
-        const data = await dispatch(actionName, body.args ?? {});
+        const requestHost = (req.headers.get("x-forwarded-host") || req.headers.get("host") || "").split(",")[0]?.trim() ?? "";
+        const data = await dispatch(actionName, body.args ?? {}, requestHost);
         const ms = performance.now() - t0;
         if (ms > 1000) log("warn", "慢动作", { action: actionName, ms: Math.round(ms) });
         return Response.json({ data }, { headers: SECURITY_HEADERS });

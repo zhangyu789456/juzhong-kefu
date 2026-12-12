@@ -6,6 +6,10 @@ import * as schema from "./schema";
 import {
 CURRENT_VERSION, UPDATE_CHECK_FAILED, fetchUpdateCheck, validateUpdateUrl,
 } from "./update-core";
+import {
+  assertProFeature, deriveLicenceState, parseLicenceCode,
+  type LicenceState, type ProFeature,
+} from "./licence-core";
 
 const channelEnum = z.enum(["网站", "公众号", "小程序", "APP", "对话链接"]);
 const statusEnum = z.enum(["bot", "waiting", "active", "closed", "snoozed"]);
@@ -147,6 +151,26 @@ const settingsSchema = z.object({
   // 微信/QQ 首次快捷登录也不能自动开通成员，管理员在成员管理里建号；
   // 开时恢复旧行为（注册即开通普通客服）。已有账号登录不受影响。
   allowOpenRegistration: z.boolean().default(false),
+  // 授权（v2.1.0）：licenceCode 只存服务端，getSettings 清空不下发；
+  // trialStartedAt 首次启动写入；licence 为每次读取时验签推导的只读状态，
+  // seatLimit 同样由授权推导，普通保存改不了（见 licence-core.ts）。
+  licenceCode: z.string().max(4000).default(""),
+  hasLicenceCode: z.boolean().default(false),
+  trialStartedAt: z.string().max(40).default(""),
+  licence: z.object({
+    status: z.enum(["trial", "trial_expired", "active", "maintenance_expired", "domain_mismatch", "invalid"]),
+    tier: z.enum(["trial", "standard", "professional", "enterprise"]),
+    tierLabel: z.string(), customer: z.string(), licenceId: z.string(),
+    seatLimit: z.number(), seatsUnlimited: z.boolean(), domain: z.string(),
+    issuedAt: z.string(), maintenanceUntil: z.string(),
+    maintenanceActive: z.boolean(), trialDaysLeft: z.number(),
+    proFeatures: z.boolean(), message: z.string(),
+  }).default({
+    status: "trial", tier: "trial", tierLabel: "试用版", customer: "",
+    licenceId: "", seatLimit: 5, seatsUnlimited: false, domain: "",
+    issuedAt: "", maintenanceUntil: "", maintenanceActive: false,
+    trialDaysLeft: 7, proFeatures: true, message: "",
+  }),
 });
 type Settings = z.infer<typeof settingsSchema>;
 
@@ -237,13 +261,22 @@ const defaultSettings: Settings = {
   },
   occupancyTimeoutMinutes: 10,
   allowOpenRegistration: false,
+  licenceCode: "",
+  hasLicenceCode: false,
+  trialStartedAt: "",
+  licence: {
+    status: "trial", tier: "trial", tierLabel: "试用版", customer: "",
+    licenceId: "", seatLimit: 5, seatsUnlimited: false, domain: "",
+    issuedAt: "", maintenanceUntil: "", maintenanceActive: false,
+    trialDaysLeft: 7, proFeatures: true, message: "",
+  },
 };
 
 /* v1.8.0：设置缓存。loadSettings 在几乎每个动作里被调用（轮询路径多次），
    原实现每次都 JSON.parse + zod 全量校验整份设置。按原始 JSON 串比对缓存，
    命中直接克隆返回；persistSettings 写入时失效。克隆防调用方就地改坏缓存。 */
 let settingsCache: { raw: string; parsed: Settings } | null = null;
-async function loadSettings(ctx: Ctx): Promise<Settings> {
+async function loadSettingsRaw(ctx: Ctx): Promise<Settings> {
   const db = ctx.db<typeof schema>();
   const rows = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
   const row = rows[0];
@@ -275,9 +308,39 @@ async function loadSettings(ctx: Ctx): Promise<Settings> {
   }
 }
 
+/* 授权推导：每次读取都重新验签，seatLimit/licence 以推导为准，
+   改设置 JSON 里的档位坐席不生效。试用起始首次读取时落库一次。 */
+let trialStartPersisting: Promise<void> | null = null;
+async function loadSettings(ctx: Ctx): Promise<Settings> {
+  const s = await loadSettingsRaw(ctx);
+  if (!s.trialStartedAt) {
+    s.trialStartedAt = new Date().toISOString();
+    if (!trialStartPersisting) {
+      const snapshot = structuredClone(s);
+      trialStartPersisting = persistSettings(ctx, snapshot)
+        .catch(() => { /* 落库失败不阻断读取，下次再试 */ })
+        .finally(() => { trialStartPersisting = null; });
+    }
+  }
+  const state = deriveLicenceState({
+    licenceCode: s.licenceCode, trialStartedAt: s.trialStartedAt,
+    host: ctx.requestHost ?? "",
+  });
+  s.licence = state;
+  s.seatLimit = state.seatLimit;
+  s.hasLicenceCode = Boolean(s.licenceCode);
+  return s;
+}
+function licenceOf(s: Settings): LicenceState { return s.licence; }
+async function requirePro(ctx: Ctx, feature: ProFeature): Promise<Settings> {
+  const s = await loadSettings(ctx);
+  assertProFeature(licenceOf(s), feature);
+  return s;
+}
+
 async function persistSettings(ctx: Ctx, s: Settings) {
   const db = ctx.db<typeof schema>();
-  const data = JSON.stringify({ ...s, hasWechatSecret: false, hasQqAppKey: false, hasAccountPassword: false, hasVerifySmsToken: false, hasVerifyEmailToken: false, payApiKey: "", hasPayApiKey: false });
+  const data = JSON.stringify({ ...s, hasWechatSecret: false, hasQqAppKey: false, hasAccountPassword: false, hasVerifySmsToken: false, hasVerifyEmailToken: false, payApiKey: "", hasPayApiKey: false, hasLicenceCode: false });
   const existing = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
   if (existing[0]) await db.update(schema.settings).set({ data }).where(eq(schema.settings.id, 1));
   else await db.insert(schema.settings).values({ id: 1, data });
@@ -2112,8 +2175,17 @@ function assertCanAccept(s: Settings) {
 }
 /* 系统内置版本清单（自有文案）：当前版本、更新时间与历史更新记录。
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
-const CURRENT_VERSION_DATE = "2026-12-11";
+const CURRENT_VERSION_DATE = "2026-12-12";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "2.1.0", date: "2026-12-12",
+    notes: [
+      "授权校验：离线 Ed25519 签名授权码绑定客户名/档位/坐席/域名/维护到期，设置「授权与版本」粘贴录入；坐席上限由授权决定只读，改设置数字不再生效",
+      "功能分档：技能组转接、通话、红包资金、触发器、实时访客、AI 质检为专业版功能，标准版入口置灰且服务端拦截；企业版不限坐席",
+      "无授权试用：全功能 5 坐席 7 天，到期后按标准版范围继续可用（不锁系统）；维护到期停在线更新、系统继续可用，续费恢复",
+      "行为变更：升级后首次启动开始 7 天试用计时，已购客户请在设置中录入授权码；坐席上限改为只读展示",
+    ],
+  },
   {
     version: "2.0.0", date: "2026-12-11",
     notes: [
@@ -4122,6 +4194,7 @@ export const Actions = {
       }
       return { settings: {
         ...s,
+        licenceCode: "", hasLicenceCode: Boolean(s.licenceCode),
         httpTools: s.httpTools.map((t) => ({ ...t, authValue: "", hasAuth: Boolean(t.authValue) })),
         wechatAppSecret: "", hasWechatSecret: Boolean(s.wechatAppSecret),
         qqAppKey: "", hasQqAppKey: Boolean(s.qqAppKey),
@@ -4178,6 +4251,11 @@ export const Actions = {
         // 更新实例 id 与黑名单由服务端管理，普通保存一律保留旧值
         updateInstanceId: prev.updateInstanceId,
         updateBlacklist: prev.updateBlacklist,
+        // 授权只经 activateLicence 修改：授权码/试用起始保留旧值，
+        // seatLimit 由授权推导，客户端传什么都不作数
+        licenceCode: prev.licenceCode, hasLicenceCode: false,
+        trialStartedAt: prev.trialStartedAt,
+        seatLimit: prev.seatLimit, licence: prev.licence,
         // 支付配置只经 savePayConfig 修改，普通保存不写入 JSON、不动三列
         payProvider: "none" as const, payMerchantId: "", payApiKey: "", hasPayApiKey: false,
         httpTools: args.settings.httpTools.map((t) => ({
@@ -4209,6 +4287,67 @@ export const Actions = {
       }
       ctx.invalidateQueries();
       return { ok: true };
+    },
+  }),
+
+
+  /* ---- 授权（v2.1.0）：离线签名授权码，坐席/档位由授权决定 ---- */
+  getLicence: defineAction({
+    description: "读取当前授权状态（档位/坐席/域名/维护到期/试用剩余），授权码本身不下发",
+    request: z.object({ sessionToken: sessionTokenField }),
+    response: z.object({
+      licence: settingsSchema.shape.licence, hasLicenceCode: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const s = await loadSettings(ctx);
+      return { licence: s.licence, hasLicenceCode: Boolean(s.licenceCode) };
+    },
+  }),
+
+  activateLicence: defineAction({
+    description: "录入授权码（管理员）：验签与域名校验通过后生效，坐席上限与功能档位随授权变化",
+    request: z.object({
+      sessionToken: sessionTokenField, code: z.string().trim().min(10).max(4000) }),
+    response: z.object({
+      ok: z.boolean(), message: z.string(), licence: settingsSchema.shape.licence,
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const parsed = parseLicenceCode(args.code);
+      if (!parsed.ok) throw new Error(parsed.message);
+      const s = await loadSettings(ctx);
+      const next = { ...s, licenceCode: args.code.trim(), avatarUrls: {} };
+      const state = deriveLicenceState({
+        licenceCode: next.licenceCode, trialStartedAt: next.trialStartedAt,
+        host: ctx.requestHost ?? "",
+      });
+      if (state.status === "domain_mismatch") throw new Error(state.message);
+      await persistSettings(ctx, next);
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `授权已生效：${state.tierLabel}，坐席${state.seatsUnlimited ? "不限" : state.seatLimit + " 个"}，维护期至 ${state.maintenanceUntil.slice(0, 10)}`,
+        licence: state,
+      };
+    },
+  }),
+
+  removeLicence: defineAction({
+    description: "移除授权码（管理员）：回到试用/标准版功能范围，数据不受影响",
+    request: z.object({ sessionToken: sessionTokenField }),
+    response: z.object({
+      ok: z.boolean(), message: z.string(), licence: settingsSchema.shape.licence,
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const s = await loadSettings(ctx);
+      await persistSettings(ctx, { ...s, licenceCode: "", avatarUrls: {} });
+      const state = deriveLicenceState({
+        licenceCode: "", trialStartedAt: s.trialStartedAt, host: ctx.requestHost ?? "",
+      });
+      ctx.invalidateQueries();
+      return { ok: true, message: "授权码已移除", licence: state };
     },
   }),
 
@@ -4460,6 +4599,15 @@ export const Actions = {
       await requireAuth(ctx, args.sessionToken);
       try {
         const s = await loadSettings(ctx);
+        if (!s.licence.maintenanceActive && s.licence.status !== "trial") {
+          return {
+            status: "error" as const, currentVersion: CURRENT_VERSION,
+            latestVersion: CURRENT_VERSION, notes: [], forced: false,
+            message: s.licence.status === "maintenance_expired"
+              ? "维护期已到期，在线更新已停止（系统继续可用），续费后恢复更新"
+              : "当前未在维护期内，在线更新不可用，录入有效授权码后恢复",
+          };
+        }
         const config = await hostUpdateConfig(ctx, s);
         if (!config.serverUrl) {
           return {
@@ -4516,6 +4664,9 @@ export const Actions = {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       try {
         const s = await loadSettings(ctx);
+        if (!s.licence.maintenanceActive && s.licence.status !== "trial") {
+          return { ok: false, message: "维护期已到期，在线更新已停止（系统继续可用），续费后恢复更新" };
+        }
         const config = await hostUpdateConfig(ctx, s);
         if (!config.serverUrl) {
           return { ok: false, message: "未配置更新服务，当前为内置版本，无法在线更新" };
@@ -4878,6 +5029,7 @@ export const Actions = {
     response: z.object({ visitors: z.array(visitorOut), onlineCount: z.number(), unchattedCount: z.number() }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
+      await requirePro(ctx, "visitorMonitor"); // 授权档位拦截（标准版置灰的服务端对应）
       const db = ctx.db<typeof schema>();
       const now = Date.now();
       await pruneOfflineVisitors(ctx, now);
@@ -4912,6 +5064,7 @@ export const Actions = {
     response: z.object({ inviteId: z.number(), alreadyInvited: z.boolean() }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken);
+      await requirePro(ctx, "visitorMonitor"); // 授权档位拦截（标准版置灰的服务端对应）
       const db = ctx.db<typeof schema>();
       const now = Date.now();
       await pruneOfflineVisitors(ctx, now);
@@ -5710,6 +5863,7 @@ export const Actions = {
     response: z.object({ item: skillGroupOut }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
+      await requirePro(ctx, "skillGroups"); // 授权档位拦截（标准版置灰的服务端对应）
       const db = ctx.db<typeof schema>();
       const dup = (await db.select({ id: schema.skillGroups.id }).from(schema.skillGroups)
         .where(eq(schema.skillGroups.name, args.name)).limit(1))[0];
@@ -5736,6 +5890,7 @@ export const Actions = {
     response: z.object({ item: skillGroupOut }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
+      await requirePro(ctx, "skillGroups"); // 授权档位拦截（标准版置灰的服务端对应）
       const db = ctx.db<typeof schema>();
       const existing = (await db.select().from(schema.skillGroups)
         .where(eq(schema.skillGroups.id, args.id)))[0];
@@ -5759,6 +5914,7 @@ export const Actions = {
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
+      await requirePro(ctx, "skillGroups"); // 授权档位拦截（标准版置灰的服务端对应）
       const db = ctx.db<typeof schema>();
       const existing = (await db.select({ id: schema.skillGroups.id }).from(schema.skillGroups)
         .where(eq(schema.skillGroups.id, args.id)))[0];
@@ -5780,6 +5936,7 @@ export const Actions = {
     response: z.object({ item: skillGroupOut }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
+      await requirePro(ctx, "skillGroups"); // 授权档位拦截（标准版置灰的服务端对应）
       const db = ctx.db<typeof schema>();
       const group = (await db.select({ id: schema.skillGroups.id, name: schema.skillGroups.name })
         .from(schema.skillGroups).where(eq(schema.skillGroups.id, args.groupId)))[0];
@@ -5804,6 +5961,7 @@ export const Actions = {
     response: z.object({ item: skillGroupOut }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
+      await requirePro(ctx, "skillGroups"); // 授权档位拦截（标准版置灰的服务端对应）
       const db = ctx.db<typeof schema>();
       const group = (await db.select({ id: schema.skillGroups.id }).from(schema.skillGroups)
         .where(eq(schema.skillGroups.id, args.groupId)))[0];
@@ -5834,6 +5992,7 @@ export const Actions = {
       if (!args.toGroup && !args.toAgent) {
         throw new Error("转接目标不能为空：请指定目标技能组或目标客服");
       }
+      if (args.toGroup) await requirePro(ctx, "skillGroups");
       const db = ctx.db<typeof schema>();
       const conv = (await db.select().from(schema.conversations)
         .where(eq(schema.conversations.id, args.conversationId)))[0];
@@ -6905,6 +7064,7 @@ export const Actions = {
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
+      await requirePro(ctx, "triggers"); // 授权档位拦截（标准版置灰的服务端对应）
       await assertTriggerTargets(ctx, args.actions);
       const db = ctx.db<typeof schema>();
       const maxRow = (await db.select({ sortOrder: schema.triggerRules.sortOrder })
@@ -6927,6 +7087,7 @@ export const Actions = {
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
+      await requirePro(ctx, "triggers"); // 授权档位拦截（标准版置灰的服务端对应）
       await assertTriggerTargets(ctx, args.actions);
       const db = ctx.db<typeof schema>();
       const existing = (await db.select().from(schema.triggerRules)
@@ -6950,6 +7111,7 @@ export const Actions = {
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
+      await requirePro(ctx, "triggers"); // 授权档位拦截（标准版置灰的服务端对应）
       const db = ctx.db<typeof schema>();
       await db.delete(schema.triggerRules).where(eq(schema.triggerRules.id, args.id));
       ctx.invalidateQueries();
@@ -7244,6 +7406,7 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
+      await requirePro(ctx, "aiQa"); // 授权档位拦截（标准版置灰的服务端对应）
       const db = ctx.db<typeof schema>();
       const row = (await db.select().from(schema.aiQuality)
         .where(eq(schema.aiQuality.conversationId, args.conversationId)))[0];
@@ -7280,6 +7443,7 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken);
+      await requirePro(ctx, "aiQa"); // 授权档位拦截（标准版置灰的服务端对应）
       const db = rawDb(ctx);
       const ownOnly = authUser.role !== "admin";
       // 高频问题按 hits 排行：模板问答被真实访客命中同样是真实使用量，不按演示标记排除
@@ -7514,6 +7678,7 @@ export const Actions = {
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken, { admin: true });
+      await requirePro(ctx, "aiQa"); // 授权档位拦截（标准版置灰的服务端对应）
       if (args.type === "random" && (args.ratio < 1 || args.ratio > 100)) {
         throw new Error("随机抽检比例须在 1-100 之间");
       }
@@ -7548,6 +7713,7 @@ export const Actions = {
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
+      await requirePro(ctx, "aiQa"); // 授权档位拦截（标准版置灰的服务端对应）
       const db = ctx.db<typeof schema>();
       await db.delete(schema.qaSampleRules).where(eq(schema.qaSampleRules.id, args.id));
       ctx.invalidateQueries();
@@ -7563,6 +7729,7 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken, { admin: true });
+      await requirePro(ctx, "aiQa"); // 授权档位拦截（标准版置灰的服务端对应）
       const db = ctx.db<typeof schema>();
       let rules = await db.select().from(schema.qaSampleRules)
         .where(eq(schema.qaSampleRules.enabled, 1)).orderBy(asc(schema.qaSampleRules.id)).limit(100);
@@ -7676,6 +7843,7 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
+      await requirePro(ctx, "aiQa"); // 授权档位拦截（标准版置灰的服务端对应）
       const fromMs = parseTimeFilter(args.from, "开始");
       const toMs = parseTimeFilter(args.to, "结束");
       const db = rawDb(ctx);
@@ -7742,6 +7910,7 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken, { admin: true });
+      await requirePro(ctx, "aiQa"); // 授权档位拦截（标准版置灰的服务端对应）
       const db = ctx.db<typeof schema>();
       const row = (await db.select().from(schema.aiQuality)
         .where(eq(schema.aiQuality.conversationId, args.conversationId)))[0];
@@ -7802,6 +7971,7 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
+      await requirePro(ctx, "aiQa"); // 授权档位拦截（标准版置灰的服务端对应）
       const fromMs = parseTimeFilter(args.from, "开始");
       const toMs = parseTimeFilter(args.to, "结束");
       // v2.0.0：走 stats_quality_agg 预聚合 + 边缘桶事实补算，
@@ -7842,6 +8012,7 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
+      await requirePro(ctx, "aiQa"); // 授权档位拦截（标准版置灰的服务端对应）
       const fromMs = parseTimeFilter(args.from, "开始");
       const toMs = parseTimeFilter(args.to, "结束");
       const LIMIT = 20000;
@@ -8640,6 +8811,7 @@ callerRole: z.enum(["visitor", "agent"]).optional(),
 }),
 response: z.object({ call: callOut}),
 async handler(ctx, args) {
+      await requirePro(ctx, "calls"); // 授权档位拦截（标准版置灰的服务端对应）
 const db = ctx.db<typeof schema>();
 const conv = (await db.select().from(schema.conversations)
 .where(eq(schema.conversations.id, args.conversationId)))[0];
@@ -8881,6 +9053,7 @@ senderRole: z.enum(["visitor", "agent"]).optional(),
 }),
 response: z.object({ transfer: chatTransferOut}),
 async handler(ctx, args) {
+      await requirePro(ctx, "funds"); // 授权档位拦截（标准版置灰的服务端对应）
 const db = ctx.db<typeof schema>();
 const conv = (await db.select().from(schema.conversations)
 .where(eq(schema.conversations.id, args.conversationId)))[0];
@@ -9068,6 +9241,7 @@ payeeAccount: z.string().trim().max(120).default(""),
 response: z.object({ ok: z.boolean(), transfer: chatTransferOut, message: z.string()}),
 async handler(ctx, args) {
 const authUser = await requireAuth(ctx, args.sessionToken, { admin: true});
+      await requirePro(ctx, "funds"); // 授权档位拦截（标准版置灰的服务端对应）
 const pay = await loadPayConfig(ctx);
 if (!payConfigured(pay)) throw new Error(PAY_NOT_CONFIGURED);
 const db = ctx.db<typeof schema>();
@@ -9163,6 +9337,7 @@ status: z.enum(["paid", "refunded", "partially_refunded", "deducted"]).default("
 response: z.object({ transaction: transactionOut}),
 async handler(ctx, args) {
 await requireAuth(ctx, args.sessionToken, { admin: true});
+      await requirePro(ctx, "funds"); // 授权档位拦截（标准版置灰的服务端对应）
 const db = ctx.db<typeof schema>();
 const orderNo = args.orderNo
 || `JZ${Date.now().toString(36).toUpperCase()}${Math.floor(Math.random() * 10000).toString().padStart(4, "0")}`;
@@ -9196,6 +9371,7 @@ afterSale: afterSaleOut.nullable(), message: z.string(),
 }),
 async handler(ctx, args) {
 const authUser = await requireAuth(ctx, args.sessionToken);
+      await requirePro(ctx, "funds"); // 授权档位拦截（标准版置灰的服务端对应）
 const db = ctx.db<typeof schema>();
 const tx = (await db.select().from(schema.transactions)
 .where(eq(schema.transactions.id, args.transactionId)))[0];
@@ -9241,6 +9417,7 @@ payeeAccount: z.string().trim().max(120).default(""),
 response: z.object({ ok: z.boolean(), afterSale: afterSaleOut, message: z.string()}),
 async handler(ctx, args) {
 const authUser = await requireAuth(ctx, args.sessionToken, { admin: true});
+      await requirePro(ctx, "funds"); // 授权档位拦截（标准版置灰的服务端对应）
 const pay = await loadPayConfig(ctx);
 if (!payConfigured(pay)) throw new Error(PAY_NOT_CONFIGURED);
 const db = ctx.db<typeof schema>();
@@ -9470,6 +9647,7 @@ chatTransferPaidCents: z.number(),
 }),
 async handler(ctx, args) {
 await requireAuth(ctx, args.sessionToken);
+      await requirePro(ctx, "funds"); // 授权档位拦截（标准版置灰的服务端对应）
 const fromMs = parseTimeFilter(args.from, "开始");
 const toMs = parseTimeFilter(args.to, "结束");
 const db = rawDb(ctx);
@@ -9571,6 +9749,7 @@ apiKey: z.string().max(4000).default(""),
 response: payConfigOut,
 async handler(ctx, args) {
 await requireAuth(ctx, args.sessionToken, { admin: true});
+      await requirePro(ctx, "funds"); // 授权档位拦截（标准版置灰的服务端对应）
 const prev = await loadPayConfig(ctx);
 let next: PayConfig;
 if (args.provider === "none") {

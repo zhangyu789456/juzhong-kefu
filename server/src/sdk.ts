@@ -39,6 +39,8 @@ export interface Ctx {
   db<T extends Record<string, unknown> = Record<string, unknown>>(): BunSQLiteDatabase<T>;
   blobs: BlobStore;
   inference: Inference;
+  /** 当前请求域名（Host 头），授权域名绑定校验用；无则为空。 */
+  requestHost?: string;
   /** 独立部署无跨客户端推送通道，前端靠轮询刷新；保留为空操作。 */
   invalidateQueries(): void;
   /** 执行本动作声明过的特权契约（未声明的契约会被拒绝）。 */

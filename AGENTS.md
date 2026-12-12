@@ -33,3 +33,4 @@
 - 质检/资金预聚合（迁移 0025）：getQualityReport/getAiInsights/listQaQueue 计数/demoSummary/getFundsSummary 读 stats_quality_*/stats_gap_agg/stats_funds_*/stats_demo_agg，触发器增量维护；任意起止时间边缘桶由 *_facts 精确补算（bucketWindow）。改口径同步改触发器/回填并跑 `scripts/test-v200.mjs` 新旧对比。
 - 备份含 blobs：默认 BACKUP_BLOBS=true，blobs 打 tar.gz 与数据库同时间戳配对，本地轮转与 S3 双对象同步；改备份流程保持未配置如实关闭、密钥不进日志/health（redactSecrets）。
 - 访客鉴权：访客侧动作（visitorSend/sendImageMessage/转账领取退回/留言工单/updateConversation 访客模式）必须带与对话绑定的 visitorToken；getVisitorToken 已签发时须出示原令牌才轮换。开放注册默认关（settings.allowOpenRegistration），注册与快捷登录自动开通都受它控制。
+- 授权校验（v2.1.0）：`server/src/licence-core.ts` 离线 Ed25519 授权码（JZKF1. 前缀），公钥内置、私钥绝不进仓库/客户包（签发 `scripts/issue-licence.mjs` 读本地私钥）；loadSettings 每次验签推导 seatLimit/licence，saveSettings 保留 licenceCode/trialStartedAt 且忽略客户端 seatLimit；专业版功能经 requirePro 服务端拦截（技能组/通话/资金/触发器/实时访客/AI质检），试用全功能 7 天、到期按标准版不锁系统；维护到期 checkUpdate/applyUpdate 停更。改档位口径同步改 licence-core 与 `scripts/test-v210-licence.mjs`。

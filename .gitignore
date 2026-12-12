@@ -19,3 +19,7 @@ data/
 *.db-shm
 
 .DS_Store
+
+# 授权签发私钥绝不入库
+licence-private.pem
+*.licence-key

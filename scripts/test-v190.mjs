@@ -425,7 +425,7 @@ async function phaseFunctional() {
   const srv = await startServer({ DATA_DIR: dir, BACKUP_ENABLED: "false" });
   try {
     const health = await (await fetch(`${srv.base}/health`)).json();
-    check("health 版本 2.0.0 / 迁移 ≥23", health.version === "2.0.0" && health.db.migrations >= 23,
+    check("health 版本 ≥2.0.0 / 迁移 ≥23", health.version >= "2.0.0" && health.db.migrations >= 23,
       JSON.stringify(health.db));
     check("未配置异地同步如实关闭", health.backup.remote.configured === false);
     const admin = await loginAdmin(srv.base);
@@ -681,8 +681,8 @@ async function phaseUpgrade() {
   srv = await startServer({ DATA_DIR: dir, BACKUP_ENABLED: "false" });
   try {
     const health = await (await fetch(`${srv.base}/health`)).json();
-    check("升级后迁移 ≥23 / 版本 2.0.0",
-      health.db.migrations >= 23 && health.version === "2.0.0");
+    check("升级后迁移 ≥23 / 版本 ≥2.0.0",
+      health.db.migrations >= 23 && health.version >= "2.0.0");
     const stats = await action(srv.base, "stats",
       { sessionToken: admin, range: "all", timeZone: "Asia/Shanghai" });
     check("回填后统计总量正确（10 真实对话，演示不计）", stats.total === 10, `total=${stats.total}`);
