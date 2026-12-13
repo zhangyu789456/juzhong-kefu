@@ -23,6 +23,15 @@ jobs:
             [IO.File]::WriteAllBytes($out, [Convert]::FromBase64String((Get-Content $_.FullName -Raw)))
             Remove-Item $_.FullName
           }
+      - name: Make unzip available for flutter-action
+        shell: pwsh
+        run: |
+          $gitUsrBin = 'C:\Program Files\Git\usr\bin'
+          if (Test-Path "$gitUsrBin\unzip.exe") {
+            $gitUsrBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          } else {
+            choco install unzip -y --no-progress
+          }
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.35.7'
