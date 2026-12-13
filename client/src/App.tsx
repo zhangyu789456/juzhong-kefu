@@ -1390,11 +1390,6 @@ function LoginPage({ status, statusLoading, onLogin }: {
           {notice && (
             <p role="status" className="mt-5 rounded-xl bg-emerald-500/10 px-3.5 py-2.5 text-sm font-medium leading-relaxed text-emerald-700 dark:text-emerald-300">{notice}</p>
           )}
-          {mode === "login" && status?.defaultPasswordActive && (
-            <p role="alert" className="mt-5 rounded-xl bg-amber-500/12 px-3.5 py-2.5 text-sm leading-relaxed text-amber-800 dark:text-amber-200">
-              {t.loginDefaultHint}
-            </p>
-          )}
 
           <div className="mt-6 space-y-4">
             {mode === "register" && (
@@ -2089,6 +2084,7 @@ async function copyText(text: string): Promise<boolean> {
 const THREAD_PAGE = 30;
 type PendingImage = { id: number; url: string; status: "sending" | "failed"; retry: () => void };
 const TRANSFER_STATUS_META: Record<ChatTransfer["status"], { label: string; tone: PillTone }> = {
+  awaiting_payment: { label: "待付款", tone: "amber" },
   pending: { label: "待领取", tone: "amber" },
   claimed: { label: "已领取 · 待打款", tone: "blue" },
   returned: { label: "已退回", tone: "gray" },
@@ -2137,6 +2133,9 @@ function TransferCard({ transfer, myRole, busy, onClaim, onReturn }: {
                 </button>
               )}
             </div>
+          )}
+          {transfer.status === "awaiting_payment" && (
+            <p className="mt-2 text-xs text-[var(--dim)]">待付款：管理员确认收款后才可领取。</p>
           )}
           {transfer.status === "claimed" && (
             <p className="mt-2 text-xs text-[var(--dim)]">已领取，等待管理员执行打款到账。</p>
@@ -2187,7 +2186,7 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
   }, [threadKey]);
   // 转账/红包的纯文本卡片消息由卡片本体替代，避免同屏重复两条
   const flowMessages = messages.filter((m) =>
-    !(transfers.length > 0 && /^(转账|红包) ¥[\d.]+ 待领取/.test(m.body)));
+    !(transfers.length > 0 && /^(转账|红包) ¥[\d.]+ (待领取|待付款)/.test(m.body)));
   type FlowItem = { at: number; msg?: Msg; transfer?: ChatTransfer };
   const flow: FlowItem[] = [
     ...flowMessages.map((m) => ({ at: new Date(m.createdAt).getTime(), msg: m })),
@@ -3885,15 +3884,21 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   // 工作台扩展 postMessage: channel=juzhong-extension, type=sendMessage
   useEffect(() => {
     const onMsg = (e: MessageEvent) => {
+      // 只认本页内扩展 iframe 发来的消息：父页面/任意网站 postMessage 一律拒绝；
+      // 且只能发给当前选中会话，防冒充已登录客服给任意访客发消息。
+      const fromExtensionFrame = Array.from(document.querySelectorAll("iframe"))
+        .some((f) => f.contentWindow === e.source);
+      if (!fromExtensionFrame) return;
       const d = e.data as { channel?: string; type?: string; conversationId?: number; text?: string } | null;
-      if (d?.channel === "juzhong-extension" && d.type === "sendMessage" && d.text && d.conversationId) {
+      if (d?.channel === "juzhong-extension" && d.type === "sendMessage" && d.text
+        && d.conversationId && d.conversationId === selected) {
         void api.agentSend({ conversationId: d.conversationId, body: d.text, agentName: currentUser.agentName })
           .then(() => { toast(t.extSent); invalidate(); });
       }
     };
     window.addEventListener("message", onMsg);
     return () => window.removeEventListener("message", onMsg);
-  }, [t, toast, invalidate]);
+  }, [t, toast, invalidate, selected, currentUser.agentName]);
 
   // 对话列表默认隐藏演示数据（可开关显示）；筛选计数只统计当前可见行
   //（演示开关 + 搜索都算在内），点哪个筛选，计数就等于列表里看到的行数
@@ -8331,7 +8336,7 @@ function Funds({ currentUser, toast, invalidate }: {
               const afterLabel = (v: string) => AFTERSALE_STATUS_META[v as AfterSale["status"]]?.label ?? v;
               const ledgerLabel = (v: string) => LEDGER_TYPE_LABEL[v as LedgerItem["refType"]] ?? v;
               const chatStatus: Record<string, string> = {
-                pending: "待领取", claimed: "已领取", returned: "已退回",
+                awaiting_payment: "待付款", pending: "待领取", claimed: "已领取", returned: "已退回",
                 expired: "已过期", paid: "已支付", failed: "失败",
               };
               const cards: { title: string; headline: string; sub: string; rows: string[] }[] = [

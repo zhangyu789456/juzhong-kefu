@@ -669,7 +669,7 @@ await db.update(schema.visitorTokens)
 .where(eq(schema.visitorTokens.id, row.id));
 }
 if (row.expiresAt.getTime() <= Date.now()) {
-await db.delete(schema.visitorTokens).where(eq(schema.visitorTokens.id, row.id));
+// 不删过期令牌行：删了 getVisitorToken 会误判“从未签发”而可枚举补发。
 throw visitorAuthError("访客通话凭证已过期，请重新开始对话");
 }
 }
@@ -3264,7 +3264,7 @@ const chatTransferOut = z.object({
   senderName: z.string(), receiverName: z.string(),
   kind: z.enum(["transfer", "redpacket"]),
   amountCents: z.number(), message: z.string(),
-  status: z.enum(["pending", "claimed", "returned", "expired", "paid", "failed"]),
+  status: z.enum(["awaiting_payment", "pending", "claimed", "returned", "expired", "paid", "failed"]),
   providerRef: z.string(), failureReason: z.string(),
   createdAt: z.string(), claimedAt: z.string().nullable(),
 });
@@ -3282,16 +3282,18 @@ function chatTransferToOut(r: ChatTransferRow): z.infer<typeof chatTransferOut> 
 const TRANSFER_EXPIRE_MS = 24 * 3600 * 1000;
 /* 24 小时未领取懒过期：置 expired、追加系统消息、账本记退回发送方。返回是否刚过期。 */
 async function expireChatTransferIfNeeded(ctx: Ctx, row: ChatTransferRow): Promise<boolean> {
-  if (row.status !== "pending" || Date.now() - row.createdAt.getTime() < TRANSFER_EXPIRE_MS) return false;
+  if ((row.status !== "pending" && row.status !== "awaiting_payment") || Date.now() - row.createdAt.getTime() < TRANSFER_EXPIRE_MS) return false;
   const db = ctx.db<typeof schema>();
   await db.update(schema.chatTransfers).set({ status: "expired" })
     .where(eq(schema.chatTransfers.id, row.id));
   const label = row.kind === "redpacket" ? "红包" : "转账";
+  const wasPaid = row.status === "pending";
   await addMessage(ctx, row.conversationId, "system",
-    `${label} ${yuanText(row.amountCents)} 超过 24 小时未领取，已退回`);
+    wasPaid ? `${label} ${yuanText(row.amountCents)} 超过 24 小时未领取，已退回`
+      : `${label} ${yuanText(row.amountCents)} 超过 24 小时未完成付款，已取消`);
   const inLedger = await latestLedger(ctx, row.kind, row.id, "in");
-  if (inLedger && inLedger.status === "pending") await setLedgerStatus(ctx, inLedger.id, "completed");
-  await addLedger(ctx, {
+  if (inLedger && inLedger.status === "pending") await setLedgerStatus(ctx, inLedger.id, wasPaid ? "completed" : "failed", wasPaid ? "" : "未收款过期取消");
+  if (wasPaid) await addLedger(ctx, {
     refType: row.kind, refId: row.id, direction: "out", amountCents: row.amountCents,
     reason: `${label}过期退回发送方`, operator: "系统", status: "completed",
   });
@@ -4043,10 +4045,10 @@ function zonedDayStartUtc(dayKeyMs: number, timeZone: string): number {
 export const Actions = {
   /* ---- 账号登录 / 注册 / 验证码 / 成员管理 ---- */
   authStatus: defineAction({
-    description: "登录页状态：品牌名、默认管理员密码是否仍未修改、验证码与微信/QQ 快捷登录开关和配置状态",
+    description: "登录页状态：品牌名、验证码与微信/QQ 快捷登录开关和配置状态（不泄露默认管理员密码是否仍有效）",
     request: z.object({}),
     response: z.object({
-      brandName: z.string(), defaultPasswordActive: z.boolean(),
+      brandName: z.string(),
       smsConfigured: z.boolean(), emailConfigured: z.boolean(),
       wechatConfigured: z.boolean(), wechatAppId: z.string(), wechatRedirectUri: z.string(),
       quickLoginWechatEnabled: z.boolean(), quickLoginQqEnabled: z.boolean(),
@@ -4056,12 +4058,8 @@ export const Actions = {
     async handler(ctx) {
       await ensureDefaultAdmin(ctx);
       const s = await loadSettings(ctx);
-      const db = ctx.db<typeof schema>();
-      const admin = (await db.select().from(schema.accounts)
-        .where(eq(schema.accounts.username, DEFAULT_ADMIN_USERNAME)))[0];
       return {
         brandName: s.brandName,
-        defaultPasswordActive: Boolean(admin && admin.mustChangePassword === 1),
         smsConfigured: Boolean(s.verifySmsUrl.trim()),
         emailConfigured: s.verifyEmailProvider === "resend"
           ? Boolean(s.verifyEmailToken && s.verifyEmailFrom.trim())
@@ -5429,7 +5427,7 @@ export const Actions = {
   }),
 
   getVisitorToken: defineAction({
-    description: "访客令牌补发/续期：老对话（从未签发过令牌）可补发一次；已有令牌时必须出示原令牌（过期也可）才能轮换新令牌，凭 conversationId 猜测无法领取他人对话的令牌",
+    description: "访客令牌续期：必须出示原令牌（过期也可）才能轮换新令牌；从未签发/凭证丢失一律拒绝，凭 conversationId 猜测无法领取他人对话的令牌，请重新开始对话",
     request: z.object({
       conversationId: z.number().int().positive(),
       visitorToken: visitorTokenField,
@@ -5442,14 +5440,13 @@ export const Actions = {
       if (!conv) throw new Error("对话不存在");
       const existing = await db.select().from(schema.visitorTokens)
         .where(eq(schema.visitorTokens.conversationId, args.conversationId));
-      if (existing.length > 0) {
-        // 已签发过：出示原令牌（哪怕已过期）证明是本人，才轮换；
-        // 无令牌/错令牌一律拒绝，堵住枚举 conversationId 领取令牌读他人对话。
-        const presented = args.visitorToken
-          ? await sha256Hex(args.visitorToken) : "";
-        if (!existing.some((t) => t.id === presented)) {
-          throw new Error("访客凭证已发放，请使用原凭证；凭证丢失请重新开始对话");
-        }
+      // 一律出示原令牌（哪怕已过期）证明是本人，才轮换；从未签发的
+      // 老对话也不补发（无法区分本人与枚举者），堵住枚举 conversationId
+      // 领取令牌读他人对话。凭证丢失请重新开始对话。
+      const presented = args.visitorToken
+        ? await sha256Hex(args.visitorToken) : "";
+      if (!existing.some((t) => t.id === presented)) {
+        throw visitorAuthError("访客凭证无效或已丢失，请重新开始对话");
       }
       return { visitorToken: await issueVisitorToken(ctx, args.conversationId) };
     },
@@ -10186,7 +10183,7 @@ return { items: rows.map(callToOut)};
 
 /* ---- 聊天内转账与红包 ---- */
 createChatTransfer: defineAction({
-description: "聊天内发转账/红包（amount 为元，红包单笔上限 200 元、转账单笔上限 5000 元）：支付渠道未配置时直接报错且不建任何记录；已配置时建待领取记录、写账本并追加会话消息卡片",
+description: "聊天内发转账/红包（amount 为元，红包单笔上限 200 元、转账单笔上限 5000 元）：支付渠道未配置时直接报错且不建任何记录；已配置时建待付款记录（awaiting_payment），管理员确认收款后才可领取，杜绝只打款不收款",
 request: z.object({
 sessionToken: sessionTokenField,
 visitorToken: visitorTokenField,
@@ -10226,17 +10223,17 @@ const senderName = role === "agent"? (authUser?.agentName?? "客服"): conv.visi
 const receiverName = role === "agent"? conv.visitorName: (conv.assignee || "客服");
 const inserted = await db.insert(schema.chatTransfers).values({
 conversationId: args.conversationId, senderRole: role, senderName, receiverName,
-kind: args.kind, amountCents, message: args.message, status: "pending",
+kind: args.kind, amountCents, message: args.message, status: "awaiting_payment",
 }).returning();
 const row = inserted[0];
 if (!row) throw new Error("创建转账失败");
 const label = args.kind === "redpacket"? "红包": "转账";
 await addLedger(ctx, {
 refType: args.kind, refId: row.id, direction: "in", amountCents,
-reason: `聊天${label}待领取`, operator: senderName, status: "pending",
+reason: `聊天${label}待付款`, operator: senderName, status: "pending",
 });
 await addMessage(ctx, args.conversationId, role,
-`${label} ${yuanText(amountCents)} 待领取${args.message? `：${args.message}`: ""}`);
+`${label} ${yuanText(amountCents)} 待付款${args.message? `：${args.message}`: ""}`);
 if (role === "agent" && authUser) await touchActivity(ctx, authUser.agentName);
 ctx.invalidateQueries();
 return { transfer: chatTransferToOut(row)};
@@ -10296,7 +10293,9 @@ if (await expireChatTransferIfNeeded(ctx, row)) {
 throw new Error(`${label}超过 24 小时未领取，已过期退回`);
 }
 if (row.status!== "pending") {
-throw new Error(row.status === "claimed" || row.status === "paid"
+throw new Error(row.status === "awaiting_payment"
+? `${label}尚未完成付款，无法领取`
+: row.status === "claimed" || row.status === "paid"
 ? `${label}已被领取`: `${label}状态已变化，无法领取`);
 }
 const claimerRole = args.claimerRole
@@ -10348,7 +10347,7 @@ const label = row.kind === "redpacket"? "红包": "转账";
 if (await expireChatTransferIfNeeded(ctx, row)) {
 throw new Error(`${label}超过 24 小时未领取，已自动过期退回`);
 }
-if (row.status!== "pending") throw new Error(`${label}已被领取或状态已变化，无法退回`);
+if (row.status!== "pending" && row.status!== "awaiting_payment") throw new Error(`${label}已被领取或状态已变化，无法退回`);
 const role = args.role?? row.senderRole;
 if (role!== row.senderRole) throw new Error(`只有发起人可以退回${label}`);
 if (role === "visitor") {
@@ -10363,14 +10362,45 @@ throw new Error(`只有发起人 ${row.senderName} 可以退回${label}`);
 const updated = await db.update(schema.chatTransfers)
 .set({ status: "returned"})
 .where(eq(schema.chatTransfers.id, row.id)).returning();
+const wasPaid = row.status === "pending";
 const inLedger = await latestLedger(ctx, row.kind, row.id, "in");
-if (inLedger && inLedger.status === "pending") await setLedgerStatus(ctx, inLedger.id, "completed");
-await addLedger(ctx, {
+if (inLedger && inLedger.status === "pending") await setLedgerStatus(ctx, inLedger.id, wasPaid ? "completed" : "failed", wasPaid ? "" : "未收款取消");
+if (wasPaid) await addLedger(ctx, {
 refType: row.kind, refId: row.id, direction: "out", amountCents: row.amountCents,
 reason: `聊天${label}退回发送方`, operator: row.senderName, status: "completed",
 });
 await addMessage(ctx, row.conversationId, "system",
 `${label} ${yuanText(row.amountCents)} 已退回`);
+ctx.invalidateQueries();
+return { transfer: chatTransferToOut(updated[0]?? row)};
+},
+}),
+
+confirmChatTransferCollection: defineAction({
+description: "管理员确认转账/红包已收款（填渠道收款交易号 collectionRef）：awaiting_payment 置 pending 待领取、入账账本置 completed；未确认收款不可领取、不可打款",
+request: z.object({
+sessionToken: sessionTokenField,
+transferId: z.number().int().positive(),
+collectionRef: z.string().trim().min(1, "请填写渠道收款交易号").max(120),
+}),
+response: z.object({ transfer: chatTransferOut}),
+async handler(ctx, args) {
+const authUser = await requireAuth(ctx, args.sessionToken, { admin: true});
+await requirePro(ctx, "funds");
+const db = ctx.db<typeof schema>();
+const row = (await db.select().from(schema.chatTransfers)
+.where(eq(schema.chatTransfers.id, args.transferId)))[0];
+if (!row) throw new Error("转账记录不存在");
+const label = row.kind === "redpacket"? "红包": "转账";
+if (await expireChatTransferIfNeeded(ctx, row)) throw new Error(`${label}已过期取消，无法确认收款`);
+if (row.status!== "awaiting_payment") throw new Error(`${label}状态已变化，无法确认收款`);
+const updated = await db.update(schema.chatTransfers)
+.set({ status: "pending", providerRef: args.collectionRef})
+.where(eq(schema.chatTransfers.id, row.id)).returning();
+const inLedger = await latestLedger(ctx, row.kind, row.id, "in");
+if (inLedger) await setLedgerStatus(ctx, inLedger.id, "completed");
+await addMessage(ctx, row.conversationId, "system",
+`${label} ${yuanText(row.amountCents)} 已付款，待领取（确认人 ${authUser.agentName}）`);
 ctx.invalidateQueries();
 return { transfer: chatTransferToOut(updated[0]?? row)};
 },
@@ -10397,6 +10427,10 @@ const label = row.kind === "redpacket"? "红包": "转账";
 if (row.status!== "claimed" && row.status!== "failed") {
 throw new Error(row.status === "paid"
 ? `${label}已打款完成`: `${label}尚未被领取，无法打款`);
+}
+const collectedLedger = await latestLedger(ctx, row.kind, row.id, "in");
+if (!collectedLedger || collectedLedger.status!== "completed") {
+throw new Error(`${label}尚未确认收款，禁止打款`);
 }
 const outLedger = await latestLedger(ctx, row.kind, row.id, "out");
 const ledgerId = outLedger && outLedger.status!== "completed"

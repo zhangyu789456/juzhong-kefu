@@ -42,3 +42,5 @@
 - v2.3.1 修复：visitorToken 缺失/伪造/过期经 visitorAuthError 带 status=401（runner 透传 e.status），不要退回普通 Error 变成 500；首份备份无历史备份时启动后 1 秒生成；package-lock.json 已 gitignore（包管理器为 bun，锁文件 bun.lock 入库）。
 
 - LiveKit 通话（v2.4.0）：`server/src/livekit.ts` 读 `.env` LIVEKIT_URL/API_KEY/API_SECRET（三项全填或全不填，密钥永不下发/日志），`getLiveKitToken` 鉴权同通话动作、令牌限定单房间 2 小时；前端 `livekit-client` 动态加载，配置了走 SFU/TURN、未配或连接失败回退 P2P。改口径跑 `scripts/test-livekit.mjs`。
+
+- 高危安全（v2.4.1）：工作台 frame-ancestors 'self'/XFO SAMEORIGIN，扩展 postMessage 只认本页 iframe 且限当前会话；转账 awaiting_payment→管理员 confirmChatTransferCollection 确认收款→pending 可领取，未收款禁止打款；authStatus 不泄露默认口令状态；getVisitorToken 必须出示原令牌、过期行不删。改口径跑 `scripts/test-v241-security.mjs`。

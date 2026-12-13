@@ -411,7 +411,7 @@ export const chatTransfers = sqliteTable("chat_transfers", {
   kind: text("kind", { enum: ["transfer", "redpacket"] }).notNull().default("transfer"),
   amountCents: integer("amount_cents").notNull(),
   message: text("message").notNull().default(""),
-  status: text("status", { enum: ["pending", "claimed", "returned", "expired", "paid", "failed"] })
+  status: text("status", { enum: ["awaiting_payment", "pending", "claimed", "returned", "expired", "paid", "failed"] })
     .notNull().default("pending"),
   providerRef: text("provider_ref").notNull().default(""),
   failureReason: text("failure_reason").notNull().default(""),

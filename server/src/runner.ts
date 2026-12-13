@@ -885,9 +885,11 @@ const STATIC_MIME: Record<string, string> = {
 const SECURITY_HEADERS = {
   "x-content-type-options": "nosniff",
   "referrer-policy": "strict-origin-when-cross-origin",
-  // 通话需要同源摄像头/麦克风；定位等一律关。未加 X-Frame-Options/CSP
-  // frame-ancestors，避免破坏 SDK 在客户站点的嵌入。
+  // 通话需要同源摄像头/麦克风；定位等一律关。工作台禁止被任意网站
+  // iframe 嵌入（SDK 在客户站点内运行、不嵌本页），防冒充客服发消息。
   "permissions-policy": "camera=(self), microphone=(self), geolocation=()",
+  "x-frame-options": "SAMEORIGIN",
+  "content-security-policy": "frame-ancestors 'self'",
 };
 function serveFile(file: string, immutable: boolean): Response {
   const ext = extname(file).toLowerCase();
