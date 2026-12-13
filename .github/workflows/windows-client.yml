@@ -1,0 +1,55 @@
+name: Windows desktop client
+
+on:
+  push:
+    paths:
+      - 'desktop-client/**'
+      - '.github/workflows/windows-client.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Decode binary assets (stored as base64 text)
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path desktop-client -Recurse -Filter *.b64 | ForEach-Object {
+            $out = $_.FullName -replace '\.b64$',''
+            [IO.File]::WriteAllBytes($out, [Convert]::FromBase64String((Get-Content $_.FullName -Raw)))
+            Remove-Item $_.FullName
+          }
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.35.7'
+          channel: stable
+          cache: true
+      - name: Build Windows release
+        working-directory: desktop-client
+        run: |
+          flutter config --enable-windows-desktop
+          flutter pub get
+          flutter build windows --release
+      - name: Package zip
+        shell: pwsh
+        run: |
+          $src = 'desktop-client/build/windows/x64/runner/Release'
+          if (-not (Test-Path "$src/juzhong_kefu.exe")) { throw 'juzhong_kefu.exe not found' }
+          Compress-Archive -Path "$src/*" -DestinationPath 'juzhong-kefu-windows-0.6.0.zip' -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: juzhong-kefu-windows-0.6.0
+          path: juzhong-kefu-windows-0.6.0.zip
+      - name: Publish to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = 'windows-v0.6.0'
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) { gh release create $tag --title '聚众客服 Windows 客户端 v0.6.0' --notes '解压运行 juzhong_kefu.exe，服务器填 https://juzhong-kefu-production.up.railway.app' }
+          gh release upload $tag juzhong-kefu-windows-0.6.0.zip --clobber
