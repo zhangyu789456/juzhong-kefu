@@ -11,7 +11,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 class AppConfig {
   AppConfig._(this._prefs);
 
-  static const _kServerUrl = 'server_url';
+  /// 内置服务器地址：不向用户展示、不可修改，只输账号密码登录。
+  static const builtinServerUrl =
+      'https://juzhong-kefu-production.up.railway.app';
   static const _kRememberMe = 'remember_me';
   static const _kLastUsername = 'last_username';
 
@@ -22,20 +24,13 @@ class AppConfig {
     return AppConfig._(prefs);
   }
 
-  /// 服务器地址，例如 https://kefu.example.com（不带末尾斜杠）。
-  /// 未配置时为 null，启动时应先跳服务器设置页。
-  String? get serverUrl {
-    final raw = _prefs.getString(_kServerUrl)?.trim();
-    if (raw == null || raw.isEmpty) return null;
-    return raw.endsWith('/')
-        ? raw.substring(0, raw.length - 1)
-        : raw;
-  }
+  /// 服务器地址已内置隐藏，忽略历史本地保存值。
+  String? get serverUrl => builtinServerUrl;
 
-  Future<bool> saveServerUrl(String url) =>
-      _prefs.setString(_kServerUrl, url.trim());
+  /// 兼容旧调用：地址不可改，保存/清除均无操作。
+  Future<bool> saveServerUrl(String url) async => true;
 
-  Future<bool> clearServerUrl() => _prefs.remove(_kServerUrl);
+  Future<bool> clearServerUrl() async => true;
 
   bool get rememberMe => _prefs.getBool(_kRememberMe) ?? false;
 

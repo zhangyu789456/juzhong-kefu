@@ -3,7 +3,7 @@ description: "聚众客服 Flutter 原生桌面客户端（桌面端优先，Lin
 # 内部产品，不发布到 pub.dev。
 publish_to: 'none'
 
-version: 0.6.0+6
+version: 0.7.0+7
 
 environment:
   sdk: ^3.9.2

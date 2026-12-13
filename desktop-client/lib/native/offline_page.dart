@@ -122,14 +122,6 @@ class OfflinePage extends StatelessWidget {
                   child: const Text('立即重试'),
                 ),
               ),
-              const SizedBox(height: 12),
-              SizedBox(
-                width: double.infinity,
-                child: FilledButton.tonal(
-                  onPressed: onChangeServer,
-                  child: const Text('更换服务器地址'),
-                ),
-              ),
             ],
           ),
         ),

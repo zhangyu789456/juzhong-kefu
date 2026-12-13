@@ -16,7 +16,6 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import '../../api/api_client.dart';
-import '../../api/token_storage.dart';
 import '../../config/app_config.dart';
 import '../../models/models.dart';
 import '../../state/auth_state.dart';
@@ -79,7 +78,6 @@ class _AccountSettingsPanelState extends State<AccountSettingsPanel> {
   bool _twoFactor = false;
   bool _busy = false;
 
-  late final TextEditingController _serverUrlController;
   late final TextEditingController _smsUrlController;
   late final TextEditingController _smsTokenController;
   late final TextEditingController _smsTemplateController;
@@ -92,9 +90,6 @@ class _AccountSettingsPanelState extends State<AccountSettingsPanel> {
   void initState() {
     super.initState();
     final d = widget.draft;
-    _serverUrlController = TextEditingController(
-      text: widget.auth.baseUrl,
-    );
     _smsUrlController = TextEditingController(text: asString(d['verifySmsUrl']));
     _smsTokenController = TextEditingController();
     _smsTemplateController = TextEditingController(
@@ -116,7 +111,6 @@ class _AccountSettingsPanelState extends State<AccountSettingsPanel> {
 
   @override
   void dispose() {
-    _serverUrlController.dispose();
     _smsUrlController.dispose();
     _smsTokenController.dispose();
     _smsTemplateController.dispose();
@@ -683,48 +677,6 @@ class _AccountSettingsPanelState extends State<AccountSettingsPanel> {
     }
   }
 
-  // ==================== 服务器地址 ====================
-
-  Future<void> _changeServerUrl() async {
-    final url = _serverUrlController.text.trim();
-    if (url.isEmpty || url == widget.auth.baseUrl) return;
-    final uri = Uri.tryParse(url);
-    if (uri == null ||
-        !uri.hasScheme ||
-        !uri.hasAuthority ||
-        (uri.scheme != 'https' && uri.scheme != 'http')) {
-      showSettingsSnackBar(context, '地址格式不正确，例如 https://kefu.example.com', isError: true);
-      return;
-    }
-    setState(() => _busy = true);
-    try {
-      final client = ApiClient(
-        baseUrl: url,
-        tokenStorage: InMemoryTokenStorage(),
-      );
-      final info = await client.checkHealth();
-      client.close();
-      if (!mounted) return;
-      final confirmed = await showConfirmDialog(
-        context,
-        title: '更换服务器地址',
-        content:
-            '检测通过：服务端版本 ${info.version}。更换服务器地址后将退出登录，需要用新服务器的账号重新登录。确定更换吗？',
-        confirmLabel: '更换并重新登录',
-        danger: true,
-      );
-      if (confirmed != true) return;
-      await widget.config.saveServerUrl(url);
-      await widget.auth.logout();
-      widget.onNeedLogin();
-    } on ApiException catch (e) {
-      if (!mounted) return;
-      showSettingsSnackBar(context, e.message, isError: true);
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
   Future<void> _logout() async {
     final confirmed = await showConfirmDialog(
       context,
@@ -1004,28 +956,6 @@ class _AccountSettingsPanelState extends State<AccountSettingsPanel> {
             ],
           ),
         ],
-        const SizedBox(height: 16),
-        SettingsSectionCard(
-          title: '服务器地址',
-          subtitle: '更换地址后将退出登录，需要用新服务器的账号重新登录。',
-          children: [
-            TextFormField(
-              controller: _serverUrlController,
-              decoration: const InputDecoration(
-                labelText: '服务器地址',
-                prefixIcon: Icon(Icons.dns_outlined),
-              ),
-            ),
-            const SizedBox(height: 12),
-            Align(
-              alignment: Alignment.centerRight,
-              child: ElevatedButton(
-                onPressed: _busy ? null : _changeServerUrl,
-                child: const Text('检测并更换服务器'),
-              ),
-            ),
-          ],
-        ),
         const SizedBox(height: 16),
         Align(
           alignment: Alignment.centerRight,

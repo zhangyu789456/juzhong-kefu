@@ -805,8 +805,7 @@ class _LoginPageState extends State<LoginPage> {
   @override
   @override
   Widget build(BuildContext context) {
-    // QQ/微信式简洁登录：小窗居中白卡，顶部圆形头像，服务器设置
-    // 收进右上角齿轮，不占登录主界面。
+    // 只输账号密码登录，服务器地址内置隐藏。
     return Scaffold(
       body: Container(
         decoration: const BoxDecoration(
@@ -818,18 +817,6 @@ class _LoginPageState extends State<LoginPage> {
         ),
         child: Stack(
           children: [
-            Positioned(
-              top: 8,
-              right: 8,
-              child: IconButton(
-                tooltip: '服务器设置',
-                icon: const Icon(
-                  Icons.settings_outlined,
-                  color: AppColors.textSecondary,
-                ),
-                onPressed: widget.onGoSetup,
-              ),
-            ),
             Center(
               child: SingleChildScrollView(
                 padding: const EdgeInsets.symmetric(

@@ -39,13 +39,12 @@ import 'native/update_service.dart';
 import 'state/auth_state.dart';
 import 'theme/app_theme.dart';
 import 'ui/login_page.dart';
-import 'ui/server_setup_page.dart';
 import 'ui/settings/local_preferences.dart';
 import 'ui/settings/settings_widgets.dart';
 import 'ui/workbench_page.dart';
 
 /// 应用内页面（骨架阶段用最简单的状态切换做路由，后续可换 go_router）。
-enum AppScreen { serverSetup, login, workbench }
+enum AppScreen { login, workbench }
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -129,9 +128,7 @@ class _JuzhongAppState extends State<JuzhongApp> {
     _auth = widget.auth;
     _native = widget.native;
     // 未配服务器地址先去设置页，否则接线原生服务并尝试恢复会话。
-    _screen = widget.config.serverUrl == null
-        ? AppScreen.serverSetup
-        : AppScreen.login;
+    _screen = AppScreen.login;
     if (_native != null && _auth != null) {
       _wireNative(_native!);
       _bootWithServer();
@@ -274,33 +271,6 @@ class _JuzhongAppState extends State<JuzhongApp> {
     }
   }
 
-  /// 建共享服务（服务器设置页保存地址后调用；只建一次）。
-  Future<void> _ensureServices(String serverUrl) async {
-    if (_auth != null && _native != null) return;
-    final auth = AuthState.create(baseUrl: serverUrl);
-    final native = NativeService(
-      settings: await NativeSettings.load(),
-      updateService: DesktopUpdateService(auth.api),
-    );
-    _auth = auth;
-    _native = native;
-    _wireNative(native);
-  }
-
-  /// 换服务器地址后重建共享服务（旧 NativeService 先销毁，
-  /// 旧 AuthState 的令牌不跨地址复用；重建后尝试恢复会话）。
-  Future<void> _rebuildServices(String serverUrl) async {
-    final oldNative = _native;
-    _native = null;
-    _auth = null;
-    _connectivity = null;
-    _wasOnline = false;
-    await oldNative?.dispose();
-    await _ensureServices(serverUrl);
-    if (!mounted) return;
-    _bootWithServer();
-  }
-
   void _onLoggedIn() {
     _native?.setUpdateAdmin(_auth?.isAdmin ?? false);
     _go(AppScreen.workbench);
@@ -333,30 +303,14 @@ class _JuzhongAppState extends State<JuzhongApp> {
               onRetry: () {
                 unawaited(native?.connectivityMonitor?.retryNow());
               },
-              onChangeServer: () => _go(AppScreen.serverSetup),
+              onChangeServer: () {},
             )
           : switch (_screen) {
-              AppScreen.serverSetup => ServerSetupPage(
-                config: widget.config,
-                onSaved: () {
-                  final url = widget.config.serverUrl;
-                  if (url == null || url.isEmpty) return;
-                  if (_auth == null) {
-                    unawaited(
-                      _ensureServices(url).then((_) {
-                        if (mounted) _bootWithServer();
-                      }),
-                    );
-                  } else {
-                    unawaited(_rebuildServices(url));
-                  }
-                },
-              ),
               AppScreen.login => LoginPage(
                 config: widget.config,
                 authState: auth,
                 onLoggedIn: _onLoggedIn,
-                onGoSetup: () => _go(AppScreen.serverSetup),
+                onGoSetup: () {},
               ),
               AppScreen.workbench => WorkbenchPage(
                 config: widget.config,
