@@ -927,7 +927,7 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
       </div>
       <a class="btn btn-white" href="https://github.com/zhangyu789456/juzhong-kefu" target="_blank" rel="noopener">前往 GitHub 获取</a>
     </div>
-    <p class="disclaimer">说明：桌面客户端核心功能已完成，Windows / macOS 安装包打包发布中；iOS 版工程已准备，待签名上架。安卓 App 已有安装包，连接自己的服务器使用。</p>
+    <p class="disclaimer">说明：桌面客户端核心功能已完成，Windows 测试版已发布，macOS 安装包打包发布中；iOS 版工程已准备，待签名上架。安卓 App 已有安装包，连接自己的服务器使用。</p>
   </div></section>
 </div>
 
@@ -1132,7 +1132,7 @@ var SOLUTIONS=[
 ];
 
 var DOWNLOADS=[
- {icon:'monitor',name:'Windows',desc:'原生桌面客户端：托盘常驻、未读角标、全局快捷键。',status:'安装包打包中',pill:'amber',cta:'敬请期待',href:null},
+ {icon:'monitor',name:'Windows',desc:'原生桌面客户端：托盘常驻、未读角标、全局快捷键。解压后运行 juzhong_kefu.exe，首次填写服务器地址。',status:'v0.6.0 测试版',pill:'green',cta:'下载 Windows 版',href:'https://github.com/zhangyu789456/juzhong-kefu/releases/download/windows-v0.6.0/juzhong-kefu-windows-0.6.0.zip'},
  {icon:'monitor',name:'macOS',desc:'原生桌面客户端，连接自己的服务器使用。',status:'安装包打包中',pill:'amber',cta:'敬请期待',href:null},
  {icon:'mobile',name:'iOS',desc:'移动端 App 工程已准备，待签名上架。',status:'待上架',pill:'grey',cta:'敬请期待',href:null},
  {icon:'mobile',name:'Android',desc:'安卓 App 已有安装包，填服务器地址即连自家系统，未读本地通知。',status:'已有安装包',pill:'teal',cta:'联系获取 / 看仓库',href:'https://github.com/zhangyu789456/juzhong-kefu'}
@@ -1143,7 +1143,7 @@ var FAQS=[
  ['升级新版本麻烦吗？数据会丢吗？','不麻烦。在服务器上执行 git pull、安装依赖、构建、重启四步即可；数据目录保持不动，数据库迁移会自动执行。系统也内置带签名校验的在线更新机制，失败自动回滚。'],
  ['微信 / QQ 登录、短信、支付能直接用吗？','入口和配置都已做好，但需要填入你自己申请的 AppID、AppSecret 等凭据才能真正开通——这是各平台的规则。未配置时系统会明确提示，不会假装可用。'],
  ['AI 回复需要自己准备什么？','在后台配置 AI 模型，并把产品资料以 txt、md、docx 或 pdf 导入知识库。AI 依据你的资料作答并标注出处，答不上来时自动转人工。'],
- ['客服能在手机和电脑上用吗？','可以。除了 Web 工作台，还有原生桌面客户端（托盘常驻、未读提醒、全局快捷键）和安卓 App（连接自己的服务器、未读通知），三端数据互通。Windows / macOS 安装包打包中，iOS 待上架。'],
+ ['客服能在手机和电脑上用吗？','可以。除了 Web 工作台，还有原生桌面客户端（托盘常驻、未读提醒、全局快捷键）和安卓 App（连接自己的服务器、未读通知），三端数据互通。Windows 测试版可下载，macOS 安装包打包中，iOS 待上架。'],
  ['账号安全怎么保障？','密码加盐哈希存储，连续输错 5 次锁定 15 分钟；管理员与普通客服分权，普通客服只能处理自己的会话；成员停用、强制下线、操作日志一应俱全。'],
  ['价格怎么算？','一次性授权费：标准版 9,800 元（5 坐席）、专业版 19,800 元（20 坐席）、企业版 39,800 元（不限坐席），首年维护免费，次年起维护费为授权价的 15%。AI 额度包 99 / 299 / 699 元可选，自备模型接口不收。部署服务 1,500 元/次。可先免费试用。']
 ];

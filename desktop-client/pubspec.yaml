@@ -1,0 +1,76 @@
+name: juzhong_kefu
+description: "聚众客服 Flutter 原生桌面客户端（桌面端优先，Linux / Windows / macOS）。"
+# 内部产品，不发布到 pub.dev。
+publish_to: 'none'
+
+version: 0.6.0+6
+
+environment:
+  sdk: ^3.9.2
+  flutter: '>=3.35.0'
+
+# 依赖说明：
+# - 本项目绝不内嵌网页：禁止 webview_flutter 及一切 WebView 相关依赖。
+# - 网络层只用 http；本地配置用 shared_preferences；敏感 token 用
+#   flutter_secure_storage；窗口/托盘/通知用 window_manager /
+#   tray_manager / local_notifier（Linux 均可用）。
+dependencies:
+  flutter:
+    sdk: flutter
+
+  cupertino_icons: ^1.0.8
+
+  # 网络：服务端全部走 POST /actions（见 API.md），另有 GET /health。
+  http: ^1.2.0
+  # 轻量本地配置：服务器地址、登录记忆、窗口偏好等。
+  shared_preferences: ^2.3.0
+  # 敏感信息（session token）：系统钥匙串 / 加密存储。
+  flutter_secure_storage: ^9.0.0
+  # 桌面窗口管理：尺寸、置顶、隐藏到托盘等。
+  window_manager: ^0.4.0
+  # 系统托盘图标与菜单。
+  tray_manager: ^0.5.0
+  # 本地通知（新消息提醒），Linux 可用。
+  local_notifier: ^0.1.0
+  # 全局快捷键（唤出主窗口，默认 Ctrl+Alt+J，可自定义）。
+  # 只能用 0.2.2：0.3.0+ 要求 Dart 3.13+/Flutter 3.47+，本项目是
+  # Flutter 3.35.7；Linux 需 keybinder-3.0（构建装 libkeybinder-3.0-dev，
+  # 目标机装 libkeybinder-3.0-0，见 README 环境要求）。
+  hotkey_manager: ^0.2.2
+  # 打开外部链接（更新失败时“下载安装包覆盖安装”的退路：打开下载地址）。
+  url_launcher: ^6.3.0
+  # 应用目录（日志、下载、缓存位置）。
+  path_provider: ^2.1.0
+  # 选择文件（上传附件、导入知识库文档等），Linux 可用。
+  file_picker: ^8.0.0
+  # 选择图片（头像上传等），Linux 可用（image_picker_linux）。
+  image_picker: ^1.1.0
+  # WebRTC 音视频（通话）：Linux 可构建已验证，见
+  # lib/ui/call/WEBRTC-SETUP.md；真机采集未验证，界面须明确标注。
+  flutter_webrtc: ^1.7.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
+
+  assets:
+    - assets/images/mascot-main.png
+    - assets/images/wechat-logo.png
+    - assets/images/qq-logo.png
+    - assets/images/redpacket-cover.png
+    - assets/images/emoji-hello.png
+    - assets/images/emoji-happy.png
+    - assets/images/emoji-ok.png
+    - assets/images/emoji-thanks.png
+    - assets/images/emoji-sorry.png
+    - assets/images/emoji-thinking.png
+    - assets/images/emoji-confused.png
+    - assets/images/emoji-cheering.png
+    - assets/images/emoji-bye.png
+    - assets/images/emoji-love.png
+    - assets/images/emoji-working.png
+    - assets/images/emoji-goodnight.png

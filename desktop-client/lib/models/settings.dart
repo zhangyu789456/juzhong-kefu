@@ -1,0 +1,594 @@
+/// 设置模型（API.md §2.10 settingsSchema）。
+///
+/// getSettings / saveSettings 的 settings 对象。saveSettings 只接受
+/// 完整对象整包提交（见 API.md §3.3）。
+///
+/// 缺字段说明（本模型未 1:1 全量复刻 settingsSchema，省略的字段
+/// 均为客户端用不到或服务端内部管理的字段，提交 saveSettings 时
+/// 调用方应以 getSettings 回读的完整对象为底叠加修改后提交，
+/// 不要用本模型 toJson() 拼一个“全新”对象去覆盖）：
+/// - 未建模：avatarOverrides（只能经 setAvatar/removeAvatar 修改，
+///   saveSettings 保留旧值；回读的 avatarUrls 已单独建模）、
+///   updateInstanceId 与 updateBlacklist（服务端管理，普通保存保留旧值）。
+/// - 秘密字段只留 hasXxx 标记、不存明文：wechatAppSecret、qqAppKey、
+///   accountPasswordHash、verifySmsToken、verifyEmailToken、payApiKey
+///   回读时一律清空、只给 has* 标记；toJson() 里这些字段固定输出空串，
+///   服务端保留旧值——客户端不要把回读到的空串当成“用户清空了密钥”
+///   再主动提交覆盖（服务端已做保留，但客户端不要主动传空去“清除”）。
+/// - pay* 三列（payProvider / payMerchantId / payApiKey）只能经
+///   getPayConfig / savePayConfig 修改，saveSettings 保留旧值；
+///   本模型只保留只读的渠道与打码商户号展示字段。
+/// - accountPasswordHash 只能经账号安全专用动作修改，
+///   saveSettings 保留旧值。
+library;
+
+import 'json_helpers.dart';
+
+/// 接入渠道开关（channels 项）。
+class ChannelSetting {
+  /// 渠道名：网站 / 公众号 / 小程序 / APP / 对话链接。
+  final String name;
+  final bool enabled;
+
+  const ChannelSetting({this.name = '', this.enabled = true});
+
+  factory ChannelSetting.fromJson(Map<String, dynamic> json) {
+    return ChannelSetting(
+      name: asString(json['name']),
+      enabled: asBool(json['enabled'], true),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {'name': name, 'enabled': enabled};
+}
+
+/// 坐席（settings.agents 项）。
+class AgentSetting {
+  final String name;
+
+  /// 所属技能组名。
+  final String group;
+  final bool online;
+
+  /// 关联账号（≤40 字，默认 ""）。
+  final String account;
+
+  /// 在线状态：online / busy / offline。
+  final String presence;
+  final bool enabled;
+
+  /// 同时接待上限 1–50，默认 5。
+  final int capacity;
+
+  const AgentSetting({
+    this.name = '',
+    this.group = '',
+    this.online = false,
+    this.account = '',
+    this.presence = 'offline',
+    this.enabled = true,
+    this.capacity = 5,
+  });
+
+  factory AgentSetting.fromJson(Map<String, dynamic> json) {
+    return AgentSetting(
+      name: asString(json['name']),
+      group: asString(json['group']),
+      online: asBool(json['online']),
+      account: asString(json['account']),
+      presence: asString(json['presence'], 'offline'),
+      enabled: asBool(json['enabled'], true),
+      capacity: asInt(json['capacity'], 5),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'name': name,
+    'group': group,
+    'online': online,
+    'account': account,
+    'presence': presence,
+    'enabled': enabled,
+    'capacity': capacity,
+  };
+}
+
+/// AI HTTP 工具参数（httpTools[].params 项）。
+class HttpToolParam {
+  final String name;
+
+  /// 类型：string / number / boolean / array。
+  final String type;
+
+  /// 来源：ai / system。
+  final String source;
+
+  /// 系统变量名（source=system 时有效）。
+  final String systemVar;
+  final String description;
+
+  const HttpToolParam({
+    this.name = '',
+    this.type = 'string',
+    this.source = 'ai',
+    this.systemVar = '',
+    this.description = '',
+  });
+
+  factory HttpToolParam.fromJson(Map<String, dynamic> json) {
+    return HttpToolParam(
+      name: asString(json['name']),
+      type: asString(json['type'], 'string'),
+      source: asString(json['source'], 'ai'),
+      systemVar: asString(json['systemVar']),
+      description: asString(json['description']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'name': name,
+    'type': type,
+    'source': source,
+    'systemVar': systemVar,
+    'description': description,
+  };
+}
+
+/// AI HTTP 工具（settings.httpTools 项，最多 20 个）。
+class HttpTool {
+  final String id;
+  final String name;
+  final String description;
+  final String url;
+
+  /// 方法：GET / POST / PUT / PATCH / DELETE。
+  final String method;
+
+  /// 鉴权方式：none / apiKey / bearer。
+  final String authType;
+
+  /// 鉴权值（回读时若服务端清洗则为空；本模型不主动持久化明文，
+  /// 提交时按 getSettings 回读值原样带回）。
+  final String authValue;
+
+  /// 是否存有鉴权值（标记）。
+  final bool hasAuth;
+  final List<HttpToolParam> params;
+  final bool enabled;
+
+  const HttpTool({
+    this.id = '',
+    this.name = '',
+    this.description = '',
+    this.url = '',
+    this.method = 'GET',
+    this.authType = 'none',
+    this.authValue = '',
+    this.hasAuth = false,
+    this.params = const [],
+    this.enabled = true,
+  });
+
+  factory HttpTool.fromJson(Map<String, dynamic> json) {
+    return HttpTool(
+      id: asString(json['id']),
+      name: asString(json['name']),
+      description: asString(json['description']),
+      url: asString(json['url']),
+      method: asString(json['method'], 'GET'),
+      authType: asString(json['authType'], 'none'),
+      authValue: asString(json['authValue']),
+      hasAuth: asBool(json['hasAuth']),
+      params: asMapList(
+        json['params'],
+      ).map((m) => HttpToolParam.fromJson(m)).toList(),
+      enabled: asBool(json['enabled'], true),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'name': name,
+    'description': description,
+    'url': url,
+    'method': method,
+    'authType': authType,
+    'authValue': authValue,
+    'hasAuth': hasAuth,
+    'params': params.map((p) => p.toJson()).toList(),
+    'enabled': enabled,
+  };
+}
+
+/// 单个优先级的 SLA 时限（小时）。
+class SlaLevel {
+  final int firstResponseHours;
+  final int resolveHours;
+
+  const SlaLevel({this.firstResponseHours = 8, this.resolveHours = 24});
+
+  factory SlaLevel.fromJson(Map<String, dynamic> json) {
+    return SlaLevel(
+      firstResponseHours: asInt(json['firstResponseHours'], 8),
+      resolveHours: asInt(json['resolveHours'], 24),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'firstResponseHours': firstResponseHours,
+    'resolveHours': resolveHours,
+  };
+}
+
+/// 工单 SLA 时限（settings.sla）。
+/// 默认：低 24/72、普通 8/24、高 4/8、紧急 1/4（小时）。
+class SlaConfig {
+  final SlaLevel low;
+  final SlaLevel normal;
+  final SlaLevel high;
+  final SlaLevel urgent;
+
+  const SlaConfig({
+    this.low = const SlaLevel(firstResponseHours: 24, resolveHours: 72),
+    this.normal = const SlaLevel(firstResponseHours: 8, resolveHours: 24),
+    this.high = const SlaLevel(firstResponseHours: 4, resolveHours: 8),
+    this.urgent = const SlaLevel(firstResponseHours: 1, resolveHours: 4),
+  });
+
+  factory SlaConfig.fromJson(Map<String, dynamic> json) {
+    SlaLevel level(String key, SlaLevel fallback) {
+      final v = json[key];
+      if (v is Map) {
+        return SlaLevel.fromJson(Map<String, dynamic>.from(v));
+      }
+      return fallback;
+    }
+
+    return SlaConfig(
+      low: level('低', const SlaLevel(firstResponseHours: 24, resolveHours: 72)),
+      normal: level(
+        '普通',
+        const SlaLevel(firstResponseHours: 8, resolveHours: 24),
+      ),
+      high: level('高', const SlaLevel(firstResponseHours: 4, resolveHours: 8)),
+      urgent: level(
+        '紧急',
+        const SlaLevel(firstResponseHours: 1, resolveHours: 4),
+      ),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    '低': low.toJson(),
+    '普通': normal.toJson(),
+    '高': high.toJson(),
+    '紧急': urgent.toJson(),
+  };
+}
+
+/// 设置（settings 对象，客户端用得到的字段）。
+class Settings {
+  // -- 品牌与欢迎 --
+  final String brandName;
+  final String welcome;
+  final String offlineMessage;
+
+  // -- AI 接待 --
+  /// AI 接待方式：always 始终 / offline 仅离线 / off 关闭。
+  final String aiMode;
+  final String aiName;
+  final String widgetColor;
+  final List<String> quickButtons;
+
+  // -- 渠道与坐席 --
+  final List<ChannelSetting> channels;
+  final List<AgentSetting> agents;
+
+  /// 坐席上限（同时在线接待人数），默认 5。
+  final int seatLimit;
+
+  // -- 会员 --
+  final List<String> memberLevelNames;
+  final Map<String, int> memberLevels;
+
+  // -- 分配 --
+  /// 分配策略：round_robin 轮流 / priority 优先。
+  final String assignStrategy;
+  final bool queueEnabled;
+  final bool returningCustomerFirst;
+  final String lastAssignedAgent;
+
+  // -- 渠道标识 --
+  final String channelId;
+
+  // -- AI HTTP 工具 --
+  final List<HttpTool> httpTools;
+
+  /// 账号状态（设置里可切换演示）：trial / expiring / expired / seatsFull。
+  final String accountStatus;
+
+  // -- 提醒 --
+  final bool notifyVisit;
+  final bool notifyMessage;
+  final bool soundReminder;
+
+  // -- 头像 --
+  /// 头像覆盖 key 映射（Record<姓名, blobs key>）；只能经
+  /// setAvatar/removeAvatar 修改，saveSettings 保留旧值。
+  /// 本模型不主动构造该映射，fromJson 原样保留、toJson 原样带回。
+  final Map<String, String> avatarOverrides;
+
+  /// 回读时服务端现算的可访问地址（Record<姓名, 可访问地址>），不落库。
+  final Map<String, String> avatarUrls;
+
+  // -- 快捷登录 --
+  final bool quickLoginWechatEnabled;
+  final bool quickLoginQqEnabled;
+  final String wechatAppId;
+
+  /// 只留标记：服务端是否存有微信 AppSecret（明文永不回显）。
+  final bool hasWechatSecret;
+  final String wechatRedirectUri;
+  final String qqAppId;
+
+  /// 只留标记：服务端是否存有 QQ AppKey（明文永不回显）。
+  final bool hasQqAppKey;
+  final String qqRedirectUri;
+
+  // -- 账号安全 --
+  final String accountPhone;
+  final String accountEmail;
+
+  /// 只留标记：是否已设登录密码（PBKDF2 哈希永不回显）。
+  final bool hasAccountPassword;
+  final bool twoFactorEnabled;
+
+  // -- 在线更新（只针对服务端部署包，见 API.md §5.4 / 缺口 G6） --
+  final String updateServerUrl;
+
+  /// 更新通道：stable / beta。
+  final String updateChannel;
+  final bool updateAutoInstall;
+
+  // -- 短信验证码服务 --
+  final String verifySmsUrl;
+
+  /// 只留标记：服务端是否存有短信服务 token（明文永不回显）。
+  final bool hasVerifySmsToken;
+  final String verifySmsTemplateId;
+  final String verifySmsSignName;
+
+  // -- 邮箱验证码服务 --
+  /// 邮箱服务商：webhook / resend。
+  final String verifyEmailProvider;
+  final String verifyEmailUrl;
+
+  /// 只留标记：服务端是否存有邮箱服务 token（明文永不回显）。
+  final bool hasVerifyEmailToken;
+  final String verifyEmailFrom;
+
+  // -- 支付渠道（只读展示；修改走 getPayConfig/savePayConfig） --
+  /// 支付渠道：none / wechat / alipay。
+  final String payProvider;
+
+  /// 打码商户号（getSettings 只回渠道与打码商户号，密钥永不回显）。
+  final String payMerchantId;
+
+  /// 只留标记：服务端是否存有支付密钥。
+  final bool hasPayApiKey;
+
+  // -- SLA 与占用 --
+  final SlaConfig sla;
+
+  /// 占用超时分钟数，默认 10。
+  final int occupancyTimeoutMinutes;
+
+  const Settings({
+    this.brandName = '聚众客服',
+    this.welcome = '您好，我是智能客服小助手，有什么可以帮您？',
+    this.offlineMessage = '',
+    this.aiMode = 'always',
+    this.aiName = 'AI 客服',
+    this.widgetColor = '#2563eb',
+    this.quickButtons = const [],
+    this.channels = const [],
+    this.agents = const [],
+    this.seatLimit = 5,
+    this.memberLevelNames = const ['普通', '银卡', '金卡', '钻石卡'],
+    this.memberLevels = const {},
+    this.assignStrategy = 'round_robin',
+    this.queueEnabled = true,
+    this.returningCustomerFirst = false,
+    this.lastAssignedAgent = '',
+    this.channelId = '',
+    this.httpTools = const [],
+    this.accountStatus = 'trial',
+    this.notifyVisit = true,
+    this.notifyMessage = true,
+    this.soundReminder = true,
+    this.avatarOverrides = const {},
+    this.avatarUrls = const {},
+    this.quickLoginWechatEnabled = true,
+    this.quickLoginQqEnabled = true,
+    this.wechatAppId = '',
+    this.hasWechatSecret = false,
+    this.wechatRedirectUri = '',
+    this.qqAppId = '',
+    this.hasQqAppKey = false,
+    this.qqRedirectUri = '',
+    this.accountPhone = '',
+    this.accountEmail = '',
+    this.hasAccountPassword = false,
+    this.twoFactorEnabled = false,
+    this.updateServerUrl = '',
+    this.updateChannel = 'stable',
+    this.updateAutoInstall = false,
+    this.verifySmsUrl = '',
+    this.hasVerifySmsToken = false,
+    this.verifySmsTemplateId = '',
+    this.verifySmsSignName = '',
+    this.verifyEmailProvider = 'webhook',
+    this.verifyEmailUrl = '',
+    this.hasVerifyEmailToken = false,
+    this.verifyEmailFrom = '',
+    this.payProvider = 'none',
+    this.payMerchantId = '',
+    this.hasPayApiKey = false,
+    this.sla = const SlaConfig(),
+    this.occupancyTimeoutMinutes = 10,
+  });
+
+  /// 会员等级名（level 0–3 对应 memberLevelNames[level]）。
+  String memberLevelName(int level) {
+    if (level < 0 || level >= memberLevelNames.length) return '普通';
+    return memberLevelNames[level];
+  }
+
+  factory Settings.fromJson(Map<String, dynamic> json) {
+    Map<String, String> stringMap(dynamic v) {
+      if (v is Map) {
+        return v.map((k, val) => MapEntry(k.toString(), val.toString()));
+      }
+      return <String, String>{};
+    }
+
+    Map<String, int> intMap(dynamic v) {
+      if (v is Map) {
+        return v.map((k, val) => MapEntry(k.toString(), asInt(val)));
+      }
+      return <String, int>{};
+    }
+
+    return Settings(
+      brandName: asString(json['brandName'], '聚众客服'),
+      welcome: asString(json['welcome'], '您好，我是智能客服小助手，有什么可以帮您？'),
+      offlineMessage: asString(json['offlineMessage']),
+      aiMode: asString(json['aiMode'], 'always'),
+      aiName: asString(json['aiName'], 'AI 客服'),
+      widgetColor: asString(json['widgetColor'], '#2563eb'),
+      quickButtons: asStringList(json['quickButtons']),
+      channels: asMapList(
+        json['channels'],
+      ).map((m) => ChannelSetting.fromJson(m)).toList(),
+      agents: asMapList(
+        json['agents'],
+      ).map((m) => AgentSetting.fromJson(m)).toList(),
+      seatLimit: asInt(json['seatLimit'], 5),
+      memberLevelNames: asStringList(json['memberLevelNames']).isEmpty
+          ? const ['普通', '银卡', '金卡', '钻石卡']
+          : asStringList(json['memberLevelNames']),
+      memberLevels: intMap(json['memberLevels']),
+      assignStrategy: asString(json['assignStrategy'], 'round_robin'),
+      queueEnabled: asBool(json['queueEnabled'], true),
+      returningCustomerFirst: asBool(json['returningCustomerFirst']),
+      lastAssignedAgent: asString(json['lastAssignedAgent']),
+      channelId: asString(json['channelId']),
+      httpTools: asMapList(
+        json['httpTools'],
+      ).map((m) => HttpTool.fromJson(m)).toList(),
+      accountStatus: asString(json['accountStatus'], 'trial'),
+      notifyVisit: asBool(json['notifyVisit'], true),
+      notifyMessage: asBool(json['notifyMessage'], true),
+      soundReminder: asBool(json['soundReminder'], true),
+      avatarOverrides: stringMap(json['avatarOverrides']),
+      avatarUrls: stringMap(json['avatarUrls']),
+      quickLoginWechatEnabled: asBool(json['quickLoginWechatEnabled'], true),
+      quickLoginQqEnabled: asBool(json['quickLoginQqEnabled'], true),
+      wechatAppId: asString(json['wechatAppId']),
+      hasWechatSecret: asBool(json['hasWechatSecret']),
+      wechatRedirectUri: asString(json['wechatRedirectUri']),
+      qqAppId: asString(json['qqAppId']),
+      hasQqAppKey: asBool(json['hasQqAppKey']),
+      qqRedirectUri: asString(json['qqRedirectUri']),
+      accountPhone: asString(json['accountPhone']),
+      accountEmail: asString(json['accountEmail']),
+      hasAccountPassword: asBool(json['hasAccountPassword']),
+      twoFactorEnabled: asBool(json['twoFactorEnabled']),
+      updateServerUrl: asString(json['updateServerUrl']),
+      updateChannel: asString(json['updateChannel'], 'stable'),
+      updateAutoInstall: asBool(json['updateAutoInstall']),
+      verifySmsUrl: asString(json['verifySmsUrl']),
+      hasVerifySmsToken: asBool(json['hasVerifySmsToken']),
+      verifySmsTemplateId: asString(json['verifySmsTemplateId']),
+      verifySmsSignName: asString(json['verifySmsSignName']),
+      verifyEmailProvider: asString(json['verifyEmailProvider'], 'webhook'),
+      verifyEmailUrl: asString(json['verifyEmailUrl']),
+      hasVerifyEmailToken: asBool(json['hasVerifyEmailToken']),
+      verifyEmailFrom: asString(json['verifyEmailFrom']),
+      payProvider: asString(json['payProvider'], 'none'),
+      payMerchantId: asString(json['payMerchantId']),
+      hasPayApiKey: asBool(json['hasPayApiKey']),
+      sla: json['sla'] is Map
+          ? SlaConfig.fromJson(Map<String, dynamic>.from(json['sla'] as Map))
+          : const SlaConfig(),
+      occupancyTimeoutMinutes: asInt(json['occupancyTimeoutMinutes'], 10),
+    );
+  }
+
+  /// 整包提交用（saveSettings 只接受完整对象）。
+  ///
+  /// 秘密字段（wechatAppSecret / qqAppKey / accountPasswordHash /
+  /// verifySmsToken / verifyEmailToken / payApiKey）固定输出空串，
+  /// 服务端保留旧值；avatarOverrides / updateInstanceId /
+  /// updateBlacklist 不在本模型内，调用方须以 getSettings 回读的
+  /// 完整原始 Map 为底叠加修改后提交，不要只用本 toJson() 覆盖。
+  Map<String, dynamic> toJson() => {
+    'brandName': brandName,
+    'welcome': welcome,
+    'offlineMessage': offlineMessage,
+    'aiMode': aiMode,
+    'aiName': aiName,
+    'widgetColor': widgetColor,
+    'quickButtons': quickButtons,
+    'channels': channels.map((c) => c.toJson()).toList(),
+    'agents': agents.map((a) => a.toJson()).toList(),
+    'seatLimit': seatLimit,
+    'memberLevelNames': memberLevelNames,
+    'memberLevels': memberLevels,
+    'assignStrategy': assignStrategy,
+    'queueEnabled': queueEnabled,
+    'returningCustomerFirst': returningCustomerFirst,
+    'lastAssignedAgent': lastAssignedAgent,
+    'channelId': channelId,
+    'httpTools': httpTools.map((t) => t.toJson()).toList(),
+    'accountStatus': accountStatus,
+    'notifyVisit': notifyVisit,
+    'notifyMessage': notifyMessage,
+    'soundReminder': soundReminder,
+    'avatarOverrides': avatarOverrides,
+    'quickLoginWechatEnabled': quickLoginWechatEnabled,
+    'quickLoginQqEnabled': quickLoginQqEnabled,
+    'wechatAppId': wechatAppId,
+    'wechatAppSecret': '',
+    'hasWechatSecret': hasWechatSecret,
+    'wechatRedirectUri': wechatRedirectUri,
+    'qqAppId': qqAppId,
+    'qqAppKey': '',
+    'hasQqAppKey': hasQqAppKey,
+    'qqRedirectUri': qqRedirectUri,
+    'accountPhone': accountPhone,
+    'accountEmail': accountEmail,
+    'accountPasswordHash': '',
+    'hasAccountPassword': hasAccountPassword,
+    'twoFactorEnabled': twoFactorEnabled,
+    'updateServerUrl': updateServerUrl,
+    'updateChannel': updateChannel,
+    'updateAutoInstall': updateAutoInstall,
+    'verifySmsUrl': verifySmsUrl,
+    'verifySmsToken': '',
+    'hasVerifySmsToken': hasVerifySmsToken,
+    'verifySmsTemplateId': verifySmsTemplateId,
+    'verifySmsSignName': verifySmsSignName,
+    'verifyEmailProvider': verifyEmailProvider,
+    'verifyEmailUrl': verifyEmailUrl,
+    'verifyEmailToken': '',
+    'hasVerifyEmailToken': hasVerifyEmailToken,
+    'verifyEmailFrom': verifyEmailFrom,
+    'payProvider': payProvider,
+    'payMerchantId': payMerchantId,
+    'payApiKey': '',
+    'hasPayApiKey': hasPayApiKey,
+    'sla': sla.toJson(),
+    'occupancyTimeoutMinutes': occupancyTimeoutMinutes,
+  };
+}

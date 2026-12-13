@@ -1,0 +1,679 @@
+/// 消息气泡：左右气泡、头像、AI 标识、触发器胶囊、图片/表情、
+/// 系统消息、发送状态与失败重试。
+///
+/// 配色按 DESIGN-SYSTEM.md：己方气泡主蓝浅底 #eff6ff，右下角 4px；
+/// 对方气泡浅灰白底 #f8fafc，左下角 4px；系统消息居中灰字。
+/// 头像：访客/AI 用小聚主形象（assets/images/mascot-main.png），
+/// 客服用 settings.avatarUrls 的真实头像，无头像时用姓名首字。
+library;
+
+import 'package:flutter/material.dart';
+
+import '../../models/message.dart';
+import '../../state/conversation_state.dart';
+import '../../theme/app_theme.dart';
+import 'chat_format.dart';
+
+/// 头像圆圈：有头像地址时加载网络图，失败回退首字；
+/// [isMascot] 时用小聚主形象。
+class AvatarCircle extends StatelessWidget {
+  const AvatarCircle({
+    super.key,
+    required this.name,
+    this.imageUrl,
+    this.isMascot = false,
+    this.size = 36,
+  });
+
+  final String name;
+  final String? imageUrl;
+  final bool isMascot;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    if (isMascot) {
+      return Container(
+        width: size,
+        height: size,
+        decoration: const BoxDecoration(
+          color: AppColors.primaryLightBg,
+          shape: BoxShape.circle,
+        ),
+        padding: const EdgeInsets.all(3),
+        child: Image.asset(
+          'assets/images/mascot-main.png',
+          fit: BoxFit.contain,
+          errorBuilder: (_, _, _) => _letterFallback(),
+        ),
+      );
+    }
+    if (imageUrl != null && imageUrl!.isNotEmpty) {
+      return ClipOval(
+        child: Image.network(
+          imageUrl!,
+          width: size,
+          height: size,
+          fit: BoxFit.cover,
+          errorBuilder: (_, _, _) => _letterFallback(),
+        ),
+      );
+    }
+    return _letterFallback();
+  }
+
+  Widget _letterFallback() {
+    final letter = name.isEmpty ? '客' : name.characters.first;
+    return Container(
+      width: size,
+      height: size,
+      decoration: const BoxDecoration(
+        color: AppColors.primaryLightBg,
+        shape: BoxShape.circle,
+      ),
+      alignment: Alignment.center,
+      child: Text(
+        letter,
+        style: const TextStyle(
+          fontSize: 14,
+          fontWeight: FontWeight.w600,
+          color: AppColors.primary,
+        ),
+      ),
+    );
+  }
+}
+
+/// 单条消息（含时间分隔由调用方在列表里插入 [TimeSeparator]）。
+///
+/// 桌面端悬停消息时显示轻操作：引用（全部消息）、撤回（仅己方消息；
+/// 服务端无删除消息接口，撤回已发送消息会如实提示，见调用方处理）。
+class MessageBubble extends StatefulWidget {
+  const MessageBubble({
+    super.key,
+    required this.message,
+    required this.isMine,
+    required this.avatarName,
+    this.avatarUrl,
+    this.isMascotAvatar = false,
+    this.triggerRuleName,
+    this.displayImageUrl,
+    this.showReceipt = true,
+    this.onRetry,
+    this.onQuote,
+    this.onRecall,
+  });
+
+  /// 服务端消息。
+  final Message message;
+
+  /// 是否为己方（agent）消息。
+  final bool isMine;
+
+  /// 头像旁显示的名字（访客名 / AI 客服名 / 客服名）。
+  final String avatarName;
+  final String? avatarUrl;
+  final bool isMascotAvatar;
+
+  /// 触发器自动回复的规则名（匹配到时显示琥珀色胶囊）。
+  final String? triggerRuleName;
+
+  /// 解析后的完整图片地址（相对 /blobs/ 地址已拼 baseUrl；
+  /// sticker 消息不用该字段）。
+  final String? displayImageUrl;
+
+  /// 是否在己方气泡下显示送达回执（已送达；服务端无访客已读
+  /// 回执接口，显示的是送达状态，见 conversation_state.dart）。
+  final bool showReceipt;
+
+  /// 失败消息的重试回调。
+  final VoidCallback? onRetry;
+
+  /// 引用这条消息。
+  final VoidCallback? onQuote;
+
+  /// 撤回这条消息（仅己方）。
+  final VoidCallback? onRecall;
+
+  @override
+  State<MessageBubble> createState() => _MessageBubbleState();
+}
+
+class _MessageBubbleState extends State<MessageBubble> {
+  bool _hovered = false;
+
+  Message get message => widget.message;
+  bool get isMine => widget.isMine;
+
+  @override
+  Widget build(BuildContext context) {
+    if (message.sender == 'system') {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Center(
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+            decoration: BoxDecoration(
+              color: AppColors.draftBg,
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Text(
+              message.body,
+              style: const TextStyle(
+                fontSize: 12,
+                color: AppColors.textSecondary,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    final isAi = message.sender == 'ai';
+    final bubble = _buildBubble(context, isAi);
+    final avatar = AvatarCircle(
+      name: widget.avatarName,
+      imageUrl: widget.avatarUrl,
+      isMascot: widget.isMascotAvatar,
+    );
+
+    final content = Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisAlignment: isMine
+            ? MainAxisAlignment.end
+            : MainAxisAlignment.start,
+        children: [
+          if (!isMine) ...[avatar, const SizedBox(width: 8)],
+          Flexible(
+            child: Column(
+              crossAxisAlignment: isMine
+                  ? CrossAxisAlignment.end
+                  : CrossAxisAlignment.start,
+              children: [
+                if (!isMine)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 2, bottom: 2),
+                    child: Text(
+                      widget.avatarName,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: AppColors.textHint,
+                      ),
+                    ),
+                  ),
+                bubble,
+                // AI 回答标识 + 依据（常驻）；触发器自动回复额外显示
+                // 琥珀色胶囊 + 规则名（两者并存，不互相顶替）。
+                if (isAi && widget.triggerRuleName != null)
+                  _TriggerCapsule(ruleName: widget.triggerRuleName!),
+                if (isAi) _AiSourceRef(sourceRef: message.sourceRef),
+                if (message.isFailed)
+                  _FailureRow(
+                    reason: message.failureReason,
+                    onRetry: widget.onRetry,
+                  )
+                else if (isMine && widget.showReceipt)
+                  const _ReceiptLine(),
+              ],
+            ),
+          ),
+          if (isMine) ...[const SizedBox(width: 8), avatar],
+        ],
+      ),
+    );
+
+    // 悬停轻操作（桌面端）：引用 / 撤回。
+    if (widget.onQuote == null && widget.onRecall == null) return content;
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: Stack(
+        children: [
+          content,
+          if (_hovered)
+            Positioned(
+              right: isMine ? 52 : null,
+              left: isMine ? null : 52,
+              top: 0,
+              child: Container(
+                decoration: BoxDecoration(
+                  color: AppColors.cardBg,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: AppColors.border),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _HoverAction(
+                      icon: Icons.format_quote,
+                      label: '引用',
+                      onTap: widget.onQuote,
+                    ),
+                    if (isMine)
+                      _HoverAction(
+                        icon: Icons.undo,
+                        label: '撤回',
+                        onTap: widget.onRecall,
+                      ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBubble(BuildContext context, bool isAi) {
+    final bg = isMine ? AppColors.primaryLightBg : AppColors.pageBg;
+    final borderColor = isMine ? const Color(0xFFDBEAFE) : AppColors.border;
+    final radius = BorderRadius.only(
+      topLeft: const Radius.circular(12),
+      topRight: const Radius.circular(12),
+      bottomLeft: Radius.circular(isMine ? 12 : 4),
+      bottomRight: Radius.circular(isMine ? 4 : 12),
+    );
+    return Container(
+      constraints: const BoxConstraints(maxWidth: 480),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: radius,
+        border: Border.all(color: borderColor),
+      ),
+      child: _buildBody(),
+    );
+  }
+
+  Widget _buildBody() {
+    if (message.isImage) {
+      if (message.isSticker) {
+        // 小聚表情图已打包进应用（assets/images/emoji-<名>.png），
+        // 直接展示真实图片；加载失败时退回中文名，不伪造。
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Image.asset(
+              stickerAsset(message.stickerName),
+              width: 72,
+              height: 72,
+              errorBuilder: (_, _, _) => Text(
+                '小聚表情 · ${stickerLabel(message.stickerName)}',
+                style: const TextStyle(
+                  fontSize: 14,
+                  color: AppColors.textPrimary,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              '小聚表情 · ${stickerLabel(message.stickerName)}',
+              style: const TextStyle(
+                fontSize: 14,
+                color: AppColors.textPrimary,
+              ),
+            ),
+          ],
+        );
+      }
+      final url = widget.displayImageUrl ?? message.imageUrl;
+      if (url.isEmpty) return const Text('[图片]');
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: Image.network(
+          url,
+          width: 200,
+          fit: BoxFit.cover,
+          errorBuilder: (_, _, _) => const Text(
+            '[图片加载失败]',
+            style: TextStyle(fontSize: 14, color: AppColors.textHint),
+          ),
+        ),
+      );
+    }
+    return SelectableText(
+      message.body,
+      style: const TextStyle(fontSize: 14, color: AppColors.textPrimary),
+    );
+  }
+}
+
+/// AI 回答标识：蓝色“AI 回答”胶囊 + 依据小字（sourceRef）。
+class _AiSourceRef extends StatelessWidget {
+  const _AiSourceRef({required this.sourceRef});
+
+  final String sourceRef;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+            decoration: BoxDecoration(
+              color: AppColors.primaryLightBg,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(
+                color: AppColors.primary.withValues(alpha: 0.4),
+              ),
+            ),
+            child: const Text(
+              'AI 回答',
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w500,
+                color: AppColors.primary,
+              ),
+            ),
+          ),
+          if (sourceRef.isNotEmpty) ...[
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                '依据：$sourceRef',
+                style: const TextStyle(fontSize: 11, color: AppColors.textHint),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// 触发器自动回复胶囊：琥珀色 + 规则名（与蓝色“AI 回答”区分）。
+class _TriggerCapsule extends StatelessWidget {
+  const _TriggerCapsule({required this.ruleName});
+
+  final String ruleName;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+        decoration: BoxDecoration(
+          color: AppColors.warningBg,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: AppColors.warning.withValues(alpha: 0.5)),
+        ),
+        child: Text(
+          '触发器自动回复 · $ruleName',
+          style: const TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w500,
+            color: AppColors.warningText,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 悬停轻操作小按钮（引用 / 撤回）。
+class _HoverAction extends StatelessWidget {
+  const _HoverAction({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(999),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 14, color: AppColors.textSecondary),
+            const SizedBox(width: 2),
+            Text(
+              label,
+              style: const TextStyle(
+                fontSize: 12,
+                color: AppColors.textSecondary,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 己方消息送达回执：已送达（deliveryStatus=sent）。
+/// 服务端无访客已读回执接口，故此处为送达回执而非已读回执。
+class _ReceiptLine extends StatelessWidget {
+  const _ReceiptLine();
+
+  @override
+  Widget build(BuildContext context) {
+    return const Padding(
+      padding: EdgeInsets.only(top: 2),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.done_all, size: 12, color: AppColors.textHint),
+          SizedBox(width: 2),
+          Text(
+            '已送达',
+            style: TextStyle(fontSize: 11, color: AppColors.textHint),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _FailureRow extends StatelessWidget {
+  const _FailureRow({required this.reason, this.onRetry});
+
+  final String reason;
+  final VoidCallback? onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.error_outline, size: 14, color: AppColors.danger),
+          const SizedBox(width: 4),
+          Flexible(
+            child: Text(
+              reason.isEmpty ? '发送失败' : '发送失败：$reason',
+              style: const TextStyle(fontSize: 12, color: AppColors.danger),
+            ),
+          ),
+          if (onRetry != null) ...[
+            const SizedBox(width: 8),
+            InkWell(
+              onTap: onRetry,
+              child: const Text(
+                '重试',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500,
+                  color: AppColors.primary,
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// 本地待发送消息气泡（发送中 / 发送失败）。
+class PendingMessageBubble extends StatelessWidget {
+  const PendingMessageBubble({
+    super.key,
+    required this.pending,
+    required this.avatarName,
+    this.avatarUrl,
+    this.onRetry,
+    this.onRecall,
+  });
+
+  final PendingMessage pending;
+  final String avatarName;
+  final String? avatarUrl;
+  final VoidCallback? onRetry;
+
+  /// 撤回这条本地消息（仅发送失败/发送中时有效，消息尚未落库）。
+  final VoidCallback? onRecall;
+
+  @override
+  Widget build(BuildContext context) {
+    final failed = pending.status == 'failed';
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisAlignment: MainAxisAlignment.end,
+        children: [
+          Flexible(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Opacity(
+                  opacity: failed ? 1 : 0.7,
+                  child: Container(
+                    constraints: const BoxConstraints(maxWidth: 480),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: AppColors.primaryLightBg,
+                      borderRadius: const BorderRadius.only(
+                        topLeft: Radius.circular(12),
+                        topRight: Radius.circular(12),
+                        bottomLeft: Radius.circular(12),
+                        bottomRight: Radius.circular(4),
+                      ),
+                      border: Border.all(color: const Color(0xFFDBEAFE)),
+                    ),
+                    child:
+                        pending.kind == 'image' && pending.imageUrl.isNotEmpty
+                        ? Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Image.asset(
+                                stickerAsset(
+                                  pending.imageUrl.replaceFirst(
+                                    'sticker:',
+                                    '',
+                                  ),
+                                ),
+                                width: 36,
+                                height: 36,
+                                errorBuilder: (_, _, _) =>
+                                    const SizedBox.shrink(),
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                '小聚表情 · ${stickerLabel(pending.imageUrl.replaceFirst('sticker:', ''))}',
+                                style: const TextStyle(fontSize: 14),
+                              ),
+                            ],
+                          )
+                        : Text(
+                            pending.body,
+                            style: const TextStyle(
+                              fontSize: 14,
+                              color: AppColors.textPrimary,
+                            ),
+                          ),
+                  ),
+                ),
+                const SizedBox(height: 2),
+                if (failed)
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _FailureRow(
+                        reason: pending.failureReason,
+                        onRetry: onRetry,
+                      ),
+                      if (onRecall != null) ...[
+                        const SizedBox(width: 8),
+                        InkWell(
+                          onTap: onRecall,
+                          child: const Text(
+                            '撤回',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              color: AppColors.primary,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  )
+                else
+                  const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(
+                        width: 12,
+                        height: 12,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                      SizedBox(width: 4),
+                      Text(
+                        '发送中…',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: AppColors.textHint,
+                        ),
+                      ),
+                    ],
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          AvatarCircle(name: avatarName, imageUrl: avatarUrl),
+        ],
+      ),
+    );
+  }
+}
+
+/// 跨天或 30 分钟间隔的时间分隔（居中灰字）。
+class TimeSeparator extends StatelessWidget {
+  const TimeSeparator({super.key, required this.time});
+
+  final DateTime time;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Center(
+        child: Text(
+          formatDayLabel(time),
+          style: const TextStyle(fontSize: 12, color: AppColors.textHint),
+        ),
+      ),
+    );
+  }
+}
