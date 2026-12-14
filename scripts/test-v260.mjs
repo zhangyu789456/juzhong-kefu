@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-/** v2.6.0 回归：访客意图自动打标 + 悬浮停留主动邀请。
+/** v2.6.0 回归（health 版本随当前版）：访客意图自动打标 + 悬浮停留主动邀请。
     临时目录起服务（server.bundle.mjs），不碰生产数据；
     含旧 settings 兼容（删字段重启）与 embed.js 假 DOM 运行时验证。 */
 import { mkdtempSync, rmSync, readFileSync, existsSync } from "node:fs";
@@ -61,7 +61,7 @@ const splitTags = (t) => String(t || "").split(/[,，、\s]+/).filter(Boolean);
 try {
   startServer();
   const health = await waitHealth();
-  check("health version=2.6.0", health?.version === "2.6.0", JSON.stringify(health?.version));
+  check("health version=2.7.0", health?.version === "2.7.0", JSON.stringify(health?.version));
 
   // embed.js 默认烘焙 + 主动邀请逻辑
   const embedJs = await (await fetch(`${base}/embed.js`)).text();
@@ -218,7 +218,7 @@ try {
   }
   startServer();
   const health2 = await waitHealth();
-  check("旧 settings 重启 health 2.6.0", health2?.version === "2.6.0");
+  check("旧 settings 重启 health 2.7.0", health2?.version === "2.7.0");
   const login2 = await action("login", { account: "admin", password: "TestPass123!" });
   const admin2 = login2.body.data?.sessionToken || "";
   check("重启后管理员登录", Boolean(admin2), JSON.stringify(login2.body).slice(0, 200));
@@ -345,5 +345,5 @@ try {
   await stopServer();
   rmSync(dataDir, { recursive: true, force: true });
 }
-console.log(`\nv2.6.0 测试：${passed} 通过，${failed} 失败`);
+console.log(`\nv2.6.0 回归测试：${passed} 通过，${failed} 失败`);
 process.exit(failed ? 1 : 0);

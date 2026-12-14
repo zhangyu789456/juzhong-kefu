@@ -54,6 +54,11 @@ function masterKey(): Buffer {
   return cachedKey;
 }
 
+/* v2.7.0：启动时即生成/加载主密钥（此前懒生成，全新安装在首次
+   加密密钥前 data/.master-key 不存在，交付与备份指引无从落地，
+   /health 也报 present:false 误导运维）。 */
+export function ensureMasterKey(): void { masterKey(); }
+
 export function isEncryptedSecret(value: string): boolean {
   return typeof value === "string" && value.startsWith(ENC_PREFIX);
 }

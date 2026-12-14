@@ -2740,6 +2740,15 @@ function assertCanAccept(s: Settings) {
 const CURRENT_VERSION_DATE = "2026-12-14";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
   {
+    version: "2.7.0", date: "2026-12-14",
+    notes: [
+      "交付完整性：每次自动备份同时生成校验清单（juzhong-<时间戳>.manifest.json），记录数据库与上传文件包的大小和 SHA-256，恢复前可先验文件没损坏、没传错",
+      "备份清单与健康检查明示主密钥不在备份内：换机恢复必须把 data/.master-key（或 .env 的 SECRET_ENCRYPTION_KEY）单独带走，否则已加密的支付/微信/QQ 等密钥无法解密、需重新录入",
+      "管理员手动备份：POST /admin/backup（管理员会话令牌）立即生成带清单的备份，升级/迁移前不用等定时任务",
+      "新增交付演练脚本 scripts/test-v270-delivery.mjs：全新安装、默认密码强制修改拦截、访客咨询与客服回复、工单、备份清单校验、换目录恢复后登录与数据完整性一条龙验证",
+    ],
+  },
+  {
     version: "2.6.0", date: "2026-12-14",
     notes: [
       "访客意图自动打标：访客消息命中关键词规则（退款/物流/发票/登录账号/价格咨询/售后维修/投诉/合作加盟）时，会话自动加「意图:退款」等标签，工作台列表可见、可按标签筛选；不覆盖人工标签，单会话最多 3 个意图标签，设置「基础与聊天窗口」可关",

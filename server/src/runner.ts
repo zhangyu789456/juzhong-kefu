@@ -54,7 +54,7 @@ import { updateHandlers } from "./privileged";
 import { createPrivilegedExecutor, type Ctx, type PrivilegedContract } from "./sdk";
 import { CURRENT_VERSION } from "./update-core";
 import { embedScript, sanitizeEmbedDefaults } from "./embed";
-import { signBlobUrl, verifyBlobSignature } from "./secret-core";
+import { ensureMasterKey, signBlobUrl, verifyBlobSignature } from "./secret-core";
 
 // ---------- 配置校验（启动时一次性校验，报错清晰、直接退出） ----------
 const configErrors: string[] = [];
@@ -77,6 +77,7 @@ function envBool(name: string, dflt: boolean): boolean {
   return dflt;
 }
 const VERSION = CURRENT_VERSION;
+ensureMasterKey(); // v2.7.0 启动即落主密钥，备份/恢复指引始终成立
 const PORT = envInt("PORT", 3000, 1, 65535);
 const HOST = process.env.HOST || "0.0.0.0";
 const DATA_DIR = resolve(process.env.DATA_DIR || "./data");
@@ -647,6 +648,11 @@ function listBlobBackups(): string[] {
   return readdirSync(BACKUP_DIR)
     .filter((f) => /^juzhong-blobs-\d{8}-\d{6}\.tar\.gz$/.test(f)).sort();
 }
+function listBackupManifests(): string[] {
+  if (!existsSync(BACKUP_DIR)) return [];
+  return readdirSync(BACKUP_DIR)
+    .filter((f) => /^juzhong-\d{8}-\d{6}\.manifest\.json$/.test(f)).sort();
+}
 /* v2.0.0：把 data/blobs/ 打成 ustar.gz（自研打包，不依赖系统 tar，
    Windows/精简镜像也能跑）。条目路径为 blobs/<相对路径>，恢复时在
    data/ 下解开即还原 data/blobs/。符号链接不跟随（防备份把数据目录
@@ -732,12 +738,20 @@ async function packBlobsTarGz(outFile: string): Promise<{ files: number; bytes: 
   return { files, bytes };
 }
 let backupInFlight = false;
-async function runBackup(reason: string) {
-  if (backupInFlight) return;
+async function runBackup(reason: string): Promise<
+  { stamp: string; manifest: string; files: { name: string; sizeBytes: number; sha256: string }[] } | null
+> {
+  if (backupInFlight) return null;
   backupInFlight = true;
   try {
     mkdirSync(BACKUP_DIR, { recursive: true });
-    const stamp = new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+    let stamp = new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+    // 同一秒内已有备份（定时与手动撞车）时等到下一秒，避免清单哈希
+    // 对应旧数据库、误以为新数据已备份
+    while (existsSync(join(BACKUP_DIR, `juzhong-${stamp}.db`))) {
+      await new Promise((r) => setTimeout(r, 1100));
+      stamp = new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+    }
     const file = join(BACKUP_DIR, `juzhong-${stamp}.db`);
     if (!existsSync(file)) {
       sqlite.exec(`VACUUM INTO '${file.replace(/'/g, "''")}'`);
@@ -754,11 +768,31 @@ async function runBackup(reason: string) {
       lastBlobsBackupAt = new Date().toISOString();
     }
     lastBackupAt = new Date().toISOString();
+    /* v2.7.0 备份校验清单：与数据库/blobs 包同时间戳，记录大小与
+       SHA-256，恢复前可验完整性。主密钥故意不进备份（与数据库放
+       一起会抵消落库加密），清单与 /health 明示须单独保管。 */
+    const manifestFile = join(BACKUP_DIR, `juzhong-${stamp}.manifest.json`);
+    const manifestFiles = [];
+    for (const f of [file, ...(blobsFile ? [blobsFile] : [])]) {
+      manifestFiles.push({
+        name: f.split(/[\\/]/).pop(),
+        sizeBytes: statSync(f).size,
+        sha256: await sha256FileHex(f),
+      });
+    }
+    writeFileSync(manifestFile, JSON.stringify({
+      product: "juzhong-kefu", version: VERSION, createdAt: lastBackupAt,
+      stamp, files: manifestFiles,
+      masterKeyIncluded: false,
+      masterKeyNote: "主密钥不在备份内：换机恢复须单独带走 data/.master-key（或 .env 的 SECRET_ENCRYPTION_KEY），否则已加密密钥无法解密、需重新录入",
+    }, null, 2) + "\n", { mode: 0o600 });
+    try { chmodSync(manifestFile, 0o600); } catch { /* 非 POSIX 平台忽略 */ }
     const all = listBackups();
     for (const old of all.slice(0, Math.max(0, all.length - BACKUP_KEEP))) {
       rmSync(join(BACKUP_DIR, old), { force: true });
       const oldStamp = old.slice(8, 23);
       rmSync(join(BACKUP_DIR, `juzhong-blobs-${oldStamp}.tar.gz`), { force: true });
+      rmSync(join(BACKUP_DIR, `juzhong-${oldStamp}.manifest.json`), { force: true });
       // v1.9.0 及以前 BACKUP_BLOBS 的目录式拷贝一并轮转清理
       rmSync(join(BACKUP_DIR, `blobs-${oldStamp}`), { recursive: true, force: true });
     }
@@ -775,8 +809,15 @@ async function runBackup(reason: string) {
     });
     uploadBackupRemote(file, "db");
     if (blobsFile) uploadBackupRemote(blobsFile, "blobs");
+    uploadBackupRemote(manifestFile, "manifest");
+    return {
+      stamp,
+      manifest: manifestFile.split(/[\\/]/).pop() as string,
+      files: manifestFiles as { name: string; sizeBytes: number; sha256: string }[],
+    };
   } catch (e) {
     log("error", "数据库备份失败", { reason, error: (e as Error).message });
+    return null;
   } finally {
     backupInFlight = false;
   }
@@ -800,9 +841,15 @@ const remoteBackup = {
     lastUploadKey: "",
     lastError: "",
   },
+  manifest: {
+    pending: false,
+    lastUploadAt: null as string | null,
+    lastUploadKey: "",
+    lastError: "",
+  },
 };
 let remoteUploadChain: Promise<void> = Promise.resolve();
-function uploadBackupRemote(file: string, kind: "db" | "blobs" = "db") {
+function uploadBackupRemote(file: string, kind: "db" | "blobs" | "manifest" = "db") {
   if (!BACKUP_S3_CONFIGURED) return;
   remoteUploadChain = remoteUploadChain
     .then(() => doUploadBackupRemote(file, kind))
@@ -813,7 +860,7 @@ async function sha256FileHex(file: string): Promise<string> {
   for await (const chunk of createReadStream(file)) hash.update(chunk as Buffer);
   return hash.digest("hex");
 }
-async function doUploadBackupRemote(file: string, kind: "db" | "blobs" = "db") {
+async function doUploadBackupRemote(file: string, kind: "db" | "blobs" | "manifest" = "db") {
   const key = BACKUP_S3_PREFIX + file.split(/[\\/]/).pop();
   const size = statSync(file).size;
   const payloadHash = await sha256FileHex(file);
@@ -824,6 +871,7 @@ async function doUploadBackupRemote(file: string, kind: "db" | "blobs" = "db") {
     : `${endpoint.protocol}//${BACKUP_S3_BUCKET}.${endpoint.host}${endpoint.pathname.replace(/\/$/, "")}/${encodedKey}`;
   remoteBackup.pending = true;
   if (kind === "blobs") remoteBackup.blobs.pending = true;
+  if (kind === "manifest") remoteBackup.manifest.pending = true;
   remoteBackup.attempts = 0;
   let lastError = "";
   try {
@@ -861,7 +909,7 @@ async function doUploadBackupRemote(file: string, kind: "db" | "blobs" = "db") {
             "x-amz-content-sha256": payloadHash,
             "x-amz-date": amzDate,
             "content-type": kind === "blobs"
-              ? "application/gzip" : "application/octet-stream",
+              ? "application/gzip" : kind === "manifest" ? "application/json" : "application/octet-stream",
             "content-length": String(size),
           },
           body: Bun.file(file),
@@ -872,6 +920,10 @@ async function doUploadBackupRemote(file: string, kind: "db" | "blobs" = "db") {
             remoteBackup.blobs.lastUploadAt = new Date().toISOString();
             remoteBackup.blobs.lastUploadKey = key;
             remoteBackup.blobs.lastError = "";
+          } else if (kind === "manifest") {
+            remoteBackup.manifest.lastUploadAt = new Date().toISOString();
+            remoteBackup.manifest.lastUploadKey = key;
+            remoteBackup.manifest.lastError = "";
           } else {
             remoteBackup.lastUploadAt = new Date().toISOString();
             remoteBackup.lastUploadKey = key;
@@ -895,12 +947,14 @@ async function doUploadBackupRemote(file: string, kind: "db" | "blobs" = "db") {
       }
     }
     if (kind === "blobs") remoteBackup.blobs.lastError = redactSecrets(lastError);
+    else if (kind === "manifest") remoteBackup.manifest.lastError = redactSecrets(lastError);
     else remoteBackup.lastError = redactSecrets(lastError);
     log("error", "备份异地同步失败（本地备份不受影响）",
       { key, kind, attempts: remoteBackup.attempts, error: lastError });
   } finally {
     remoteBackup.pending = false;
     if (kind === "blobs") remoteBackup.blobs.pending = false;
+    if (kind === "manifest") remoteBackup.manifest.pending = false;
   }
 }
 if (BACKUP_ENABLED) {
@@ -1010,7 +1064,20 @@ function healthBody() {
         enabled: BACKUP_BLOBS, lastBackupAt: lastBlobsBackupAt,
         retained: listBlobBackups().length,
       },
-      remote: { ...remoteBackup, blobs: { ...remoteBackup.blobs } },
+      manifest: {
+        retained: listBackupManifests().length,
+        latest: listBackupManifests().at(-1) ?? null,
+      },
+      masterKey: {
+        present: existsSync(join(DATA_DIR, ".master-key"))
+          || Boolean(process.env.SECRET_ENCRYPTION_KEY),
+        includedInBackup: false,
+      },
+      remote: {
+        ...remoteBackup,
+        blobs: { ...remoteBackup.blobs },
+        manifest: { ...remoteBackup.manifest },
+      },
     },
     ai: {
       configured: Boolean(LLM_API_KEY && LLM_BASE_URL && LLM_MODEL),
@@ -1038,6 +1105,46 @@ const server = Bun.serve({
     if (path === "/health") {
       const body = healthBody();
       return Response.json(body, { status: body.ok ? 200 : 503, headers: SECURITY_HEADERS });
+    }
+
+    if (path === "/admin/backup") {
+      // v2.7.0 管理员手动备份：升级/迁移前不等定时任务，立即生成一份
+      // 带校验清单的备份。只认管理员登录会话（令牌哈希查库+角色校验，
+      // 初始密码未改的账号不放行），普通客服/访客一律拒绝。
+      if (req.method !== "POST") {
+        return Response.json({ error: "请用 POST 触发备份" },
+          { status: 405, headers: SECURITY_HEADERS });
+      }
+      const token = req.headers.get("x-session-token") ?? "";
+      let isAdmin = false;
+      if (token) {
+        try {
+          const id = createHash("sha256").update(token).digest("hex");
+          const row = sqlite.query(
+            `SELECT a.role AS role, a.enabled AS enabled,
+                    a.must_change_password AS mustChange
+             FROM sessions s JOIN accounts a ON a.id = s.account_id
+             WHERE s.id = ? AND s.expires_at > ?`).get(id, Date.now()) as
+            { role: string; enabled: number; mustChange: number } | null;
+          isAdmin = Boolean(row && row.role === "admin" && row.enabled === 1
+            && row.mustChange === 0);
+        } catch { isAdmin = false; }
+      }
+      if (!isAdmin) {
+        return Response.json({ error: "需要管理员登录会话" },
+          { status: 401, headers: SECURITY_HEADERS });
+      }
+      if (!BACKUP_ENABLED) {
+        return Response.json({ error: "备份已关闭（BACKUP_ENABLED=false）" },
+          { status: 409, headers: SECURITY_HEADERS });
+      }
+      const result = await runBackup("manual");
+      if (!result) {
+        return Response.json({ error: "备份正在进行或失败，请看服务日志后重试" },
+          { status: 409, headers: SECURITY_HEADERS });
+      }
+      return Response.json({ ok: true, ...result, masterKeyIncluded: false },
+        { headers: SECURITY_HEADERS });
     }
 
     if (path === "/events") {

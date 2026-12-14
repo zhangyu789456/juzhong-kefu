@@ -1,6 +1,6 @@
 # 聚众客服
 
-当前版本：**v2.6.0**
+当前版本：**v2.7.0**
 
 100% 独立开发的在线客服系统：访客聊天窗、客服工作台、AI 知识库回复与转人工、知识库、工单、数据统计，JS SDK 为 `window.juzhong` / `window.juzhongLink`。
 
@@ -40,6 +40,13 @@
 - 一行嵌入 SDK：客户网站贴 `<script src="https://客服域名/embed.js" data-channel-id="渠道ID"></script>` 即出现悬浮客服按钮（圆形/胶囊/图标+文字、左右下、主题色、未读角标、移动端全屏），点击展开 iframe 悬浮对话框；样式在后台「设置 → 网站嵌入」选择预览并复制代码，`data-*` 可逐站覆盖，`window.juzhong` 命令契约不变
 - 本地 SDK 替代层：`server/src/sdk.ts` / `client/src/sdk-client.ts`（动作声明、特权契约、前端 RPC），全部原创实现，无外部平台依赖
 - 官方网站：`website/index.html`（单文件静态站，图片资源已内联，无需构建；含产品、解决方案、案例、价格、下载、帮助栏目）
+
+## v2.7.0 发布说明（交付完整性：备份清单 + 恢复演练）
+
+- **备份校验清单**：每次自动备份生成同时间戳的 `data/backups/juzhong-<时间戳>.manifest.json`，记录数据库与 blobs 包的大小与 SHA-256、程序版本与备份时间；恢复前先对清单验哈希，文件损坏/传错当场发现，不等恢复完才知道。清单随备份轮转清理，配了异地同步时一并上传（状态在 `/health` 的 `backup.remote.manifest`）。
+- **主密钥不在备份内（明示）**：清单 `masterKeyIncluded:false` 与 `/health` 的 `backup.masterKey` 都明示——换机恢复必须把 `data/.master-key`（或 `.env` 的 `SECRET_ENCRYPTION_KEY`）单独带走，否则已加密的支付/微信/QQ/验证码/AI 工具密钥与授权码无法解密、需重新录入。主密钥与数据库备份不要放同一处保管。
+- **管理员手动备份**：`POST /admin/backup`（带管理员会话令牌头 `x-session-token`）立即生成一份带清单的备份，升级/迁移前不用等定时任务；普通客服/访客/初始密码未改账号一律拒绝。
+- **交付演练脚本**：`bun scripts/test-v270-delivery.mjs` 一条龙验证全新安装、默认密码强制修改拦截、访客咨询→客服回复、建工单、备份清单哈希校验、换目录恢复（数据库+blobs+主密钥）后新密码登录与数据完整；交付客户前跑一遍即知包是否完好。
 
 ## v2.6.0 发布说明（意图打标 + 主动邀请）
 
@@ -130,7 +137,7 @@ pm2 save && pm2 startup   # 按它输出的命令再执行一次
 
 # 5. 验证后端活着
 curl http://127.0.0.1:3000/health
-# 应返回 {"ok":true,"version":"2.6.0",...}
+# 应返回 {"ok":true,"version":"2.7.0",...}
 ```
 
 然后配 Nginx 双域名（官网 + 程序，见下一节）：仓库根目录 `nginx.conf` 里有两个 `server { }` 段，主域名指向官网静态目录 `website/`，`kefu` 子域名反代客服程序。只部署程序时，用其中 `kefu` 那段即可：把 `location /` 反代段放进你域名的 `server { }`（宝塔：网站 → 你的域名 → 配置文件），删掉原有的静态 `location /` 规则，重载 Nginx。前端页面、接口 `/actions`、健康检查 `/health`、上传文件 `/blobs/` 全部由本服务提供，不需要再配静态目录。再在宝塔「网站 → SSL」申请免费 Let's Encrypt 证书并开启强制 HTTPS。
@@ -147,13 +154,13 @@ curl http://127.0.0.1:3000/health
 步骤：
 
 1. **DNS 解析**：在域名服务商处加 A 记录，都指向服务器 IP：`www`、`kefu` 两条（主域名访问官网再加一条 `@`）。
-2. **拉代码并启动程序**：按上面「首次部署」完成 `git clone`、`bun install`、`bun run build`、`pm2 start ecosystem.config.cjs`，`curl http://127.0.0.1:3000/health` 返回 `{"ok":true,"version":"2.6.0",...}`。
+2. **拉代码并启动程序**：按上面「首次部署」完成 `git clone`、`bun install`、`bun run build`、`pm2 start ecosystem.config.cjs`，`curl http://127.0.0.1:3000/health` 返回 `{"ok":true,"version":"2.7.0",...}`。
 3. **改官网按钮域名**：`website/index.html` 里的「登录 / 免费试用」默认指向 `https://kefu.hrsapi.com/`，全局替换成你自己的 `https://kefu.你的域名.com/`。
 4. **Nginx 双域名**：用仓库根目录 `nginx.conf` 的两个 `server { }` 段——主域名段的 `root` 改成仓库里 `website/` 的实际路径，`kefu` 段反代 `127.0.0.1:3000`（含 `/health`、`/actions`、`/blobs/`）。宝塔用户各建一个网站、域名分别填 `www.你的域名.com` 与 `kefu.你的域名.com`，再把对应段合并进各自配置文件。改完 `nginx -t && nginx -s reload`。
 5. **HTTPS**：两个域名分别申请免费 Let's Encrypt 证书并开启强制 HTTPS（宝塔：网站 → SSL）。
 6. **验证清单**：
    - 打开 `https://www.你的域名.com/`，官网首页正常，点价格页能看到标准版 ¥9,800 / 专业版 ¥19,800 / 企业版 ¥39,800；
-   - 打开 `https://kefu.你的域名.com/health`，返回 JSON 且版本号为 `2.6.0`（返回网页 HTML 说明反代没生效，看下面排查）；
+   - 打开 `https://kefu.你的域名.com/health`，返回 JSON 且版本号为 `2.7.0`（返回网页 HTML 说明反代没生效，看下面排查）；
    - 打开 `https://kefu.你的域名.com/`，出现登录页，用默认管理员账号登录并立即改密码；
    - 在官网点「登录 / 免费试用」，能跳到 `kefu` 子域名的登录页。
 
@@ -182,7 +189,7 @@ curl http://127.0.0.1:3000/health   # 确认版本号变新
 
 服务默认每 24 小时把数据库一致性备份到 `data/backups/juzhong-YYYYMMDD-HHmmss.db`，保留最近 7 份（`.env` 可调 `BACKUP_ENABLED / BACKUP_INTERVAL_HOURS / BACKUP_KEEP`；上传文件 `data/blobs/` 默认一并打成同时间戳的 `juzhong-blobs-YYYYMMDD-HHmmss.tar.gz`（`BACKUP_BLOBS=false` 可关，只备数据库））。`curl http://127.0.0.1:3000/health` 的 `backup` 字段可看最近备份时间与保留份数。本地备份在同一块磁盘上，防误删/误升级，不防整机损坏。**异地同步**：在 `.env` 里填 S3 兼容对象存储（AWS S3 / MinIO / 阿里云 OSS / 腾讯云 COS 等）的 `BACKUP_S3_ENDPOINT / BACKUP_S3_BUCKET / BACKUP_S3_ACCESS_KEY_ID / BACKUP_S3_SECRET_ACCESS_KEY`（可选 `BACKUP_S3_PREFIX` 对象前缀、`BACKUP_S3_REGION`、`BACKUP_S3_PATH_STYLE`）后重启，之后每次本地备份完成会自动上传到异地（启动时也会把最新一份已有备份补传上去）；上传失败自动重试，`/health` 的 `backup.remote` 可看最近上传时间/对象 key/失败原因。四项全不填则如实只做本地备份，填一半启动会报错指明缺哪项。密钥只放 `.env`，不要写进仓库或发给无关的人；建议给备份桶单独建一个只有该桶写权限的密钥。异地同步同时上传数据库备份与 blobs 包两个对象，`/health` 的 `backup.blobs` 与 `backup.remote.blobs` 分别看本地/异地 blobs 状态。
 
-恢复步骤：
+恢复步骤（先验清单：`sha256sum data/backups/juzhong-YYYYMMDD-HHmmss.db` 应与同时间戳 `juzhong-YYYYMMDD-HHmmss.manifest.json` 里记录的 sha256 一致，不一致说明备份文件已损坏/传错，不要用它恢复）：
 
 ```bash
 pm2 stop juzhong-kefu
@@ -192,6 +199,8 @@ rm -f data/juzhong.db-wal data/juzhong.db-shm
 pm2 start juzhong-kefu
 curl http://127.0.0.1:3000/health   # ok:true 且 version 正确，再登录核对数据
 ```
+
+**换机恢复**还要单独带走主密钥：把旧机 `data/.master-key` 拷到新机 `data/.master-key`（权限 0600；或在新机 `.env` 设同样的 `SECRET_ENCRYPTION_KEY`），再按上面步骤放数据库与 blobs 包。主密钥故意不进备份（与数据库放一起会抵消落库加密），请与备份分开保管；丢了主密钥，已加密的支付/微信/QQ 等密钥只能重新录入，聊天与工单数据不受影响。
 
 恢复上传文件：把同时间戳的 blobs 包解到 `data/` 下即可还原 `data/blobs/`（头像/聊天图片）：
 
