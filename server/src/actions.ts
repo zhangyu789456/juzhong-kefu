@@ -14,6 +14,19 @@ import {
 } from "./licence-core";
 import { liveKitConfig, mintLiveKitToken } from "./livekit";
 import { decryptSecret, encryptSecret, isEncryptedSecret } from "./secret-core";
+import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
+
+/* v2.7.5 数据一致性：同步事务。bun:sqlite 单连接，事务回调内禁止
+   await/网络/文件 IO——一旦让出事件循环，并行只读/会话动作的语句会
+   串进同一事务，被误提交或误回滚。故事务体只用 Drizzle 同步执行
+   （.all()/.run()），校验与多步写在同一同步块内完成：要么全落库，
+   要么全回滚，进程崩溃/断电也不留半截资金记录。渠道打款等网络
+   调用必须放在事务外，事务只包打款前置状态与结果落账两段。 */
+type AppDb = BunSQLiteDatabase<typeof schema>;
+type AppTx = Parameters<Parameters<AppDb["transaction"]>[0]>[0];
+function withSyncTransaction<T>(ctx: Ctx, fn: (tx: AppTx) => T): T {
+  return ctx.db<typeof schema>().transaction(fn);
+}
 
 const channelEnum = z.enum(["网站", "公众号", "小程序", "APP", "对话链接"]);
 const statusEnum = z.enum(["bot", "waiting", "active", "closed", "snoozed"]);
@@ -1406,17 +1419,26 @@ const visitorOut = z.object({
   lastInvite: z.object({ status: z.string(), agentName: z.string(), createdAt: z.string() }).nullable(),
 });
 
+function addMessageTx(tx: AppTx, conversationId: number, sender: "visitor" | "ai" | "agent" | "system", body: string,
+  delivery?: { deliveryStatus: "sent" | "failed"; failureReason: string }, sourceRef = "",
+  image?: { kind: "image"; imageUrl: string }, sensitiveHits = "",
+  quote?: { quotedMessageId: number; quotedBody: string; quotedSender: string },
+  clientMsgId = ""): number {
+  const inserted = tx.insert(schema.messages)
+    .values({ conversationId, sender, body, sourceRef, sensitiveHits, clientMsgId, ...(delivery ?? {}), ...(image ?? {}), ...(quote ?? {}) })
+    .returning({ id: schema.messages.id }).all();
+  tx.update(schema.conversations).set({ updatedAt: new Date() })
+    .where(eq(schema.conversations.id, conversationId)).run();
+  return inserted[0]?.id ?? 0;
+}
 async function addMessage(ctx: Ctx, conversationId: number, sender: "visitor" | "ai" | "agent" | "system", body: string,
   delivery?: { deliveryStatus: "sent" | "failed"; failureReason: string }, sourceRef = "",
   image?: { kind: "image"; imageUrl: string }, sensitiveHits = "",
   quote?: { quotedMessageId: number; quotedBody: string; quotedSender: string },
   clientMsgId = "") {
-  const db = ctx.db<typeof schema>();
-  const inserted = await db.insert(schema.messages)
-    .values({ conversationId, sender, body, sourceRef, sensitiveHits, clientMsgId, ...(delivery ?? {}), ...(image ?? {}), ...(quote ?? {}) })
-    .returning({ id: schema.messages.id });
-  await db.update(schema.conversations).set({ updatedAt: new Date() }).where(eq(schema.conversations.id, conversationId));
-  return inserted[0]?.id ?? 0;
+  // v2.7.5：消息落库与会话 updatedAt 同事务，不再出现消息在、列表不刷新的半截状态
+  return withSyncTransaction(ctx, (tx) =>
+    addMessageTx(tx, conversationId, sender, body, delivery, sourceRef, image, sensitiveHits, quote, clientMsgId));
 }
 
 
@@ -2861,6 +2883,14 @@ function assertCanAccept(s: Settings) {
 const CURRENT_VERSION_DATE = "2026-12-14";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
   {
+    version: "2.7.5", date: "2026-12-14",
+    notes: [
+      "资金多步写事务化：建售后单（剩余额度校验+售后单+账本）、凭证确认（凭证防重+完成+账本+订单状态）、渠道打款前置状态与结果落账、聊天转账/红包创建/领取/退回/确认收款/打款落账、消息落库与会话更新时间，全部改为同步事务——要么全落库要么全回滚，崩溃/断电不再留半截资金记录；渠道网络调用仍在事务外",
+      "本地资金对账自检：交易资金页管理员可一键对账，检查已完成售后缺账本、账本孤儿、订单状态与售后合计不一致、凭证号重复、售后合计超订单金额、已支付转账缺账本、处理中超时未落账等问题并逐项列出（只查本系统数据；与微信/支付宝渠道账单的对账仍需商户资质与渠道账单，未配置时不伪造）",
+      "工作台路由历史：主页面切换写入地址栏 #/页面（可收藏/分享深链、刷新停留在当前页），浏览器前进/后退可切页；设置页有未保存修改时后退同样先确认，不再静默丢修改",
+    ],
+  },
+  {
     version: "2.7.4", date: "2026-12-14",
     notes: [
       "设置并发保护：两个管理员同时编辑设置时后保存者不再静默整包覆盖先保存者，服务端按修订号拒绝过期保存并提示刷新重填；坐席上下线、轮流分配等内部变更改为最小变更写，不再覆盖并发保存的新设置",
@@ -3260,53 +3290,53 @@ function yuanText(cents: number): string {
   return `¥${(cents / 100).toFixed(2)}`;
 }
 
-/* 账本：所有资金动作都写。refType 与金额以分计。 */
-async function addLedger(ctx: Ctx, entry: {
+/* 账本：所有资金动作都写。refType 与金额以分计。
+   v2.7.5 起为同步版（*Tx），只在资金事务内组合调用。 */
+type LedgerEntry = {
   refType: "transfer" | "redpacket" | "refund" | "deduction";
   refId: number; direction: "in" | "out"; amountCents: number;
   reason: string; operator: string;
   status: "pending" | "processing" | "completed" | "failed";
-}): Promise<number> {
-  const db = ctx.db<typeof schema>();
-  const inserted = await db.insert(schema.ledger).values(entry).returning({ id: schema.ledger.id });
+};
+function addLedgerTx(tx: AppTx, entry: LedgerEntry): number {
+  const inserted = tx.insert(schema.ledger).values(entry)
+    .returning({ id: schema.ledger.id }).all();
   return inserted[0]?.id ?? 0;
 }
-async function setLedgerStatus(
-  ctx: Ctx, id: number,
+function setLedgerStatusTx(
+  tx: AppTx, id: number,
   status: "pending" | "processing" | "completed" | "failed",
   failureReason = "",
 ) {
   if (!id) return;
-  const db = ctx.db<typeof schema>();
   if (status === "failed" && failureReason) {
     // 失败原因写进账本记录的 reason（保留原事由，追加打款失败原因）
-    const row = (await db.select({ reason: schema.ledger.reason }).from(schema.ledger)
-      .where(eq(schema.ledger.id, id)))[0];
+    const row = tx.select({ reason: schema.ledger.reason }).from(schema.ledger)
+      .where(eq(schema.ledger.id, id)).all()[0];
     const base = (row?.reason ?? "").replace(/；打款失败：.*$/s, "");
     const reason = base ? `${base}；打款失败：${failureReason}` : `打款失败：${failureReason}`;
-    await db.update(schema.ledger).set({ status, reason }).where(eq(schema.ledger.id, id));
+    tx.update(schema.ledger).set({ status, reason }).where(eq(schema.ledger.id, id)).run();
     return;
   }
   if (status === "completed") {
     // 打款重试成功时清掉此前追加的失败原因，账本状态与事由保持一致
-    const row = (await db.select({ reason: schema.ledger.reason }).from(schema.ledger)
-      .where(eq(schema.ledger.id, id)))[0];
+    const row = tx.select({ reason: schema.ledger.reason }).from(schema.ledger)
+      .where(eq(schema.ledger.id, id)).all()[0];
     if (row && /；打款失败：/.test(row.reason)) {
-      await db.update(schema.ledger)
+      tx.update(schema.ledger)
         .set({ status, reason: row.reason.replace(/；打款失败：.*$/s, "") })
-        .where(eq(schema.ledger.id, id));
+        .where(eq(schema.ledger.id, id)).run();
       return;
     }
   }
-  await db.update(schema.ledger).set({ status }).where(eq(schema.ledger.id, id));
+  tx.update(schema.ledger).set({ status }).where(eq(schema.ledger.id, id)).run();
 }
 /* 找某笔资金最近一条指定方向的账本（打款完成/失败时回写状态） */
-async function latestLedger(ctx: Ctx, refType: string, refId: number, direction: "in" | "out") {
-  const db = ctx.db<typeof schema>();
-  const rows = await db.select().from(schema.ledger)
+function latestLedgerTx(tx: AppTx, refType: string, refId: number, direction: "in" | "out") {
+  const rows = tx.select().from(schema.ledger)
     .where(and(eq(schema.ledger.refType, refType as "transfer"), eq(schema.ledger.refId, refId),
       eq(schema.ledger.direction, direction)))
-    .orderBy(desc(schema.ledger.id)).limit(1);
+    .orderBy(desc(schema.ledger.id)).limit(1).all();
   return rows[0] ?? null;
 }
 
@@ -3596,24 +3626,28 @@ const TRANSFER_EXPIRE_MS = 24 * 3600 * 1000;
 /* 24 小时未领取懒过期：置 expired、追加系统消息、账本记退回发送方。返回是否刚过期。 */
 async function expireChatTransferIfNeeded(ctx: Ctx, row: ChatTransferRow): Promise<boolean> {
   if ((row.status !== "pending" && row.status !== "awaiting_payment") || Date.now() - row.createdAt.getTime() < TRANSFER_EXPIRE_MS) return false;
-  const db = ctx.db<typeof schema>();
-  // 条件更新：与领取/确认收款并发时只有一方能改状态，输的一方不写账本/消息
-  const expired = await db.update(schema.chatTransfers).set({ status: "expired" })
-    .where(and(eq(schema.chatTransfers.id, row.id), eq(schema.chatTransfers.status, row.status)))
-    .returning({ id: schema.chatTransfers.id });
-  if (expired.length === 0) return false;
-  const label = row.kind === "redpacket" ? "红包" : "转账";
-  const wasPaid = row.status === "pending";
-  await addMessage(ctx, row.conversationId, "system",
-    wasPaid ? `${label} ${yuanText(row.amountCents)} 超过 24 小时未领取，已退回`
-      : `${label} ${yuanText(row.amountCents)} 超过 24 小时未完成付款，已取消`);
-  const inLedger = await latestLedger(ctx, row.kind, row.id, "in");
-  if (inLedger && inLedger.status === "pending") await setLedgerStatus(ctx, inLedger.id, wasPaid ? "completed" : "failed", wasPaid ? "" : "未收款过期取消");
-  if (wasPaid) await addLedger(ctx, {
-    refType: row.kind, refId: row.id, direction: "out", amountCents: row.amountCents,
-    reason: `${label}过期退回发送方`, operator: "系统", status: "completed",
+  // v2.7.5：过期置状态+系统消息+账本退回同事务；条件更新保证与
+  // 领取/确认收款并发时只有一方能改状态，输的一方整事务无写入
+  return withSyncTransaction(ctx, (tx) => {
+    const expired = tx.update(schema.chatTransfers).set({ status: "expired" })
+      .where(and(eq(schema.chatTransfers.id, row.id), eq(schema.chatTransfers.status, row.status)))
+      .returning({ id: schema.chatTransfers.id }).all();
+    if (expired.length === 0) return false;
+    const label = row.kind === "redpacket" ? "红包" : "转账";
+    const wasPaid = row.status === "pending";
+    addMessageTx(tx, row.conversationId, "system",
+      wasPaid ? `${label} ${yuanText(row.amountCents)} 超过 24 小时未领取，已退回`
+        : `${label} ${yuanText(row.amountCents)} 超过 24 小时未完成付款，已取消`);
+    const inLedger = latestLedgerTx(tx, row.kind, row.id, "in");
+    if (inLedger && inLedger.status === "pending") {
+      setLedgerStatusTx(tx, inLedger.id, wasPaid ? "completed" : "failed", wasPaid ? "" : "未收款过期取消");
+    }
+    if (wasPaid) addLedgerTx(tx, {
+      refType: row.kind, refId: row.id, direction: "out", amountCents: row.amountCents,
+      reason: `${label}过期退回发送方`, operator: "系统", status: "completed",
+    });
+    return true;
   });
-  return true;
 }
 
 /* ---- 订单 / 售后 / 账本 ---- */
@@ -3665,22 +3699,21 @@ function ledgerToOut(r: LedgerRow): z.infer<typeof ledgerOut> {
 }
 /* 售后单完成后回写订单状态：已完成退款合计达订单金额→已退款，部分→部分退款；
    有已完成扣款→已扣款（退款状态优先展示）。 */
-async function refreshTransactionStatus(ctx: Ctx, transactionId: number) {
-  const db = ctx.db<typeof schema>();
-  const tx = (await db.select().from(schema.transactions)
-    .where(eq(schema.transactions.id, transactionId)))[0];
-  if (!tx) return;
-  const rows = await db.select().from(schema.afterSales)
-    .where(eq(schema.afterSales.transactionId, transactionId)).limit(500);
+function refreshTransactionStatusTx(tx: AppTx, transactionId: number) {
+  const row = tx.select().from(schema.transactions)
+    .where(eq(schema.transactions.id, transactionId)).all()[0];
+  if (!row) return;
+  const rows = tx.select().from(schema.afterSales)
+    .where(eq(schema.afterSales.transactionId, transactionId)).limit(500).all();
   const refunded = rows.filter((r) => r.type === "refund" && r.status === "completed")
     .reduce((a, r) => a + r.amountCents, 0);
   const deducted = rows.some((r) => r.type === "deduction" && r.status === "completed");
-  const status = refunded >= tx.amountCents && refunded > 0 ? "refunded"
+  const status = refunded >= row.amountCents && refunded > 0 ? "refunded"
     : refunded > 0 ? "partially_refunded"
     : deducted ? "deducted" : "paid";
-  if (status !== tx.status) {
-    await db.update(schema.transactions).set({ status })
-      .where(eq(schema.transactions.id, transactionId));
+  if (status !== row.status) {
+    tx.update(schema.transactions).set({ status })
+      .where(eq(schema.transactions.id, transactionId)).run();
   }
 }
 /* 时间筛选入参（ISO 字符串）解析；非法值明确报错，不静默忽略 */
@@ -10677,24 +10710,28 @@ if (amountCents > limitCents) {
 throw new Error(args.kind === "redpacket"
 ? "红包单笔上限 200 元": "转账单笔上限 5000 元");
 }
-const senderName = role === "agent"? (authUser?.agentName?? "客服"): conv.visitorName;
-const receiverName = role === "agent"? conv.visitorName: (conv.assignee || "客服");
-const inserted = await db.insert(schema.chatTransfers).values({
-conversationId: args.conversationId, senderRole: role, senderName, receiverName,
-kind: args.kind, amountCents, message: args.message, status: "awaiting_payment",
-}).returning();
-const row = inserted[0];
-if (!row) throw new Error("创建转账失败");
-const label = args.kind === "redpacket"? "红包": "转账";
-await addLedger(ctx, {
-refType: args.kind, refId: row.id, direction: "in", amountCents,
-reason: `聊天${label}待付款`, operator: senderName, status: "pending",
+const senderName = role === "agent" ? (authUser?.agentName ?? "客服") : conv.visitorName;
+const receiverName = role === "agent" ? conv.visitorName : (conv.assignee || "客服");
+const label = args.kind === "redpacket" ? "红包" : "转账";
+// v2.7.5：转账记录+入账账本+聊天消息同事务
+const row = withSyncTransaction(ctx, (tx) => {
+  const inserted = tx.insert(schema.chatTransfers).values({
+    conversationId: args.conversationId, senderRole: role, senderName, receiverName,
+    kind: args.kind, amountCents, message: args.message, status: "awaiting_payment",
+  }).returning().all();
+  const created = inserted[0];
+  if (!created) throw new Error("创建转账失败");
+  addLedgerTx(tx, {
+    refType: args.kind, refId: created.id, direction: "in", amountCents,
+    reason: `聊天${label}待付款`, operator: senderName, status: "pending",
+  });
+  addMessageTx(tx, args.conversationId, role,
+    `${label} ${yuanText(amountCents)} 待付款${args.message ? `：${args.message}` : ""}`);
+  return created;
 });
-await addMessage(ctx, args.conversationId, role,
-`${label} ${yuanText(amountCents)} 待付款${args.message? `：${args.message}`: ""}`);
 if (role === "agent" && authUser) await touchActivity(ctx, authUser.agentName);
 ctx.invalidateQueries();
-return { transfer: chatTransferToOut(row)};
+return { transfer: chatTransferToOut(row) };
 },
 }),
 
@@ -10773,18 +10810,23 @@ throw new Error(`该${label}指定由 ${row.receiverName} 领取`);
 }
 claimerName = authUser.agentName;
 }
-const updated = await db.update(schema.chatTransfers)
-.set({ status: "claimed", claimedAt: new Date()})
-.where(and(eq(schema.chatTransfers.id, row.id), eq(schema.chatTransfers.status, "pending"))).returning();
-if (updated.length === 0) throw new Error(`${label}状态已变化，无法领取`);
-await addLedger(ctx, {
-refType: row.kind, refId: row.id, direction: "out", amountCents: row.amountCents,
-reason: `聊天${label}已领取待打款`, operator: claimerName, status: "pending",
+// v2.7.5：条件领取+出账账本+系统消息同事务
+const updated = withSyncTransaction(ctx, (tx) => {
+  const rows = tx.update(schema.chatTransfers)
+    .set({ status: "claimed", claimedAt: new Date() })
+    .where(and(eq(schema.chatTransfers.id, row.id), eq(schema.chatTransfers.status, "pending")))
+    .returning().all();
+  if (rows.length === 0) throw new Error(`${label}状态已变化，无法领取`);
+  addLedgerTx(tx, {
+    refType: row.kind, refId: row.id, direction: "out", amountCents: row.amountCents,
+    reason: `聊天${label}已领取待打款`, operator: claimerName, status: "pending",
+  });
+  addMessageTx(tx, row.conversationId, "system",
+    `${label} ${yuanText(row.amountCents)} 已被领取，待打款`);
+  return rows[0] ?? row;
 });
-await addMessage(ctx, row.conversationId, "system",
-`${label} ${yuanText(row.amountCents)} 已被领取，待打款`);
 ctx.invalidateQueries();
-return { transfer: chatTransferToOut(updated[0]?? row)};
+return { transfer: chatTransferToOut(updated) };
 },
 }),
 
@@ -10818,21 +10860,28 @@ if (authUser.role!== "admin" && authUser.agentName!== row.senderName) {
 throw new Error(`只有发起人 ${row.senderName} 可以退回${label}`);
 }
 }
-const updated = await db.update(schema.chatTransfers)
-.set({ status: "returned"})
-.where(and(eq(schema.chatTransfers.id, row.id), eq(schema.chatTransfers.status, row.status))).returning();
-if (updated.length === 0) throw new Error(`${label}状态已变化，无法退回`);
-const wasPaid = row.status === "pending";
-const inLedger = await latestLedger(ctx, row.kind, row.id, "in");
-if (inLedger && inLedger.status === "pending") await setLedgerStatus(ctx, inLedger.id, wasPaid ? "completed" : "failed", wasPaid ? "" : "未收款取消");
-if (wasPaid) await addLedger(ctx, {
-refType: row.kind, refId: row.id, direction: "out", amountCents: row.amountCents,
-reason: `聊天${label}退回发送方`, operator: row.senderName, status: "completed",
+// v2.7.5：条件退回+账本同步+系统消息同事务
+const updated = withSyncTransaction(ctx, (tx) => {
+  const rows = tx.update(schema.chatTransfers)
+    .set({ status: "returned" })
+    .where(and(eq(schema.chatTransfers.id, row.id), eq(schema.chatTransfers.status, row.status)))
+    .returning().all();
+  if (rows.length === 0) throw new Error(`${label}状态已变化，无法退回`);
+  const wasPaid = row.status === "pending";
+  const inLedger = latestLedgerTx(tx, row.kind, row.id, "in");
+  if (inLedger && inLedger.status === "pending") {
+    setLedgerStatusTx(tx, inLedger.id, wasPaid ? "completed" : "failed", wasPaid ? "" : "未收款取消");
+  }
+  if (wasPaid) addLedgerTx(tx, {
+    refType: row.kind, refId: row.id, direction: "out", amountCents: row.amountCents,
+    reason: `聊天${label}退回发送方`, operator: row.senderName, status: "completed",
+  });
+  addMessageTx(tx, row.conversationId, "system",
+    `${label} ${yuanText(row.amountCents)} 已退回`);
+  return rows[0] ?? row;
 });
-await addMessage(ctx, row.conversationId, "system",
-`${label} ${yuanText(row.amountCents)} 已退回`);
 ctx.invalidateQueries();
-return { transfer: chatTransferToOut(updated[0]?? row)};
+return { transfer: chatTransferToOut(updated) };
 },
 }),
 
@@ -10854,28 +10903,35 @@ if (!row) throw new Error("转账记录不存在");
 const label = row.kind === "redpacket"? "红包": "转账";
 if (await expireChatTransferIfNeeded(ctx, row)) throw new Error(`${label}已过期取消，无法确认收款`);
 if (row.status!== "awaiting_payment") throw new Error(`${label}状态已变化，无法确认收款`);
+// v2.7.5：收款交易号防重+置待领取+入账账本完成+系统消息同事务。
 // 同一渠道收款交易号只能确认一笔，防一笔收款反复确认多笔转账再打款
-const refUsed = await db.select({ id: schema.chatTransfers.id }).from(schema.chatTransfers)
-.where(and(eq(schema.chatTransfers.providerRef, args.collectionRef), ne(schema.chatTransfers.id, row.id))).limit(1);
-const refInLedger = await db.select({ id: schema.ledger.id }).from(schema.ledger)
-.where(sql`${schema.ledger.reason} LIKE ${"%收款交易号：" + args.collectionRef.replace(/[\\%_]/g, (c) => "\\" + c) + "%"} ESCAPE '\\'`).limit(1);
-if (refUsed.length > 0 || refInLedger.length > 0) {
-throw new Error("该收款交易号已用于确认另一笔转账，不能重复使用");
-}
-const updated = await db.update(schema.chatTransfers)
-.set({ status: "pending", providerRef: args.collectionRef})
-.where(and(eq(schema.chatTransfers.id, row.id), eq(schema.chatTransfers.status, "awaiting_payment"))).returning();
-if (updated.length === 0) throw new Error(`${label}状态已变化，无法确认收款`);
-const inLedger = await latestLedger(ctx, row.kind, row.id, "in");
-if (inLedger) {
-await db.update(schema.ledger)
-.set({ status: "completed", reason: `${inLedger.reason}；收款交易号：${args.collectionRef}` })
-.where(eq(schema.ledger.id, inLedger.id));
-}
-await addMessage(ctx, row.conversationId, "system",
-`${label} ${yuanText(row.amountCents)} 已付款，待领取（确认人 ${authUser.agentName}）`);
+const updated = withSyncTransaction(ctx, (tx) => {
+  const refUsed = tx.select({ id: schema.chatTransfers.id }).from(schema.chatTransfers)
+    .where(and(eq(schema.chatTransfers.providerRef, args.collectionRef), ne(schema.chatTransfers.id, row.id)))
+    .limit(1).all();
+  const refInLedger = tx.select({ id: schema.ledger.id }).from(schema.ledger)
+    .where(sql`${schema.ledger.reason} LIKE ${"%收款交易号：" + args.collectionRef.replace(/[\\%_]/g, (c) => "\\" + c) + "%"} ESCAPE '\\'`)
+    .limit(1).all();
+  if (refUsed.length > 0 || refInLedger.length > 0) {
+    throw new Error("该收款交易号已用于确认另一笔转账，不能重复使用");
+  }
+  const rows = tx.update(schema.chatTransfers)
+    .set({ status: "pending", providerRef: args.collectionRef })
+    .where(and(eq(schema.chatTransfers.id, row.id), eq(schema.chatTransfers.status, "awaiting_payment")))
+    .returning().all();
+  if (rows.length === 0) throw new Error(`${label}状态已变化，无法确认收款`);
+  const inLedger = latestLedgerTx(tx, row.kind, row.id, "in");
+  if (inLedger) {
+    tx.update(schema.ledger)
+      .set({ status: "completed", reason: `${inLedger.reason}；收款交易号：${args.collectionRef}` })
+      .where(eq(schema.ledger.id, inLedger.id)).run();
+  }
+  addMessageTx(tx, row.conversationId, "system",
+    `${label} ${yuanText(row.amountCents)} 已付款，待领取（确认人 ${authUser.agentName}）`);
+  return rows[0] ?? row;
+});
 ctx.invalidateQueries();
-return { transfer: chatTransferToOut(updated[0]?? row)};
+return { transfer: chatTransferToOut(updated) };
 },
 }),
 
@@ -10892,59 +10948,67 @@ const authUser = await requireAuth(ctx, args.sessionToken, { admin: true});
       await requirePro(ctx, "funds"); // 授权档位拦截（标准版置灰的服务端对应）
 const pay = await loadPayConfig(ctx);
 if (!payConfigured(pay)) throw new Error(PAY_NOT_CONFIGURED);
-const db = ctx.db<typeof schema>();
-const row = (await db.select().from(schema.chatTransfers)
-.where(eq(schema.chatTransfers.id, args.transferId)))[0];
-if (!row) throw new Error("转账记录不存在");
-const label = row.kind === "redpacket"? "红包": "转账";
-if (row.status!== "claimed" && row.status!== "failed") {
-throw new Error(row.status === "paid"
-? `${label}已打款完成`: `${label}尚未被领取，无法打款`);
-}
-const collectedLedger = await latestLedger(ctx, row.kind, row.id, "in");
-if (!collectedLedger || collectedLedger.status!== "completed") {
-throw new Error(`${label}尚未确认收款，禁止打款`);
-}
-const outLedger = await latestLedger(ctx, row.kind, row.id, "out");
-const ledgerId = outLedger && outLedger.status!== "completed"
-? outLedger.id
-: await addLedger(ctx, {
-refType: row.kind, refId: row.id, direction: "out", amountCents: row.amountCents,
-reason: `聊天${label}打款`, operator: authUser.agentName, status: "processing",
+// v2.7.5：打款前置校验+账本 processing 同事务，渠道调用在事务外，
+// 结果落账（转账状态+出/入账本+系统消息）同事务
+const prep = withSyncTransaction(ctx, (tx) => {
+  const row = tx.select().from(schema.chatTransfers)
+    .where(eq(schema.chatTransfers.id, args.transferId)).all()[0];
+  if (!row) throw new Error("转账记录不存在");
+  const label = row.kind === "redpacket" ? "红包" : "转账";
+  if (row.status !== "claimed" && row.status !== "failed") {
+    throw new Error(row.status === "paid"
+      ? `${label}已打款完成` : `${label}尚未被领取，无法打款`);
+  }
+  const collectedLedger = latestLedgerTx(tx, row.kind, row.id, "in");
+  if (!collectedLedger || collectedLedger.status !== "completed") {
+    throw new Error(`${label}尚未确认收款，禁止打款`);
+  }
+  const outLedger = latestLedgerTx(tx, row.kind, row.id, "out");
+  const ledgerId = outLedger && outLedger.status !== "completed"
+    ? outLedger.id
+    : addLedgerTx(tx, {
+      refType: row.kind, refId: row.id, direction: "out", amountCents: row.amountCents,
+      reason: `聊天${label}打款`, operator: authUser.agentName, status: "processing",
+    });
+  setLedgerStatusTx(tx, ledgerId, "processing");
+  return { row, label, ledgerId };
 });
-await setLedgerStatus(ctx, ledgerId, "processing");
+const { row, label, ledgerId } = prep;
 const result = await providerPayout(pay, {
-outBizNo: `juzhong-transfer-${row.id}`,
-amountCents: row.amountCents,
-payeeAccount: args.payeeAccount,
-payeeName: row.receiverName === "客服"? "": row.receiverName,
-remark: `聊天${label}打款`,
+  outBizNo: `juzhong-transfer-${row.id}`,
+  amountCents: row.amountCents,
+  payeeAccount: args.payeeAccount,
+  payeeName: row.receiverName === "客服" ? "" : row.receiverName,
+  remark: `聊天${label}打款`,
 });
-if (result.ok) {
-const updated = await db.update(schema.chatTransfers)
-.set({ status: "paid", providerRef: result.providerRef, failureReason: ""})
-.where(and(eq(schema.chatTransfers.id, row.id), inArray(schema.chatTransfers.status, ["claimed", "failed"]))).returning();
-if (updated.length === 0) throw new Error(`${label}状态已变化，打款结果未重复落账`);
-await setLedgerStatus(ctx, ledgerId, "completed");
-const inLedger = await latestLedger(ctx, row.kind, row.id, "in");
-if (inLedger && inLedger.status!== "completed") await setLedgerStatus(ctx, inLedger.id, "completed");
-await addMessage(ctx, row.conversationId, "system",
-`${label} ${yuanText(row.amountCents)} 打款完成`);
+const updated = withSyncTransaction(ctx, (tx) => {
+  const rows = result.ok
+    ? tx.update(schema.chatTransfers)
+      .set({ status: "paid", providerRef: result.providerRef, failureReason: "" })
+      .where(and(eq(schema.chatTransfers.id, row.id), inArray(schema.chatTransfers.status, ["claimed", "failed"])))
+      .returning().all()
+    : tx.update(schema.chatTransfers)
+      .set({ status: "failed", failureReason: result.failureReason })
+      .where(and(eq(schema.chatTransfers.id, row.id), inArray(schema.chatTransfers.status, ["claimed", "failed"])))
+      .returning().all();
+  if (rows.length === 0) throw new Error(`${label}状态已变化，打款结果未重复落账`);
+  setLedgerStatusTx(tx, ledgerId, result.ok ? "completed" : "failed",
+    result.ok ? "" : result.failureReason);
+  const inLedger = latestLedgerTx(tx, row.kind, row.id, "in");
+  if (result.ok) {
+    if (inLedger && inLedger.status !== "completed") setLedgerStatusTx(tx, inLedger.id, "completed");
+    addMessageTx(tx, row.conversationId, "system",
+      `${label} ${yuanText(row.amountCents)} 打款完成`);
+  } else if (inLedger && inLedger.status !== "completed") {
+    // 打款失败同步相关账本：出账与入账记录一并置 failed，失败原因写进账本
+    setLedgerStatusTx(tx, inLedger.id, "failed", result.failureReason);
+  }
+  return rows[0] ?? row;
+});
 ctx.invalidateQueries();
-return { ok: true, transfer: chatTransferToOut(updated[0]?? row), message: "打款完成"};
-}
-const updated = await db.update(schema.chatTransfers)
-.set({ status: "failed", failureReason: result.failureReason})
-.where(and(eq(schema.chatTransfers.id, row.id), inArray(schema.chatTransfers.status, ["claimed", "failed"]))).returning();
-if (updated.length === 0) throw new Error(`${label}状态已变化，打款结果未重复落账`);
-// 打款失败同步相关账本：出账与入账记录一并置 failed，失败原因写进账本
-await setLedgerStatus(ctx, ledgerId, "failed", result.failureReason);
-const failedInLedger = await latestLedger(ctx, row.kind, row.id, "in");
-if (failedInLedger && failedInLedger.status!== "completed") {
-await setLedgerStatus(ctx, failedInLedger.id, "failed", result.failureReason);
-}
-ctx.invalidateQueries();
-return { ok: false, transfer: chatTransferToOut(updated[0]?? row), message: result.failureReason};
+return result.ok
+  ? { ok: true, transfer: chatTransferToOut(updated), message: "打款完成" }
+  : { ok: false, transfer: chatTransferToOut(updated), message: result.failureReason };
 },
 }),
 
@@ -10992,20 +11056,23 @@ response: z.object({ transaction: transactionOut}),
 async handler(ctx, args) {
 await requireAuth(ctx, args.sessionToken, { admin: true});
       await requirePro(ctx, "funds"); // 授权档位拦截（标准版置灰的服务端对应）
-const db = ctx.db<typeof schema>();
 const orderNo = args.orderNo
 || `JZ${Date.now().toString(36).toUpperCase()}${Math.floor(Math.random() * 10000).toString().padStart(4, "0")}`;
-const dup = (await db.select({ id: schema.transactions.id}).from(schema.transactions)
-.where(eq(schema.transactions.orderNo, orderNo)))[0];
-if (dup) throw new Error(`订单号 ${orderNo} 已存在`);
-const inserted = await db.insert(schema.transactions).values({
-orderNo, sellerName: args.sellerName, buyerName: args.buyerName,
-productName: args.productName, amountCents: args.amountCents, status: args.status,
-}).returning();
-const row = inserted[0];
-if (!row) throw new Error("创建订单失败");
+// v2.7.5：订单号防重校验与建单同事务，查-插之间无窗口
+const row = withSyncTransaction(ctx, (tx) => {
+  const dup = tx.select({ id: schema.transactions.id }).from(schema.transactions)
+    .where(eq(schema.transactions.orderNo, orderNo)).all()[0];
+  if (dup) throw new Error(`订单号 ${orderNo} 已存在`);
+  const inserted = tx.insert(schema.transactions).values({
+    orderNo, sellerName: args.sellerName, buyerName: args.buyerName,
+    productName: args.productName, amountCents: args.amountCents, status: args.status,
+  }).returning().all();
+  const created = inserted[0];
+  if (!created) throw new Error("创建订单失败");
+  return created;
+});
 ctx.invalidateQueries();
-return { transaction: transactionToOut(row)};
+return { transaction: transactionToOut(row) };
 },
 }),
 
@@ -11026,38 +11093,45 @@ afterSale: afterSaleOut.nullable(), message: z.string(),
 async handler(ctx, args) {
 const authUser = await requireAuth(ctx, args.sessionToken);
       await requirePro(ctx, "funds"); // 授权档位拦截（标准版置灰的服务端对应）
-const db = ctx.db<typeof schema>();
-const tx = (await db.select().from(schema.transactions)
-.where(eq(schema.transactions.id, args.transactionId)))[0];
-if (!tx) throw new Error("订单不存在");
-const label = args.type === "refund"? "退款": "扣款";
-const existing = await db.select().from(schema.afterSales)
-.where(eq(schema.afterSales.transactionId, args.transactionId)).limit(500);
-const used = existing
-.filter((r) => r.status!== "failed")
-.reduce((a, r) => a + r.amountCents, 0);
-const remaining = tx.amountCents - used;
-if (args.amountCents > remaining) {
-throw new Error(`${label}金额超过订单剩余可${args.type === "refund"? "退": "扣"}金额 ${yuanText(Math.max(0, remaining))}`);
-}
-if (args.amountCents > 100000 &&!args.confirmed) {
-return {
-ok: false, needConfirm: true, afterSale: null,
-message: `单笔${label} ${yuanText(args.amountCents)} 超过 1000 元，请二次确认后重试`,
-};
-}
-const inserted = await db.insert(schema.afterSales).values({
-transactionId: args.transactionId, type: args.type, amountCents: args.amountCents,
-reason: args.reason, status: "pending", operator: authUser.agentName,
-}).returning();
-const row = inserted[0];
-if (!row) throw new Error("创建售后单失败");
-await addLedger(ctx, {
-refType: args.type, refId: row.id, direction: "out", amountCents: args.amountCents,
-reason: `${label}：${args.reason}`, operator: authUser.agentName, status: "pending",
+const label = args.type === "refund" ? "退款" : "扣款";
+// v2.7.5：剩余额度校验+建售后单+写账本同一同步事务——两笔并发
+// 退款不能各查各的额度后合计超退，崩溃也不会留下无账本的售后单
+const outcome = withSyncTransaction(ctx, (tx) => {
+  const order = tx.select().from(schema.transactions)
+    .where(eq(schema.transactions.id, args.transactionId)).all()[0];
+  if (!order) throw new Error("订单不存在");
+  const existing = tx.select().from(schema.afterSales)
+    .where(eq(schema.afterSales.transactionId, args.transactionId)).limit(500).all();
+  const used = existing
+    .filter((r) => r.status !== "failed")
+    .reduce((a, r) => a + r.amountCents, 0);
+  const remaining = order.amountCents - used;
+  if (args.amountCents > remaining) {
+    throw new Error(`${label}金额超过订单剩余可${args.type === "refund" ? "退" : "扣"}金额 ${yuanText(Math.max(0, remaining))}`);
+  }
+  if (args.amountCents > 100000 && !args.confirmed) {
+    return { needConfirm: true as const, row: null };
+  }
+  const inserted = tx.insert(schema.afterSales).values({
+    transactionId: args.transactionId, type: args.type, amountCents: args.amountCents,
+    reason: args.reason, status: "pending", operator: authUser.agentName,
+  }).returning().all();
+  const row = inserted[0];
+  if (!row) throw new Error("创建售后单失败");
+  addLedgerTx(tx, {
+    refType: args.type, refId: row.id, direction: "out", amountCents: args.amountCents,
+    reason: `${label}：${args.reason}`, operator: authUser.agentName, status: "pending",
+  });
+  return { needConfirm: false as const, row };
 });
+if (outcome.needConfirm || !outcome.row) {
+  return {
+    ok: false, needConfirm: true, afterSale: null,
+    message: `单笔${label} ${yuanText(args.amountCents)} 超过 1000 元，请二次确认后重试`,
+  };
+}
 ctx.invalidateQueries();
-return { ok: true, needConfirm: false, afterSale: afterSaleToOut(row), message: "售后单已创建，待处理"};
+return { ok: true, needConfirm: false, afterSale: afterSaleToOut(outcome.row), message: "售后单已创建，待处理" };
 },
 }),
 
@@ -11074,52 +11148,58 @@ const authUser = await requireAuth(ctx, args.sessionToken, { admin: true});
       await requirePro(ctx, "funds"); // 授权档位拦截（标准版置灰的服务端对应）
 const pay = await loadPayConfig(ctx);
 if (!payConfigured(pay)) throw new Error(PAY_NOT_CONFIGURED);
-const db = ctx.db<typeof schema>();
-const row = (await db.select().from(schema.afterSales)
-.where(eq(schema.afterSales.id, args.afterSaleId)))[0];
-if (!row) throw new Error("售后单不存在");
-if (row.status === "completed") throw new Error("售后单已完成，不能重复打款");
-if (row.status === "processing") throw new Error("售后单处理中，请稍后再试");
-const tx = (await db.select().from(schema.transactions)
-.where(eq(schema.transactions.id, row.transactionId)))[0];
-const label = row.type === "refund"? "退款": "扣款";
-const outLedger = await latestLedger(ctx, row.type, row.id, "out");
-const ledgerId = outLedger && outLedger.status!== "completed"
-? outLedger.id
-: await addLedger(ctx, {
-refType: row.type, refId: row.id, direction: "out", amountCents: row.amountCents,
-reason: `${label}：${row.reason}`, operator: authUser.agentName, status: "processing",
+// v2.7.5：打款前置状态（售后单 processing+账本 processing）同事务
+// 落库后再调渠道（网络调用在事务外）；结果落账（售后单+账本+订单
+// 状态）再同事务。任一段崩溃都不会出现售后单已完成、账本还挂着
+// 处理中的半截状态；processing 超时未落账由对账自检列出。
+const prep = withSyncTransaction(ctx, (tx) => {
+  const row = tx.select().from(schema.afterSales)
+    .where(eq(schema.afterSales.id, args.afterSaleId)).all()[0];
+  if (!row) throw new Error("售后单不存在");
+  if (row.status === "completed") throw new Error("售后单已完成，不能重复打款");
+  if (row.status === "processing") throw new Error("售后单处理中，请稍后再试");
+  const order = tx.select().from(schema.transactions)
+    .where(eq(schema.transactions.id, row.transactionId)).all()[0];
+  const label = row.type === "refund" ? "退款" : "扣款";
+  const outLedger = latestLedgerTx(tx, row.type, row.id, "out");
+  const ledgerId = outLedger && outLedger.status !== "completed"
+    ? outLedger.id
+    : addLedgerTx(tx, {
+      refType: row.type, refId: row.id, direction: "out", amountCents: row.amountCents,
+      reason: `${label}：${row.reason}`, operator: authUser.agentName, status: "processing",
+    });
+  tx.update(schema.afterSales)
+    .set({ status: "processing", updatedAt: new Date() })
+    .where(eq(schema.afterSales.id, row.id)).run();
+  setLedgerStatusTx(tx, ledgerId, "processing");
+  return { row, buyerName: order?.buyerName ?? "", label, ledgerId };
 });
-await db.update(schema.afterSales)
-.set({ status: "processing", updatedAt: new Date()})
-.where(eq(schema.afterSales.id, row.id));
-await setLedgerStatus(ctx, ledgerId, "processing");
+const { row, label, ledgerId } = prep;
 const result = await providerPayout(pay, {
-outBizNo: `juzhong-aftersale-${row.id}`,
-amountCents: row.amountCents,
-payeeAccount: args.payeeAccount,
-payeeName: tx?.buyerName?? "",
-remark: `售后${label}：${row.reason}`,
+  outBizNo: `juzhong-aftersale-${row.id}`,
+  amountCents: row.amountCents,
+  payeeAccount: args.payeeAccount,
+  payeeName: prep.buyerName,
+  remark: `售后${label}：${row.reason}`,
 });
-if (result.ok) {
-const updated = await db.update(schema.afterSales)
-.set({
-status: "completed", providerRef: result.providerRef,
-failureReason: "", updatedAt: new Date(),
-})
-.where(eq(schema.afterSales.id, row.id)).returning();
-await setLedgerStatus(ctx, ledgerId, "completed");
-await refreshTransactionStatus(ctx, row.transactionId);
+const updated = withSyncTransaction(ctx, (tx) => {
+  const rows = result.ok
+    ? tx.update(schema.afterSales)
+      .set({ status: "completed", providerRef: result.providerRef, failureReason: "", updatedAt: new Date() })
+      .where(eq(schema.afterSales.id, row.id)).returning().all()
+    : tx.update(schema.afterSales)
+      .set({ status: "failed", failureReason: result.failureReason, updatedAt: new Date() })
+      .where(eq(schema.afterSales.id, row.id)).returning().all();
+  // 打款失败同步账本：置 failed 并把失败原因写进账本记录
+  setLedgerStatusTx(tx, ledgerId, result.ok ? "completed" : "failed",
+    result.ok ? "" : result.failureReason);
+  if (result.ok) refreshTransactionStatusTx(tx, row.transactionId);
+  return rows[0] ?? row;
+});
 ctx.invalidateQueries();
-return { ok: true, afterSale: afterSaleToOut(updated[0]?? row), message: "打款完成"};
-}
-const updated = await db.update(schema.afterSales)
-.set({ status: "failed", failureReason: result.failureReason, updatedAt: new Date()})
-.where(eq(schema.afterSales.id, row.id)).returning();
-// 打款失败同步账本：置 failed 并把失败原因写进账本记录
-await setLedgerStatus(ctx, ledgerId, "failed", result.failureReason);
-ctx.invalidateQueries();
-return { ok: false, afterSale: afterSaleToOut(updated[0]?? row), message: result.failureReason};
+return result.ok
+  ? { ok: true, afterSale: afterSaleToOut(updated), message: "打款完成" }
+  : { ok: false, afterSale: afterSaleToOut(updated), message: result.failureReason };
 },
 }),
 
@@ -11134,31 +11214,32 @@ response: z.object({ afterSale: afterSaleOut}),
 async handler(ctx, args) {
 const authUser = await requireAuth(ctx, args.sessionToken, { admin: true});
 await requirePro(ctx, "funds");
-const db = ctx.db<typeof schema>();
-const row = (await db.select().from(schema.afterSales)
-.where(eq(schema.afterSales.id, args.afterSaleId)))[0];
-if (!row) throw new Error("售后单不存在");
-if (row.status === "completed") throw new Error("售后单已完成，不能重复确认");
-const dupVoucher = (await db.select().from(schema.afterSales).where(eq(schema.afterSales.voucherNo, args.voucherNo)).limit(1))[0];
-if (dupVoucher && dupVoucher.id !== row.id) throw new Error("该打款凭证号已用于其他售后单");
-const updated = await db.update(schema.afterSales)
-.set({
-status: "completed", voucherNo: args.voucherNo,
-failureReason: "", updatedAt: new Date(),
-})
-.where(eq(schema.afterSales.id, row.id)).returning();
-const outLedger = await latestLedger(ctx, row.type, row.id, "out");
-if (outLedger) await setLedgerStatus(ctx, outLedger.id, "completed");
-else {
-await addLedger(ctx, {
-refType: row.type, refId: row.id, direction: "out", amountCents: row.amountCents,
-reason: `${row.type === "refund"? "退款": "扣款"}：${row.reason}（凭证 ${args.voucherNo}）`,
-operator: authUser.agentName, status: "completed",
+// v2.7.5：凭证防重+售后单完成+账本完成+订单状态回写同事务
+const updated = withSyncTransaction(ctx, (tx) => {
+  const row = tx.select().from(schema.afterSales)
+    .where(eq(schema.afterSales.id, args.afterSaleId)).all()[0];
+  if (!row) throw new Error("售后单不存在");
+  if (row.status === "completed") throw new Error("售后单已完成，不能重复确认");
+  const dupVoucher = tx.select().from(schema.afterSales)
+    .where(eq(schema.afterSales.voucherNo, args.voucherNo)).limit(1).all()[0];
+  if (dupVoucher && dupVoucher.id !== row.id) throw new Error("该打款凭证号已用于其他售后单");
+  const rows = tx.update(schema.afterSales)
+    .set({ status: "completed", voucherNo: args.voucherNo, failureReason: "", updatedAt: new Date() })
+    .where(eq(schema.afterSales.id, row.id)).returning().all();
+  const outLedger = latestLedgerTx(tx, row.type, row.id, "out");
+  if (outLedger) setLedgerStatusTx(tx, outLedger.id, "completed");
+  else {
+    addLedgerTx(tx, {
+      refType: row.type, refId: row.id, direction: "out", amountCents: row.amountCents,
+      reason: `${row.type === "refund" ? "退款" : "扣款"}：${row.reason}（凭证 ${args.voucherNo}）`,
+      operator: authUser.agentName, status: "completed",
+    });
+  }
+  refreshTransactionStatusTx(tx, row.transactionId);
+  return rows[0] ?? row;
 });
-}
-await refreshTransactionStatus(ctx, row.transactionId);
 ctx.invalidateQueries();
-return { afterSale: afterSaleToOut(updated[0]?? row)};
+return { afterSale: afterSaleToOut(updated) };
 },
 }),
 
@@ -11383,6 +11464,143 @@ chatTransferPaidCents: sum(
 chat.filter((r) => r.dim2 === "paid"), (r) => r.amount),
 },
 };
+},
+}),
+
+reconcileFunds: defineAction({
+description: "管理员本地资金对账自检（只读）：核对订单/售后单/账本/聊天转账之间的一致性（已完成售后缺账本、账本孤儿、订单状态与售后合计不一致、凭证号重复、售后合计超订单金额、已支付转账缺账本、处理中超时未落账），逐项列出问题（上限 200 项，超出 truncated=true）；只查本系统数据，与微信/支付宝渠道账单的对账需商户资质与渠道账单文件，未配置不伪造",
+request: z.object({ sessionToken: sessionTokenField }),
+response: z.object({
+  ok: z.boolean(), checkedAt: z.string(),
+  issueCount: z.number(), truncated: z.boolean(),
+  counts: z.object({
+    transactions: z.number(), afterSales: z.number(),
+    ledger: z.number(), chatTransfers: z.number(),
+  }),
+  issues: z.array(z.object({
+    kind: z.string(), severity: z.enum(["error", "warn"]),
+    message: z.string(), refType: z.string(), refId: z.number(),
+    amountCents: z.number(),
+  })),
+  note: z.string(),
+}),
+async handler(ctx, args) {
+  await requireAuth(ctx, args.sessionToken, { admin: true });
+  await requirePro(ctx, "funds");
+  const db = rawDb(ctx);
+  const LIMIT = 200;
+  const stuckBefore = Date.now() - 30 * 60 * 1000;
+  type Issue = { kind: string; severity: "error" | "warn"; message: string;
+    refType: string; refId: number; amountCents: number };
+  const issues: Issue[] = [];
+  let truncated = false;
+  const push = (rows: Record<string, unknown>[], make: (r: Record<string, unknown>) => Issue) => {
+    if (rows.length > LIMIT) truncated = true;
+    for (const r of rows.slice(0, LIMIT)) issues.push(make(r));
+  };
+  // 1) 已完成售后单缺已完成出账账本（或金额不一致）
+  push(db.all(sql`
+    SELECT a.id, a.type, a.amount_cents FROM after_sales a
+    WHERE a.status = 'completed' AND NOT EXISTS (
+      SELECT 1 FROM ledger l WHERE l.ref_type = a.type AND l.ref_id = a.id
+        AND l.direction = 'out' AND l.status = 'completed'
+        AND l.amount_cents = a.amount_cents)
+    ORDER BY a.id LIMIT ${LIMIT + 1}`), (r) => ({
+    kind: "aftersale_completed_without_ledger", severity: "error",
+    message: `售后单 #${r.id}（${r.type === "refund" ? "退款" : "扣款"} ${yuanText(Number(r.amount_cents))}）已完成，但账本里没有同额已完成出账记录`,
+    refType: String(r.type), refId: Number(r.id), amountCents: Number(r.amount_cents),
+  }));
+  // 2) 账本孤儿：关联的售后单/转账不存在
+  push(db.all(sql`
+    SELECT l.id, l.ref_type, l.ref_id, l.amount_cents FROM ledger l
+    WHERE (l.ref_type IN ('refund', 'deduction')
+        AND NOT EXISTS (SELECT 1 FROM after_sales a WHERE a.id = l.ref_id AND a.type = l.ref_type))
+      OR (l.ref_type IN ('transfer', 'redpacket')
+        AND NOT EXISTS (SELECT 1 FROM chat_transfers c WHERE c.id = l.ref_id AND c.kind = l.ref_type))
+    ORDER BY l.id LIMIT ${LIMIT + 1}`), (r) => ({
+    kind: "ledger_orphan", severity: "error",
+    message: `账本 #${r.id}（${r.ref_type} ${yuanText(Number(r.amount_cents))}）关联的记录 #${r.ref_id} 不存在`,
+    refType: String(r.ref_type), refId: Number(r.ref_id), amountCents: Number(r.amount_cents),
+  }));
+  // 3) 订单状态与已完成售后合计推导不一致
+  push(db.all(sql`
+    SELECT t.id, t.order_no, t.amount_cents, t.status,
+      COALESCE(SUM(CASE WHEN a.type = 'refund' AND a.status = 'completed'
+        THEN a.amount_cents ELSE 0 END), 0) AS refunded,
+      COALESCE(SUM(CASE WHEN a.type = 'deduction' AND a.status = 'completed'
+        THEN 1 ELSE 0 END), 0) AS deducted
+    FROM transactions t LEFT JOIN after_sales a ON a.transaction_id = t.id
+    GROUP BY t.id
+    HAVING t.status != CASE
+      WHEN refunded >= t.amount_cents AND refunded > 0 THEN 'refunded'
+      WHEN refunded > 0 THEN 'partially_refunded'
+      WHEN deducted > 0 THEN 'deducted' ELSE 'paid' END
+    ORDER BY t.id LIMIT ${LIMIT + 1}`), (r) => ({
+    kind: "transaction_status_mismatch", severity: "warn",
+    message: `订单 ${r.order_no} 状态为 ${r.status}，与已完成售后合计（已退 ${yuanText(Number(r.refunded))}）推导不一致`,
+    refType: "transaction", refId: Number(r.id), amountCents: Number(r.amount_cents),
+  }));
+  // 4) 售后合计（非失败）超过订单金额
+  push(db.all(sql`
+    SELECT t.id, t.order_no, t.amount_cents,
+      SUM(a.amount_cents) AS used
+    FROM transactions t JOIN after_sales a ON a.transaction_id = t.id
+    WHERE a.status != 'failed'
+    GROUP BY t.id HAVING used > t.amount_cents
+    ORDER BY t.id LIMIT ${LIMIT + 1}`), (r) => ({
+    kind: "aftersale_exceeds_order", severity: "error",
+    message: `订单 ${r.order_no} 售后合计 ${yuanText(Number(r.used))} 超过订单金额 ${yuanText(Number(r.amount_cents))}`,
+    refType: "transaction", refId: Number(r.id), amountCents: Number(r.used),
+  }));
+  // 5) 打款凭证号重复
+  push(db.all(sql`
+    SELECT voucher_no, COUNT(*) AS cnt, MIN(id) AS first_id
+    FROM after_sales WHERE voucher_no != ''
+    GROUP BY voucher_no HAVING cnt > 1
+    ORDER BY first_id LIMIT ${LIMIT + 1}`), (r) => ({
+    kind: "duplicate_voucher", severity: "error",
+    message: `打款凭证号「${r.voucher_no}」被 ${r.cnt} 张售后单重复使用`,
+    refType: "aftersale", refId: Number(r.first_id), amountCents: 0,
+  }));
+  // 6) 已支付聊天转账/红包缺已完成出账账本
+  push(db.all(sql`
+    SELECT c.id, c.kind, c.amount_cents FROM chat_transfers c
+    WHERE c.status = 'paid' AND NOT EXISTS (
+      SELECT 1 FROM ledger l WHERE l.ref_type = c.kind AND l.ref_id = c.id
+        AND l.direction = 'out' AND l.status = 'completed'
+        AND l.amount_cents = c.amount_cents)
+    ORDER BY c.id LIMIT ${LIMIT + 1}`), (r) => ({
+    kind: "transfer_paid_without_ledger", severity: "error",
+    message: `聊天${r.kind === "redpacket" ? "红包" : "转账"} #${r.id}（${yuanText(Number(r.amount_cents))}）已支付，但账本里没有同额已完成出账记录`,
+    refType: String(r.kind), refId: Number(r.id), amountCents: Number(r.amount_cents),
+  }));
+  // 7) 处理中超时未落账（打款中途崩溃/渠道无响应残留，需人工核对渠道结果）
+  push(db.all(sql`
+    SELECT id, type, amount_cents FROM after_sales
+    WHERE status = 'processing' AND updated_at < ${stuckBefore}
+    ORDER BY id LIMIT ${LIMIT + 1}`), (r) => ({
+    kind: "aftersale_processing_stuck", severity: "warn",
+    message: `售后单 #${r.id}（${yuanText(Number(r.amount_cents))}）处理中已超过 30 分钟未落账，请到支付渠道后台核对打款结果后再处理`,
+    refType: String(r.type), refId: Number(r.id), amountCents: Number(r.amount_cents),
+  }));
+  const countOf = (table: string) => Number(
+    (db.all(sql`SELECT COUNT(*) AS c FROM ${sql.raw(table)}`)[0] ?? {}).c ?? 0);
+  const capped = issues.slice(0, LIMIT);
+  if (issues.length > LIMIT) truncated = true;
+  return {
+    ok: capped.length === 0,
+    checkedAt: new Date().toISOString(),
+    issueCount: capped.length,
+    truncated,
+    counts: {
+      transactions: countOf("transactions"),
+      afterSales: countOf("after_sales"),
+      ledger: countOf("ledger"),
+      chatTransfers: countOf("chat_transfers"),
+    },
+    issues: capped,
+    note: "本地对账只核对本系统订单/售后/账本/转账之间的一致性；与微信/支付宝渠道账单逐笔对账需开通商户并取得渠道账单，当前未配置时不做渠道对账、不伪造结果。",
+  };
 },
 }),
 

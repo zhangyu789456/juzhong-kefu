@@ -496,7 +496,7 @@ const READ_ONLY = new Set([
   "previewKnowledgeImport", "previewKnowledgeFileImport", "demoSummary",
   "testHttpTool", "getPayStatus", "getPayConfig", "listChatTransfers",
   "listTransactions", "listAfterSales", "listLedger", "exportLedgerCsv",
-  "getFundsSummary",
+  "getFundsSummary", "reconcileFunds", // v2.7.5 本地对账只读
   "listCallHistory", "getCallSignals", "getLiveKitToken", "searchAll",
   "listBlocklist", "listInternalNotes", "getLicence",
   // v2.2.0：客户字段/客户管理/工作时间/上下线记录只读

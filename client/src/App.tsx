@@ -51,6 +51,16 @@ type Phrase = ApiResponse<typeof api, "listPhrases">["items"][number];
 type Ticket = ApiResponse<typeof api, "listTickets">["items"][number];
 type SkillGroup = ApiResponse<typeof api, "listSkillGroups">["items"][number];
 type View = "workbench" | "visitor" | "visitors" | "knowledge" | "tickets" | "customers" | "stats" | "docs" | "settings" | "mine" | "login" | "account" | "funds" | "qa";
+/* v2.7.5 路由历史：主页面写入地址栏 #/页面，可收藏/分享深链、刷新
+   停留在当前页、浏览器前进/后退切页。只认白名单页面名，其余 hash
+   （锚点/第三方回调残留）忽略回工作台；嵌入访客窗不走此路由。 */
+const VIEW_KEYS: readonly View[] = ["workbench", "visitor", "visitors", "knowledge",
+  "tickets", "customers", "stats", "docs", "settings", "mine", "login", "account", "funds", "qa"];
+function parseViewHash(): View | null {
+  const m = /^#\/([a-z]+)$/.exec(window.location.hash);
+  return m && (VIEW_KEYS as readonly string[]).includes(m[1] as string)
+    ? (m[1] as View) : null;
+}
 type VisitorItem = ApiResponse<typeof api, "listVisitors">["visitors"][number];
 type ChatTransfer = ApiResponse<typeof api, "listChatTransfers">["items"][number];
 type CallRecord = ApiResponse<typeof api, "listCallHistory">["items"][number];
@@ -730,7 +740,7 @@ export function App() {
   // 嵌入访客窗模式（客户站点 iframe）：只渲染访客聊天，不进工作台/登录
   if (IS_EMBED) return <EmbedVisitor />;
   const qc = useQueryClient();
-  const [view, setView] = useState<View>("workbench");
+  const [view, setView] = useState<View>(() => parseViewHash() ?? "workbench");
   // 登录会话：令牌存浏览器（记住登录=localStorage），刷新后用 getSession 恢复；
   // 未登录只显示登录页，工作台任何页面都进不去；初始密码未改时先强制改密。
   const [sessionToken, setSessionToken] = useState(storedSessionToken);
@@ -758,21 +768,60 @@ export function App() {
       setSessionToken("");
     }
   }, [sessionToken, sessionQ.isSuccess, sessionQ.data]);
-  // 普通客服打不开管理页面：误入时回到工作台
-  useEffect(() => {
-    if (currentUser?.role === "agent"
-      && ["visitor", "knowledge", "customers", "docs", "settings", "login"].includes(view)) {
-      setView("workbench");
-    }
-  }, [currentUser, view]);
   // 设置页未保存拦截：有未保存分组时切页先确认，避免修改静默丢失
   const [settingsDirty, setSettingsDirty] = useState(false);
   const [pendingNav, setPendingNav] = useState<View | null>(null);
   const pendingNavRef = useModalFocus(pendingNav !== null, () => setPendingNav(null));
-  const navigate = (next: View) => {
-    if (next !== view && view === "settings" && settingsDirty) setPendingNav(next);
-    else setView(next);
+  /* v2.7.5 路由历史：applyView 同步写 hash（push=新历史记录可后退，
+     replace=纠正当前记录不留后退陷阱）；navigate 是用户主动切页，
+     设置未保存时先确认。后退/前进/手动改 hash 由 popstate/hashchange
+     监听接管，同样受未保存拦截（把 hash 推回设置页再弹确认）。 */
+  const applyView = (next: View, mode: "push" | "replace") => {
+    setView(next);
+    const hash = `#/${next}`;
+    if (window.location.hash !== hash) {
+      if (mode === "push") window.history.pushState(null, "", hash);
+      else window.history.replaceState(null, "", hash);
+    }
   };
+  const navigate = (next: View) => {
+    if (next === view) return;
+    if (view === "settings" && settingsDirty) setPendingNav(next);
+    else applyView(next, "push");
+  };
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const settingsDirtyRef = useRef(settingsDirty);
+  settingsDirtyRef.current = settingsDirty;
+  useEffect(() => {
+    if (!parseViewHash()) {
+      window.history.replaceState(null, "", `#/${viewRef.current}`);
+    }
+    const onHistory = () => {
+      const target = parseViewHash() ?? "workbench";
+      if (target === viewRef.current) return;
+      if (viewRef.current === "settings" && settingsDirtyRef.current) {
+        window.history.pushState(null, "", "#/settings");
+        setPendingNav(target);
+        return;
+      }
+      setView(target);
+    };
+    window.addEventListener("popstate", onHistory);
+    window.addEventListener("hashchange", onHistory);
+    return () => {
+      window.removeEventListener("popstate", onHistory);
+      window.removeEventListener("hashchange", onHistory);
+    };
+  }, []);
+  // 普通客服打不开管理页面：误入（含深链/后退）时回到工作台并纠正 hash
+  useEffect(() => {
+    if (currentUser?.role === "agent"
+      && ["visitor", "knowledge", "customers", "docs", "settings", "login"].includes(view)) {
+      applyView("workbench", "replace");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentUser, view]);
   // 选中对话刷新恢复：初始值读 localStorage，每次变更同步写回（返回列表则清除）
   const [selectedConv, setSelectedConvState] = useState<number | null>(storedSelectedConv);
   const setSelectedConv = (id: number | null) => { persistSelectedConv(id); setSelectedConvState(id); };
@@ -947,7 +996,8 @@ export function App() {
   const handleLogin = (token: string, remember: boolean) => {
     saveSessionToken(token, remember);
     setSessionToken(token);
-    setView("workbench");
+    // 深链登录：地址栏已有 #/页面 时登录后直达该页，否则工作台
+    applyView(parseViewHash() ?? "workbench", "replace");
     void qc.invalidateQueries();
   };
   const logout = useMutation({
@@ -957,7 +1007,7 @@ export function App() {
       setSessionToken("");
       setSelectedConv(null);
       setSettingsDirty(false);
-      setView("workbench");
+      applyView("workbench", "replace");
       qc.clear();
     },
   });
@@ -1223,7 +1273,7 @@ export function App() {
             <div className="mt-4 flex flex-wrap justify-end gap-2">
               <button className={ghostCls} onClick={() => setPendingNav(null)}>{t.unsavedStay}</button>
               <button className="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white"
-                onClick={() => { const target = pendingNav; setPendingNav(null); setSettingsDirty(false); setView(target); }}>
+                onClick={() => { const target = pendingNav; setPendingNav(null); setSettingsDirty(false); applyView(target, "push"); }}>
                 {t.unsavedLeave}
               </button>
             </div>
@@ -9257,6 +9307,19 @@ function Funds({ currentUser, toast, invalidate }: {
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "导出失败，请重试"),
   });
 
+  /* 本地资金对账自检（v2.7.5，仅管理员）：只查本系统一致性，
+     渠道账单对账需商户资质，未配置如实说明不伪造 */
+  type ReconcileResult = ApiResponse<typeof api, "reconcileFunds">;
+  const [reconcileResult, setReconcileResult] = useState<ReconcileResult | null>(null);
+  const reconcile = useMutation({
+    mutationFn: () => api.reconcileFunds({}),
+    onSuccess: (r) => {
+      setReconcileResult(r);
+      toast(r.ok ? "对账完成：未发现不一致" : `对账发现 ${r.issueCount} 项不一致，请查看明细`);
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "对账失败，请重试"),
+  });
+
   /* 支付配置（仅管理员保存；密钥永不回显） */
   const [payForms, setPayForms] = useState<Record<"wechat" | "alipay", { merchantId: string; apiKey: string }>>({
     wechat: { merchantId: "", apiKey: "" }, alipay: { merchantId: "", apiKey: "" },
@@ -9367,6 +9430,41 @@ function Funds({ currentUser, toast, invalidate }: {
               );
             })()}
       </section>
+      {isAdmin && (
+        <section aria-label="本地资金对账" className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="min-w-0 flex-1">
+              <h2 className="font-semibold">本地资金对账</h2>
+              <p className="mt-0.5 text-xs leading-relaxed text-[var(--dim)]">
+                核对订单、售后单、账本与聊天转账之间的一致性（缺账本、孤儿账本、状态不一致、凭证重复、处理中超时等）。
+              </p>
+            </div>
+            <button className={btnCls} disabled={reconcile.isPending} onClick={() => reconcile.mutate()}>
+              {reconcile.isPending ? "对账中…" : "开始对账"}
+            </button>
+          </div>
+          {reconcileResult && (
+            <div className="mt-3">
+              <p className="text-sm" role="status">
+                {reconcileResult.ok
+                  ? `✓ 未发现不一致（订单 ${reconcileResult.counts.transactions}、售后 ${reconcileResult.counts.afterSales}、账本 ${reconcileResult.counts.ledger}、聊天转账 ${reconcileResult.counts.chatTransfers}）`
+                  : `发现 ${reconcileResult.issueCount} 项不一致${reconcileResult.truncated ? "（仅列前 200 项）" : ""}：`}
+              </p>
+              {!reconcileResult.ok && (
+                <ul className="mt-2 space-y-1.5">
+                  {reconcileResult.issues.map((issue, i) => (
+                    <li key={`${issue.kind}-${issue.refId}-${i}`}
+                      className={`rounded-lg px-3 py-2 text-xs leading-relaxed ${issue.severity === "error" ? "bg-red-50 text-red-700" : "bg-amber-50 text-amber-800"}`}>
+                      {issue.message}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">{reconcileResult.note}</p>
+            </div>
+          )}
+        </section>
+      )}
       <div className="scrollx-hide mt-4 flex gap-1.5 overflow-x-auto" role="tablist" aria-label="交易资金分区">
         {tabs.map((item) => (
           <button key={item.key} role="tab" aria-selected={tab === item.key} onClick={() => setTab(item.key)}
