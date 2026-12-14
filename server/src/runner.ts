@@ -9,7 +9,7 @@
  *   GET  /            -> 前端页面（public/index.html）
  *   GET  /assets/*    -> 前端静态资源
  *   POST /actions     -> {action, args} / {data} | {error}
- *   GET  /blobs/<key> -> 上传的头像/图片（本地 data/blobs/）
+ *   GET  /blobs/<key>?exp&sig -> 上传的头像/图片（签名 URL，无签名/过期 404）
  *   GET  /health      -> {ok, version, ...}（含 DB/磁盘/备份细项，ok/version 兼容旧探活）
  *   GET  /events      -> SSE 变更通知（可选，SSE_ENABLED=true 才开启，默认关）
  *   GET  /embed.js    -> 一行嵌入 SDK（客户站点 script 引入，悬浮按钮+iframe 聊天窗）
@@ -18,6 +18,9 @@
  * 环境变量（见 .env.example，Bun 会自动读取工作目录下的 .env）：
  *   PORT / HOST / DATA_DIR / MIGRATIONS_DIR / PUBLIC_DIR
  *   LLM_BASE_URL / LLM_API_KEY / LLM_MODEL / LLM_TIMEOUT_MS
+ *   LLM_DAILY_LIMIT / LLM_PER_MINUTE_LIMIT / LLM_MAX_CONCURRENT（AI 配额，0=不限）
+ *   SECRET_ENCRYPTION_KEY（落库密钥主密钥，缺省自动生成 data/.master-key）
+ *   BLOB_SIGNED_URL_TTL_SEC（图片签名 URL 有效期秒，默认 7 天）
  *   RATE_LIMIT_*_PER_MIN   请求限流（0=关闭该类）
  *   ACTION_TIMEOUT_MS      单个动作超时（默认 60000，含排队等待）
  *   BODY_READ_TIMEOUT_MS   请求体读取超时（默认 30000，防慢客户端楔死）
@@ -51,6 +54,7 @@ import { updateHandlers } from "./privileged";
 import { createPrivilegedExecutor, type Ctx, type PrivilegedContract } from "./sdk";
 import { CURRENT_VERSION } from "./update-core";
 import { embedScript, sanitizeEmbedDefaults } from "./embed";
+import { signBlobUrl, verifyBlobSignature } from "./secret-core";
 
 // ---------- 配置校验（启动时一次性校验，报错清晰、直接退出） ----------
 const configErrors: string[] = [];
@@ -84,6 +88,14 @@ const LLM_BASE_URL = (process.env.LLM_BASE_URL || "").replace(/\/$/, "");
 const LLM_API_KEY = process.env.LLM_API_KEY || "";
 const LLM_MODEL = process.env.LLM_MODEL || "";
 const LLM_TIMEOUT_MS = envInt("LLM_TIMEOUT_MS", 30000, 1000, 600000);
+/* v2.5.1 AI 配额：此前大模型调用无上限，访客刷消息即可无上限烧
+   额度。默认每日 5000 次（落库计数，重启不清零）、每分钟 120 次、
+   并发 8；0 = 该项不限（管理员明确关闭才无上限）。超限抛错，
+   业务层既有降级（知识库匹配/转人工/原样返回）自动接管。 */
+const LLM_DAILY_LIMIT = envInt("LLM_DAILY_LIMIT", 5000, 0, 10000000);
+const LLM_PER_MINUTE_LIMIT = envInt("LLM_PER_MINUTE_LIMIT", 120, 0, 100000);
+const LLM_MAX_CONCURRENT = envInt("LLM_MAX_CONCURRENT", 8, 0, 1000);
+const BLOB_SIGNED_URL_TTL_SEC = envInt("BLOB_SIGNED_URL_TTL_SEC", 604800, 60, 31536000);
 const ACTION_TIMEOUT_MS = envInt("ACTION_TIMEOUT_MS", 60000, 1000, 600000);
 /* 慢客户端防护（v2.2.0 超时专项）：请求体 trickle 上传、连接空闲
    不发不收都会长期占 socket 与内存。请求体读取设总时限，连接设
@@ -302,7 +314,7 @@ const blobs: Ctx["blobs"] = {
     );
   },
   async getUrl(key) {
-    return `/blobs/${key}`;
+    return signBlobUrl(key, BLOB_SIGNED_URL_TTL_SEC);
   },
   async delete(key) {
     rmSync(safeBlobPath(key), { force: true });
@@ -337,11 +349,64 @@ function extractJson(text: string): unknown {
     throw new Error("大模型返回的 JSON 不完整");
   }
 }
+/* AI 配额计数：每日次数落 ai_usage 表（迁移 0028）原子递增，
+   先占额再调用（失败也计数，防失败重试刷额度）；分钟窗口与并发
+   为进程内计数。超限抛错走业务降级，不伪造 AI 回复。 */
+let llmInFlight = 0;
+let llmMinuteWindow = 0;
+let llmMinuteCount = 0;
+function aiUsageToday(): number {
+  try {
+    const day = new Date().toISOString().slice(0, 10);
+    const row = sqlite.query("SELECT calls FROM ai_usage WHERE day = ?")
+      .get(day) as { calls: number } | null;
+    return row?.calls ?? 0;
+  } catch { return 0; }
+}
+function reserveAiQuota(): void {
+  if (LLM_MAX_CONCURRENT > 0 && llmInFlight >= LLM_MAX_CONCURRENT) {
+    throw new Error("AI 调用并发已达上限，已降级处理");
+  }
+  const minute = Math.floor(Date.now() / 60000);
+  if (minute !== llmMinuteWindow) { llmMinuteWindow = minute; llmMinuteCount = 0; }
+  if (LLM_PER_MINUTE_LIMIT > 0 && llmMinuteCount >= LLM_PER_MINUTE_LIMIT) {
+    throw new Error("AI 调用每分钟配额已用完，已降级处理");
+  }
+  if (LLM_DAILY_LIMIT > 0) {
+    const day = new Date().toISOString().slice(0, 10);
+    let reserved = true;
+    try {
+      // 条件递增：已达上限时不递增、不返回行，计数不虚增
+      const row = sqlite.query(
+        `INSERT INTO ai_usage (day, calls) VALUES (?, 1)
+         ON CONFLICT(day) DO UPDATE SET calls = calls + 1
+         WHERE ai_usage.calls < ?
+         RETURNING calls`).get(day, LLM_DAILY_LIMIT) as { calls: number } | null;
+      reserved = row != null;
+    } catch { /* 表未迁移时不阻断 AI（分钟/并发配额仍生效） */ }
+    if (!reserved) {
+      throw new Error("AI 今日配额已用完，已降级为知识库匹配/转人工");
+    }
+  }
+  llmMinuteCount++;
+}
 const inference: Ctx["inference"] = {
   async complete(prompt, options) {
     if (!LLM_API_KEY || !LLM_BASE_URL || !LLM_MODEL) {
       throw new Error("未配置大模型服务（LLM_API_KEY/LLM_BASE_URL/LLM_MODEL）");
     }
+    reserveAiQuota();
+    llmInFlight++;
+    try {
+      return await completeWithLlm(prompt, options);
+    } finally {
+      llmInFlight--;
+    }
+  },
+};
+async function completeWithLlm<S extends z.ZodType>(
+  prompt: string, options: { schema: S },
+): Promise<z.output<S>> {
     const jsonSchema: any = z.toJSONSchema(options.schema as any);
     const res = await fetch(`${LLM_BASE_URL}/chat/completions`, {
       method: "POST",
@@ -362,8 +427,7 @@ const inference: Ctx["inference"] = {
     const text: string = body?.choices?.[0]?.message?.content ?? "";
     if (!text) throw new Error("大模型返回为空");
     return options.schema.parse(extractJson(text));
-  },
-};
+}
 
 // ---------- 特权接口（在线更新等宿主能力，同进程按契约名分发） ----------
 const privilegedByName = new Map<string, (args: any) => Promise<unknown> | unknown>();
@@ -948,6 +1012,12 @@ function healthBody() {
       },
       remote: { ...remoteBackup, blobs: { ...remoteBackup.blobs } },
     },
+    ai: {
+      configured: Boolean(LLM_API_KEY && LLM_BASE_URL && LLM_MODEL),
+      dailyLimit: LLM_DAILY_LIMIT, usedToday: aiUsageToday(),
+      perMinuteLimit: LLM_PER_MINUTE_LIMIT, maxConcurrent: LLM_MAX_CONCURRENT,
+      inFlight: llmInFlight,
+    },
     inFlight,
     locks: { keys: locks.size, queued: [...lockDepths.values()].reduce((a, b) => a + b, 0) },
   };
@@ -1100,6 +1170,13 @@ const server = Bun.serve({
 
     if (path.startsWith("/blobs/")) {
       const key = decodeURIComponent(path.slice("/blobs/".length));
+      // v2.5.1：图片直链须带有效签名（getUrl 下发，读时现签）；
+      // 无签名/篡改/过期与不存在同为 404，不泄露文件是否存在。
+      // 旧无签名 URL 不再可用，刷新页面即拿到新签名 URL。
+      if (!verifyBlobSignature(key, url.searchParams.get("exp"),
+        url.searchParams.get("sig"))) {
+        return new Response("Not found", { status: 404, headers: SECURITY_HEADERS });
+      }
       try {
         const file = safeBlobPath(key);
         if (!existsSync(file) || !statSync(file).isFile()) {
@@ -1116,7 +1193,7 @@ const server = Bun.serve({
             "content-type": contentType,
             "content-security-policy": "sandbox",
             ...(byExt ? {} : { "content-disposition": "attachment" }),
-            "cache-control": "private, max-age=86400",
+            "cache-control": "private, max-age=3600",
           },
         });
       } catch {

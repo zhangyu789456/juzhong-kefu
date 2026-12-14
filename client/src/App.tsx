@@ -5367,7 +5367,7 @@ function BlockVisitorPanel({ conv, toast, invalidate }: {
   );
 }
 
-/* 设置页黑名单管理：全员可看，解除仅管理员 */
+/* 设置页黑名单管理：查看与解除均仅管理员（v2.5.1） */
 function BlocklistSettings({ currentUser, toast, invalidate }: {
   currentUser: CurrentUser; toast: (t: string) => void; invalidate: () => void;
 }) {

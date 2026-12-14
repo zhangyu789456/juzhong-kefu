@@ -11,6 +11,7 @@ import {
   type LicenceState, type ProFeature,
 } from "./licence-core";
 import { liveKitConfig, mintLiveKitToken } from "./livekit";
+import { decryptSecret, encryptSecret, isEncryptedSecret } from "./secret-core";
 
 const channelEnum = z.enum(["网站", "公众号", "小程序", "APP", "对话链接"]);
 const statusEnum = z.enum(["bot", "waiting", "active", "closed", "snoozed"]);
@@ -346,6 +347,27 @@ async function loadSettingsRaw(ctx: Ctx): Promise<Settings> {
         return { presence: agent.online === false ? "offline" : "online", ...agent };
       });
     }
+    /* v2.5.1 密钥加密：落库密文先解密再过 schema（密文长度超字段上限，
+       不能直接校验）；旧明文识别后在下方迁移重写为密文。 */
+    const secretFields = ["wechatAppSecret", "qqAppKey", "verifySmsToken",
+      "verifyEmailToken", "licenceCode"] as const;
+    let legacyPlaintextSecret = false;
+    for (const f of secretFields) {
+      const v = raw[f];
+      if (typeof v === "string" && v) {
+        if (!isEncryptedSecret(v)) legacyPlaintextSecret = true;
+        raw[f] = decryptSecret(v);
+      }
+    }
+    if (Array.isArray(raw.httpTools)) {
+      for (const t of raw.httpTools as Record<string, unknown>[]) {
+        const v = t?.authValue;
+        if (typeof v === "string" && v) {
+          if (!isEncryptedSecret(v)) legacyPlaintextSecret = true;
+          t.authValue = decryptSecret(v);
+        }
+      }
+    }
     const parsed = settingsSchema.safeParse({ ...defaultSettings, ...raw });
     if (!parsed.success) return structuredClone(defaultSettings);
     // 支付配置以 settings 表三列为准（loadPayConfig），JSON 里不存密钥、也不作数
@@ -356,6 +378,12 @@ async function loadSettingsRaw(ctx: Ctx): Promise<Settings> {
     // 旧默认名「在线客服」是占位名，统一显示为品牌名「聚众客服」；用户自设的其他名称不受影响
     const result = parsed.data.brandName === "在线客服" ? { ...parsed.data, brandName: "聚众客服" } : parsed.data;
     settingsCache = { raw: row.data, parsed: result };
+    if (legacyPlaintextSecret) {
+      // 旧明文密钥自动迁移：重写 settings JSON 为密文（persistSettings
+      // 统一加密），失败不阻断读取，下次读取再试
+      try { await persistSettings(ctx, structuredClone(result)); }
+      catch { /* 迁移失败保留明文，下次再试 */ }
+    }
     return structuredClone(result);
   } catch {
     return structuredClone(defaultSettings);
@@ -476,7 +504,16 @@ async function recordPresence(
 
 async function persistSettings(ctx: Ctx, s: Settings) {
   const db = ctx.db<typeof schema>();
-  const data = JSON.stringify({ ...s, hasWechatSecret: false, hasQqAppKey: false, hasAccountPassword: false, hasVerifySmsToken: false, hasVerifyEmailToken: false, payApiKey: "", hasPayApiKey: false, hasLicenceCode: false });
+  /* v2.5.1：密钥字段落库前 AES-GCM 加密（secret-core），内存/接口
+     仍是明文口径；所有 settings 写路径必须走这里，禁止直写 JSON。 */
+  const data = JSON.stringify({ ...s, hasWechatSecret: false, hasQqAppKey: false, hasAccountPassword: false, hasVerifySmsToken: false, hasVerifyEmailToken: false, payApiKey: "", hasPayApiKey: false, hasLicenceCode: false,
+    wechatAppSecret: encryptSecret(s.wechatAppSecret),
+    qqAppKey: encryptSecret(s.qqAppKey),
+    verifySmsToken: encryptSecret(s.verifySmsToken),
+    verifyEmailToken: encryptSecret(s.verifyEmailToken),
+    licenceCode: encryptSecret(s.licenceCode),
+    httpTools: s.httpTools.map((t) => ({ ...t, authValue: encryptSecret(t.authValue) })),
+  });
   const existing = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
   if (existing[0]) await db.update(schema.settings).set({ data }).where(eq(schema.settings.id, 1));
   else await db.insert(schema.settings).values({ id: 1, data });
@@ -2632,8 +2669,18 @@ function assertCanAccept(s: Settings) {
 }
 /* 系统内置版本清单（自有文案）：当前版本、更新时间与历史更新记录。
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
-const CURRENT_VERSION_DATE = "2026-12-12";
+const CURRENT_VERSION_DATE = "2026-12-14";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "2.5.1", date: "2026-12-14",
+    notes: [
+      "中危安全清仓：聊天图片与头像直链改为签名 URL（无签名/篡改/过期一律拒绝，历史消息读时自动重签不破图）",
+      "落库密钥加密：支付密钥、微信/QQ 密钥、验证码 token、AI 工具凭证、授权码以 AES-256-GCM 加密存储，旧明文升级后自动迁移；主密钥在 data/.master-key 或 .env，备份数据目录时须一并备份",
+      "AI 配额：大模型调用加每日上限（默认 5000 次/天，落库计数重启不清零）、每分钟上限与并发上限，超限自动降级知识库匹配/转人工，不再无上限烧额度",
+      "权限收紧：普通客服只能改自己的头像、只能拉黑自己接待会话的访客；黑名单列表与检查更新仅管理员；支付商户号仅管理员可见",
+      "专业版拦截补齐：触发器排序/清日志、手动抽检、售后凭证确认、账本导出、LiveKit 令牌、访客历史均加服务端档位拦截",
+    ],
+  },
   {
     version: "2.3.1", date: "2026-12-12",
     notes: [
@@ -2936,7 +2983,16 @@ async function loadPayConfig(ctx: Ctx): Promise<PayConfig> {
     payApiKey: schema.settings.payApiKey,
   }).from(schema.settings).where(eq(schema.settings.id, 1)))[0];
   if (!row) return { provider: "none", merchantId: "", apiKey: "" };
-  return { provider: row.payProvider, merchantId: row.payMerchantId, apiKey: row.payApiKey };
+  const apiKey = decryptSecret(row.payApiKey);
+  if (row.payApiKey && !isEncryptedSecret(row.payApiKey)) {
+    // v2.5.1：旧明文支付密钥读到即迁移为密文，失败不阻断本次使用
+    try {
+      await db.update(schema.settings)
+        .set({ payApiKey: encryptSecret(apiKey) })
+        .where(eq(schema.settings.id, 1));
+    } catch { /* 下次再迁 */ }
+  }
+  return { provider: row.payProvider, merchantId: row.payMerchantId, apiKey };
 }
 function payConfigured(pay: PayConfig): boolean {
   return pay.provider !== "none" && pay.merchantId.trim() !== "" && pay.apiKey.trim() !== "";
@@ -4793,10 +4849,7 @@ export const Actions = {
           && prev.agents.some((x) => x.name === a.name && x.presence !== "offline")
           && a.name !== authUser.agentName)
         .map((a) => a.name);
-      const data = JSON.stringify(merged);
-      const existing = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
-      if (existing[0]) await db.update(schema.settings).set({ data }).where(eq(schema.settings.id, 1));
-      else await db.insert(schema.settings).values({ id: 1, data });
+      await persistSettings(ctx, merged as Settings);
       if (forcedOffline.length) {
         const accountRows = await db.select().from(schema.accounts).limit(500);
         for (const row of accountRows) {
@@ -5042,7 +5095,10 @@ export const Actions = {
     }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
-      await requireAuth(ctx, args.sessionToken);
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      if (authUser.role !== "admin" && args.name !== authUser.agentName) {
+        throw new Error("普通客服只能更换自己的头像");
+      }
       let binary: string;
       try { binary = atob(args.dataBase64); }
       catch { throw new Error("头像图片数据无效，请重新选择图片"); }
@@ -5071,7 +5127,10 @@ export const Actions = {
       sessionToken: sessionTokenField, name: z.string().trim().min(1).max(80) }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
-      await requireAuth(ctx, args.sessionToken);
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      if (authUser.role !== "admin" && args.name !== authUser.agentName) {
+        throw new Error("普通客服只能删除自己的头像");
+      }
       const s = await loadSettings(ctx);
       const oldKey = s.avatarOverrides[args.name];
       if (!oldKey) return { ok: true };
@@ -5108,7 +5167,7 @@ export const Actions = {
   }),
 
   checkUpdate: defineAction({
-    description: "检查更新：未配置更新服务时明确提示；已配置时向更新服务查询新版（含强制标记与更新包校验信息）",
+    description: "检查更新（管理员）：未配置更新服务时明确提示；已配置时向更新服务查询新版（含强制标记与更新包校验信息）",
     privileged: [updateContracts.updateHostInfo],
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
@@ -5122,7 +5181,7 @@ export const Actions = {
       signature: z.string().optional(),
     }),
     async handler(ctx, args) {
-      await requireAuth(ctx, args.sessionToken);
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       try {
         const s = await loadSettings(ctx);
         if (!s.licence.maintenanceActive && s.licence.status !== "trial") {
@@ -5429,9 +5488,16 @@ export const Actions = {
       return {
         latestTransfer: pending ? { ...transferToOut(pending), customerTags: row.tags } : null,
         conversation: conv,
-        messages: msgs.map((m) => ({
+        messages: await Promise.all(msgs.map(async (m) => ({
           id: m.id, conversationId: m.conversationId, sender: m.sender, body: m.body,
-          kind: m.kind, imageUrl: m.imageUrl,
+          kind: m.kind,
+          // 图片落库为无签名 /blobs/<key>（旧数据同口径），下发时现签；
+          // sticker:/外链原样。签名 URL 过期后刷新对话即重新签发。
+          imageUrl: m.imageUrl.startsWith("/blobs/")
+            ? await ctx.blobs.getUrl(
+              decodeURIComponent(m.imageUrl.slice("/blobs/".length).split("?")[0] ?? ""))
+              .catch(() => "")
+            : m.imageUrl,
           deliveryStatus: m.deliveryStatus, failureReason: m.failureReason,
           sourceRef: visitorMode ? "" : m.sourceRef,
           sensitiveHits: visitorMode ? "" : m.sensitiveHits,
@@ -5439,7 +5505,7 @@ export const Actions = {
           quotedMessageId: m.quotedMessageId, quotedBody: m.quotedBody,
           quotedSender: m.quotedSender,
           recalledAt: m.recalledAt ? m.recalledAt.toISOString() : null,
-        })),
+        }))),
         events,
         sync: { lastMessageId, lastEventId, full: !incremental },
       };
@@ -5674,6 +5740,7 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
+      await requirePro(ctx, "visitorMonitor");
       const db = ctx.db<typeof schema>();
       await pruneOfflineVisitors(ctx, Date.now());
       const session = (await db.select().from(schema.visitorSessions).where(eq(schema.visitorSessions.visitorId, args.visitorId)))[0];
@@ -6220,7 +6287,7 @@ export const Actions = {
   }),
 
   listBlocklist: defineAction({
-    description: "列出访客黑名单（防骚扰）：按会员标识/联系方式/访客名拦截的记录，含原因、操作人、到期时间；已过期的不返回",
+    description: "列出访客黑名单（防骚扰，仅管理员）：按会员标识/联系方式/访客名拦截的记录，含原因、操作人、到期时间；已过期的不返回",
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
       items: z.array(z.object({
@@ -6230,7 +6297,7 @@ export const Actions = {
       })),
     }),
     async handler(ctx, args) {
-      await requireAuth(ctx, args.sessionToken);
+      await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.visitorBlocklist)
         .orderBy(desc(schema.visitorBlocklist.id)).limit(500);
@@ -6261,6 +6328,9 @@ export const Actions = {
       const conv = (await db.select().from(schema.conversations)
         .where(eq(schema.conversations.id, args.conversationId)))[0];
       if (!conv) throw new Error("对话不存在");
+      // 普通客服只能拉黑自己接待（或无人接待）会话的访客，管理员不限
+      await assertNotOccupiedByOther(ctx, conv, authUser.agentName,
+        { allowAdmin: true, account: authUser });
       const keys: ["member" | "contact" | "name", string][] = [];
       if (conv.memberId.trim()) keys.push(["member", blockKeyOf("member", conv.memberId)]);
       if (conv.contact.trim()) keys.push(["contact", blockKeyOf("contact", conv.contact)]);
@@ -8292,6 +8362,7 @@ export const Actions = {
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
+      await requirePro(ctx, "triggers");
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.triggerRules)
         .orderBy(asc(schema.triggerRules.sortOrder), asc(schema.triggerRules.id)).limit(200);
@@ -8340,6 +8411,7 @@ export const Actions = {
     response: z.object({ deleted: z.number() }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
+      await requirePro(ctx, "triggers");
       const db = ctx.db<typeof schema>();
       const rows = await db.select({ id: schema.triggerLogs.id, ruleId: schema.triggerLogs.ruleId })
         .from(schema.triggerLogs).limit(10000);
@@ -8954,6 +9026,7 @@ export const Actions = {
     response: z.object({ already: z.boolean(), conversationId: z.number() }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken, { admin: true });
+      await requirePro(ctx, "aiQa");
       const db = ctx.db<typeof schema>();
       const conv = (await db.select().from(schema.conversations)
         .where(eq(schema.conversations.id, args.conversationId)))[0];
@@ -9903,9 +9976,11 @@ sendImageMessage: defineAction({
       await assertNotOccupiedByOther(ctx, conv, authUser?.agentName ?? "客服");
     }
     let imageUrl = "";
+    let storedImageUrl = "";
     let body = "[图片]";
     if (args.sticker) {
       imageUrl = `sticker:${args.sticker}`;
+      storedImageUrl = imageUrl;
       body = "[表情]";
     } else {
       if (!args.dataBase64) throw new Error("请选择要发送的图片");
@@ -9920,13 +9995,16 @@ sendImageMessage: defineAction({
       const ext = args.mimeType === "image/png" ? "png" : args.mimeType === "image/webp" ? "webp" : args.mimeType === "image/gif" ? "gif" : "jpg";
       const key = `chat-images/${args.conversationId}/${Date.now()}-${bytesToHex(crypto.getRandomValues(new Uint8Array(6)))}.${ext}`;
       await ctx.blobs.put(key, bytes, { contentType: args.mimeType });
+      // 落库只存无签名规范路径，读时（getConversation）现签新 URL，
+      // 签名过期不破历史消息；本次响应返回签名 URL 可直接展示
+      storedImageUrl = `/blobs/${key}`;
       imageUrl = await ctx.blobs.getUrl(key);
     }
     if (role === "agent") {
       const agentName = authUser?.agentName ?? "客服";
       if (conv.status !== "active") assertCanAccept(await loadSettings(ctx));
       const freshAccept = !conv.assignee;
-      const messageId = await addMessage(ctx, conv.id, "agent", body, undefined, "", { kind: "image", imageUrl });
+      const messageId = await addMessage(ctx, conv.id, "agent", body, undefined, "", { kind: "image", imageUrl: storedImageUrl });
       await touchActivity(ctx, agentName);
       await db.update(schema.conversations).set({
         status: "active", assignee: conv.assignee || agentName, unread: 0, snoozedUntil: null,
@@ -9936,7 +10014,7 @@ sendImageMessage: defineAction({
       ctx.invalidateQueries();
       return { ok: true, messageId, imageUrl };
     }
-    const messageId = await addMessage(ctx, conv.id, "visitor", body, undefined, "", { kind: "image", imageUrl });
+    const messageId = await addMessage(ctx, conv.id, "visitor", body, undefined, "", { kind: "image", imageUrl: storedImageUrl });
     if (conv.status === "closed") {
       const handoff = await buildHandoff(ctx, conv.id, body, "访客在已结束对话中继续留言，重新转人工");
       await db.update(schema.conversations).set({ status: "waiting", unread: sql`${schema.conversations.unread} + 1`, handledAt: null, updatedAt: new Date(), ...handoff })
@@ -10030,6 +10108,7 @@ token: z.string().default(""),
 room: z.string().default(""),
 }),
 async handler(ctx, args) {
+await requirePro(ctx, "calls");
 const call = await getCallRow(ctx, args.sessionId);
 const party = await authorizeCallAccess(ctx, call, args.sessionToken, args.visitorToken);
 const cfg = liveKitConfig();
@@ -10720,6 +10799,7 @@ voucherNo: z.string().trim().min(1, "打款凭证号不能为空").max(120),
 response: z.object({ afterSale: afterSaleOut}),
 async handler(ctx, args) {
 const authUser = await requireAuth(ctx, args.sessionToken, { admin: true});
+await requirePro(ctx, "funds");
 const db = ctx.db<typeof schema>();
 const row = (await db.select().from(schema.afterSales)
 .where(eq(schema.afterSales.id, args.afterSaleId)))[0];
@@ -10818,6 +10898,7 @@ truncated: z.boolean().default(false),
 }),
 async handler(ctx, args) {
 await requireAuth(ctx, args.sessionToken, { admin: true});
+await requirePro(ctx, "funds");
 const fromMs = parseTimeFilter(args.from, "开始");
 const toMs = parseTimeFilter(args.to, "结束");
 const LIMIT = 20000;
@@ -10974,8 +11055,11 @@ description: "读取支付渠道配置：渠道与打码商户号，密钥永远
 request: z.object({ sessionToken: sessionTokenField}),
 response: payConfigOut,
 async handler(ctx, args) {
-await requireAuth(ctx, args.sessionToken);
-return payConfigToOut(await loadPayConfig(ctx));
+const authUser = await requireAuth(ctx, args.sessionToken);
+const out = payConfigToOut(await loadPayConfig(ctx));
+// 普通客服只看是否已配置与渠道，打码商户号仅管理员可见
+if (authUser.role !== "admin") out.merchantIdMasked = "";
+return out;
 },
 }),
 
@@ -11012,12 +11096,12 @@ const existing = await db.select({ id: schema.settings.id}).from(schema.settings
 .where(eq(schema.settings.id, 1));
 if (existing[0]) {
 await db.update(schema.settings).set({
-payProvider: next.provider, payMerchantId: next.merchantId, payApiKey: next.apiKey,
+payProvider: next.provider, payMerchantId: next.merchantId, payApiKey: encryptSecret(next.apiKey),
 }).where(eq(schema.settings.id, 1));
 } else {
 await db.insert(schema.settings).values({
 id: 1, data: JSON.stringify(defaultSettings),
-payProvider: next.provider, payMerchantId: next.merchantId, payApiKey: next.apiKey,
+payProvider: next.provider, payMerchantId: next.merchantId, payApiKey: encryptSecret(next.apiKey),
 });
 }
 ctx.invalidateQueries();

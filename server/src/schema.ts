@@ -653,3 +653,10 @@ export const presenceEvents = sqliteTable("presence_events", {
   source: text("source").notNull().default("manual"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
+
+// AI 每日调用计数（迁移 0028）：day 为 UTC 日期 YYYY-MM-DD，
+// runner 推理单点条件递增占额（LLM_DAILY_LIMIT），重启不清零。
+export const aiUsage = sqliteTable("ai_usage", {
+  day: text("day").primaryKey(),
+  calls: integer("calls").notNull().default(0),
+});

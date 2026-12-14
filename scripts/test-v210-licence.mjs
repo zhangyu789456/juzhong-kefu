@@ -55,7 +55,7 @@ try {
     await Bun.sleep(200);
   }
   const health = await (await fetch(`${base}/health`)).json();
-  check("health 版本 2.3.0", health.version === "2.3.0", JSON.stringify(health));
+  check("health 版本与 package.json 一致", health.version === JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version, JSON.stringify(health));
   const login = await action("login", { account: "admin", password: "admin123456" });
   const admin = login.data.sessionToken;
   await action("changeAccountPassword", {
