@@ -3078,9 +3078,12 @@ const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
 /* 实例 id 首次生成后持久化，重启不变（灰度分桶稳定） */
 async function ensureUpdateInstanceId(ctx: Ctx, s: Settings): Promise<string> {
   if (s.updateInstanceId) return s.updateInstanceId;
-  const instanceId = crypto.randomUUID();
-  await persistSettings(ctx, { ...s, avatarUrls: {}, updateInstanceId: instanceId });
-  return instanceId;
+  /* v2.7.4：checkUpdate 是只读动作可并行，实例 id 落库走最小变更
+     重读最新设置（并发已生成则用已有值），不整包回写旧快照。 */
+  const next = await mutateSettings(ctx, (cur) =>
+    cur.updateInstanceId ? null
+      : { ...cur, avatarUrls: {}, updateInstanceId: crypto.randomUUID() });
+  return next.updateInstanceId;
 }
 /* 宿主侧更新配置：设置与部署环境变量回落后的有效值（顺带启动自检）。
    宿主调用失败时回落到设置原值，检查/安装仍会给出明确结果。 */
