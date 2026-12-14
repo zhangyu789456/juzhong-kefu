@@ -31,7 +31,7 @@ try {
     try { const r = await fetch(`${base}/health`); if (r.ok) health = await r.json(); } catch {}
     if (!health) await Bun.sleep(200);
   }
-  check("health version 2.7.3", health?.version === "2.7.3", JSON.stringify(health));
+  check("health version 2.7.4", health?.version === "2.7.4", JSON.stringify(health));
   check("公开 health 无运维细项", health && !("db" in health) && !("backup" in health) && !("ai" in health));
   const detail = await (await fetch(`${base}/health`,
     { headers: { "x-health-token": "test-health-token" } })).json();

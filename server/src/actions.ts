@@ -108,6 +108,12 @@ const settingsSchema = z.object({
      「意图:退款」等标签（见 INTENT_RULES）；旧 settings 无此字段默认开，
      saveSettings 旧客户端不带时保留原值。 */
   intentAutoTag: z.boolean().default(true),
+  /* 设置修订号（v2.7.4 乐观并发）：saveSettings 每次成功保存 +1，
+     客户端保存时带回读到的修订号，与服务端不一致说明期间有人改过
+     设置，拒绝整包覆盖（409）让客户端刷新重填；旧客户端不带此
+     字段时兼容放行。内部小变更（坐席上下线/头像/轮流分配指针等）
+     不递增修订号，避免管理员编辑期间被无关变更误伤。 */
+  settingsRevision: z.number().int().min(0).default(0),
   quickButtons: z.array(z.string().trim().min(1).max(40)).max(8),
   channels: z.array(z.object({ name: channelEnum, enabled: z.boolean() })).max(5),
   // 坐席：姓名/账号/技能组/在线状态（在线/忙碌/离线）/是否启用/同时接待上限
@@ -266,6 +272,7 @@ const defaultSettings: Settings = {
   widgetColor: "#2563eb",
   embed: { style: "circle", position: "bottom-right", color: "", label: "在线客服", offsetX: 20, offsetY: 20, proactiveDelaySec: 30, proactiveText: "您好，有什么可以帮您？", allowedOrigins: [] },
   intentAutoTag: true,
+  settingsRevision: 0,
   quickButtons: ["怎么退款？", "查一下物流", "转人工客服"],
   channels: [
     { name: "网站", enabled: true },
@@ -406,10 +413,10 @@ async function loadSettingsRaw(ctx: Ctx): Promise<Settings> {
     const result = parsed.data.brandName === "在线客服" ? { ...parsed.data, brandName: "聚众客服" } : parsed.data;
     settingsCache = { raw: row.data, parsed: result };
     if (legacyPlaintextSecret) {
-      // 旧明文密钥自动迁移：重写 settings JSON 为密文（persistSettings
-      // 统一加密），失败不阻断读取，下次读取再试
-      try { await persistSettings(ctx, structuredClone(result)); }
-      catch { /* 迁移失败保留明文，下次再试 */ }
+      // 旧明文密钥自动迁移（v2.7.4）：不再在读路径上 await 整包回写
+      // （读动作并行执行，旧快照会覆盖并发保存的新设置）；改为排队
+      // 最小变更：写队列内重读最新设置再加密落库，失败下次读取再试。
+      scheduleSettingsMaintenance(ctx, "legacy-secret", (cur) => cur);
     }
     return structuredClone(result);
   } catch {
@@ -419,17 +426,15 @@ async function loadSettingsRaw(ctx: Ctx): Promise<Settings> {
 
 /* 授权推导：每次读取都重新验签，seatLimit/licence 以推导为准，
    改设置 JSON 里的档位坐席不生效。试用起始首次读取时落库一次。 */
-let trialStartPersisting: Promise<void> | null = null;
 async function loadSettings(ctx: Ctx): Promise<Settings> {
   const s = await loadSettingsRaw(ctx);
   if (!s.trialStartedAt) {
     s.trialStartedAt = new Date().toISOString();
-    if (!trialStartPersisting) {
-      const snapshot = structuredClone(s);
-      trialStartPersisting = persistSettings(ctx, snapshot)
-        .catch(() => { /* 落库失败不阻断读取，下次再试 */ })
-        .finally(() => { trialStartPersisting = null; });
-    }
+    /* v2.7.4：试用起始落库走写队列最小变更（重读最新设置、仅当仍
+       为空才写），读动作并行触发也不会用旧快照覆盖并发保存。 */
+    const startedAt = s.trialStartedAt;
+    scheduleSettingsMaintenance(ctx, "trial-start", (cur) =>
+      cur.trialStartedAt ? null : { ...cur, trialStartedAt: startedAt });
   }
   const state = deriveLicenceState({
     licenceCode: s.licenceCode, trialStartedAt: s.trialStartedAt,
@@ -529,11 +534,30 @@ async function recordPresence(
   await db.insert(schema.presenceEvents).values({ agentName, presence, source });
 }
 
-async function persistSettings(ctx: Ctx, s: Settings) {
+/* v2.7.4 设置写串行化：所有 settings 落库进同一条进程内写队列，
+   杜绝两个写路径交错 select/update 互相覆盖（此前只有 runner 的
+   全局写锁护着无 conversationId 的动作，会话锁/只读动作触发的
+   设置回写不在锁内）。队列内失败不毒化后续写入。 */
+let settingsWriteChain: Promise<unknown> = Promise.resolve();
+function enqueueSettingsWrite<T>(fn: () => Promise<T>): Promise<T> {
+  const run = settingsWriteChain.then(fn, fn);
+  settingsWriteChain = run.catch(() => {});
+  return run;
+}
+async function writeSettingsNow(ctx: Ctx, s: Settings, bumpRevision: boolean) {
   const db = ctx.db<typeof schema>();
+  const existing = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
+  let storedRevision = 0;
+  if (existing[0]) {
+    try {
+      const v = (JSON.parse(existing[0].data) as { settingsRevision?: unknown }).settingsRevision;
+      if (typeof v === "number" && Number.isInteger(v) && v >= 0) storedRevision = v;
+    } catch { /* 旧数据损坏时修订号从 0 重新计 */ }
+  }
+  const settingsRevision = bumpRevision ? storedRevision + 1 : storedRevision;
   /* v2.5.1：密钥字段落库前 AES-GCM 加密（secret-core），内存/接口
      仍是明文口径；所有 settings 写路径必须走这里，禁止直写 JSON。 */
-  const data = JSON.stringify({ ...s, hasWechatSecret: false, hasQqAppKey: false, hasAccountPassword: false, hasVerifySmsToken: false, hasVerifyEmailToken: false, payApiKey: "", hasPayApiKey: false, hasLicenceCode: false,
+  const data = JSON.stringify({ ...s, settingsRevision, hasWechatSecret: false, hasQqAppKey: false, hasAccountPassword: false, hasVerifySmsToken: false, hasVerifyEmailToken: false, payApiKey: "", hasPayApiKey: false, hasLicenceCode: false,
     wechatAppSecret: encryptSecret(s.wechatAppSecret),
     qqAppKey: encryptSecret(s.qqAppKey),
     verifySmsToken: encryptSecret(s.verifySmsToken),
@@ -541,10 +565,43 @@ async function persistSettings(ctx: Ctx, s: Settings) {
     licenceCode: encryptSecret(s.licenceCode),
     httpTools: s.httpTools.map((t) => ({ ...t, authValue: encryptSecret(t.authValue) })),
   });
-  const existing = await db.select().from(schema.settings).where(eq(schema.settings.id, 1));
   if (existing[0]) await db.update(schema.settings).set({ data }).where(eq(schema.settings.id, 1));
   else await db.insert(schema.settings).values({ id: 1, data });
   settingsCache = null; // v1.8.0：写入后失效设置缓存
+  s.settingsRevision = settingsRevision;
+  return settingsRevision;
+}
+async function persistSettings(
+  ctx: Ctx, s: Settings, opts?: { bumpRevision?: boolean },
+): Promise<number> {
+  return enqueueSettingsWrite(() => writeSettingsNow(ctx, s, opts?.bumpRevision ?? false));
+}
+/* 最小变更写设置（v2.7.4）：写队列内重读最新设置再应用 mutator，
+   只改自己负责的字段，不整包回写调用方手里的旧快照。mutator 返回
+   null 表示无需落库。mutator 内禁止再调 loadSettings/persistSettings
+   （会与写队列互等）。 */
+async function mutateSettings(
+  ctx: Ctx, mutator: (cur: Settings) => Settings | null,
+): Promise<Settings> {
+  return enqueueSettingsWrite(async () => {
+    const cur = await loadSettingsRaw(ctx);
+    const next = mutator(structuredClone(cur));
+    if (!next) return cur;
+    await writeSettingsNow(ctx, next, false);
+    return next;
+  });
+}
+/* 读路径触发的设置维护（试用起始/旧明文密钥迁移）：同类只排一份，
+   不阻塞读取，失败静默等下次读取再触发。 */
+const settingsMaintenancePending = new Set<string>();
+function scheduleSettingsMaintenance(
+  ctx: Ctx, kind: string, mutator: (cur: Settings) => Settings | null,
+) {
+  if (settingsMaintenancePending.has(kind)) return;
+  settingsMaintenancePending.add(kind);
+  void mutateSettings(ctx, mutator)
+    .catch(() => { /* 维护失败不阻断业务，下次读取再试 */ })
+    .finally(() => { settingsMaintenancePending.delete(kind); });
 }
 
 /* 账号安全：登录密码只存 PBKDF2-SHA256 哈希（随机盐 + 12 万次迭代），
@@ -1352,15 +1409,30 @@ const visitorOut = z.object({
 async function addMessage(ctx: Ctx, conversationId: number, sender: "visitor" | "ai" | "agent" | "system", body: string,
   delivery?: { deliveryStatus: "sent" | "failed"; failureReason: string }, sourceRef = "",
   image?: { kind: "image"; imageUrl: string }, sensitiveHits = "",
-  quote?: { quotedMessageId: number; quotedBody: string; quotedSender: string }) {
+  quote?: { quotedMessageId: number; quotedBody: string; quotedSender: string },
+  clientMsgId = "") {
   const db = ctx.db<typeof schema>();
   const inserted = await db.insert(schema.messages)
-    .values({ conversationId, sender, body, sourceRef, sensitiveHits, ...(delivery ?? {}), ...(image ?? {}), ...(quote ?? {}) })
+    .values({ conversationId, sender, body, sourceRef, sensitiveHits, clientMsgId, ...(delivery ?? {}), ...(image ?? {}), ...(quote ?? {}) })
     .returning({ id: schema.messages.id });
   await db.update(schema.conversations).set({ updatedAt: new Date() }).where(eq(schema.conversations.id, conversationId));
   return inserted[0]?.id ?? 0;
 }
 
+
+/* 消息发送幂等（v2.7.4，迁移 0029）：客户端每次发送生成
+   clientMessageId，网络超时重试/连点重发带同一 id 时服务端认出
+   已落库的那条直接返回，不再重复落消息、不重复跑 AI/触发器/未读
+   +1。旧客户端不带 id（空串）保持原行为；同会话发送经会话锁串行，
+   查-插之间无并发窗口，唯一索引作兜底。 */
+async function findDuplicateMessage(ctx: Ctx, conversationId: number, clientMsgId: string) {
+  if (!clientMsgId) return null;
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.messages)
+    .where(and(eq(schema.messages.conversationId, conversationId),
+      eq(schema.messages.clientMsgId, clientMsgId))).limit(1);
+  return rows[0] ?? null;
+}
 
 /* ---- v2.0.0 查漏：引用回复 / 访客黑名单 ---- */
 /* 校验引用目标：必须同会话、未撤回、非系统消息；返回发送时快照。
@@ -2788,6 +2860,15 @@ function assertCanAccept(s: Settings) {
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
 const CURRENT_VERSION_DATE = "2026-12-14";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "2.7.4", date: "2026-12-14",
+    notes: [
+      "设置并发保护：两个管理员同时编辑设置时后保存者不再静默整包覆盖先保存者，服务端按修订号拒绝过期保存并提示刷新重填；坐席上下线、轮流分配等内部变更改为最小变更写，不再覆盖并发保存的新设置",
+      "消息发送幂等：访客/客服发送带 clientMessageId，网络超时重试或连点重发同一条只落一条消息，不再重复触发 AI 回复、触发器与未读计数（旧客户端不带 id 行为不变）",
+      "备份原子发布：数据库备份先写临时文件并做完整性校验、校验清单同理，全部就绪才改名为正式备份，备份中途崩溃/断电不再留下半成品冒充好备份，残留临时文件自动清理",
+      "前端无障碍与体积：弹窗打开自动聚焦、Tab 焦点陷阱、Esc 关闭并把焦点还给触发按钮；Toast 按成功/提醒/失败分级配色与停留时长，失败用 alert 播报；次要文字对比度提升；数据统计图表库改为打开统计页才加载，首屏包体积明显减小",
+    ],
+  },
   {
     version: "2.7.3", date: "2026-12-14",
     notes: [
@@ -4992,12 +5073,23 @@ export const Actions = {
         workHours: workHoursInnerSchema.optional(),
         embed: embedSaveSchema.optional(),
         intentAutoTag: z.boolean().optional(),
+        // v2.7.4 乐观并发：新客户端带回读到的修订号，旧客户端不带=兼容放行
+        settingsRevision: z.number().int().min(0).optional(),
       }) }),
-    response: z.object({ ok: z.boolean() }),
+    response: z.object({ ok: z.boolean(), settingsRevision: z.number() }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
       const prev = await loadSettings(ctx);
+      /* v2.7.4：两个管理员同时编辑设置时，后保存者整包覆盖先保存者
+         是静默丢数据。带修订号的客户端若与服务端不一致直接 409，
+         前端刷新设置后重填；不带修订号的旧客户端保持原行为。 */
+      if (args.settings.settingsRevision !== undefined
+        && args.settings.settingsRevision !== prev.settingsRevision) {
+        const err = new Error("设置已被其他管理员修改，你这次保存未生效。请刷新页面拿到最新设置后重新修改再保存") as Error & { status?: number };
+        err.status = 409;
+        throw err;
+      }
       const merged = {
         ...args.settings,
         workHours: args.settings.workHours ?? prev.workHours,
@@ -5063,7 +5155,7 @@ export const Actions = {
           && prev.agents.some((x) => x.name === a.name && x.presence !== "offline")
           && a.name !== authUser.agentName)
         .map((a) => a.name);
-      await persistSettings(ctx, merged as Settings);
+      const settingsRevision = await persistSettings(ctx, merged as Settings, { bumpRevision: true });
       if (forcedOffline.length) {
         const accountRows = await db.select().from(schema.accounts).limit(500);
         for (const row of accountRows) {
@@ -5079,7 +5171,7 @@ export const Actions = {
         }
       }
       ctx.invalidateQueries();
-      return { ok: true };
+      return { ok: true, settingsRevision };
     },
   }),
 
@@ -5982,6 +6074,7 @@ export const Actions = {
       conversationId: z.number().int().positive(), body: z.string().trim().min(1).max(2000),
       visitorToken: visitorTokenField,
       quotedMessageId: z.number().int().min(0).default(0),
+      clientMessageId: z.string().trim().max(64).default(""),
     }),
     response: z.object({
       status: statusEnum,
@@ -5994,12 +6087,16 @@ export const Actions = {
       const rows = await db.select().from(schema.conversations).where(eq(schema.conversations.id, args.conversationId));
       const conv = rows[0];
       if (!conv) throw new Error("对话不存在");
+      // v2.7.4 幂等：同一 clientMessageId 已落库=重试，直接回当前状态
+      if (await findDuplicateMessage(ctx, conv.id, args.clientMessageId)) {
+        return { status: conv.status, offHours: false, ticketId: null };
+      }
       await assertVisitorNotBlocked(ctx, {
         memberId: conv.memberId, contact: conv.contact, visitorName: conv.visitorName,
       });
       const quote = await resolveQuote(ctx, conv.id, args.quotedMessageId);
       const visitorMsgId = await addMessage(ctx, conv.id, "visitor", args.body,
-        undefined, "", undefined, "", quote);
+        undefined, "", undefined, "", quote, args.clientMessageId);
       // 访客消息命中敏感词：记到消息上（客服侧标红提醒）并写日志；提醒不打断访客
       const visitorHits = matchSensitiveWords(await loadSensitiveWords(ctx), args.body);
       if (visitorHits.length) {
@@ -6204,6 +6301,7 @@ export const Actions = {
       simulateFailure: z.enum(["none", "blocked", "platform"]).default("none"),
       confirmSensitive: z.boolean().default(false),
       quotedMessageId: z.number().int().min(0).default(0),
+      clientMessageId: z.string().trim().max(64).default(""),
     }),
     response: z.object({ ok: z.boolean(), delivered: z.boolean(), failureReason: z.string(), needConfirm: z.boolean(), hits: z.array(z.string()) }),
     async handler(ctx, args) {
@@ -6212,6 +6310,14 @@ export const Actions = {
       const rows = await db.select().from(schema.conversations).where(eq(schema.conversations.id, args.conversationId));
       const conv = rows[0];
       if (!conv) throw new Error("对话不存在");
+      // v2.7.4 幂等：同一 clientMessageId 已落库=重试，回原送达结果
+      const dupMsg = await findDuplicateMessage(ctx, conv.id, args.clientMessageId);
+      if (dupMsg) {
+        return {
+          ok: true, delivered: dupMsg.deliveryStatus === "sent",
+          failureReason: dupMsg.failureReason, needConfirm: false, hits: [],
+        };
+      }
       // 接待身份以登录账号为准，不信任前端传入的 agentName
       const agentName = authUser.agentName;
       // 防冲突：已被另一位客服占用时拒绝发送（占用过期会先自动释放，不挡正常操作）
@@ -6227,7 +6333,7 @@ export const Actions = {
       const sentMsgId = await addMessage(ctx, conv.id, "agent", args.body, failureReason
         ? { deliveryStatus: "failed", failureReason }
         : { deliveryStatus: "sent", failureReason: "" },
-        "", undefined, agentHits.map((w) => w.word).join("、"), quote);
+        "", undefined, agentHits.map((w) => w.word).join("、"), quote, args.clientMessageId);
       // 确认坚持发送要记日志（命中词、发送人、时间可追溯）
       if (agentHits.length) await logSensitiveHits(ctx, conv.id, sentMsgId, "agent", agentHits, "confirmed_send", agentName);
       const freshAccept = !conv.assignee;
@@ -6329,7 +6435,9 @@ export const Actions = {
         .where(eq(schema.conversations.id, conv.id));
       await addMessage(ctx, conv.id, "system", `客服 ${chosen.name} 已接入`);
       await addConversationEvent(ctx, conv.id, "accept", "系统", "", chosen.name, `客服 ${chosen.name} 接入会话`);
-      await persistSettings(ctx, { ...settings, avatarUrls: {}, lastAssignedAgent: chosen.name });
+      /* v2.7.4：轮流分配指针走最小变更——本动作带 conversationId 只
+         占会话锁，与管理员保存设置并行时整包回写会覆盖新设置。 */
+      await mutateSettings(ctx, (cur) => ({ ...cur, avatarUrls: {}, lastAssignedAgent: chosen.name }));
       ctx.invalidateQueries();
       return { assigned: chosen.name, message: `已分配给 ${chosen.name}` };
     },

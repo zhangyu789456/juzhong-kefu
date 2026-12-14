@@ -37,11 +37,12 @@ import { drizzle } from "drizzle-orm/bun-sqlite";
 import { z } from "zod";
 import { createHash, createHmac } from "node:crypto";
 import {
-  chmodSync, createReadStream, createWriteStream,
-  existsSync,
+  chmodSync, closeSync, createReadStream, createWriteStream,
+  existsSync, fsyncSync, openSync,
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   statfsSync,
@@ -703,7 +704,7 @@ async function packBlobsTarGz(outFile: string): Promise<{ files: number; bytes: 
     }
   };
   if (existsSync(BLOBS_DIR)) walk(BLOBS_DIR);
-  const tmpFile = `${outFile}.tmp`;
+  const tmpFile = `${outFile}.tmp-${process.pid}`;
   const gzip = createGzip({ level: 6 });
   const out = createWriteStream(tmpFile, { mode: 0o600 });
   const done = new Promise<void>((resolveDone, rejectDone) => {
@@ -732,7 +733,6 @@ async function packBlobsTarGz(outFile: string): Promise<{ files: number; bytes: 
   await write(Buffer.alloc(1024, 0)); // tar 结束双零块
   gzip.end();
   await done;
-  const { renameSync } = await import("node:fs");
   renameSync(tmpFile, outFile);
   try { chmodSync(outFile, 0o600); } catch { /* 非 POSIX 平台忽略 */ }
   return { files, bytes };
@@ -743,8 +743,15 @@ async function runBackup(reason: string): Promise<
 > {
   if (backupInFlight) return null;
   backupInFlight = true;
+  const tmpFiles: string[] = [];
   try {
     mkdirSync(BACKUP_DIR, { recursive: true });
+    /* v2.7.4 备份原子发布：先清上次崩溃残留的 .tmp-* 半成品，
+       正式备份名只在文件完整落盘+校验通过后经 rename 出现，
+       轮转/恢复/异地同步永远看不到半成品。 */
+    for (const f of readdirSync(BACKUP_DIR)) {
+      if (/\.tmp-\d+$/.test(f)) rmSync(join(BACKUP_DIR, f), { force: true });
+    }
     let stamp = new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
     // 同一秒内已有备份（定时与手动撞车）时等到下一秒，避免清单哈希
     // 对应旧数据库、误以为新数据已备份
@@ -754,7 +761,21 @@ async function runBackup(reason: string): Promise<
     }
     const file = join(BACKUP_DIR, `juzhong-${stamp}.db`);
     if (!existsSync(file)) {
-      sqlite.exec(`VACUUM INTO '${file.replace(/'/g, "''")}'`);
+      const tmpDb = `${file}.tmp-${process.pid}`;
+      tmpFiles.push(tmpDb);
+      sqlite.exec(`VACUUM INTO '${tmpDb.replace(/'/g, "''")}'`);
+      // 发布前完整性校验：坏备份宁可本次失败，也不能顶掉轮转里的好备份
+      const check = new Database(tmpDb, { readonly: true });
+      try {
+        const row = check.query("PRAGMA integrity_check").get() as { integrity_check?: string } | null;
+        if (row?.integrity_check !== "ok") {
+          throw new Error(`备份完整性校验未通过: ${row?.integrity_check ?? "无结果"}`);
+        }
+      } finally { check.close(); }
+      const fd = openSync(tmpDb, "r");
+      try { fsyncSync(fd); } finally { closeSync(fd); }
+      renameSync(tmpDb, file);
+      tmpFiles.splice(tmpFiles.indexOf(tmpDb), 1);
     }
     // 备份含账号哈希与渠道密钥，只给属主读写
     try { chmodSync(file, 0o600); } catch { /* 非 POSIX 平台忽略 */ }
@@ -780,12 +801,18 @@ async function runBackup(reason: string): Promise<
         sha256: await sha256FileHex(f),
       });
     }
-    writeFileSync(manifestFile, JSON.stringify({
+    const tmpManifest = `${manifestFile}.tmp-${process.pid}`;
+    tmpFiles.push(tmpManifest);
+    writeFileSync(tmpManifest, JSON.stringify({
       product: "juzhong-kefu", version: VERSION, createdAt: lastBackupAt,
       stamp, files: manifestFiles,
       masterKeyIncluded: false,
       masterKeyNote: "主密钥不在备份内：换机恢复须单独带走 data/.master-key（或 .env 的 SECRET_ENCRYPTION_KEY），否则已加密密钥无法解密、需重新录入",
     }, null, 2) + "\n", { mode: 0o600 });
+    const mfd = openSync(tmpManifest, "r");
+    try { fsyncSync(mfd); } finally { closeSync(mfd); }
+    renameSync(tmpManifest, manifestFile);
+    tmpFiles.splice(tmpFiles.indexOf(tmpManifest), 1);
     try { chmodSync(manifestFile, 0o600); } catch { /* 非 POSIX 平台忽略 */ }
     const all = listBackups();
     for (const old of all.slice(0, Math.max(0, all.length - BACKUP_KEEP))) {
@@ -816,6 +843,8 @@ async function runBackup(reason: string): Promise<
       files: manifestFiles as { name: string; sizeBytes: number; sha256: string }[],
     };
   } catch (e) {
+    // 失败清掉本次临时文件，不留半成品；已发布的好备份不受影响
+    for (const f of tmpFiles) { try { rmSync(f, { force: true }); } catch { /* 清理失败下次备份再清 */ } }
     log("error", "数据库备份失败", { reason, error: (e as Error).message });
     return null;
   } finally {

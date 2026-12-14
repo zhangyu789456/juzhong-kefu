@@ -77,6 +77,9 @@ export const messages = sqliteTable("messages", {
   quotedSender: text("quoted_sender").notNull().default(""),
   // 撤回时间（迁移 0024）：非空表示已撤回，正文已清空、只显示「已撤回」
   recalledAt: integer("recalled_at", { mode: "timestamp_ms" }),
+  // 发送幂等键（迁移 0029）：客户端每次发送生成的 clientMessageId，
+  // 同会话内唯一（部分索引，空串=旧客户端不去重）
+  clientMsgId: text("client_msg_id").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 

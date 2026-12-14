@@ -52,6 +52,11 @@ async function action(name, args = {}) {
   });
   const body = await r.json();
   if (!r.ok) throw new Error(body.error || `${name} 失败`);
+  // v2.7.4 修订号乐观并发：保存成功后回填新修订号，模拟正常客户端
+  // 刷新基线（同一 settings 对象连存多次不再被误判过期）
+  if (name === "saveSettings" && args.settings && body.data?.settingsRevision != null) {
+    args.settings.settingsRevision = body.data.settingsRevision;
+  }
   return body.data;
 }
 async function expectFail(name, promise, includes) {
@@ -531,10 +536,11 @@ try {
 
   /* ---- 旧客户端兼容：saveSettings 不带 workHours 不重置排班 ---- */
   const settings4 = (await action("getSettings", { sessionToken: admin })).settings;
-  await action("saveSettings", {
+  const saved4 = await action("saveSettings", {
     sessionToken: admin,
     settings: { ...settings4, workHours: { ...settings4.workHours, enabled: true } },
   });
+  settings4.settingsRevision = saved4.settingsRevision; // v2.7.4 回填新修订号
   const { workHours: _drop, ...withoutWorkHours } = settings4;
   await action("saveSettings", { sessionToken: admin, settings: withoutWorkHours });
   const preserved = await action("getWorkHoursStatus", {});

@@ -17,7 +17,7 @@
   --surface: #ffffff;
   --surface2: #f1f5f9;
   --text: #0f172a;
-  --dim: #64748b;
+  --dim: #52657d; /* v2.7.4 对比度：白/surface2/bg 上均 ≥5.4:1（旧 #64748b 在 surface2 上仅 4.34:1） */
   --border: #e2e8f0;
   --accent: #2563eb;
   --on-accent: #ffffff;

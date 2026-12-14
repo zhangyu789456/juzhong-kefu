@@ -38,7 +38,6 @@ import guideAiImg from "./assets/guide-ai.png";
 import guideTransferImg from "./assets/guide-transfer.png";
 import { qqLogoImg, wechatLogoImg } from "./assets/brand-logos";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { api, IS_EMBED, type ApiResponse, storedSessionToken, saveSessionToken, clearSessionToken, storedVisitorToken, saveVisitorToken, clearVisitorToken, listConversationsSync, getConversationSync, connectSse, isSseConnected } from "./api";
 import type { Actions } from "../../server/src/actions";
 import { LanguageSwitch, LocaleContext, LOCALE_STORAGE_KEY, STRINGS, normalizeLocale, storedLocale, useLocale, type Locale } from "./i18n";
@@ -612,10 +611,64 @@ const SHORTCUTS: [string, string][] = [
   ["Esc", "关闭浮层；无浮层时返回会话列表"],
   ["?", "打开 / 关闭快捷键帮助"],
 ];
+
+/* 弹窗焦点管理（v2.7.4）：打开时焦点进弹窗首个可操作元素，Tab 在
+   弹窗内循环不跑到背景页，Esc 关闭，关闭后焦点还给触发按钮。
+   open=false 时不挂监听；onClose 不传则 Esc 不关闭（如通话中）。 */
+function useModalFocus(open: boolean, onClose?: () => void) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    if (!open) return;
+    const node = ref.current;
+    if (!node) return;
+    const prev = document.activeElement as HTMLElement | null;
+    const focusables = () => Array.from(node.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    )).filter((el) => el.offsetParent !== null || el === document.activeElement);
+    (focusables()[0] ?? node).focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && closeRef.current) {
+        e.stopPropagation();
+        closeRef.current();
+      } else if (e.key === "Tab") {
+        const f = focusables();
+        if (!f.length) { e.preventDefault(); return; }
+        const first = f[0] as HTMLElement;
+        const last = f[f.length - 1] as HTMLElement;
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      }
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("keydown", onKey, true);
+      if (prev && document.contains(prev)) prev.focus();
+    };
+  }, [open ]);
+  return ref;
+}
+/* 发送幂等键（v2.7.4）：每次发送生成一个，同一条消息的重试
+   （敏感词确认重发/网络重试）复用同一 id，服务端只落一条。 */
+function newClientMessageId(): string {
+  try { return crypto.randomUUID(); }
+  catch { return `m-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`; }
+}
+/* Toast 分级（v2.7.4）：按文案推断成功/提醒/失败，配色+图标+
+   停留时长分级，失败用 role=alert 立即播报，其余 role=status。 */
+type ToastKind = "success" | "warn" | "error" | "info";
+function toastKindOf(text: string): ToastKind {
+  if (/失败|错误|不能|无法|超过|已满|不存在|未生效|被占用|拒绝|未送达|抢接/.test(text)) return "error";
+  if (/请先|请填写|请输入|请检查|提醒|注意|未配置|尚未|不能为空|需要先/.test(text)) return "warn";
+  if (/已保存|已发送|已复制|已删除|已更换|已恢复|已撤回|已生成|已开启|已关闭|成功|完成|已收到|已加入|已更新/.test(text)) return "success";
+  return "info";
+}
 function ShortcutHelp({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const modalRef = useModalFocus(open, onClose);
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true" aria-label="快捷键帮助"
+    <div ref={modalRef} tabIndex={-1} className="fixed inset-0 z-[90] flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true" aria-label="快捷键帮助"
       onClick={onClose}>
       <div className="w-full max-w-md rounded-2xl bg-[var(--surface)] p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between">
@@ -638,6 +691,7 @@ function ShortcutHelp({ open, onClose }: { open: boolean; onClose: () => void })
 function OnboardingGuide({ open, isAdmin, go, onClose }: {
   open: boolean; isAdmin: boolean; go: (v: View) => void; onClose: () => void;
 }) {
+  const modalRef = useModalFocus(open, onClose);
   if (!open) return null;
   const steps: { title: string; body: string; action?: string; view?: View }[] = [
     { title: "1. 在工作台接待", body: "左栏选会话，中栏回复，右栏看客户档案。等待中的会话点「接入」即可开始，常用操作都在输入框上方一排。", action: "去工作台", view: "workbench" },
@@ -645,7 +699,7 @@ function OnboardingGuide({ open, isAdmin, go, onClose }: {
     { title: "3. 让访客找到你", body: isAdmin ? "先到访客端试聊一遍，再把聊天入口接到你的网站；工单、客户、统计都在左侧分组导航里。" : "新消息和待接入会在左侧导航亮红点；处理不了的会话可转接或转工单跟进。", action: isAdmin ? "去访客端试聊" : "看工单", view: isAdmin ? "visitor" : "tickets" },
   ];
   return (
-    <div className="fixed inset-0 z-[90] flex items-end justify-center bg-black/40 p-4 sm:items-center" role="dialog" aria-modal="true" aria-label="新手引导">
+    <div ref={modalRef} tabIndex={-1} className="fixed inset-0 z-[90] flex items-end justify-center bg-black/40 p-4 sm:items-center" role="dialog" aria-modal="true" aria-label="新手引导">
       <div className="w-full max-w-lg rounded-2xl bg-[var(--surface)] p-5 shadow-2xl">
         <div className="flex items-start justify-between gap-3">
           <div>
@@ -714,6 +768,7 @@ export function App() {
   // 设置页未保存拦截：有未保存分组时切页先确认，避免修改静默丢失
   const [settingsDirty, setSettingsDirty] = useState(false);
   const [pendingNav, setPendingNav] = useState<View | null>(null);
+  const pendingNavRef = useModalFocus(pendingNav !== null, () => setPendingNav(null));
   const navigate = (next: View) => {
     if (next !== view && view === "settings" && settingsDirty) setPendingNav(next);
     else setView(next);
@@ -721,7 +776,7 @@ export function App() {
   // 选中对话刷新恢复：初始值读 localStorage，每次变更同步写回（返回列表则清除）
   const [selectedConv, setSelectedConvState] = useState<number | null>(storedSelectedConv);
   const setSelectedConv = (id: number | null) => { persistSelectedConv(id); setSelectedConvState(id); };
-  const [toast, setToast] = useState("");
+  const [toast, setToast] = useState<{ text: string; kind: ToastKind } | null>(null);
   const [notifications, setNotificationsState] = useState<SysNotification[]>(storedNotifications);
   const setNotifications = (list: SysNotification[]) => { persistNotifications(list); setNotificationsState(list); };
   const ticketsQ = useQuery({ queryKey: ["tickets"], queryFn: () => api.listTickets({}), refetchInterval: 10000, enabled: authed });
@@ -881,9 +936,12 @@ export function App() {
 
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const showToast = (t: string) => {
-    setToast(t);
+    const kind = toastKindOf(t);
+    setToast({ text: t, kind });
     if (toastTimer.current) clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast(""), 3000);
+    // 失败停留最久（要看清原因），提醒次之，成功/信息短停留不挡操作
+    toastTimer.current = setTimeout(() => setToast(null),
+      kind === "error" ? 5500 : kind === "warn" ? 4500 : 3000);
   };
   const invalidate = () => { void qc.invalidateQueries(); };
   const handleLogin = (token: string, remember: boolean) => {
@@ -905,6 +963,7 @@ export function App() {
   });
   // 头像操作：点击各处头像打开，上传更换（本地图片）或删除恢复默认照片
   const [avatarEditName, setAvatarEditName] = useState<string | null>(null);
+  const avatarModalRef = useModalFocus(avatarEditName !== null, () => setAvatarEditName(null));
   const avatarFileRef = useRef<HTMLInputElement>(null);
   const uploadAvatar = useMutation({
     mutationFn: async (file: File) => {
@@ -1156,7 +1215,7 @@ export function App() {
       )}
       {/* 设置未保存离开确认 */}
       {pendingNav && (
-        <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/40 p-4" role="alertdialog"
+        <div ref={pendingNavRef} tabIndex={-1} className="fixed inset-0 z-[80] flex items-center justify-center bg-black/40 p-4" role="alertdialog" aria-modal="true"
           aria-label={t.unsavedLeaveTitle}>
           <div className="w-full max-w-sm rounded-2xl bg-[var(--surface)] p-5 shadow-2xl">
             <h2 className="font-bold">{t.unsavedLeaveTitle}</h2>
@@ -1174,10 +1233,22 @@ export function App() {
       <OnboardingGuide open={guideOpen} isAdmin={isAdmin} go={navigate} onClose={closeGuide} />
       <ShortcutHelp open={helpOpen} onClose={() => setHelpOpen(false)} />
       {/* Toast 层级（z-50）低于抽屉/菜单遮罩（z-60）与抽屉本体（z-70），且不拦截点按，不会盖住抽屉关闭按钮 */}
-      {toast && <div role="status" className="pointer-events-none fixed bottom-24 left-1/2 z-50 -translate-x-1/2 rounded-full bg-[var(--navy)] px-4 py-2 text-sm text-white shadow-lg md:bottom-8">{toast}</div>}
+      {toast && (
+        <div role={toast.kind === "error" ? "alert" : "status"}
+          className={`pointer-events-none fixed bottom-24 left-1/2 z-50 flex max-w-[92vw] -translate-x-1/2 items-center gap-2 rounded-full border-l-4 bg-[var(--navy)] px-4 py-2 text-sm text-white shadow-lg md:bottom-8 ${
+            toast.kind === "error" ? "border-red-400" : toast.kind === "warn" ? "border-amber-400"
+            : toast.kind === "success" ? "border-emerald-400" : "border-sky-400"}`}>
+          <span aria-hidden className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold ${
+            toast.kind === "error" ? "bg-red-500" : toast.kind === "warn" ? "bg-amber-500"
+            : toast.kind === "success" ? "bg-emerald-500" : "bg-sky-500"}`}>
+            {toast.kind === "error" ? "!" : toast.kind === "warn" ? "!" : toast.kind === "success" ? "✓" : "i"}
+          </span>
+          <span className="min-w-0">{toast.text}</span>
+        </div>
+      )}
       {/* 头像操作弹窗：上传更换 / 删除恢复默认 */}
       {avatarEditName && (
-        <div className="fixed inset-0 z-[85] flex items-end justify-center bg-black/40 p-4 sm:items-center" role="dialog" aria-modal="true" aria-label={`${avatarEditName}的头像操作`}>
+        <div ref={avatarModalRef} tabIndex={-1} className="fixed inset-0 z-[85] flex items-end justify-center bg-black/40 p-4 sm:items-center" role="dialog" aria-modal="true" aria-label={`${avatarEditName}的头像操作`}>
           <div className="w-full max-w-sm rounded-2xl bg-[var(--surface)] p-5 shadow-2xl">
             <div className="flex items-center gap-3">
               <Avatar name={avatarEditName} size={52} />
@@ -2332,6 +2403,7 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
   const ref = useRef<HTMLDivElement>(null);
   const [visibleCount, setVisibleCount] = useState(THREAD_PAGE);
   const [lightbox, setLightbox] = useState("");
+  const lightboxRef = useModalFocus(lightbox !== "", () => setLightbox(""));
   const nearBottomRef = useRef(true);
   const prevLenRef = useRef(0);
   const longPressRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -2562,7 +2634,7 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
         </div>
       ))}
       {lightbox && (
-        <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/80 p-4" role="dialog" aria-label="图片大图"
+        <div ref={lightboxRef} tabIndex={-1} className="fixed inset-0 z-[90] flex items-center justify-center bg-black/80 p-4" role="dialog" aria-modal="true" aria-label="图片大图"
           onClick={() => setLightbox("")}>
           <img src={lightbox} alt="聊天图片大图" className="max-h-full max-w-full rounded-xl object-contain" />
           <button aria-label="关闭大图" className="absolute right-4 top-4 flex h-10 w-10 items-center justify-center rounded-full bg-white/15 text-xl text-white">×</button>
@@ -3449,6 +3521,7 @@ function TransferPanel({ conv, skillGroups, groupsLoading, candidates, onClose, 
   candidates: TransferCandidate[];
   onClose: () => void; toast: (t: string) => void; invalidate: () => void;
 }) {
+  const modalRef = useModalFocus(true, onClose);
   const [groupName, setGroupName] = useState("");
   const [agentName, setAgentName] = useState("");
   const [reason, setReason] = useState("");
@@ -3485,7 +3558,7 @@ function TransferPanel({ conv, skillGroups, groupsLoading, candidates, onClose, 
     submit.mutate();
   };
   return (
-    <div className="fixed inset-0 z-[80] flex items-end justify-center bg-black/40 p-4 sm:items-center"
+    <div ref={modalRef} tabIndex={-1} className="fixed inset-0 z-[80] flex items-end justify-center bg-black/40 p-4 sm:items-center"
       role="dialog" aria-modal="true" aria-label="转接会话">
       <div className="scrollthin max-h-[88dvh] w-full max-w-md overflow-y-auto rounded-2xl bg-[var(--surface)] p-5 shadow-2xl">
         <div className="flex items-center justify-between gap-2">
@@ -3591,6 +3664,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const [showDemo, setShowDemo] = useState(false);
   const [simulateFailure, setSimulateFailure] = useState<"none" | "blocked" | "platform">("none");
   const [acceptAlert, setAcceptAlert] = useState<{ title: string; body: string } | null>(null);
+  const acceptRef = useModalFocus(acceptAlert !== null, () => setAcceptAlert(null));
   // 默认视为已连接，只在浏览器发出 offline 事件时才显示断开（沙箱环境 navigator.onLine 不可靠）
   const [online, setOnline] = useState(true);
   useEffect(() => {
@@ -3835,6 +3909,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const occupancy = conv?.occupancy ?? null;
   const occupiedByOther = conv?.status === "active" && occupancy != null && occupancy.by !== currentUser.agentName;
   const [takeoverPreview, setTakeoverPreview] = useState<{ currentAssignee: string; handledSince: string; handledMinutes: number } | null>(null);
+  const takeoverRef = useModalFocus(takeoverPreview !== null, () => setTakeoverPreview(null));
   const [takeoverReason, setTakeoverReason] = useState("");
   const [takeoverBusy, setTakeoverBusy] = useState(false);
   const openTakeover = async () => {
@@ -3927,15 +4002,17 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   }, [selected, detailQ.data]);
 
   // 敏感词发送前提醒：服务端命中敏感词且未确认时不发送，弹提醒由客服决定改后重发或确认坚持发送
-  const [sensitiveAlert, setSensitiveAlert] = useState<{ hits: string[]; body: string } | null>(null);
+  const [sensitiveAlert, setSensitiveAlert] = useState<{ hits: string[]; body: string; clientMessageId: string } | null>(null);
+  const sensitiveRef = useModalFocus(sensitiveAlert !== null, () => setSensitiveAlert(null));
   const send = useMutation({
-    mutationFn: (v: { body: string; confirmSensitive?: boolean }) => api.agentSend({
+    mutationFn: (v: { body: string; confirmSensitive?: boolean; clientMessageId: string }) => api.agentSend({
       conversationId: selected ?? 0, body: v.body, agentName: currentUser.agentName, simulateFailure,
       confirmSensitive: v.confirmSensitive ?? false,
       quotedMessageId: quote?.id ?? 0,
+      clientMessageId: v.clientMessageId,
     }),
     onSuccess: (r, v) => {
-      if (r.needConfirm) { setSensitiveAlert({ hits: r.hits, body: v.body }); return; }
+      if (r.needConfirm) { setSensitiveAlert({ hits: r.hits, body: v.body, clientMessageId: v.clientMessageId }); return; }
       setSensitiveAlert(null);
       setDraft("");
       setQuote(null);
@@ -4061,7 +4138,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
       const d = e.data as { channel?: string; type?: string; conversationId?: number; text?: string } | null;
       if (d?.channel === "juzhong-extension" && d.type === "sendMessage" && d.text
         && d.conversationId && d.conversationId === selected) {
-        void api.agentSend({ conversationId: d.conversationId, body: d.text, agentName: currentUser.agentName })
+        void api.agentSend({ conversationId: d.conversationId, body: d.text, agentName: currentUser.agentName, clientMessageId: newClientMessageId() })
           .then(() => { toast(t.extSent); invalidate(); });
       }
     };
@@ -5107,8 +5184,8 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                 <div className="flex items-end gap-2">
                   <textarea {...FIELDS.agentSend.body} aria-label={t.replyAria} className={`${inputCls} max-h-28 flex-1 resize-none max-md:h-11 max-md:rounded-full max-md:border-transparent max-md:bg-[var(--surface2)] max-md:px-4 max-md:py-2.5 max-md:text-base`} rows={2} value={draft}
                     placeholder={occupiedByOther && occupancy ? `该会话正由 ${occupancy.by} 处理` : t.replyPh} disabled={occupiedByOther} onChange={(e) => setDraft(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && !e.shiftKey) { e.preventDefault(); if (draft.trim()) send.mutate({ body: draft.trim() }); } }} />
-                  <button className={`${btnCls} max-md:h-11 max-md:shrink-0 max-md:rounded-full max-md:px-5`} disabled={occupiedByOther || !draft.trim() || send.isPending} onClick={() => send.mutate({ body: draft.trim() })}>{t.send}</button>
+                    onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && !e.shiftKey) { e.preventDefault(); if (draft.trim()) send.mutate({ body: draft.trim(), clientMessageId: newClientMessageId() }); } }} />
+                  <button className={`${btnCls} max-md:h-11 max-md:shrink-0 max-md:rounded-full max-md:px-5`} disabled={occupiedByOther || !draft.trim() || send.isPending} onClick={() => send.mutate({ body: draft.trim(), clientMessageId: newClientMessageId() })}>{t.send}</button>
                 </div>
                 <p className="mt-1.5 hidden text-[11px] text-[var(--dim)] md:block">
                   <Kbd>Enter</Kbd> 发送 · <Kbd>Shift + Enter</Kbd> 换行 · <Kbd>J</Kbd>/<Kbd>K</Kbd> 切换会话 · <Kbd>?</Kbd> 全部快捷键
@@ -5147,7 +5224,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
       )}
       {/* 抢接二次确认：说明原处理人是谁、已处理多久；确认后原客服收系统通知、写抢接事件、访客收转接消息 */}
       {takeoverPreview && conv && (
-        <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/40 p-4" role="alertdialog" aria-label="抢接确认">
+        <div ref={takeoverRef} tabIndex={-1} className="fixed inset-0 z-[80] flex items-center justify-center bg-black/40 p-4" role="alertdialog" aria-modal="true" aria-label="抢接确认">
           <div className="w-full max-w-sm rounded-2xl bg-[var(--surface)] p-5 shadow-2xl">
             <h2 className="font-bold">确认接手该会话？</h2>
             <p className="mt-2 text-sm leading-relaxed">
@@ -5171,7 +5248,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
       )}
       {/* 敏感词发送前提醒：可修改后发送，或确认坚持发送（坚持发送会记日志） */}
       {sensitiveAlert && (
-        <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/40 p-4" role="alertdialog" aria-label="敏感词提醒">
+        <div ref={sensitiveRef} tabIndex={-1} className="fixed inset-0 z-[80] flex items-center justify-center bg-black/40 p-4" role="alertdialog" aria-modal="true" aria-label="敏感词提醒">
           <div className="w-full max-w-sm rounded-2xl bg-[var(--surface)] p-5 shadow-2xl">
             <h2 className="font-bold text-[var(--danger)]">消息包含敏感词</h2>
             <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
@@ -5182,7 +5259,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
             <div className="mt-4 flex flex-wrap justify-end gap-2">
               <button className={ghostCls} onClick={() => setSensitiveAlert(null)}>修改后发送</button>
               <button className="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white" disabled={send.isPending}
-                onClick={() => send.mutate({ body: sensitiveAlert.body, confirmSensitive: true })}>确认坚持发送</button>
+                onClick={() => send.mutate({ body: sensitiveAlert.body, confirmSensitive: true, clientMessageId: sensitiveAlert.clientMessageId })}>确认坚持发送</button>
             </div>
           </div>
         </div>
@@ -5216,7 +5293,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
         </div>
       )}
       {acceptAlert && (
-        <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/40 p-4" role="alertdialog" aria-label={acceptAlert.title}>
+        <div ref={acceptRef} tabIndex={-1} className="fixed inset-0 z-[80] flex items-center justify-center bg-black/40 p-4" role="alertdialog" aria-modal="true" aria-label={acceptAlert.title}>
           <div className="w-full max-w-sm rounded-2xl bg-[var(--surface)] p-5 shadow-2xl">
             <h2 className="font-bold">{acceptAlert.title}</h2>
             <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{acceptAlert.body}</p>
@@ -5844,12 +5921,14 @@ function EmbedVisitorInner({ params, applyLocale }: {
   const { t } = useLocale();
   const qc = useQueryClient();
   const invalidate = () => { void qc.invalidateQueries(); };
-  const [toast, setToast] = useState("");
+  const [toast, setToast] = useState<{ text: string; kind: ToastKind } | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const showToast = (text: string) => {
-    setToast(text);
+    const kind = toastKindOf(text);
+    setToast({ text, kind });
     if (toastTimer.current) clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast(""), 3000);
+    toastTimer.current = setTimeout(() => setToast(null),
+      kind === "error" ? 5500 : kind === "warn" ? 4500 : 3000);
   };
   const configQ = useQuery({ queryKey: ["visitorConfig"], queryFn: () => api.getVisitorConfig({}) });
   const cfg = configQ.data;
@@ -6047,11 +6126,12 @@ function EmbedVisitorInner({ params, applyLocale }: {
   }, [open, params.form, convId, cfg]);
 
   const send = useMutation({
-    mutationFn: (body: string) => api.visitorSend({
-      conversationId: convId ?? 0, body, quotedMessageId: quote?.id ?? 0,
+    mutationFn: (v: { body: string; clientMessageId: string }) => api.visitorSend({
+      conversationId: convId ?? 0, body: v.body, quotedMessageId: quote?.id ?? 0,
       visitorToken: storedVisitorToken(convId ?? 0),
+      clientMessageId: v.clientMessageId,
     }),
-    onSuccess: (r, body) => {
+    onSuccess: (r, v) => { const body = v.body;
       postRef.current({ event: "message", detail: body.slice(0, 40) });
       setQuote(null); invalidate();
       if (r.offHours && r.ticketId) showToast(`留言已收到，已生成工单 #${r.ticketId}，工作时间尽快处理`);
@@ -6069,7 +6149,7 @@ function EmbedVisitorInner({ params, applyLocale }: {
     if (!text.trim()) { showToast(t.enterMsg); return; }
     if (convId == null) return;
     setDraft("");
-    send.mutate(text.trim());
+    send.mutate({ body: text.trim(), clientMessageId: newClientMessageId() });
   };
   const endConv = useMutation({
     mutationFn: () => api.updateConversation({
@@ -6392,8 +6472,10 @@ function EmbedVisitorInner({ params, applyLocale }: {
         </div>
       )}
       {toast && (
-        <div role="status" className="absolute inset-x-0 bottom-24 z-20 flex justify-center px-4">
-          <p className="rounded-full bg-[#101a2e]/92 px-4 py-2 text-sm text-white shadow-xl">{toast}</p>
+        <div role={toast.kind === "error" ? "alert" : "status"} className="absolute inset-x-0 bottom-24 z-20 flex justify-center px-4">
+          <p className={`rounded-full border-l-4 bg-[#101a2e]/92 px-4 py-2 text-sm text-white shadow-xl ${
+            toast.kind === "error" ? "border-red-400" : toast.kind === "warn" ? "border-amber-400"
+            : toast.kind === "success" ? "border-emerald-400" : "border-sky-400"}`}>{toast.text}</p>
         </div>
       )}
       <CallManager conversationId={convId} role="visitor" peerName={conv?.assignee || t.agentFallback}
@@ -6602,11 +6684,12 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
     onError: (e) => toast(e instanceof Error && e.message ? e.message : t.startFail),
   });
   const send = useMutation({
-    mutationFn: (body: string) => api.visitorSend({
-      conversationId: convId ?? 0, body, quotedMessageId: quote?.id ?? 0,
+    mutationFn: (v: { body: string; clientMessageId: string }) => api.visitorSend({
+      conversationId: convId ?? 0, body: v.body, quotedMessageId: quote?.id ?? 0,
       visitorToken: storedVisitorToken(convId ?? 0),
+      clientMessageId: v.clientMessageId,
     }),
-    onSuccess: (r, body) => {
+    onSuccess: (r, v) => { const body = v.body;
       emit("message", body.slice(0, 40)); setQuote(null); invalidate();
       if (r.offHours && r.ticketId) toast(`留言已收到，已生成工单 #${r.ticketId}，工作时间尽快处理`);
     },
@@ -6624,7 +6707,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
     if (!text.trim()) { toast(t.enterMsg); return; }
     if (convId == null) return;
     setDraft("");
-    send.mutate(text.trim());
+    send.mutate({ body: text.trim(), clientMessageId: newClientMessageId() });
   };
   const endConv = useMutation({
     mutationFn: () => api.updateConversation({
@@ -7883,6 +7966,7 @@ function VisitorMonitor({ toast, invalidate, openConversation }: {
   const [sort, setSort] = useState<"stay" | "recent">("stay");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedSnap, setSelectedSnap] = useState<VisitorItem | null>(null);
+  const historyRef = useModalFocus(selectedSnap !== null, () => { setSelectedId(null); setSelectedSnap(null); });
   const visitorsQ = useQuery({
     queryKey: ["visitors"], queryFn: () => api.listVisitors({}),
     refetchInterval: messagePollInterval(pageVisible, true),
@@ -7994,7 +8078,7 @@ function VisitorMonitor({ toast, invalidate, openConversation }: {
         </div>
       )}
       {selected && (
-        <div className="fixed inset-0 z-[85] flex items-end justify-center bg-black/40 p-4 sm:items-center" role="dialog" aria-modal="true" aria-label={t.vmHistory}>
+        <div ref={historyRef} tabIndex={-1} className="fixed inset-0 z-[85] flex items-end justify-center bg-black/40 p-4 sm:items-center" role="dialog" aria-modal="true" aria-label={t.vmHistory}>
           <div className="max-h-[85vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-[var(--surface)] p-5 shadow-2xl">
             <div className="flex items-start gap-3">
               <div className="min-w-0 flex-1">
@@ -8077,6 +8161,13 @@ function Stats({ currentUser }: { currentUser: CurrentUser }) {
   const insightsQ = useQuery({
     queryKey: ["aiInsights"], queryFn: () => api.getAiInsights({}), refetchInterval: 10000,
   });
+  /* v2.7.4 图表库懒加载：recharts 只在打开统计页时下载，不再进首屏包 */
+  const [charts, setCharts] = useState<typeof import("recharts") | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void import("recharts").then((m) => { if (alive) setCharts(m); }).catch(() => {});
+    return () => { alive = false; };
+  }, []);
   const s = q.data;
   const rangeLabel = STATS_RANGES.find((r) => r.key === range)?.label ?? t.range7d;
   const rangeSwitch = (
@@ -8206,15 +8297,17 @@ function Stats({ currentUser }: { currentUser: CurrentUser }) {
         <section aria-label={t.trendAria(rangeLabel)} className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
           <h2 className="mb-3 font-semibold">{range === "all" ? t.trendAll : t.trendRange(rangeLabel)}</h2>
           <div className="h-56">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={s.trend}>
-                <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-                <XAxis dataKey="day" tick={{ fontSize: 12 }} interval="preserveStartEnd" minTickGap={24} />
-                <YAxis allowDecimals={false} tick={{ fontSize: 12 }} />
-                <Tooltip />
-                <Bar dataKey="count" name={t.trendSeries} fill="#2563eb" radius={[6, 6, 0, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
+            {charts ? (
+              <charts.ResponsiveContainer width="100%" height="100%">
+                <charts.BarChart data={s.trend}>
+                  <charts.CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+                  <charts.XAxis dataKey="day" tick={{ fontSize: 12 }} interval="preserveStartEnd" minTickGap={24} />
+                  <charts.YAxis allowDecimals={false} tick={{ fontSize: 12 }} />
+                  <charts.Tooltip />
+                  <charts.Bar dataKey="count" name={t.trendSeries} fill="#2563eb" radius={[6, 6, 0, 0]} />
+                </charts.BarChart>
+              </charts.ResponsiveContainer>
+            ) : <div className="flex h-full items-center justify-center text-sm text-[var(--dim)]" role="status">图表加载中…</div>}
           </div>
         </section>
         <section aria-label={t.channelDist} className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
@@ -8222,14 +8315,16 @@ function Stats({ currentUser }: { currentUser: CurrentUser }) {
           {s.byChannel.length === 0 ? <Empty image={emptyStatsPng} imageAlt="小聚数据空状态" text={t.noData} /> : (
             <div className="flex flex-col items-center gap-4 sm:flex-row">
               <div className="h-52 w-52 shrink-0">
-                <ResponsiveContainer width="100%" height="100%">
-                  <PieChart>
-                    <Pie data={s.byChannel} dataKey="value" nameKey="name" innerRadius={48} outerRadius={82} paddingAngle={2}>
-                      {s.byChannel.map((c, i) => <Cell key={c.name} fill={PIE_COLORS[i % PIE_COLORS.length]} />)}
-                    </Pie>
-                    <Tooltip />
-                  </PieChart>
-                </ResponsiveContainer>
+                {charts ? (
+                  <charts.ResponsiveContainer width="100%" height="100%">
+                    <charts.PieChart>
+                      <charts.Pie data={s.byChannel} dataKey="value" nameKey="name" innerRadius={48} outerRadius={82} paddingAngle={2}>
+                        {s.byChannel.map((c, i) => <charts.Cell key={c.name} fill={PIE_COLORS[i % PIE_COLORS.length]} />)}
+                      </charts.Pie>
+                      <charts.Tooltip />
+                    </charts.PieChart>
+                  </charts.ResponsiveContainer>
+                ) : <div className="flex h-full items-center justify-center text-sm text-[var(--dim)]" role="status">图表加载中…</div>}
               </div>
               <ul className="space-y-2 text-sm">
                 {s.byChannel.map((c, i) => (
@@ -9692,6 +9787,7 @@ function AccountSecurity({ settings, currentUser, toast, invalidate }: {
   settings: Settings; currentUser: CurrentUser; toast: (t: string) => void; invalidate: () => void;
 }) {
   const [op, setOp] = useState<SecurityOp | null>(null);
+  const opRef = useModalFocus(op !== null, () => setOp(null));
   const [step, setStep] = useState<"verify" | "edit">("verify");
   const [password, setPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -9785,7 +9881,7 @@ function AccountSecurity({ settings, currentUser, toast, invalidate }: {
       </div>
       {twoFactorNotice && <p role="alert" className="rounded-xl bg-amber-500/10 px-3.5 py-2.5 text-sm text-amber-800 dark:text-amber-200">{twoFactorNotice}</p>}
       {op && (
-        <div className="fixed inset-0 z-[85] flex items-end justify-center bg-black/40 p-4 sm:items-center"
+        <div ref={opRef} tabIndex={-1} className="fixed inset-0 z-[85] flex items-end justify-center bg-black/40 p-4 sm:items-center"
           role="dialog" aria-modal="true" aria-label={step === "verify" ? "身份验证" : SECURITY_OP_LABEL[op]}>
           <div className="w-full max-w-md space-y-4 rounded-3xl bg-[var(--surface)] p-6 shadow-2xl">
             {step === "verify" ? (
@@ -9902,6 +9998,7 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
   >(null);
   const [form, setForm] = useState({ account: "", name: "", role: "agent" as "admin" | "agent", password: "", phone: "", email: "" });
   const [modalError, setModalError] = useState("");
+  const memberModalRef = useModalFocus(modal !== null, () => setModal(null));
   const items = accountsQ.data?.items ?? [];
   const keyword = search.trim().toLowerCase();
   const visible = items.filter((a) => !keyword
@@ -10108,7 +10205,7 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
       </div>
 
       {modal && (
-        <div className="fixed inset-0 z-[85] flex items-end justify-center bg-black/40 p-4 sm:items-center"
+        <div ref={memberModalRef} tabIndex={-1} className="fixed inset-0 z-[85] flex items-end justify-center bg-black/40 p-4 sm:items-center"
           role="dialog" aria-modal="true"
           aria-label={modal.kind === "add" ? "添加成员" : modal.kind === "edit" ? "编辑成员" : modal.kind === "reset" ? "重置密码" : "移除成员"}>
           <div className="max-h-[92dvh] w-full max-w-md space-y-4 overflow-y-auto rounded-3xl bg-[var(--surface)] p-6 shadow-2xl">
@@ -11625,7 +11722,12 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
       }
       invalidate();
     },
-    onError: (e) => toast(e instanceof Error && e.message ? e.message : "保存失败，请检查填写内容"),
+    onError: (e) => {
+      const msg = e instanceof Error && e.message ? e.message : "保存失败，请检查填写内容";
+      toast(msg);
+      // v2.7.4 修订号冲突：拉最新设置刷新基线，避免拿旧修订号反复保存失败
+      if (msg.includes("已被其他管理员修改")) invalidate();
+    },
   });
   const handleSaveGroup = (group: SettingsGroupKey) => {
     if (group === "basic") {

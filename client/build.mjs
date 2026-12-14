@@ -28,6 +28,9 @@ const result = await Bun.build({
   entrypoints: [join(root, "client/src/main.tsx")],
   outdir: assetsDir,
   target: "browser",
+  // v2.7.4 代码分割：recharts/livekit 等动态 import 独立成 chunk，
+  // 首屏只下主包，打开统计页/通话时才下对应 chunk
+  splitting: true,
   minify: true,
   naming: "[name]-[hash].[ext]",
   publicPath: "./assets/",
