@@ -1,6 +1,6 @@
 # 聚众客服
 
-当前版本：**v2.4.1**
+当前版本：**v2.5.0**
 
 100% 独立开发的在线客服系统：访客聊天窗、客服工作台、AI 知识库回复与转人工、知识库、工单、数据统计，JS SDK 为 `window.juzhong` / `window.juzhongLink`。
 
@@ -37,13 +37,14 @@
 - 数据库迁移：`drizzle/0001–0027`，构建时复制到 `migrations/`，服务启动时自动执行（幂等，已执行的跳过）
 - 运行时数据：`data/`（`juzhong.db` + 上传文件 `blobs/`），已被 `.gitignore` 挡住，`git pull` 不会碰它
 - 配置：根目录 `.env`（模板 `.env.example`，含密钥不入库）
+- 一行嵌入 SDK：客户网站贴 `<script src="https://客服域名/embed.js" data-channel-id="渠道ID"></script>` 即出现悬浮客服按钮（圆形/胶囊/图标+文字、左右下、主题色、未读角标、移动端全屏），点击展开 iframe 悬浮对话框；样式在后台「设置 → 网站嵌入」选择预览并复制代码，`data-*` 可逐站覆盖，`window.juzhong` 命令契约不变
 - 本地 SDK 替代层：`server/src/sdk.ts` / `client/src/sdk-client.ts`（动作声明、特权契约、前端 RPC），全部原创实现，无外部平台依赖
 - 官方网站：`website/index.html`（单文件静态站，图片资源已内联，无需构建；含产品、解决方案、案例、价格、下载、帮助栏目）
 
 ## v2.4.1 发布说明（高危安全修复）
 
 - **工作台防冒充**：页面加 `X-Frame-Options: SAMEORIGIN` + CSP `frame-ancestors 'self'`，禁止任意网站 iframe 嵌入；扩展 postMessage 只认本页扩展 iframe 且只能发当前选中会话。
-- **转账先收款**：新建转账/红包为待付款（awaiting_payment），管理员填渠道收款交易号确认收款后才可领取；未确认收款禁止打款。
+- **转账先收款**：新建转账/红包为待付款（awaiting_payment），管理员在聊天卡片上填渠道收款交易号确认收款后才可领取、领取后可在卡片上执行打款；未确认收款禁止打款，同一收款交易号只能确认一笔，状态流转条件更新防重复领取/重复确认。
 - **默认口令不泄露**：未登录 `authStatus` 不再返回默认密码是否仍有效，登录页不再提示默认密码。
 - **访客令牌不可枚举**：`getVisitorToken` 必须出示原令牌才轮换，从未签发/凭证丢失一律拒绝；过期令牌行不删除防误判补发。
 - 回归脚本 `scripts/test-v241-security.mjs`。
@@ -114,7 +115,7 @@ pm2 save && pm2 startup   # 按它输出的命令再执行一次
 
 # 5. 验证后端活着
 curl http://127.0.0.1:3000/health
-# 应返回 {"ok":true,"version":"2.4.1",...}
+# 应返回 {"ok":true,"version":"2.5.0",...}
 ```
 
 然后配 Nginx 双域名（官网 + 程序，见下一节）：仓库根目录 `nginx.conf` 里有两个 `server { }` 段，主域名指向官网静态目录 `website/`，`kefu` 子域名反代客服程序。只部署程序时，用其中 `kefu` 那段即可：把 `location /` 反代段放进你域名的 `server { }`（宝塔：网站 → 你的域名 → 配置文件），删掉原有的静态 `location /` 规则，重载 Nginx。前端页面、接口 `/actions`、健康检查 `/health`、上传文件 `/blobs/` 全部由本服务提供，不需要再配静态目录。再在宝塔「网站 → SSL」申请免费 Let's Encrypt 证书并开启强制 HTTPS。
@@ -131,13 +132,13 @@ curl http://127.0.0.1:3000/health
 步骤：
 
 1. **DNS 解析**：在域名服务商处加 A 记录，都指向服务器 IP：`www`、`kefu` 两条（主域名访问官网再加一条 `@`）。
-2. **拉代码并启动程序**：按上面「首次部署」完成 `git clone`、`bun install`、`bun run build`、`pm2 start ecosystem.config.cjs`，`curl http://127.0.0.1:3000/health` 返回 `{"ok":true,"version":"2.4.1",...}`。
+2. **拉代码并启动程序**：按上面「首次部署」完成 `git clone`、`bun install`、`bun run build`、`pm2 start ecosystem.config.cjs`，`curl http://127.0.0.1:3000/health` 返回 `{"ok":true,"version":"2.5.0",...}`。
 3. **改官网按钮域名**：`website/index.html` 里的「登录 / 免费试用」默认指向 `https://kefu.hrsapi.com/`，全局替换成你自己的 `https://kefu.你的域名.com/`。
 4. **Nginx 双域名**：用仓库根目录 `nginx.conf` 的两个 `server { }` 段——主域名段的 `root` 改成仓库里 `website/` 的实际路径，`kefu` 段反代 `127.0.0.1:3000`（含 `/health`、`/actions`、`/blobs/`）。宝塔用户各建一个网站、域名分别填 `www.你的域名.com` 与 `kefu.你的域名.com`，再把对应段合并进各自配置文件。改完 `nginx -t && nginx -s reload`。
 5. **HTTPS**：两个域名分别申请免费 Let's Encrypt 证书并开启强制 HTTPS（宝塔：网站 → SSL）。
 6. **验证清单**：
    - 打开 `https://www.你的域名.com/`，官网首页正常，点价格页能看到标准版 ¥9,800 / 专业版 ¥19,800 / 企业版 ¥39,800；
-   - 打开 `https://kefu.你的域名.com/health`，返回 JSON 且版本号为 `2.4.1`（返回网页 HTML 说明反代没生效，看下面排查）；
+   - 打开 `https://kefu.你的域名.com/health`，返回 JSON 且版本号为 `2.5.0`（返回网页 HTML 说明反代没生效，看下面排查）；
    - 打开 `https://kefu.你的域名.com/`，出现登录页，用默认管理员账号登录并立即改密码；
    - 在官网点「登录 / 免费试用」，能跳到 `kefu` 子域名的登录页。
 

@@ -12,6 +12,8 @@
  *   GET  /blobs/<key> -> 上传的头像/图片（本地 data/blobs/）
  *   GET  /health      -> {ok, version, ...}（含 DB/磁盘/备份细项，ok/version 兼容旧探活）
  *   GET  /events      -> SSE 变更通知（可选，SSE_ENABLED=true 才开启，默认关）
+ *   GET  /embed.js    -> 一行嵌入 SDK（客户站点 script 引入，悬浮按钮+iframe 聊天窗）
+ *   GET  /?juzhong-embed=1 -> 嵌入访客窗（可被客户站点 iframe，其余页面仍禁止被嵌）
  *
  * 环境变量（见 .env.example，Bun 会自动读取工作目录下的 .env）：
  *   PORT / HOST / DATA_DIR / MIGRATIONS_DIR / PUBLIC_DIR
@@ -48,6 +50,7 @@ import { Actions, drainSearchIndexDb } from "./actions";
 import { updateHandlers } from "./privileged";
 import { createPrivilegedExecutor, type Ctx, type PrivilegedContract } from "./sdk";
 import { CURRENT_VERSION } from "./update-core";
+import { embedScript, sanitizeEmbedDefaults } from "./embed";
 
 // ---------- 配置校验（启动时一次性校验，报错清晰、直接退出） ----------
 const configErrors: string[] = [];
@@ -431,7 +434,7 @@ const READ_ONLY = new Set([
   "listCallHistory", "getCallSignals", "getLiveKitToken", "searchAll",
   "listBlocklist", "listInternalNotes", "getLicence",
   // v2.2.0：客户字段/客户管理/工作时间/上下线记录只读
-  "listCustomerFieldDefs", "getCustomerFieldValues", "listCustomers",
+  "getVisitorConfig", "listCustomerFieldDefs", "getCustomerFieldValues", "listCustomers",
   "getCustomerProfile", "getWorkHoursStatus", "listPresenceEvents",
 ]);
 const locks = new Map<string, Promise<unknown>>();
@@ -514,7 +517,7 @@ const AUTH_ACTIONS = new Set([
 ]);
 /* 访客高频动作（发消息/心跳，多访客共用出口 IP 时量大）与低频敏感动作
    （建会话/领令牌/回应邀请，防刷）分开限流 */
-const VISITOR_ACTIONS = new Set(["visitorSend", "visitorHeartbeat", "sendImageMessage"]);
+const VISITOR_ACTIONS = new Set(["visitorSend", "visitorHeartbeat", "sendImageMessage", "getVisitorConfig", "getWorkHoursStatus"]);
 const VISITOR_SENSITIVE_ACTIONS = new Set([
   "visitorStart", "respondInvite", "getVisitorToken",
   "createChatTransfer", "claimChatTransfer", "returnChatTransfer",
@@ -891,11 +894,15 @@ const SECURITY_HEADERS = {
   "x-frame-options": "SAMEORIGIN",
   "content-security-policy": "frame-ancestors 'self'",
 };
-function serveFile(file: string, immutable: boolean): Response {
+function serveFile(file: string, immutable: boolean,
+  headerOverrides: Record<string, string> = {}): Response {
   const ext = extname(file).toLowerCase();
+  const merged: Record<string, string> = { ...SECURITY_HEADERS, ...headerOverrides };
+  // 覆盖值为空串表示删除该头（如嵌入访客窗去掉 X-Frame-Options）
+  for (const k of Object.keys(merged)) if (!merged[k]) delete merged[k];
   return new Response(Bun.file(file), {
     headers: {
-      ...SECURITY_HEADERS,
+      ...merged,
       "content-type": STATIC_MIME[ext] || "application/octet-stream",
       "cache-control": immutable ? "public, max-age=31536000, immutable" : "no-cache",
     },
@@ -1114,6 +1121,41 @@ const server = Bun.serve({
         });
       } catch {
         return new Response("Not found", { status: 404, headers: SECURITY_HEADERS });
+      }
+    }
+
+    // 一行嵌入 SDK：后台保存的悬浮样式在下发时烘焙进脚本（no-cache，
+    // 改完设置客户站点刷新即生效）；data-* 属性在浏览器端逐站覆盖。
+    // 跨站 script 引入不需要 CORS；nosniff 下 content-type 必须为 JS。
+    if (path === "/embed.js") {
+      let defaults = sanitizeEmbedDefaults(null);
+      try {
+        const row = sqlite.query("SELECT data FROM settings WHERE id = 1").get() as
+          { data: string } | null;
+        if (row) defaults = sanitizeEmbedDefaults(JSON.parse(row.data));
+      } catch { /* 设置读不到时用默认样式，不阻断客户站点加载 */ }
+      return new Response(embedScript(defaults), {
+        headers: {
+          "x-content-type-options": "nosniff",
+          "referrer-policy": "strict-origin-when-cross-origin",
+          "content-type": "text/javascript; charset=utf-8",
+          "cache-control": "no-cache",
+          "access-control-allow-origin": "*",
+        },
+      });
+    }
+
+    // 嵌入访客窗：仅 ?juzhong-embed=1 的 index 放开 frame-ancestors，
+    // 供客户站点 iframe 悬浮对话框；该模式前端只渲染访客聊天、不带
+    // 登录会话（见 App EmbedVisitor / api.ts），工作台其余页面仍
+    // frame-ancestors 'self' + XFO SAMEORIGIN，防冒充客服。
+    if (path === "/" && url.searchParams.get("juzhong-embed") === "1") {
+      const index = join(PUBLIC_DIR, "index.html");
+      if (existsSync(index)) {
+        return serveFile(index, false, {
+          "x-frame-options": "",
+          "content-security-policy": "frame-ancestors *",
+        });
       }
     }
 

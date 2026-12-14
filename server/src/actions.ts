@@ -57,6 +57,22 @@ const workHoursSchema = workHoursInnerSchema.default({
   })),
 });
 
+/* 网站嵌入悬浮窗（/embed.js 一行接入）：样式/位置/主题色/文案/边距。
+   color 为空跟随 widgetColor；客户站点 data-* 属性可逐站覆盖。
+   独立 schema 供 saveSettings 做可选兼容（旧客户端不带 embed 保存时保留原样式）。 */
+const embedInnerSchema = z.object({
+  style: z.enum(["circle", "pill", "icon-text"]).default("circle"),
+  position: z.enum(["bottom-right", "bottom-left"]).default("bottom-right"),
+  color: z.string().trim().max(20).default(""),
+  label: z.string().trim().min(1).max(12).default("在线客服"),
+  offsetX: z.number().int().min(0).max(80).default(20),
+  offsetY: z.number().int().min(0).max(80).default(20),
+});
+const embedSchema = embedInnerSchema.default({
+  style: "circle", position: "bottom-right", color: "",
+  label: "在线客服", offsetX: 20, offsetY: 20,
+});
+
 const settingsSchema = z.object({
   brandName: z.string().trim().min(1).max(40),
   welcome: z.string().max(300),
@@ -64,6 +80,7 @@ const settingsSchema = z.object({
   aiMode: z.enum(["always", "offline", "off"]),
   aiName: z.string().trim().min(1).max(30),
   widgetColor: z.string().max(20),
+  embed: embedSchema,
   quickButtons: z.array(z.string().trim().min(1).max(40)).max(8),
   channels: z.array(z.object({ name: channelEnum, enabled: z.boolean() })).max(5),
   // 坐席：姓名/账号/技能组/在线状态（在线/忙碌/离线）/是否启用/同时接待上限
@@ -220,6 +237,7 @@ const defaultSettings: Settings = {
   aiMode: "always",
   aiName: "AI 客服",
   widgetColor: "#2563eb",
+  embed: { style: "circle", position: "bottom-right", color: "", label: "在线客服", offsetX: 20, offsetY: 20 },
   quickButtons: ["怎么退款？", "查一下物流", "转人工客服"],
   channels: [
     { name: "网站", enabled: true },
@@ -3284,8 +3302,11 @@ const TRANSFER_EXPIRE_MS = 24 * 3600 * 1000;
 async function expireChatTransferIfNeeded(ctx: Ctx, row: ChatTransferRow): Promise<boolean> {
   if ((row.status !== "pending" && row.status !== "awaiting_payment") || Date.now() - row.createdAt.getTime() < TRANSFER_EXPIRE_MS) return false;
   const db = ctx.db<typeof schema>();
-  await db.update(schema.chatTransfers).set({ status: "expired" })
-    .where(eq(schema.chatTransfers.id, row.id));
+  // 条件更新：与领取/确认收款并发时只有一方能改状态，输的一方不写账本/消息
+  const expired = await db.update(schema.chatTransfers).set({ status: "expired" })
+    .where(and(eq(schema.chatTransfers.id, row.id), eq(schema.chatTransfers.status, row.status)))
+    .returning({ id: schema.chatTransfers.id });
+  if (expired.length === 0) return false;
   const label = row.kind === "redpacket" ? "红包" : "转账";
   const wasPaid = row.status === "pending";
   await addMessage(ctx, row.conversationId, "system",
@@ -4644,6 +4665,29 @@ export const Actions = {
     },
   }),
 
+  /* 嵌入访客窗公开配置：只下发展示字段（品牌/欢迎语/主题色/快捷按钮/
+     渠道开关/悬浮样式），不含任何密钥与内部设置，访客 iframe 未登录可读。 */
+  getVisitorConfig: defineAction({
+    description: "嵌入访客窗公开配置（品牌、欢迎语、AI 名字、主题色、快捷按钮、渠道开关、悬浮按钮样式），无密钥、未登录可读",
+    request: z.object({}),
+    response: z.object({
+      brandName: z.string(), welcome: z.string(), offlineMessage: z.string(),
+      aiName: z.string(), widgetColor: z.string(),
+      quickButtons: z.array(z.string()),
+      channels: z.array(z.object({ name: channelEnum, enabled: z.boolean() })),
+      channelId: z.string(), embed: embedInnerSchema,
+    }),
+    async handler(ctx) {
+      const s = await loadSettings(ctx);
+      return {
+        brandName: s.brandName, welcome: s.welcome, offlineMessage: s.offlineMessage,
+        aiName: s.aiName, widgetColor: s.widgetColor,
+        quickButtons: s.quickButtons, channels: s.channels,
+        channelId: s.channelId, embed: s.embed,
+      };
+    },
+  }),
+
   getSettings: defineAction({
     description: "读取客服系统设置（品牌、欢迎语、AI 模式、渠道、客服成员、AI HTTP 工具）",
     request: z.object({ sessionToken: sessionTokenField }),
@@ -4686,7 +4730,7 @@ export const Actions = {
     request: z.object({
       sessionToken: sessionTokenField,
       // workHours 可选：旧客户端（桌面/移动）不带此字段保存时保留原排班
-      settings: settingsSchema.extend({ workHours: workHoursInnerSchema.optional() }) }),
+      settings: settingsSchema.extend({ workHours: workHoursInnerSchema.optional(), embed: embedInnerSchema.optional() }) }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken, { admin: true });
@@ -4695,6 +4739,7 @@ export const Actions = {
       const merged = {
         ...args.settings,
         workHours: args.settings.workHours ?? prev.workHours,
+        embed: args.settings.embed ?? prev.embed,
         hasWechatSecret: false,
         wechatAppSecret: args.settings.wechatAppSecret || prev.wechatAppSecret || "",
         hasQqAppKey: false,
@@ -10317,7 +10362,8 @@ claimerName = authUser.agentName;
 }
 const updated = await db.update(schema.chatTransfers)
 .set({ status: "claimed", claimedAt: new Date()})
-.where(eq(schema.chatTransfers.id, row.id)).returning();
+.where(and(eq(schema.chatTransfers.id, row.id), eq(schema.chatTransfers.status, "pending"))).returning();
+if (updated.length === 0) throw new Error(`${label}状态已变化，无法领取`);
 await addLedger(ctx, {
 refType: row.kind, refId: row.id, direction: "out", amountCents: row.amountCents,
 reason: `聊天${label}已领取待打款`, operator: claimerName, status: "pending",
@@ -10361,7 +10407,8 @@ throw new Error(`只有发起人 ${row.senderName} 可以退回${label}`);
 }
 const updated = await db.update(schema.chatTransfers)
 .set({ status: "returned"})
-.where(eq(schema.chatTransfers.id, row.id)).returning();
+.where(and(eq(schema.chatTransfers.id, row.id), eq(schema.chatTransfers.status, row.status))).returning();
+if (updated.length === 0) throw new Error(`${label}状态已变化，无法退回`);
 const wasPaid = row.status === "pending";
 const inLedger = await latestLedger(ctx, row.kind, row.id, "in");
 if (inLedger && inLedger.status === "pending") await setLedgerStatus(ctx, inLedger.id, wasPaid ? "completed" : "failed", wasPaid ? "" : "未收款取消");
@@ -10394,11 +10441,24 @@ if (!row) throw new Error("转账记录不存在");
 const label = row.kind === "redpacket"? "红包": "转账";
 if (await expireChatTransferIfNeeded(ctx, row)) throw new Error(`${label}已过期取消，无法确认收款`);
 if (row.status!== "awaiting_payment") throw new Error(`${label}状态已变化，无法确认收款`);
+// 同一渠道收款交易号只能确认一笔，防一笔收款反复确认多笔转账再打款
+const refUsed = await db.select({ id: schema.chatTransfers.id }).from(schema.chatTransfers)
+.where(and(eq(schema.chatTransfers.providerRef, args.collectionRef), ne(schema.chatTransfers.id, row.id))).limit(1);
+const refInLedger = await db.select({ id: schema.ledger.id }).from(schema.ledger)
+.where(sql`${schema.ledger.reason} LIKE ${"%收款交易号：" + args.collectionRef.replace(/[\\%_]/g, (c) => "\\" + c) + "%"} ESCAPE '\\'`).limit(1);
+if (refUsed.length > 0 || refInLedger.length > 0) {
+throw new Error("该收款交易号已用于确认另一笔转账，不能重复使用");
+}
 const updated = await db.update(schema.chatTransfers)
 .set({ status: "pending", providerRef: args.collectionRef})
-.where(eq(schema.chatTransfers.id, row.id)).returning();
+.where(and(eq(schema.chatTransfers.id, row.id), eq(schema.chatTransfers.status, "awaiting_payment"))).returning();
+if (updated.length === 0) throw new Error(`${label}状态已变化，无法确认收款`);
 const inLedger = await latestLedger(ctx, row.kind, row.id, "in");
-if (inLedger) await setLedgerStatus(ctx, inLedger.id, "completed");
+if (inLedger) {
+await db.update(schema.ledger)
+.set({ status: "completed", reason: `${inLedger.reason}；收款交易号：${args.collectionRef}` })
+.where(eq(schema.ledger.id, inLedger.id));
+}
 await addMessage(ctx, row.conversationId, "system",
 `${label} ${yuanText(row.amountCents)} 已付款，待领取（确认人 ${authUser.agentName}）`);
 ctx.invalidateQueries();
@@ -10450,7 +10510,8 @@ remark: `聊天${label}打款`,
 if (result.ok) {
 const updated = await db.update(schema.chatTransfers)
 .set({ status: "paid", providerRef: result.providerRef, failureReason: ""})
-.where(eq(schema.chatTransfers.id, row.id)).returning();
+.where(and(eq(schema.chatTransfers.id, row.id), inArray(schema.chatTransfers.status, ["claimed", "failed"]))).returning();
+if (updated.length === 0) throw new Error(`${label}状态已变化，打款结果未重复落账`);
 await setLedgerStatus(ctx, ledgerId, "completed");
 const inLedger = await latestLedger(ctx, row.kind, row.id, "in");
 if (inLedger && inLedger.status!== "completed") await setLedgerStatus(ctx, inLedger.id, "completed");
@@ -10461,7 +10522,8 @@ return { ok: true, transfer: chatTransferToOut(updated[0]?? row), message: "打�
 }
 const updated = await db.update(schema.chatTransfers)
 .set({ status: "failed", failureReason: result.failureReason})
-.where(eq(schema.chatTransfers.id, row.id)).returning();
+.where(and(eq(schema.chatTransfers.id, row.id), inArray(schema.chatTransfers.status, ["claimed", "failed"]))).returning();
+if (updated.length === 0) throw new Error(`${label}状态已变化，打款结果未重复落账`);
 // 打款失败同步相关账本：出账与入账记录一并置 failed，失败原因写进账本
 await setLedgerStatus(ctx, ledgerId, "failed", result.failureReason);
 const failedInLedger = await latestLedger(ctx, row.kind, row.id, "in");

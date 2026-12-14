@@ -43,4 +43,6 @@
 
 - LiveKit 通话（v2.4.0）：`server/src/livekit.ts` 读 `.env` LIVEKIT_URL/API_KEY/API_SECRET（三项全填或全不填，密钥永不下发/日志），`getLiveKitToken` 鉴权同通话动作、令牌限定单房间 2 小时；前端 `livekit-client` 动态加载，配置了走 SFU/TURN、未配或连接失败回退 P2P。改口径跑 `scripts/test-livekit.mjs`。
 
-- 高危安全（v2.4.1）：工作台 frame-ancestors 'self'/XFO SAMEORIGIN，扩展 postMessage 只认本页 iframe 且限当前会话；转账 awaiting_payment→管理员 confirmChatTransferCollection 确认收款→pending 可领取，未收款禁止打款；authStatus 不泄露默认口令状态；getVisitorToken 必须出示原令牌、过期行不删。改口径跑 `scripts/test-v241-security.mjs`。
+- 高危安全（v2.4.1）：工作台 frame-ancestors 'self'/XFO SAMEORIGIN，扩展 postMessage 只认本页 data-juzhong-extension iframe 且限当前会话；转账 awaiting_payment→管理员 confirmChatTransferCollection 确认收款（收款交易号唯一、记入入账账本 reason）→pending 可领取，未收款禁止打款，领取/退回/确认/过期/打款落账均为条件更新防并发重复，管理员确认收款与打款入口在聊天 TransferCard；authStatus 不泄露默认口令状态；getVisitorToken 必须出示原令牌、过期行不删。改口径跑 `scripts/test-v241-security.mjs`。
+
+- 一行嵌入 SDK（/embed.js）：生成器 `server/src/embed.ts`（runner 下发时烘焙 settings.embed 样式，no-cache），悬浮层 Shadow DOM + iframe 访客窗 `/?juzhong-embed=1`（仅此 URL 放开 frame-ancestors *，工作台仍 'self'）；嵌入模式前端只渲染 EmbedVisitor 且 api.ts 剥离 sessionToken 只走 visitorToken；未读/邀请 postMessage 双向只认对方窗口+origin；getVisitorConfig 只下发展示字段无密钥；saveSettings 的 embed 可选、旧客户端不带时保留原样式。改口径跑 `scripts/test-embed.mjs`。

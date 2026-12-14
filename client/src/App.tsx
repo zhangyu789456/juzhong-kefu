@@ -39,7 +39,7 @@ import guideTransferImg from "./assets/guide-transfer.png";
 import { qqLogoImg, wechatLogoImg } from "./assets/brand-logos";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { api, type ApiResponse, storedSessionToken, saveSessionToken, clearSessionToken, storedVisitorToken, saveVisitorToken, clearVisitorToken, listConversationsSync, getConversationSync, connectSse, isSseConnected } from "./api";
+import { api, IS_EMBED, type ApiResponse, storedSessionToken, saveSessionToken, clearSessionToken, storedVisitorToken, saveVisitorToken, clearVisitorToken, listConversationsSync, getConversationSync, connectSse, isSseConnected } from "./api";
 import type { Actions } from "../../server/src/actions";
 import { LanguageSwitch, LocaleContext, LOCALE_STORAGE_KEY, STRINGS, normalizeLocale, storedLocale, useLocale, type Locale } from "./i18n";
 const FIELDS = actionFields<typeof Actions>();
@@ -591,7 +591,90 @@ type SdkState = {
   log: SdkEvent[];
 };
 
+
+/* ---------------- 新手引导 / 快捷键（简单操作层） ----------------
+   首次进入自动弹出三步引导，关闭后记住（localStorage），侧栏可随时重开；
+   快捷键帮助同理。只做导航与提示，不改变任何业务动作。 */
+const ONBOARD_KEY = "juzhong-onboarded-v1";
+function isTypingTarget(e: KeyboardEvent): boolean {
+  const el = e.target as HTMLElement | null;
+  return !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable);
+}
+function Kbd({ children }: { children: ReactNode }) {
+  return <kbd className="rounded border border-[var(--border)] bg-[var(--surface2)] px-1.5 py-0.5 font-sans text-[11px] font-medium text-[var(--text)]">{children}</kbd>;
+}
+const SHORTCUTS: [string, string][] = [
+  ["Alt + 1 / 2 / 3 / 4", "切换：工作台 / 工单 / 数据统计 / 我的"],
+  ["Ctrl 或 ⌘ + K", "工作台内聚焦搜索会话"],
+  ["J / K", "工作台内切换下一条 / 上一条会话（不在输入框时）"],
+  ["Enter", "发送消息"],
+  ["Shift + Enter", "输入框内换行"],
+  ["Esc", "关闭浮层；无浮层时返回会话列表"],
+  ["?", "打开 / 关闭快捷键帮助"],
+];
+function ShortcutHelp({ open, onClose }: { open: boolean; onClose: () => void }) {
+  if (!open) return null;
+  return (
+    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true" aria-label="快捷键帮助"
+      onClick={onClose}>
+      <div className="w-full max-w-md rounded-2xl bg-[var(--surface)] p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center justify-between">
+          <h2 className="font-bold">快捷键</h2>
+          <button aria-label="关闭快捷键帮助" className="px-2 text-xl leading-none text-[var(--dim)]" onClick={onClose}>×</button>
+        </div>
+        <ul className="mt-3 space-y-2.5 text-sm">
+          {SHORTCUTS.map(([keys, desc]) => (
+            <li key={keys} className="flex items-center gap-3">
+              <span className="w-36 shrink-0"><Kbd>{keys}</Kbd></span>
+              <span className="text-[var(--dim)]">{desc}</span>
+            </li>
+          ))}
+        </ul>
+        <button className={`${btnCls} mt-4 w-full`} onClick={onClose}>知道了</button>
+      </div>
+    </div>
+  );
+}
+function OnboardingGuide({ open, isAdmin, go, onClose }: {
+  open: boolean; isAdmin: boolean; go: (v: View) => void; onClose: () => void;
+}) {
+  if (!open) return null;
+  const steps: { title: string; body: string; action?: string; view?: View }[] = [
+    { title: "1. 在工作台接待", body: "左栏选会话，中栏回复，右栏看客户档案。等待中的会话点「接入」即可开始，常用操作都在输入框上方一排。", action: "去工作台", view: "workbench" },
+    { title: "2. 用话术和 AI 提速", body: "回复时点「话术」一键填入常用语，或点「AI 建议」生成候选回复，确认后再发送，不会自动发。", action: isAdmin ? "去知识库" : undefined, view: isAdmin ? "knowledge" : undefined },
+    { title: "3. 让访客找到你", body: isAdmin ? "先到访客端试聊一遍，再把聊天入口接到你的网站；工单、客户、统计都在左侧分组导航里。" : "新消息和待接入会在左侧导航亮红点；处理不了的会话可转接或转工单跟进。", action: isAdmin ? "去访客端试聊" : "看工单", view: isAdmin ? "visitor" : "tickets" },
+  ];
+  return (
+    <div className="fixed inset-0 z-[90] flex items-end justify-center bg-black/40 p-4 sm:items-center" role="dialog" aria-modal="true" aria-label="新手引导">
+      <div className="w-full max-w-lg rounded-2xl bg-[var(--surface)] p-5 shadow-2xl">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-bold">欢迎使用聚众客服</h2>
+            <p className="mt-1 text-sm text-[var(--dim)]">三步上手，之后随时可在左侧「新手引导」重看。按 <Kbd>?</Kbd> 查看快捷键。</p>
+          </div>
+          <button aria-label="关闭新手引导" className="px-2 text-xl leading-none text-[var(--dim)]" onClick={onClose}>×</button>
+        </div>
+        <ol className="mt-4 space-y-3">
+          {steps.map((st) => (
+            <li key={st.title} className="rounded-xl bg-[var(--surface2)] p-3.5">
+              <p className="text-sm font-semibold">{st.title}</p>
+              <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">{st.body}</p>
+              {st.action && st.view && (
+                <button className="mt-2 text-sm font-medium text-[var(--accent)] underline"
+                  onClick={() => { onClose(); go(st.view as View); }}>{st.action} →</button>
+              )}
+            </li>
+          ))}
+        </ol>
+        <button className={`${btnCls} mt-4 w-full`} onClick={onClose}>开始使用</button>
+      </div>
+    </div>
+  );
+}
+
 export function App() {
+  // 嵌入访客窗模式（客户站点 iframe）：只渲染访客聊天，不进工作台/登录
+  if (IS_EMBED) return <EmbedVisitor />;
   const qc = useQueryClient();
   const [view, setView] = useState<View>("workbench");
   // 登录会话：令牌存浏览器（记住登录=localStorage），刷新后用 getSession 恢复；
@@ -843,19 +926,21 @@ export function App() {
   });
 
   const proLocked = settings ? !settings.licence.proFeatures : false;
-  const nav: { key: View; label: string; icon: string; dot?: boolean; pro?: boolean }[] = [
-    { key: "workbench", label: t.navWorkbench, icon: "chat", dot: chatBadge > 0 },
-    { key: "visitors", label: t.navVisitors, icon: "eye", pro: true },
-    { key: "visitor", label: t.navVisitor, icon: "window" },
-    { key: "knowledge", label: t.navKnowledge, icon: "book" },
-    { key: "tickets", label: t.navTickets, icon: "ticket", dot: openTicketCount > 0 },
-    { key: "customers", label: t.navCustomers, icon: "users" },
-    { key: "funds", label: "交易资金", icon: "wallet", pro: true },
-    { key: "stats", label: t.navStats, icon: "chart" },
-    { key: "qa", label: "质检中心", icon: "shield", pro: true },
-    { key: "docs", label: t.navDocs, icon: "code" },
-    { key: "settings", label: t.navSettings, icon: "gear" },
+  // 导航按工作流分组（接待→业务→分析→系统），组内顺序即使用频率；入口一个不少，只加分组标题
+  const nav: { key: View; label: string; icon: string; group: string; dot?: boolean; pro?: boolean }[] = [
+    { key: "workbench", label: t.navWorkbench, icon: "chat", group: "接待", dot: chatBadge > 0 },
+    { key: "visitors", label: t.navVisitors, icon: "eye", group: "接待", pro: true },
+    { key: "visitor", label: t.navVisitor, icon: "window", group: "接待" },
+    { key: "tickets", label: t.navTickets, icon: "ticket", group: "业务", dot: openTicketCount > 0 },
+    { key: "customers", label: t.navCustomers, icon: "users", group: "业务" },
+    { key: "knowledge", label: t.navKnowledge, icon: "book", group: "业务" },
+    { key: "funds", label: "交易资金", icon: "wallet", group: "业务", pro: true },
+    { key: "stats", label: t.navStats, icon: "chart", group: "分析" },
+    { key: "qa", label: "质检中心", icon: "shield", group: "分析", pro: true },
+    { key: "docs", label: t.navDocs, icon: "code", group: "系统" },
+    { key: "settings", label: t.navSettings, icon: "gear", group: "系统" },
   ];
+  const navGroups = ["接待", "业务", "分析", "系统"];
   // 手机底栏只放 5 个高频入口，其余收进「我的」，跟手机 App 一样
   // 未读提示统一小红点：对话 / 工单 / 我的同一式样，不再混用数字角标
   const visibleNav = isAdmin ? nav : nav.filter((n) => ["workbench", "visitors", "tickets", "funds", "stats"].includes(n.key));
@@ -873,6 +958,33 @@ export function App() {
   ];
   const mobileActive: View = ["visitor", "visitors", "knowledge", "docs", "settings", "login", "account", "funds", "qa"].includes(view) ? "mine" : view;
   const chatOpenMobile = view === "workbench" && selectedConv != null;
+  // 新手引导：首次进入自动弹出，关闭后记住；快捷键帮助按 ? 开关
+  const [guideOpen, setGuideOpen] = useState(() => {
+    try { return localStorage.getItem(ONBOARD_KEY) !== "1"; } catch { return false; }
+  });
+  const [helpOpen, setHelpOpen] = useState(false);
+  const closeGuide = () => {
+    setGuideOpen(false);
+    try { localStorage.setItem(ONBOARD_KEY, "1"); } catch { /* 存储不可用时仅本次关闭 */ }
+  };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.altKey && !e.ctrlKey && !e.metaKey && ["1", "2", "3", "4"].includes(e.key)) {
+        e.preventDefault();
+        const target = (["workbench", "tickets", "stats", "mine"] as View[])[Number(e.key) - 1];
+        if (target) navigate(target);
+      } else if (e.key === "?" && !isTypingTarget(e)) {
+        e.preventDefault();
+        setHelpOpen((v) => !v);
+      } else if (e.key === "Escape") {
+        setHelpOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // navigate 依赖 view/settingsDirty，变化时重绑即可
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, settingsDirty]);
 
   // 未登录：只显示登录页（注册/找回密码/验证码/微信扫码都在登录页内）
   if (!sessionToken || (sessionQ.isSuccess && !currentUser)) {
@@ -920,16 +1032,27 @@ export function App() {
             {settings?.aiMode === "off" ? t.aiOff : t.aiOnline} · {t.waitingCount(waitingCount)}
           </div>
         </div>
-        <nav className="mt-4 flex-1 space-y-1 px-3" aria-label={t.mainNav}>
-          {visibleNav.map((n) => (
-            <button key={n.key} onClick={() => navigate(n.key)} aria-current={view === n.key}
-              title={n.pro && proLocked ? "专业版功能，升级后可用" : undefined}
-              className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-sm ${view === n.key ? "bg-white/15 font-semibold" : "text-white/70 hover:bg-white/10"} ${n.pro && proLocked ? "opacity-45" : ""}`}>
-              <Icon name={n.icon} size={19} />{n.label}
-              {n.pro && proLocked ? <span className="rounded-full bg-white/15 px-1.5 py-0.5 text-[10px]">专业版</span> : null}
-              {n.dot ? <span aria-hidden className="ml-auto h-2 w-2 shrink-0 rounded-full bg-red-500" /> : null}
-            </button>
-          ))}
+        <nav className="scrollthin mt-2 flex-1 overflow-y-auto px-3 pb-2" aria-label={t.mainNav}>
+          {navGroups.map((group) => {
+            const items = visibleNav.filter((n) => n.group === group);
+            if (items.length === 0) return null;
+            return (
+              <div key={group} className="mt-3 first:mt-1">
+                <p className="px-3 pb-1 text-[11px] font-semibold tracking-widest text-white/40">{group}</p>
+                <div className="space-y-0.5">
+                  {items.map((n) => (
+                    <button key={n.key} onClick={() => navigate(n.key)} aria-current={view === n.key}
+                      title={n.pro && proLocked ? "专业版功能，升级后可用" : undefined}
+                      className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm ${view === n.key ? "bg-white/15 font-semibold" : "text-white/70 hover:bg-white/10"} ${n.pro && proLocked ? "opacity-45" : ""}`}>
+                      <Icon name={n.icon} size={18} />{n.label}
+                      {n.pro && proLocked ? <span className="rounded-full bg-white/15 px-1.5 py-0.5 text-[10px]">专业版</span> : null}
+                      {n.dot ? <span aria-hidden className="ml-auto h-2 w-2 shrink-0 rounded-full bg-red-500" /> : null}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
         </nav>
         <div className="px-3 pb-2">
           <button onClick={() => navigate("mine")} aria-current={view === "mine"}
@@ -957,6 +1080,12 @@ export function App() {
               {t.logout}
             </button>
           </div>
+        </div>
+        <div className="flex gap-1 px-3 pb-1">
+          <button onClick={() => setGuideOpen(true)}
+            className="flex-1 rounded-lg px-2 py-1.5 text-left text-xs text-white/60 hover:bg-white/10 hover:text-white">新手引导</button>
+          <button onClick={() => setHelpOpen(true)} title="快捷键（按 ? 打开）"
+            className="flex-1 rounded-lg px-2 py-1.5 text-left text-xs text-white/60 hover:bg-white/10 hover:text-white">快捷键 <span aria-hidden>?</span></button>
         </div>
         <div className="px-5 pb-5">
           <LanguageSwitch dark />
@@ -1042,6 +1171,8 @@ export function App() {
           </div>
         </div>
       )}
+      <OnboardingGuide open={guideOpen} isAdmin={isAdmin} go={navigate} onClose={closeGuide} />
+      <ShortcutHelp open={helpOpen} onClose={() => setHelpOpen(false)} />
       {/* Toast 层级（z-50）低于抽屉/菜单遮罩（z-60）与抽屉本体（z-70），且不拦截点按，不会盖住抽屉关闭按钮 */}
       {toast && <div role="status" className="pointer-events-none fixed bottom-24 left-1/2 z-50 -translate-x-1/2 rounded-full bg-[var(--navy)] px-4 py-2 text-sm text-white shadow-lg md:bottom-8">{toast}</div>}
       {/* 头像操作弹窗：上传更换 / 删除恢复默认 */}
@@ -2093,10 +2224,15 @@ const TRANSFER_STATUS_META: Record<ChatTransfer["status"], { label: string; tone
   failed: { label: "打款失败", tone: "red" },
 };
 /* 聊天内转账/红包卡片：状态就地更新，领取/退回按钮在卡片上 */
-function TransferCard({ transfer, myRole, busy, onClaim, onReturn }: {
+function TransferCard({ transfer, myRole, busy, onClaim, onReturn, isAdmin, onConfirmCollection, onPayout }: {
   transfer: ChatTransfer; myRole: "visitor" | "agent"; busy: boolean;
   onClaim: (id: number) => void; onReturn: (id: number) => void;
+  isAdmin?: boolean;
+  onConfirmCollection?: (id: number, collectionRef: string) => void;
+  onPayout?: (id: number, payeeAccount: string) => void;
 }) {
+  const [collectionRef, setCollectionRef] = useState("");
+  const [payeeAccount, setPayeeAccount] = useState("");
   const isRed = transfer.kind === "redpacket";
   const meta = TRANSFER_STATUS_META[transfer.status];
   const mine = transfer.senderRole === myRole;
@@ -2137,8 +2273,24 @@ function TransferCard({ transfer, myRole, busy, onClaim, onReturn }: {
           {transfer.status === "awaiting_payment" && (
             <p className="mt-2 text-xs text-[var(--dim)]">待付款：管理员确认收款后才可领取。</p>
           )}
+          {transfer.status === "awaiting_payment" && myRole === "agent" && isAdmin && onConfirmCollection && (
+            <div className="mt-2 flex gap-2">
+              <input aria-label="渠道收款交易号" className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm"
+                value={collectionRef} onChange={(e) => setCollectionRef(e.target.value)} placeholder="渠道收款交易号" />
+              <button className={btnCls} disabled={busy || !collectionRef.trim()}
+                onClick={() => onConfirmCollection(transfer.id, collectionRef.trim())}>确认收款</button>
+            </div>
+          )}
           {transfer.status === "claimed" && (
             <p className="mt-2 text-xs text-[var(--dim)]">已领取，等待管理员执行打款到账。</p>
+          )}
+          {(transfer.status === "claimed" || transfer.status === "failed") && myRole === "agent" && isAdmin && onPayout && (
+            <div className="mt-2 flex gap-2">
+              <input aria-label="收款方账号" className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm"
+                value={payeeAccount} onChange={(e) => setPayeeAccount(e.target.value)} placeholder="收款方支付宝账号/openid" />
+              <button className={btnCls} disabled={busy || !payeeAccount.trim()}
+                onClick={() => onPayout(transfer.id, payeeAccount.trim())}>执行打款</button>
+            </div>
           )}
         </div>
       </div>
@@ -2163,6 +2315,7 @@ function timeDividerLabel(iso: string, locale: Locale): string {
    图片消息圆角缩略图点开放大；转账/红包卡片按时间并入聊天流。 */
 function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective = "agent",
   visitorName = "", transfers = [], transferBusy = false, onClaimTransfer, onReturnTransfer,
+  isAdmin = false, onConfirmCollection, onPayoutTransfer,
   pendingImages = [], onQuote, onRecall }: {
   messages: Msg[]; agentLabel: string; threadKey?: number | null;
   toast?: (t: string) => void; onRetry?: (messageId: number) => void;
@@ -2170,6 +2323,9 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
   perspective?: "agent" | "visitor"; visitorName?: string;
   transfers?: ChatTransfer[]; transferBusy?: boolean;
   onClaimTransfer?: (id: number) => void; onReturnTransfer?: (id: number) => void;
+  isAdmin?: boolean;
+  onConfirmCollection?: (id: number, collectionRef: string) => void;
+  onPayoutTransfer?: (id: number, payeeAccount: string) => void;
   pendingImages?: PendingImage[];
 }) {
   const { t, locale } = useLocale();
@@ -2249,7 +2405,8 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                 <p className="mb-2 text-center"><span className="rounded-full bg-black/[0.04] px-2.5 py-0.5 text-[11px] text-[var(--dim)] num dark:bg-white/10">{timeDividerLabel(iso, locale)}</span></p>
               )}
               <TransferCard transfer={item.transfer} myRole={perspective} busy={transferBusy}
-                onClaim={(id) => onClaimTransfer?.(id)} onReturn={(id) => onReturnTransfer?.(id)} />
+                onClaim={(id) => onClaimTransfer?.(id)} onReturn={(id) => onReturnTransfer?.(id)}
+                isAdmin={isAdmin} onConfirmCollection={onConfirmCollection} onPayout={onPayoutTransfer} />
             </div>
           );
         }
@@ -3495,6 +3652,18 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
     onSuccess: () => { toast("已退回"); invalidate(); },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "退回失败，请重试"),
   });
+  const confirmCollection = useMutation({
+    mutationFn: (a: { id: number; collectionRef: string }) =>
+      api.confirmChatTransferCollection({ transferId: a.id, collectionRef: a.collectionRef }),
+    onSuccess: () => { toast("已确认收款，待领取"); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "确认收款失败，请重试"),
+  });
+  const payoutTransfer = useMutation({
+    mutationFn: (a: { id: number; payeeAccount: string }) =>
+      api.executeTransferPayout({ transferId: a.id, payeeAccount: a.payeeAccount }),
+    onSuccess: (r) => { toast(r.ok ? "打款完成" : r.message); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "打款失败，请重试"),
+  });
   /* 全局来电检测：扫描最近真实会话的响铃中通话（当前会话由 CallManager 直接弹），
      其他会话来电先弹全局提示，接听时切到该会话再接通 */
   useEffect(() => {
@@ -3886,7 +4055,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
     const onMsg = (e: MessageEvent) => {
       // 只认本页内扩展 iframe 发来的消息：父页面/任意网站 postMessage 一律拒绝；
       // 且只能发给当前选中会话，防冒充已登录客服给任意访客发消息。
-      const fromExtensionFrame = Array.from(document.querySelectorAll("iframe"))
+      const fromExtensionFrame = Array.from(document.querySelectorAll<HTMLIFrameElement>('iframe[data-juzhong-extension="1"]'))
         .some((f) => f.contentWindow === e.source);
       if (!fromExtensionFrame) return;
       const d = e.data as { channel?: string; type?: string; conversationId?: number; text?: string } | null;
@@ -3998,6 +4167,35 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
         ? "bg-amber-500/15 text-amber-800 dark:text-amber-200"
         : "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
   const importantUnread = notifications.find((n) => n.important && !n.read);
+  // 工作台快捷键：Ctrl/⌘K 搜会话、J/K 上下切换、Esc 关浮层/返回列表（输入中不抢 J/K）
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        document.getElementById("conv-search")?.focus();
+      } else if (e.key === "Escape") {
+        if (showPhrases) setShowPhrases(false);
+        else if (showSuggest) setShowSuggest(false);
+        else if (showTransfer) setShowTransfer(false);
+        else if (showMenu) setShowMenu(false);
+        else if (showProfile) setShowProfile(false);
+        else if (selected != null) setSelected(null);
+      } else if (!isTypingTarget(e) && !e.altKey && !e.ctrlKey && !e.metaKey && (e.key === "j" || e.key === "k")) {
+        if (filtered.length === 0) return;
+        const idx = filtered.findIndex((c) => c.id === selected);
+        const next = e.key === "j"
+          ? filtered[Math.min(filtered.length - 1, idx + 1)]
+          : filtered[Math.max(0, idx - 1)];
+        if (next) setSelected(next.id);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [filtered, selected, setSelected, showPhrases, showSuggest, showTransfer, showMenu, showProfile]);
+  const clearConvFilters = () => {
+    updateFilterState({ status: "all", channel: "all", search: "" });
+    setTagFilter(""); setStarredOnly(false);
+  };
   const handleAccept = (c: Conv) => {
     // 已被他人占用：不直接弹「已被接入」了事，改走抢接二次确认（原处理人 + 已处理时长）
     if (c.status === "active" && c.assignee && c.assignee !== me) {
@@ -4086,7 +4284,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
       <BlockVisitorPanel conv={conv} toast={toast} invalidate={invalidate} />
       <div>
         <p className="mb-2 text-xs font-medium text-[var(--dim)]">{t.extDemo}</p>
-        <iframe title={t.extTitle} sandbox="allow-scripts" className="h-36 w-full rounded-lg border border-[var(--border)] bg-white"
+        <iframe title={t.extTitle} data-juzhong-extension="1" sandbox="allow-scripts" className="h-36 w-full rounded-lg border border-[var(--border)] bg-white"
           srcDoc={`<body style="font-family:sans-serif;margin:10px;font-size:13px;color:#1a2233">
             <p style="margin:0 0 8px">${t.extContext(conv.id, conv.visitorName.replace(/[<>&"']/g, ""))}</p>
             <input id="t" value="${t.extDefault}" style="width:100%;padding:7px;border:1px solid #ddd;border-radius:6px;box-sizing:border-box;font-size:16px"/>
@@ -4176,11 +4374,18 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
         <section aria-label={t.convList} style={{ "--list-w": `${effectiveListWidth}px` } as CSSProperties}
           className={`w-full shrink-0 flex-col border-r border-[var(--border)] bg-[var(--surface)] sm:w-[var(--list-w)] ${selected != null ? "hidden sm:flex" : "flex"}`}>
           <div className="space-y-2 border-b border-[var(--border)] p-3">
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-semibold">会话</h2>
+              <span className="text-xs text-[var(--dim)] num">{filtered.length} 条</span>
+              <span className="ml-auto hidden items-center gap-1 text-[11px] text-[var(--dim)] lg:flex" title="按 Ctrl 或 ⌘ + K 搜索会话">
+                <Kbd>Ctrl/⌘ K</Kbd> 搜索
+              </span>
+            </div>
             <p role="status" className="flex items-center gap-1.5 text-xs text-[var(--dim)]">
               <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${online ? "bg-green-500" : "bg-red-500"}`} />
               {online ? t.connectedLine(counts("waiting")) : t.offlineLine}
             </p>
-            <input aria-label={t.searchConv} className={`${inputCls} max-md:h-10 max-md:rounded-full max-md:border-transparent max-md:bg-[var(--surface2)] max-md:px-4 max-md:text-base`} placeholder={t.searchConvPh} value={search} onChange={(e) => setSearch(e.target.value)} />
+            <input id="conv-search" aria-label={t.searchConv} className={`${inputCls} max-md:h-10 max-md:rounded-full max-md:border-transparent max-md:bg-[var(--surface2)] max-md:px-4 max-md:text-base`} placeholder={t.searchConvPh} value={search} onChange={(e) => setSearch(e.target.value)} />
             {search.trim() && (
               <div aria-label="全文检索结果" className="rounded-xl border border-[var(--border)] bg-[var(--surface2)]/60 p-2">
                 <p role="status" className="px-1 pb-1 text-[11px] font-medium text-[var(--dim)]">
@@ -4224,6 +4429,16 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                   className={`shrink-0 whitespace-nowrap rounded-full px-2.5 py-1 text-xs max-md:min-h-9 max-md:px-3 max-md:text-[13px] ${bucket === k ? "bg-[var(--accent)] font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}>{label}</button>
               ))}
             </div>
+            {/* 次级筛选收起：日常只露搜索+分桶，渠道/星标/批量/标签/演示点开再用，功能不变 */}
+            <details className="group">
+              <summary className="flex min-h-9 cursor-pointer list-none items-center gap-1.5 rounded-lg px-1 text-xs font-medium text-[var(--dim)] hover:text-[var(--text)] [&::-webkit-details-marker]:hidden">
+                更多筛选
+                {(channelFilter !== "all" || starredOnly || tagFilter || batchMode) && (
+                  <span className="rounded-full bg-[var(--accent)]/10 px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent)]">已启用</span>
+                )}
+                <span aria-hidden className="ml-auto transition-transform group-open:rotate-180">▾</span>
+              </summary>
+              <div className="space-y-2 pt-1.5">
             <div className="scrollx-hide -mx-1 flex gap-1.5 overflow-x-auto px-1" role="tablist" aria-label={t.channelFilterAria}>
               {([["all", t.allChannels], ["网站", t.channels["网站"] ?? "网站"], ["微信", t.channelWechat], ["APP", "APP"], ["对话链接", t.channels["对话链接"] ?? "对话链接"]] as [string, string][]).map(([k, label]) => (
                 <button key={k} role="tab" aria-selected={channelFilter === k} onClick={() => setChannelFilter(k)}
@@ -4314,6 +4529,8 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                 {t.showDemoConv(demoCount)}
               </label>
             )}
+              </div>
+            </details>
           </div>
           <div className="scrollthin min-h-0 flex-1 overflow-y-auto overscroll-contain"
             onTouchStart={(e) => { touchY.current = e.currentTarget.scrollTop <= 0 ? (e.touches[0]?.clientY ?? null) : null; }}
@@ -4338,7 +4555,9 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                   <div className="flex gap-2">
                     <button className={btnCls} onClick={goVisitor}>{t.goVisitorTry}</button>
                     {currentUser.role === "admin" && <button className={ghostCls} disabled={demo.isPending} onClick={() => demo.mutate()}>{t.loadDemo}</button>}
-                  </div>) : undefined} />
+                  </div>) : (
+                  <button className={ghostCls} onClick={clearConvFilters}>清除筛选，看全部会话</button>
+                )} />
             ) : filtered.map((c) => (
               <div key={c.id} className={`flex items-center border-b border-[var(--border)] ${selected === c.id ? "bg-[var(--surface2)]" : ""}`}>
               {batchMode && (
@@ -4417,7 +4636,20 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
         {/* 聊天区 */}
         <section aria-label={t.convContent} className={`relative min-w-0 flex-1 flex-col bg-[var(--bg)] ${selected == null ? "hidden sm:flex" : "flex"}`}>
           {!conv ? (
-            <Empty image={emptyChatPng} imageAlt="小聚聊天空状态" text={t.selectConv} />
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-10 text-center">
+              <img src={emptyChatPng} alt="小聚聊天空状态" className="h-40 w-full max-w-sm rounded-2xl bg-white object-contain" loading="lazy" />
+              <p className="text-sm font-medium">{t.selectConv}</p>
+              <ol className="max-w-sm space-y-1 text-left text-[13px] leading-relaxed text-[var(--dim)]">
+                <li>1. 在左栏点开一条会话（或按 <Kbd>J</Kbd> / <Kbd>K</Kbd> 切换）</li>
+                <li>2. 等待中的会话点「接入」，然后在下方输入框回复</li>
+                <li>3. 常用语点「话术」一键填入，客户资料在右栏查看</li>
+              </ol>
+              {counts("waiting") > 0 && (
+                <button className={btnCls} onClick={() => { setFilter("waiting"); const first = conversations.find((c) => c.status === "waiting" && !c.isDemo); if (first) setSelected(first.id); }}>
+                  处理等待中的会话（{counts("waiting")}）
+                </button>
+              )}
+            </div>
           ) : (
             <>
               <div className="relative flex flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 max-md:flex-nowrap max-md:px-2 max-md:pt-safe-offset-2">
@@ -4431,20 +4663,6 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                   <p className="truncate text-xs text-[var(--dim)]">{t.channels[conv.channel] ?? conv.channel}{conv.assignee ? ` · ${t.handlingBy(conv.assignee)}` : ""}</p>
                 </div>
                 <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-                  <button aria-label={conv.pinned ? "取消置顶" : "置顶会话"} aria-pressed={conv.pinned}
-                    title={conv.pinned ? "取消置顶" : "置顶会话"}
-                    className={`flex h-9 shrink-0 items-center justify-center rounded-full border px-2.5 text-xs font-medium ${conv.pinned ? "border-[var(--accent)] bg-[var(--accent)]/10 text-[var(--accent)]" : "border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}
-                    onClick={() => update.mutate({ id: conv.id, pinned: !conv.pinned },
-                      { onSuccess: () => toast(conv.pinned ? "已取消置顶" : "会话已置顶") })}>
-                    置顶
-                  </button>
-                  <button aria-label={conv.starred ? "取消星标" : "星标会话"} aria-pressed={conv.starred}
-                    title={conv.starred ? "取消星标" : "星标会话"}
-                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full border text-base ${conv.starred ? "border-amber-400 bg-amber-500/10 text-amber-500" : "border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}
-                    onClick={() => update.mutate({ id: conv.id, starred: !conv.starred },
-                      { onSuccess: () => toast(conv.starred ? "已取消星标" : "会话已星标") })}>
-                    {conv.starred ? "★" : "☆"}
-                  </button>
                   <button aria-label="语音通话" title="语音通话" disabled={occupiedByOther}
                     className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--accent)] disabled:opacity-45"
                     onClick={() => setCallRequest({ type: "voice", nonce: Date.now() })}>
@@ -4467,6 +4685,26 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                       自动分配
                     </button>
                   )}
+                                    {/* 次级操作收进「更多」：顶栏只留接入/通话/档案等高频动作，其余一键可达 */}
+                  <details className="group relative shrink-0">
+                    <summary aria-label={t.moreActions} className={`${ghostCls} flex cursor-pointer list-none items-center gap-1 [&::-webkit-details-marker]:hidden`}>
+                      更多 <span aria-hidden className="text-[10px] transition-transform group-open:rotate-180">▾</span>
+                    </summary>
+                    <div className="absolute right-0 top-full z-[70] mt-1.5 flex w-60 flex-wrap items-center gap-2 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-2.5 shadow-xl">
+<button aria-label={conv.pinned ? "取消置顶" : "置顶会话"} aria-pressed={conv.pinned}
+                    title={conv.pinned ? "取消置顶" : "置顶会话"}
+                    className={`flex h-9 shrink-0 items-center justify-center rounded-full border px-2.5 text-xs font-medium ${conv.pinned ? "border-[var(--accent)] bg-[var(--accent)]/10 text-[var(--accent)]" : "border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}
+                    onClick={() => update.mutate({ id: conv.id, pinned: !conv.pinned },
+                      { onSuccess: () => toast(conv.pinned ? "已取消置顶" : "会话已置顶") })}>
+                    置顶
+                  </button>
+                  <button aria-label={conv.starred ? "取消星标" : "星标会话"} aria-pressed={conv.starred}
+                    title={conv.starred ? "取消星标" : "星标会话"}
+                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full border text-base ${conv.starred ? "border-amber-400 bg-amber-500/10 text-amber-500" : "border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}
+                    onClick={() => update.mutate({ id: conv.id, starred: !conv.starred },
+                      { onSuccess: () => toast(conv.starred ? "已取消星标" : "会话已星标") })}>
+                    {conv.starred ? "★" : "☆"}
+                  </button>
                   {conv.status !== "closed" && (
                     <button className={`${ghostCls} shrink-0 max-md:hidden`} disabled={occupiedByOther} onClick={() => setShowTransfer(true)}>
                       转接
@@ -4504,6 +4742,8 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                     : <button className={`${ghostCls} max-md:hidden`} onClick={() => update.mutate({ id: conv.id, status: "active" })}>{t.reopen}</button>}
                   {/* 双向翻译入口（尚未开通，点击明确提示，不谎称已接通） */}
                   <button className={`${ghostCls} shrink-0 max-xl:hidden`} onClick={() => toast(t.translateSoon)}>{t.translateEntry}</button>
+                                      </div>
+                  </details>
                   {/* 客户档案开关：lg 以上收起/展开右侧档案栏；md–lg 打开档案抽屉 */}
                   <button className={`${ghostCls} shrink-0 max-md:hidden`}
                     aria-expanded={viewportW >= 1024 ? profileOpen : showProfile}
@@ -4707,9 +4947,13 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
               <Thread messages={messages} agentLabel={conv.assignee || me} visitorName={conv.visitorName}
                 threadKey={conv.id} toast={toast} onRetry={(id) => retrySend.mutate(id)}
                 perspective="agent" transfers={transfersQ.data?.items ?? []}
-                transferBusy={claimTransfer.isPending || returnTransfer.isPending}
+                transferBusy={claimTransfer.isPending || returnTransfer.isPending
+                  || confirmCollection.isPending || payoutTransfer.isPending}
                 onClaimTransfer={(id) => claimTransfer.mutate(id)}
                 onReturnTransfer={(id) => returnTransfer.mutate(id)}
+                isAdmin={currentUser.role === "admin"}
+                onConfirmCollection={(id, collectionRef) => confirmCollection.mutate({ id, collectionRef })}
+                onPayoutTransfer={(id, payeeAccount) => payoutTransfer.mutate({ id, payeeAccount })}
                 pendingImages={imageSender.pending}
                 onQuote={(q) => setQuote(q)}
                 onRecall={(id) => recall.mutate(id)} />
@@ -4828,7 +5072,9 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                     )}
                   </div>
                 )}
-                <div className="mb-2 flex flex-wrap items-center gap-2">
+                <div className="mb-2 flex flex-wrap items-center gap-1.5" aria-label="常用操作">
+                  <button className={`${ghostCls} !px-2.5 !py-1.5 text-xs`} aria-expanded={showPhrases}
+                    disabled={occupiedByOther} onClick={() => setShowPhrases(!showPhrases)}>{t.phrases}</button>
                   <button className={`${ghostCls} !px-2.5 !py-1.5 text-xs`} aria-expanded={showSuggest}
                     disabled={occupiedByOther}
                     onClick={() => { setShowSuggest(true); suggest.mutate(); }}>
@@ -4839,23 +5085,34 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                     onClick={() => polish.mutate(draft.trim())}>
                     {polish.isPending ? "润色中…" : "润色"}
                   </button>
-                  <label className="text-xs text-[var(--dim)]" htmlFor="simulate-failure">{t.simulateSend}</label>
-                  <select id="simulate-failure" aria-label={t.simulateSend}
-                    className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs"
-                    value={simulateFailure} onChange={(e) => setSimulateFailure(e.target.value as typeof simulateFailure)}>
-                    <option value="none">{t.simulateNone}</option>
-                    <option value="blocked">{t.simulateBlocked}</option>
-                    <option value="platform">{t.simulatePlatform}</option>
-                  </select>
+                  {conv.status !== "closed" && (
+                    <button className={`${ghostCls} !px-2.5 !py-1.5 text-xs`} disabled={occupiedByOther}
+                      onClick={() => setShowTransfer(true)}>转接</button>
+                  )}
+                  {conv.status !== "closed"
+                    ? <button className={`${ghostCls} !px-2.5 !py-1.5 text-xs`} onClick={() => update.mutate({ id: conv.id, status: "closed" })}>{t.endConv}</button>
+                    : <button className={`${ghostCls} !px-2.5 !py-1.5 text-xs`} onClick={() => update.mutate({ id: conv.id, status: "active" })}>{t.reopen}</button>}
+                  <details className="relative ml-auto">
+                    <summary className="cursor-pointer list-none px-1 py-1.5 text-xs text-[var(--dim)] [&::-webkit-details-marker]:hidden">{t.simulateSend} ▾</summary>
+                    <select id="simulate-failure" aria-label={t.simulateSend}
+                      className="absolute bottom-full right-0 z-10 mb-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs shadow-lg"
+                      value={simulateFailure} onChange={(e) => setSimulateFailure(e.target.value as typeof simulateFailure)}>
+                      <option value="none">{t.simulateNone}</option>
+                      <option value="blocked">{t.simulateBlocked}</option>
+                      <option value="platform">{t.simulatePlatform}</option>
+                    </select>
+                  </details>
                 </div>
                 {quote && <QuoteBar quote={quote} onCancel={() => setQuote(null)} />}
                 <div className="flex items-end gap-2">
-                  <button className={`${ghostCls} max-md:hidden`} disabled={occupiedByOther} onClick={() => setShowPhrases(!showPhrases)} aria-expanded={showPhrases}>{t.phrases}</button>
                   <textarea {...FIELDS.agentSend.body} aria-label={t.replyAria} className={`${inputCls} max-h-28 flex-1 resize-none max-md:h-11 max-md:rounded-full max-md:border-transparent max-md:bg-[var(--surface2)] max-md:px-4 max-md:py-2.5 max-md:text-base`} rows={2} value={draft}
                     placeholder={occupiedByOther && occupancy ? `该会话正由 ${occupancy.by} 处理` : t.replyPh} disabled={occupiedByOther} onChange={(e) => setDraft(e.target.value)}
                     onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (draft.trim()) send.mutate({ body: draft.trim() }); } }} />
                   <button className={`${btnCls} max-md:h-11 max-md:shrink-0 max-md:rounded-full max-md:px-5`} disabled={occupiedByOther || !draft.trim() || send.isPending} onClick={() => send.mutate({ body: draft.trim() })}>{t.send}</button>
                 </div>
+                <p className="mt-1.5 hidden text-[11px] text-[var(--dim)] md:block">
+                  <Kbd>Enter</Kbd> 发送 · <Kbd>Shift + Enter</Kbd> 换行 · <Kbd>J</Kbd>/<Kbd>K</Kbd> 切换会话 · <Kbd>?</Kbd> 全部快捷键
+                </p>
               </div>
             </>
           )}
@@ -4869,8 +5126,19 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
               {t.collapseProfile} ›
             </button>
           </div>
-          {conv ? profilePanel : <p className="text-sm text-[var(--dim)]">{t.profileHint}</p>}
+          {conv ? profilePanel : (
+            <div className="space-y-2 text-sm leading-relaxed text-[var(--dim)]">
+              <p>{t.profileHint}</p>
+              <p className="text-[13px]">选中会话后，这里显示客户来源、标签备注、历史会话与 AI 摘要，不用离开聊天区。</p>
+            </div>
+          )}
         </aside>
+        {!profileOpen && (
+          <button aria-label={t.customerProfile} title={`${t.customerProfile}（展开右栏）`} onClick={toggleProfilePanel}
+            className="hidden w-10 shrink-0 items-start justify-center border-l border-[var(--border)] bg-[var(--surface)] pt-4 text-xs font-medium text-[var(--dim)] hover:text-[var(--text)] lg:flex">
+            <span style={{ writingMode: "vertical-rl" }}>‹ {t.customerProfile}</span>
+          </button>
+        )}
       </div>
       {showTransfer && conv && (
         <TransferPanel conv={conv} skillGroups={skillGroups} groupsLoading={skillGroupsQ.isLoading}
@@ -5525,6 +5793,615 @@ function ProfileEditor({ conv, onSave }: { conv: Conv; onSave: (tags: string, no
   );
 }
 
+/* ---------------- 嵌入访客窗（/embed.js 的 iframe，/?juzhong-embed=1） ----------------
+   客户站点一行 script 的聊天窗本体：全屏铺满 iframe（面板尺寸/圆角/移动端
+   全屏由宿主层 embed.js 控制），只渲染访客聊天，不带登录会话（api.ts 已剥离）。
+   未读/新消息预览/客服邀请经 postMessage 报给宿主层画角标与气泡；
+   宿主命令（open/close/identify/presend/locale/routing…）反向进来。
+   默认点开直聊（首次展开才建会话，预载不建，避免每页浏览都产生空会话）；
+   data-form="1" 时先填姓名/联系方式表单再开聊（留资模式）。 */
+type EmbedParams = {
+  parentOrigin: string; source: string; title: string; form: boolean;
+  name: string; memberId: string; contact: string; routing: string;
+  color: string; presend: string; locale: string;
+};
+function embedParams(): EmbedParams {
+  const q = new URLSearchParams(window.location.search);
+  const color = q.get("color") || "";
+  return {
+    parentOrigin: q.get("parentOrigin") || "",
+    source: (q.get("source") || "").slice(0, 500),
+    title: (q.get("title") || "").slice(0, 200),
+    form: q.get("form") === "1",
+    name: (q.get("name") || "").slice(0, 40),
+    memberId: (q.get("memberId") || "").slice(0, 80),
+    contact: (q.get("contact") || "").slice(0, 80),
+    routing: (q.get("routing") || "").slice(0, 30),
+    color: /^#[0-9a-fA-F]{6}$/.test(color) ? color : "",
+    presend: (q.get("presend") || "").slice(0, 500),
+    locale: q.get("locale") || "",
+  };
+}
+function EmbedVisitor() {
+  const paramsRef = useRef<EmbedParams | null>(null);
+  if (!paramsRef.current) paramsRef.current = embedParams();
+  const [locale, setLocaleState] = useState<Locale>(() =>
+    normalizeLocale(paramsRef.current?.locale || storedLocale()));
+  const applyLocale = (value: string) => {
+    const next = normalizeLocale(value);
+    try { localStorage.setItem(LOCALE_STORAGE_KEY, next); } catch { /* 仅本次 */ }
+    setLocaleState(next);
+  };
+  return (
+    <LocaleContext.Provider value={{ locale, t: STRINGS[locale], setLocale: applyLocale }}>
+      <EmbedVisitorInner params={paramsRef.current} applyLocale={applyLocale} />
+    </LocaleContext.Provider>
+  );
+}
+function EmbedVisitorInner({ params, applyLocale }: {
+  params: EmbedParams; applyLocale: (v: string) => void;
+}) {
+  const { t } = useLocale();
+  const qc = useQueryClient();
+  const invalidate = () => { void qc.invalidateQueries(); };
+  const [toast, setToast] = useState("");
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showToast = (text: string) => {
+    setToast(text);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(""), 3000);
+  };
+  const configQ = useQuery({ queryKey: ["visitorConfig"], queryFn: () => api.getVisitorConfig({}) });
+  const cfg = configQ.data;
+  const color = params.color || cfg?.embed.color || cfg?.widgetColor || "#2563eb";
+  const brandName = cfg?.brandName ?? "聚众客服";
+
+  const inFrame = window.parent !== window;
+  const [open, setOpen] = useState(!inFrame);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const postParent = (msg: Record<string, unknown>) => {
+    if (!inFrame) return;
+    window.parent.postMessage({ type: "juzhong-embed", ...msg }, params.parentOrigin || "*");
+  };
+  const postRef = useRef(postParent);
+  postRef.current = postParent;
+
+  const [convId, setConvId] = useState<number | null>(() => {
+    const v = localStorage.getItem("visitor-conv");
+    return v ? Number(v) : null;
+  });
+  const [name, setName] = useState(params.name);
+  const [contact, setContact] = useState(params.contact);
+  const [memberId, setMemberId] = useState(params.memberId);
+  const [routing, setRouting] = useState(params.routing);
+  const [channel, setChannel] = useState<(typeof CHANNELS)[number]>("网站");
+  const [draft, setDraft] = useState(params.presend);
+  const [scheme, setScheme] = useState("light");
+  const [quickReplies, setQuickReplies] = useState<{ id: string; label: string; text?: string }[]>([]);
+  const [composerActions, setComposerActions] = useState<{ id: string; label: string }[]>([]);
+  const [picker, setPicker] = useState<{ type: string; items: string[] } | null>(null);
+  const [showLeave, setShowLeave] = useState(false);
+  const [leaveText, setLeaveText] = useState("");
+  const [rated, setRated] = useState(false);
+  const [rateScore, setRateScore] = useState(0);
+  const [rateComment, setRateComment] = useState("");
+  const [quote, setQuote] = useState<QuoteTarget | null>(null);
+  const [callRequest, setCallRequest] = useState<CallRequest>(null);
+  const visitorIdRef = useRef(storedVisitorId());
+  const [pendingInvite, setPendingInvite] = useState<{ id: number; agentName: string } | null>(null);
+  const inviteSeenRef = useRef(0);
+
+  const imageSender = useImageSender(convId, "visitor", showToast, invalidate);
+  const transfersQ = useQuery({
+    queryKey: ["chatTransfers", convId], enabled: convId != null,
+    queryFn: () => api.listChatTransfers({
+      conversationId: convId ?? 0, visitorToken: storedVisitorToken(convId ?? 0),
+    }),
+    refetchInterval: 3000, refetchIntervalInBackground: true,
+  });
+  const claimTransfer = useMutation({
+    mutationFn: (id: number) => api.claimChatTransfer({
+      transferId: id, claimerRole: "visitor", visitorToken: storedVisitorToken(convId ?? 0),
+    }),
+    onSuccess: () => { showToast("已领取，等待打款到账"); invalidate(); },
+    onError: (e) => showToast(e instanceof Error && e.message ? e.message : "领取失败，请重试"),
+  });
+  const returnTransfer = useMutation({
+    mutationFn: (id: number) => api.returnChatTransfer({
+      transferId: id, role: "visitor", visitorToken: storedVisitorToken(convId ?? 0),
+    }),
+    onSuccess: () => { showToast("已退回"); invalidate(); },
+    onError: (e) => showToast(e instanceof Error && e.message ? e.message : "退回失败，请重试"),
+  });
+  const pageVisible = usePageVisible();
+  const detailQ = useQuery({
+    queryKey: ["conversation", convId], enabled: convId != null,
+    queryFn: () => getConversationSync(convId ?? 0, storedVisitorToken(convId ?? 0)),
+    refetchInterval: messagePollInterval(pageVisible, open),
+    refetchIntervalInBackground: true,
+  });
+  useRefetchOnVisible(pageVisible && open && convId != null,
+    () => { if (!detailQ.isFetching) void detailQ.refetch(); });
+  const conv = detailQ.data?.conversation ?? null;
+  const messages = detailQ.data?.messages ?? [];
+  useEffect(() => {
+    if (convId != null && detailQ.isSuccess && detailQ.data.conversation == null) {
+      setConvId(null); localStorage.removeItem("visitor-conv"); clearVisitorToken();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detailQ.isSuccess, convId]);
+  useEffect(() => {
+    if (convId == null) return;
+    const stored = storedVisitorToken(convId);
+    if (stored && !detailQ.isError) return;
+    let cancelled = false;
+    void api.getVisitorToken({ conversationId: convId, visitorToken: stored })
+      .then((r) => {
+        if (!cancelled && r.visitorToken) { saveVisitorToken(convId, r.visitorToken); invalidate(); }
+      }).catch(() => { /* 凭证丢失静默，发送时明确提示 */ });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [convId, detailQ.isError]);
+
+  /* 未读角标：打开状态下新消息即已读；关闭时累计非访客新消息上报宿主层。
+     已读游标落 localStorage，访客离站期间客服回复、回站即见角标；
+     首次见到某会话以当前最后一条为基线（欢迎语不算未读）。 */
+  const lastSeenRef = useRef<number | null>(null);
+  useEffect(() => { lastSeenRef.current = null; }, [convId]);
+  useEffect(() => {
+    if (convId == null || messages.length === 0) return;
+    const lastId = messages[messages.length - 1]?.id ?? 0;
+    if (lastSeenRef.current == null) {
+      const saved = Number(localStorage.getItem(`juzhong-embed-seen-${convId}`));
+      lastSeenRef.current = Number.isInteger(saved) && saved > 0 ? saved : lastId;
+      if (!(saved > 0)) {
+        try { localStorage.setItem(`juzhong-embed-seen-${convId}`, String(lastId)); } catch { /* 忽略 */ }
+      }
+    }
+    if (open) {
+      if (lastId > (lastSeenRef.current ?? 0)) {
+        lastSeenRef.current = lastId;
+        try { localStorage.setItem(`juzhong-embed-seen-${convId}`, String(lastId)); } catch { /* 忽略 */ }
+      }
+      postRef.current({ event: "unread", count: 0 });
+      return;
+    }
+    const unseen = messages.filter((m) => m.id > (lastSeenRef.current ?? 0) && m.sender !== "visitor");
+    if (unseen.length > 0) {
+      const last = unseen[unseen.length - 1];
+      postRef.current({
+        event: "unread", count: unseen.length, title: brandName,
+        preview: last?.kind === "image" ? "[图片]" : (last?.body ?? "").slice(0, 80),
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messages, open, convId]);
+  const lastMsgId = useRef(0);
+  useEffect(() => {
+    const last = messages[messages.length - 1];
+    if (last && last.id !== lastMsgId.current) {
+      if (lastMsgId.current !== 0 && last.sender !== "visitor") {
+        postRef.current({ event: "message:incoming", detail: last.body.slice(0, 40) });
+      }
+      lastMsgId.current = last.id;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messages.length]);
+  const prevAssignee = useRef("");
+  useEffect(() => {
+    const a = conv?.assignee ?? "";
+    if (a && a !== prevAssignee.current) {
+      postRef.current({ event: "assignee:change", detail: a });
+      postRef.current({ event: "header:change", detail: a });
+    }
+    prevAssignee.current = a;
+  }, [conv?.assignee]);
+
+  const workHoursQ = useQuery({
+    queryKey: ["workHoursStatus"], queryFn: () => api.getWorkHoursStatus({}),
+    refetchInterval: 60000,
+  });
+  const wh = workHoursQ.data?.workHours;
+  const offHours = Boolean(wh?.enabled && !wh.inHours);
+  const offHoursBanner = offHours && wh ? (
+    <div role="status" className="rounded-xl bg-amber-50 px-3 py-2.5 text-sm leading-relaxed text-amber-800 dark:bg-amber-500/10 dark:text-amber-300">
+      <p className="font-semibold">当前不在工作时间内</p>
+      <p>{wh.message}</p>
+      <p className="text-xs opacity-80">
+        {wh.todayLabel}{wh.nextOpenLabel ? ` · 下次工作时间 ${wh.nextOpenLabel}` : ""}
+        {wh.scheduleLabel ? ` · 工作时间：${wh.scheduleLabel}` : ""}
+      </p>
+      <p className="text-xs opacity-80">直接留言即可，系统会自动生成工单，客服会在工作时间处理。</p>
+    </div>
+  ) : null;
+
+  const start = useMutation({
+    mutationFn: () => api.visitorStart({
+      visitorName: name.trim() || t.defaultVisitorName, contact, channel,
+      sourcePage: params.source || params.title || "网站嵌入",
+      routingGroup: routing, memberId: memberId.trim(),
+      monitorVisitorId: visitorIdRef.current,
+    }),
+    onSuccess: (r) => {
+      setConvId(r.id); localStorage.setItem("visitor-conv", String(r.id));
+      if (r.visitorToken) saveVisitorToken(r.id, r.visitorToken);
+      postRef.current({ event: "conversation:start", detail: String(r.id) });
+      postRef.current({ event: "session:started", detail: String(r.id) });
+      invalidate();
+    },
+    onError: (e) => showToast(e instanceof Error && e.message ? e.message : t.startFail),
+  });
+  const startRef = useRef(start);
+  startRef.current = start;
+  const autoStartedRef = useRef(false);
+  /* 点开直聊：首次展开且无存量会话时自动建会话（表单模式除外）。
+     预载阶段 open=false，不建会话；渠道全关时不建、界面明示。 */
+  useEffect(() => {
+    if (!open || params.form || convId != null || !cfg || autoStartedRef.current) return;
+    if (cfg.channels.every((c) => !c.enabled)) return;
+    autoStartedRef.current = true;
+    const enabled = cfg.channels.find((c) => c.enabled)?.name;
+    if (enabled) setChannel(enabled);
+    startRef.current.mutate();
+  }, [open, params.form, convId, cfg]);
+
+  const send = useMutation({
+    mutationFn: (body: string) => api.visitorSend({
+      conversationId: convId ?? 0, body, quotedMessageId: quote?.id ?? 0,
+      visitorToken: storedVisitorToken(convId ?? 0),
+    }),
+    onSuccess: (r, body) => {
+      postRef.current({ event: "message", detail: body.slice(0, 40) });
+      setQuote(null); invalidate();
+      if (r.offHours && r.ticketId) showToast(`留言已收到，已生成工单 #${r.ticketId}，工作时间尽快处理`);
+    },
+    onError: (e) => showToast(e instanceof Error && e.message ? e.message : t.sendFail),
+  });
+  const recall = useMutation({
+    mutationFn: (messageId: number) => api.recallMessage({
+      messageId, conversationId: convId ?? 0, visitorToken: storedVisitorToken(convId ?? 0),
+    }),
+    onSuccess: () => { showToast("消息已撤回"); invalidate(); },
+    onError: (e) => showToast(e instanceof Error && e.message ? e.message : "撤回失败，请重试"),
+  });
+  const doSend = (text: string) => {
+    if (!text.trim()) { showToast(t.enterMsg); return; }
+    if (convId == null) return;
+    setDraft("");
+    send.mutate(text.trim());
+  };
+  const endConv = useMutation({
+    mutationFn: () => api.updateConversation({
+      id: convId ?? 0, status: "closed", visitorToken: storedVisitorToken(convId ?? 0),
+    }),
+    onSuccess: () => { postRef.current({ event: "conversation:end", detail: "" }); invalidate(); },
+    onError: (e) => showToast(e instanceof Error && e.message ? e.message : t.opFail),
+  });
+  const rate = useMutation({
+    mutationFn: () => api.updateConversation({
+      id: convId ?? 0, satisfaction: rateScore, satisfactionComment: rateComment.trim(),
+      visitorToken: storedVisitorToken(convId ?? 0),
+    }),
+    onSuccess: () => {
+      setRated(true); postRef.current({ event: "rating:submitted", detail: "" });
+      showToast(t.thanksRate); invalidate();
+    },
+    onError: (e) => showToast(e instanceof Error && e.message ? e.message : t.opFail),
+  });
+  const leave = useMutation({
+    mutationFn: () => api.saveTicket({
+      title: t.leaveTitle(name.trim() || t.defaultVisitorName), description: leaveText, contact,
+      priority: "普通", status: "待处理", conversationId: convId,
+      visitorToken: storedVisitorToken(convId ?? 0),
+    }),
+    onSuccess: () => {
+      setShowLeave(false); setLeaveText("");
+      postRef.current({ event: "form:submitted", detail: "留言表单" });
+      showToast(t.leaveSubmitted); invalidate();
+    },
+    onError: () => showToast(t.leaveFail),
+  });
+  const respondInvite = useMutation({
+    mutationFn: (response: "accepted" | "declined" | "ignored") =>
+      api.respondInvite({ inviteId: pendingInvite?.id ?? 0, visitorId: visitorIdRef.current, response }),
+    onSuccess: (r, response) => {
+      if (response === "accepted" && r.conversationId) {
+        setConvId(r.conversationId);
+        localStorage.setItem("visitor-conv", String(r.conversationId));
+        setPendingInvite(null);
+        postRef.current({ event: "open" });
+        setOpen(true);
+        postRef.current({ event: "conversation:start", detail: String(r.conversationId) });
+        showToast(t.vmInviteAccepted); invalidate();
+      } else if (response === "declined") { setPendingInvite(null); showToast(t.vmInviteDeclined); }
+      else { setPendingInvite(null); showToast(t.vmInviteIgnored); }
+    },
+    onError: () => { setPendingInvite(null); showToast(t.vmInviteFail); },
+  });
+
+  /* 实时访客心跳：上报宿主页面（source/title 由 embed.js 传入），
+     客服主动邀请经心跳返回；关闭状态收到邀请上报宿主层弹气泡。 */
+  const heartbeatRef = useRef<() => void>(() => {});
+  useEffect(() => {
+    const sendBeat = async () => {
+      try {
+        const { device, browser } = detectVisitorDevice();
+        const r = await api.visitorHeartbeat({
+          visitorId: visitorIdRef.current,
+          visitorName: name,
+          url: params.source || window.location.href,
+          title: params.title || document.title,
+          referrer: document.referrer, device, browser,
+        });
+        if (r.pendingInvite) {
+          setPendingInvite(r.pendingInvite);
+          if (inviteSeenRef.current !== r.pendingInvite.id) {
+            inviteSeenRef.current = r.pendingInvite.id;
+            if (!openRef.current) {
+              postRef.current({ event: "invite", agentName: r.pendingInvite.agentName });
+            }
+          }
+        } else { setPendingInvite(null); inviteSeenRef.current = 0; }
+      } catch { /* 心跳失败不打扰访客 */ }
+    };
+    heartbeatRef.current = () => { void sendBeat(); };
+    void sendBeat();
+    const timer = setInterval(() => { void sendBeat(); }, 12000);
+    const onVisible = () => { if (document.visibilityState === "visible") void sendBeat(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => { clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [name]);
+
+  /* 宿主命令：只认父窗口、且 origin 与 embed.js 传入的宿主 origin 一致 */
+  useEffect(() => {
+    postRef.current({ event: "ready" });
+    const onMessage = (e: MessageEvent) => {
+      if (e.source !== window.parent) return;
+      if (params.parentOrigin && e.origin !== params.parentOrigin) return;
+      const d = (e.data ?? {}) as Record<string, any>;
+      if (d.type !== "juzhong-embed-host") return;
+      switch (d.event) {
+        case "open": setOpen(true); break;
+        case "close": setOpen(false); break;
+        case "identify":
+          if (d.name) setName(String(d.name).slice(0, 40));
+          if (d.id) setMemberId(String(d.id).slice(0, 80));
+          break;
+        case "reset":
+          setConvId(null); localStorage.removeItem("visitor-conv"); clearVisitorToken();
+          setName(""); setMemberId(""); setContact(""); setDraft(""); setRated(false);
+          autoStartedRef.current = false;
+          postRef.current({ event: "unread", count: 0 });
+          break;
+        case "presend": setDraft(String(d.text || "").slice(0, 500)); break;
+        case "locale": applyLocale(String(d.locale || "")); break;
+        case "scheme": setScheme(String(d.scheme || "light")); break;
+        case "routing": setRouting(String(d.routing || "").slice(0, 30)); break;
+        case "quick-reply":
+          if (d.reply?.id && d.reply?.label) {
+            setQuickReplies((prev) => [...prev.filter((x) => x.id !== d.reply.id), d.reply]);
+          }
+          break;
+        case "composer-action":
+          if (d.action?.id && d.action?.label) {
+            setComposerActions((prev) => [...prev.filter((x) => x.id !== d.action.id), d.action]);
+          }
+          break;
+        case "picker-data":
+          setPicker({ type: String(d.pickerType || ""), items: Array.isArray(d.items) ? d.items.map(String) : [] });
+          break;
+        case "picker-open": break;
+        case "heartbeat-now": heartbeatRef.current(); break;
+        default: break;
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const dark = scheme === "dark";
+  const chatKb = useKeyboardInset();
+  const noChannel = Boolean(cfg && cfg.channels.every((c) => !c.enabled));
+  return (
+    <div ref={chatKb.ref} role="dialog" aria-label={t.chatWindowAria}
+      style={chatKb.inset ? { paddingBottom: chatKb.inset } : undefined}
+      className={`flex h-[100dvh] w-full flex-col overflow-hidden ${dark ? "bg-[#1c2436] text-white" : "bg-white text-[#1a2233]"}`}>
+      <div className="flex shrink-0 items-center gap-2.5 px-4 py-3 text-white max-md:pt-safe-offset-3" style={{ background: color }}>
+        <img src={mascotMainImg} alt="小聚" width={34} height={34} className="h-[34px] w-[34px] shrink-0 rounded-full object-cover" />
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-sm font-semibold">{brandName}</p>
+          <p className="text-xs text-white/80">
+            {conv?.status === "waiting" ? t.transferring
+              : conv?.status === "active" ? t.agentHandling(conv.assignee || t.agentFallback)
+              : conv?.status === "closed" ? t.convEnded
+              : t.aiOnlineNamed(cfg?.aiName ?? "AI 客服")}
+          </p>
+        </div>
+        {convId != null && (
+          <>
+            <button aria-label="语音通话" title="语音通话" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full hover:bg-white/20"
+              onClick={() => setCallRequest({ type: "voice", nonce: Date.now() })}>
+              <Icon name="phone" size={17} />
+            </button>
+            <button aria-label="视频通话" title="视频通话" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full hover:bg-white/20"
+              onClick={() => setCallRequest({ type: "video", nonce: Date.now() })}>
+              <Icon name="video" size={17} />
+            </button>
+          </>
+        )}
+        <button aria-label={t.closeChat} className="rounded-full px-2 py-1 text-lg leading-none hover:bg-white/20"
+          onClick={() => { setOpen(false); postRef.current({ event: "close" }); }}>×</button>
+      </div>
+
+      {configQ.isError ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+          <p className="text-sm opacity-70">{t.loadFail}</p>
+          <button className={btnCls} style={{ background: color }} onClick={() => void configQ.refetch()}>{t.reload}</button>
+        </div>
+      ) : !cfg ? (
+        <p className="flex flex-1 items-center justify-center text-sm opacity-60">{t.loading}</p>
+      ) : convId == null ? (
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
+          {offHoursBanner}
+          <p className="text-sm leading-relaxed">{cfg.welcome}</p>
+          {params.form ? (
+            <>
+              <Field label={t.yourName}>
+                <input aria-label={t.yourName} className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder={t.yourNamePh} />
+              </Field>
+              <Field label={t.contactLabel}>
+                <input aria-label={t.contactLabel} className={inputCls} value={contact} onChange={(e) => setContact(e.target.value)} placeholder={t.contactPh} />
+              </Field>
+              <Field label="会员标识（选填）">
+                <input aria-label="会员标识" className={inputCls} value={memberId} onChange={(e) => setMemberId(e.target.value)} placeholder="如会员号，客服侧会显示会员标识" />
+              </Field>
+              <Field label={t.channelLabel}>
+                <select aria-label={t.channelLabel} className={inputCls}
+                  value={cfg.channels.some((c) => c.enabled && c.name === channel) ? channel : (cfg.channels.find((c) => c.enabled)?.name ?? channel)}
+                  onChange={(e) => setChannel(e.target.value as (typeof CHANNELS)[number])}>
+                  {cfg.channels.filter((c) => c.enabled).map((c) => <option key={c.name} value={c.name}>{t.channels[c.name] ?? c.name}</option>)}
+                </select>
+              </Field>
+              {noChannel && (
+                <p className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-700 dark:bg-amber-500/10 dark:text-amber-300">{t.noChannel}</p>
+              )}
+              <button className={`${btnCls} w-full`} style={{ background: color }}
+                disabled={start.isPending || noChannel}
+                onClick={() => {
+                  const enabled = cfg.channels.find((c) => c.enabled)?.name;
+                  if (enabled) setChannel(enabled);
+                  start.mutate();
+                }}>
+                {start.isPending ? t.connecting : t.startChat}
+              </button>
+              <button className={`${ghostCls} w-full`} onClick={() => setShowLeave(!showLeave)}>{t.leaveUs}</button>
+            </>
+          ) : (
+            <p role="status" className="text-sm opacity-60">
+              {noChannel ? t.noChannel : start.isError ? t.startFail : t.connecting}
+            </p>
+          )}
+          {!params.form && start.isError && !noChannel && (
+            <button className={`${btnCls} w-full`} style={{ background: color }}
+              onClick={() => { autoStartedRef.current = false; start.mutate(); }}>{t.reload}</button>
+          )}
+        </div>
+      ) : (
+        <>
+          {offHoursBanner && <div className="shrink-0 px-3 pt-3">{offHoursBanner}</div>}
+          <Thread messages={messages} agentLabel={conv?.assignee || t.agentFallback} visitorName={conv?.visitorName ?? name}
+            threadKey={convId} toast={showToast} perspective="visitor"
+            transfers={transfersQ.data?.items ?? []}
+            transferBusy={claimTransfer.isPending || returnTransfer.isPending}
+            onClaimTransfer={(id) => claimTransfer.mutate(id)}
+            onReturnTransfer={(id) => returnTransfer.mutate(id)}
+            pendingImages={imageSender.pending}
+            onQuote={(q) => setQuote(q)}
+            onRecall={(id) => recall.mutate(id)} />
+          <div className={`shrink-0 border-t p-3 pb-safe-offset-3 ${dark ? "border-white/10" : "border-gray-100"}`}>
+            {send.isPending && <p role="status" className="mb-2 text-xs opacity-70">{t.aiReplying(cfg.aiName)}</p>}
+            <ComposerTools conversationId={convId} role="visitor" peerName={conv?.assignee || t.agentFallback}
+              toast={showToast} invalidate={invalidate} imageSender={imageSender}
+              onCall={(type) => setCallRequest({ type, nonce: Date.now() })} />
+            <div className="scrollx-hide mb-2 flex flex-nowrap gap-1.5 overflow-x-auto pb-0.5">
+              {[...cfg.quickButtons, ...quickReplies.map((q) => q.label)].map((q, i) => (
+                <button key={`${q}-${i}`} className="shrink-0 rounded-full border px-2.5 py-1 text-xs" style={{ borderColor: color, color }}
+                  onClick={() => doSend(quickReplies.find((x) => x.label === q)?.text ?? q)}>{q}</button>
+              ))}
+              {composerActions.map((a) => (
+                <button key={a.id} className="shrink-0 rounded-full bg-[var(--surface2)] px-2.5 py-1 text-xs text-[var(--dim)]"
+                  onClick={() => showToast(t.customAction(a.label))}>{a.label}</button>
+              ))}
+              {picker?.items.map((item) => (
+                <button key={item} className="shrink-0 rounded-full bg-[var(--surface2)] px-2.5 py-1 text-xs text-[var(--dim)]"
+                  aria-label={t.pickerAria(picker.type, item)}
+                  onClick={() => setDraft(item)}>{picker.type}：{item}</button>
+              ))}
+            </div>
+            {conv?.status === "closed" && !rated && conv.satisfaction == null && (
+              <div className="mb-2 space-y-2 rounded-xl bg-[var(--surface2)] p-3">
+                <div className="flex items-center gap-1 text-sm" role="radiogroup" aria-label={t.rateLabel}>
+                  <span className="mr-1 text-xs opacity-70">{t.rateLabel}</span>
+                  {[1, 2, 3, 4, 5].map((n) => (
+                    <button key={n} role="radio" aria-checked={rateScore === n} aria-label={t.rateAria(n)}
+                      className={`px-0.5 text-xl ${n <= rateScore ? "text-amber-400" : "text-[var(--dim)]/40"}`}
+                      onClick={() => setRateScore(n)}>★</button>
+                  ))}
+                  {rateScore > 0 && <span className="ml-1 text-xs text-[var(--dim)] num">{rateScore}/5</span>}
+                </div>
+                <input aria-label="评价留言（选填）" className={inputCls} maxLength={300}
+                  placeholder="一句话评价（选填），如：回复很快，问题解决了"
+                  value={rateComment} onChange={(e) => setRateComment(e.target.value)} />
+                <button className={`${btnCls} w-full`} style={{ background: color }}
+                  disabled={rateScore === 0 || rate.isPending} onClick={() => rate.mutate()}>
+                  {rate.isPending ? "提交中…" : "提交评价"}
+                </button>
+              </div>
+            )}
+            {quote && <QuoteBar quote={quote} onCancel={() => setQuote(null)} />}
+            <div className="flex items-end gap-2">
+              <textarea aria-label={t.inputMsgAria} rows={2}
+                className={`${inputCls} max-h-24 flex-1 resize-none ${dark ? "!bg-[#27334d] !text-white" : ""}`}
+                value={draft} placeholder={send.isPending ? t.aiReplyingPh : t.inputMsgPh}
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); doSend(draft); } }} />
+              <button className={btnCls} style={{ background: color }}
+                disabled={!draft.trim() || send.isPending} onClick={() => doSend(draft)}>{t.send}</button>
+            </div>
+            <div className="mt-2 flex gap-3 text-xs opacity-70">
+              <button onClick={() => setShowLeave(!showLeave)}>{t.leave}</button>
+              {conv?.status !== "closed" && <button onClick={() => endConv.mutate()}>{t.endConv}</button>}
+              <button onClick={() => {
+                setConvId(null); localStorage.removeItem("visitor-conv"); clearVisitorToken();
+                setRated(false); setDraft(""); autoStartedRef.current = false;
+              }}>{t.newConv}</button>
+              <button onClick={() => showToast(t.translateSoon)}>{t.translateEntry}</button>
+            </div>
+          </div>
+        </>
+      )}
+      {showLeave && cfg && (
+        <div className={`shrink-0 space-y-2 border-t p-3 ${dark ? "border-white/10" : "border-gray-100"}`}>
+          <textarea aria-label={t.leave} className={`${inputCls} resize-none`} rows={3} value={leaveText}
+            placeholder={t.leavePh} onChange={(e) => setLeaveText(e.target.value)} />
+          <button className={`${btnCls} w-full`} style={{ background: color }}
+            disabled={!leaveText.trim() || leave.isPending} onClick={() => leave.mutate()}>{t.submitLeave}</button>
+        </div>
+      )}
+      {pendingInvite && open && (
+        <div role="alertdialog" aria-label={t.vmInviteTitle}
+          className="absolute inset-x-3 bottom-24 z-10 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 text-[var(--text)] shadow-2xl">
+          <div className="flex items-start gap-3">
+            <img src={mascotMainImg} alt="小聚" width={40} height={40} className="h-10 w-10 shrink-0 rounded-full object-cover" />
+            <div className="min-w-0 flex-1">
+              <p className="text-sm font-semibold">{t.vmInviteTitle}</p>
+              <p className="mt-0.5 text-sm leading-relaxed text-[var(--dim)]">{t.vmInviteBody(pendingInvite.agentName)}</p>
+            </div>
+          </div>
+          <div className="mt-3 flex gap-2">
+            <button className={`${btnCls} flex-1`} style={{ background: color }} disabled={respondInvite.isPending}
+              onClick={() => respondInvite.mutate("accepted")}>{t.vmInviteAccept}</button>
+            <button className={`${ghostCls} flex-1`} disabled={respondInvite.isPending}
+              onClick={() => respondInvite.mutate("declined")}>{t.vmInviteDecline}</button>
+            <button className={`${ghostCls} flex-1`} disabled={respondInvite.isPending}
+              onClick={() => respondInvite.mutate("ignored")}>{t.vmInviteIgnore}</button>
+          </div>
+        </div>
+      )}
+      {toast && (
+        <div role="status" className="absolute inset-x-0 bottom-24 z-20 flex justify-center px-4">
+          <p className="rounded-full bg-[#101a2e]/92 px-4 py-2 text-sm text-white shadow-xl">{toast}</p>
+        </div>
+      )}
+      <CallManager conversationId={convId} role="visitor" peerName={conv?.assignee || t.agentFallback}
+        toast={showToast} invalidate={invalidate} request={callRequest} />
+    </div>
+  );
+}
+
 /* ---------------- 访客端（模拟官网 + 聊天窗口 + SDK） ---------------- */
 function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
   settings: Settings; sdk: SdkState;
@@ -5844,9 +6721,16 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
               <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 max-md:space-y-4 max-md:p-6">
                 {offHoursBanner}
                 <p className="text-sm leading-relaxed max-md:text-base max-md:leading-loose">{settings.welcome}</p>
+                <p className="text-xs text-[var(--dim)]">填个称呼就能开始，其余都是选填。</p>
                 <Field label={t.yourName}>
                   <input {...FIELDS.visitorStart.visitorName} aria-label={t.yourName} className={`${inputCls} max-md:h-11 max-md:rounded-xl max-md:text-base`} value={name} onChange={(e) => setName(e.target.value)} placeholder={t.yourNamePh} />
                 </Field>
+                <details className="group">
+                  <summary className="flex min-h-9 cursor-pointer list-none items-center gap-1 text-[13px] font-medium text-[var(--dim)] [&::-webkit-details-marker]:hidden">
+                    选填信息（联系方式 / 会员 / 渠道）
+                    <span aria-hidden className="transition-transform group-open:rotate-180">▾</span>
+                  </summary>
+                  <div className="space-y-3 pt-2">
                 <Field label={t.contactLabel}>
                   <input {...FIELDS.visitorStart.contact} aria-label={t.contactLabel} className={`${inputCls} max-md:h-11 max-md:rounded-xl max-md:text-base`} value={contact} onChange={(e) => setContact(e.target.value)} placeholder={t.contactPh} />
                 </Field>
@@ -5860,6 +6744,8 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                     {settings.channels.filter((c) => c.enabled).map((c) => <option key={c.name} value={c.name}>{t.channels[c.name] ?? c.name}</option>)}
                   </select>
                 </Field>
+                  </div>
+                </details>
                 {settings.channels.every((c) => !c.enabled) && (
                   <p className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-700 dark:bg-amber-500/10 dark:text-amber-300">{t.noChannel}</p>
                 )}
@@ -5930,6 +6816,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                       onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); doSend(draft); } }} />
                     <button className={`${btnCls} max-md:h-11 max-md:shrink-0 max-md:rounded-full max-md:px-5`} style={{ background: settings.widgetColor }} disabled={!draft.trim() || send.isPending} onClick={() => doSend(draft)}>{t.send}</button>
                   </div>
+                  <p className="mt-1.5 hidden text-[11px] opacity-60 md:block">Enter 发送 · Shift + Enter 换行</p>
                   <div className="mt-2 flex gap-3 text-xs opacity-70">
                     <button onClick={() => setShowLeave(!showLeave)}>{t.leave}</button>
                     {conv?.status !== "closed" && <button onClick={() => endConv.mutate()}>{t.endConv}</button>}
@@ -5982,11 +6869,14 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
       </div>
 
       {/* SDK 事件日志 */}
-      <section aria-label={t.eventLog} className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
-        <div className="flex items-center gap-2">
-          <h2 className="font-semibold">{t.eventLog}</h2>
+      <details className="group mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+        <summary aria-label={t.eventLog} className="flex min-h-9 cursor-pointer list-none items-center gap-2 [&::-webkit-details-marker]:hidden">
+          <span className="font-semibold">{t.eventLog}</span>
           <span className="text-xs text-[var(--dim)]">{t.eventLogSub}</span>
-          <button className={`${ghostCls} ml-auto`} onClick={() => setSdk((s) => ({ ...s, log: [] }))}>{t.clear}</button>
+          <span aria-hidden className="ml-auto text-[var(--dim)] transition-transform group-open:rotate-180">▾</span>
+        </summary>
+        <div className="mt-2 flex justify-end">
+          <button className={ghostCls} onClick={() => setSdk((s) => ({ ...s, log: [] }))}>{t.clear}</button>
         </div>
         {sdk.log.length === 0
           ? <p className="mt-2 text-sm text-[var(--dim)]">{t.noEvents}</p>
@@ -5997,7 +6887,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                   <span className="truncate text-[var(--dim)]">{e.detail}</span></li>
               ))}
             </ul>}
-      </section>
+      </details>
       <CallManager conversationId={convId} role="visitor" peerName={conv?.assignee || t.agentFallback}
         toast={toast} invalidate={invalidate} request={callRequest} />
     </div>
@@ -8043,7 +8933,7 @@ function Docs({ settings, sdk, goVisitor, toast }: { settings: Settings; sdk: Sd
       <section aria-label={t.docsS1Title}>
         <h2 className="mb-2 text-lg font-bold">{t.docsS1Title}</h2>
         <p className="mb-2 text-sm text-[var(--dim)]">{t.docsS1Body}</p>
-        <Code toast={toast}>{t.docsSnippet.replace("__CHANNEL_ID__", settings.channelId)}</Code>
+        <Code toast={toast}>{t.docsSnippet.replace("__ORIGIN__", window.location.origin).replace("__CHANNEL_ID__", settings.channelId)}</Code>
         <p className="mt-2 text-sm text-[var(--dim)]">{t.docsS1Note}</p>
       </section>
 
@@ -8705,9 +9595,10 @@ function Funds({ currentUser, toast, invalidate }: {
 }
 
 /* ---------------- 设置 ---------------- */
-type SettingsGroupKey = "licence" | "basic" | "security" | "channels" | "team" | "skillGroups" | "accounts" | "quickLogin" | "members" | "sla" | "macros" | "triggers" | "tools" | "phrases" | "demo" | "update" | "blocklist" | "customerFields" | "workHours";
+type SettingsGroupKey = "embed" | "licence" | "basic" | "security" | "channels" | "team" | "skillGroups" | "accounts" | "quickLogin" | "members" | "sla" | "macros" | "triggers" | "tools" | "phrases" | "demo" | "update" | "blocklist" | "customerFields" | "workHours";
 const SETTINGS_GROUPS: { key: SettingsGroupKey; label: string }[] = [
   { key: "basic", label: "基础与聊天窗口" },
+  { key: "embed", label: "网站嵌入" },
   { key: "security", label: "个人 · 账号与安全" },
   { key: "channels", label: "接入渠道" },
   { key: "team", label: "团队成员与坐席" },
@@ -10282,6 +11173,205 @@ function OccupancyOverview() {
   );
 }
 
+/* 网站嵌入（/embed.js 一行接入）：样式选择 + 实时预览 + 嵌入代码复制。
+   预览按 embed.js 的量测参数等比缩小渲染（钮 56/胶囊 52、面板 380×600、
+   圆角 18、距边默认 20），点预览悬浮按钮可展开/收起对话框示意；
+   真实效果以客户站点加载 /embed.js 为准。 */
+function embedSnippet(settings: Settings): string {
+  const e = settings.embed;
+  const color = e.color || settings.widgetColor;
+  const attrs = [
+    `src="${window.location.origin}/embed.js"`,
+    `data-channel-id="${settings.channelId}"`,
+    `data-style="${e.style}"`,
+    `data-position="${e.position}"`,
+    `data-color="${color}"`,
+  ];
+  if (e.style !== "circle") attrs.push(`data-label="${e.label}"`);
+  if (e.offsetX !== 20) attrs.push(`data-offset-x="${e.offsetX}"`);
+  if (e.offsetY !== 20) attrs.push(`data-offset-y="${e.offsetY}"`);
+  return `<script ${attrs.join(" ")}></script>`;
+}
+function EmbedLauncherPreview({ embed, color, open, badge }: {
+  embed: Settings["embed"]; color: string; open?: boolean; badge?: number;
+}) {
+  const icon = open
+    ? <span aria-hidden className="text-lg leading-none">×</span>
+    : <Icon name="chat" size={embed.style === "circle" ? 26 : 22} />;
+  return (
+    <span className="relative inline-flex">
+      <span className={`flex items-center justify-center gap-2 text-white shadow-lg ${
+        embed.style === "circle" ? "h-14 w-14 rounded-full"
+        : embed.style === "pill" ? "h-[52px] rounded-full px-[22px] text-[15px] font-semibold"
+        : "h-14 rounded-[18px] px-[18px] text-[15px] font-semibold"}`}
+        style={{ background: color }}>
+        {icon}
+        {embed.style !== "circle" && <span>{open ? "收起" : embed.label}</span>}
+      </span>
+      {badge != null && badge > 0 && !open && (
+        <span aria-hidden className="absolute -right-1 -top-1 flex h-5 min-w-5 items-center justify-center rounded-full border-2 border-white bg-red-500 px-1 text-xs font-bold text-white">
+          {badge > 99 ? "99+" : badge}
+        </span>
+      )}
+    </span>
+  );
+}
+function EmbedSettings({ form, setForm, toast, header }: {
+  form: Settings; setForm: (s: Settings) => void; toast: (t: string) => void; header: ReactNode;
+}) {
+  const e = form.embed;
+  const color = e.color || form.widgetColor;
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const snippet = embedSnippet(form);
+  const patch = (p: Partial<Settings["embed"]>) => setForm({ ...form, embed: { ...e, ...p } });
+  const styleOptions: { key: Settings["embed"]["style"]; label: string; hint: string }[] = [
+    { key: "circle", label: "圆形按钮", hint: "56px 圆钮，仅图标" },
+    { key: "pill", label: "胶囊按钮", hint: "图标 + 文案，长胶囊" },
+    { key: "icon-text", label: "图标 + 文字", hint: "圆角方钮，图标 + 文案" },
+  ];
+  const side = e.position === "bottom-left" ? "left" : "right";
+  return (
+    <section id="settings-embed" aria-label="网站嵌入" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
+      {header}
+      <p className="text-sm leading-relaxed text-[var(--dim)]">
+        把下面一行代码贴到客户网站任意页面（&lt;/body&gt; 前即可），页面右下角（或左下角）会出现悬浮客服按钮，
+        点击展开悬浮对话框，访客直接聊天；有新消息时按钮显示未读角标，手机上展开为全屏。
+        样式在这里选好保存后，客户站点刷新即生效，无需改代码；单站也可用 data-* 属性覆盖（见开发文档）。
+      </p>
+      <div className="relative">
+        <pre className="scrollthin overflow-x-auto rounded-xl bg-[#101a2e] p-4 pr-20 text-[13px] leading-relaxed text-[#dbe7ff]">{snippet}</pre>
+        <button aria-label="复制嵌入代码" className="absolute right-2 top-2 rounded-md bg-white/10 px-2.5 py-1.5 text-xs text-white"
+          onClick={() => void copyText(snippet).then((ok) => {
+            if (ok) { setCopied(true); setTimeout(() => setCopied(false), 1500); toast("嵌入代码已复制"); }
+            else toast("复制失败，请长按手动复制");
+          })}>
+          {copied ? "已复制" : "复制代码"}
+        </button>
+      </div>
+
+      <div className="grid gap-4 lg:grid-cols-2">
+        <div className="space-y-3">
+          <Field label="悬浮按钮样式">
+            <div className="grid grid-cols-3 gap-2" role="radiogroup" aria-label="悬浮按钮样式">
+              {styleOptions.map((o) => (
+                <button key={o.key} type="button" role="radio" aria-checked={e.style === o.key}
+                  aria-label={o.label}
+                  className={`flex flex-col items-center gap-2 rounded-xl border px-2 py-3 text-sm ${
+                    e.style === o.key
+                      ? "border-[var(--accent)] bg-[var(--accent)]/8 font-semibold"
+                      : "border-[var(--border)] hover:bg-[var(--surface2)]"}`}
+                  onClick={() => patch({ style: o.key })}>
+                  <EmbedLauncherPreview embed={{ ...e, style: o.key }} color={color} />
+                  <span>{o.label}</span>
+                  <span className="text-[11px] font-normal text-[var(--dim)]">{o.hint}</span>
+                </button>
+              ))}
+            </div>
+          </Field>
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="位置">
+              <select aria-label="悬浮按钮位置" className={inputCls} value={e.position}
+                onChange={(ev) => patch({ position: ev.target.value as Settings["embed"]["position"] })}>
+                <option value="bottom-right">右下角</option>
+                <option value="bottom-left">左下角</option>
+              </select>
+            </Field>
+            <Field label="按钮文案（胶囊/图标+文字）">
+              <input aria-label="悬浮按钮文案" className={inputCls} maxLength={12} value={e.label}
+                onChange={(ev) => patch({ label: ev.target.value })} placeholder="在线客服" />
+            </Field>
+            <Field label="主题色">
+              <span className="flex items-center gap-2">
+                <input aria-label="悬浮按钮主题色" type="color"
+                  className="h-9 w-14 cursor-pointer rounded border border-[var(--border)]"
+                  value={color} onChange={(ev) => patch({ color: ev.target.value })} />
+                <code className="text-sm text-[var(--dim)]">{color}</code>
+              </span>
+            </Field>
+            <Field label="主题色来源">
+              <label className="flex items-center gap-2 pt-2 text-sm">
+                <input type="checkbox" aria-label="跟随窗口主题色" checked={!e.color}
+                  onChange={(ev) => patch({ color: ev.target.checked ? "" : form.widgetColor })} />
+                跟随窗口主题色
+              </label>
+            </Field>
+            <Field label="距左右边（px）">
+              <input aria-label="悬浮按钮距左右边" type="number" min={0} max={80} className={inputCls}
+                value={e.offsetX}
+                onChange={(ev) => patch({ offsetX: Math.max(0, Math.min(80, Number(ev.target.value) || 0)) })} />
+            </Field>
+            <Field label="距底边（px）">
+              <input aria-label="悬浮按钮距底边" type="number" min={0} max={80} className={inputCls}
+                value={e.offsetY}
+                onChange={(ev) => patch({ offsetY: Math.max(0, Math.min(80, Number(ev.target.value) || 0)) })} />
+            </Field>
+          </div>
+          <p className="text-xs leading-relaxed text-[var(--dim)]">
+            对话框宽 380px、高最高 600px、圆角 18px；屏幕宽 ≤640px 时展开全屏。
+            渠道 ID 在「基础与聊天窗口」里改，改完重新复制代码。
+          </p>
+        </div>
+
+        <div>
+          <p className="mb-1.5 text-xs font-medium text-[var(--dim)]">实时预览（点悬浮按钮展开/收起）</p>
+          <div className="relative h-[340px] overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface2)]"
+            aria-label="悬浮客服预览">
+            <div className="border-b border-[var(--border)] bg-[var(--surface)] px-4 py-2.5">
+              <p className="text-sm font-bold">客户网站</p>
+              <p className="text-[11px] text-[var(--dim)]">首页 · 产品 · 关于我们</p>
+            </div>
+            <div className="space-y-2 p-4" aria-hidden>
+              <div className="h-3 w-2/3 rounded bg-[var(--border)]" />
+              <div className="h-3 w-1/2 rounded bg-[var(--border)]" />
+              <div className="h-3 w-3/5 rounded bg-[var(--border)]" />
+            </div>
+            {previewOpen && (
+              <div className="absolute flex w-[min(280px,calc(100%-24px))] flex-col overflow-hidden rounded-[18px] bg-white shadow-2xl"
+                style={{
+                  [side]: Math.min(e.offsetX, 24), bottom: Math.min(e.offsetY, 24) + 68,
+                  height: 236,
+                } as CSSProperties}>
+                <div className="flex shrink-0 items-center gap-2 px-3.5 py-2.5 text-white" style={{ background: color }}>
+                  <img src={mascotMainImg} alt="" width={26} height={26} className="h-[26px] w-[26px] rounded-full object-cover" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[13px] font-semibold">{form.brandName}</span>
+                    <span className="block text-[11px] text-white/80">{form.aiName}在线</span>
+                  </span>
+                  <button aria-label="收起预览对话框" className="rounded-full px-1.5 text-base leading-none hover:bg-white/20"
+                    onClick={() => setPreviewOpen(false)}>×</button>
+                </div>
+                <div className="min-h-0 flex-1 space-y-2 overflow-hidden p-3">
+                  <p className="max-w-[85%] rounded-2xl rounded-bl-md border border-gray-100 bg-white px-3 py-2 text-[13px] leading-relaxed text-[#1a2233] shadow-sm">
+                    {form.welcome}
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {form.quickButtons.slice(0, 3).map((q) => (
+                      <span key={q} className="rounded-full border px-2.5 py-1 text-[11px]" style={{ borderColor: color, color }}>{q}</span>
+                    ))}
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-2 border-t border-gray-100 p-2.5">
+                  <span className="flex-1 rounded-lg border border-gray-200 px-3 py-2 text-[13px] text-gray-400">输入消息…</span>
+                  <span className="rounded-lg px-3 py-2 text-[13px] font-medium text-white" style={{ background: color }}>发送</span>
+                </div>
+              </div>
+            )}
+            <button type="button" aria-label={previewOpen ? "收起预览" : "展开预览"}
+              aria-expanded={previewOpen}
+              className="absolute"
+              style={{ [side]: Math.min(e.offsetX, 24), bottom: Math.min(e.offsetY, 24) } as CSSProperties}
+              onClick={() => setPreviewOpen(!previewOpen)}>
+              <EmbedLauncherPreview embed={e} color={color} open={previewOpen} badge={2} />
+            </button>
+          </div>
+          <p className="mt-1.5 text-xs text-[var(--dim)]">角标数字为未读示意；保存本组后客户站点刷新生效。</p>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange }: {
   settings: Settings; currentUser: CurrentUser; toast: (t: string) => void; invalidate: () => void;
   onDirtyChange: (dirty: boolean) => void;
@@ -10308,6 +11398,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         soundReminder: s.soundReminder,
         quickButtons: isForm ? parsedQuick(quick) : s.quickButtons,
       });
+      case "embed": return JSON.stringify(s.embed);
       case "channels": return JSON.stringify(s.channels);
       case "team": return JSON.stringify({
         agents: s.agents, seatLimit: s.seatLimit, assignStrategy: s.assignStrategy,
@@ -10351,6 +11442,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         next.qqAppId = settings.qqAppId; next.qqRedirectUri = settings.qqRedirectUri;
         next.hasQqAppKey = settings.hasQqAppKey; next.qqAppKey = "";
       }
+      if (clean("embed")) next.embed = settings.embed;
       if (clean("channels")) next.channels = settings.channels;
       if (clean("team")) {
         next.agents = settings.agents; next.seatLimit = settings.seatLimit;
@@ -10384,6 +11476,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
 
   const dirty: Record<SettingsGroupKey, boolean> = {
     basic: groupSnapshot(form, "basic", quickText, true) !== groupSnapshot(baseline, "basic", ""),
+    embed: groupSnapshot(form, "embed", "") !== groupSnapshot(baseline, "embed", ""),
     channels: groupSnapshot(form, "channels", "") !== groupSnapshot(baseline, "channels", ""),
     team: groupSnapshot(form, "team", "") !== groupSnapshot(baseline, "team", ""),
     tools: groupSnapshot(form, "tools", "") !== groupSnapshot(baseline, "tools", ""),
@@ -10456,7 +11549,8 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         payload.wechatAppSecret = form.wechatAppSecret;
         payload.qqAppId = form.qqAppId; payload.qqRedirectUri = form.qqRedirectUri;
         payload.qqAppKey = form.qqAppKey;
-      } else if (group === "channels") payload.channels = form.channels;
+      } else if (group === "embed") payload.embed = form.embed;
+      else if (group === "channels") payload.channels = form.channels;
       else if (group === "team") {
         payload.agents = form.agents; payload.seatLimit = form.seatLimit;
         payload.assignStrategy = form.assignStrategy; payload.queueEnabled = form.queueEnabled;
@@ -10502,7 +11596,11 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         toast("QQ 回调地址请填写 https 地址"); return;
       }
     }
-    if (group === "channels" && form.channels.every((c) => !c.enabled)) { toast("至少启用一个接入渠道"); return; }
+    if (group === "embed" && !form.embed.label.trim()) { toast("悬浮按钮文案不能为空"); return; }
+    if (group === "embed" && form.embed.color && !/^#[0-9a-fA-F]{6}$/.test(form.embed.color)) {
+      toast("悬浮按钮主题色不合法，请用取色器选择"); return;
+    }
+        if (group === "channels" && form.channels.every((c) => !c.enabled)) { toast("至少启用一个接入渠道"); return; }
     if (group === "team" && (form.agents.length === 0 || form.agents.some((a) => !a.name.trim()))) {
       toast("至少保留一位客服，且姓名不能为空"); return;
     }
@@ -10677,6 +11775,9 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
           浏览器自动播放限制：需先在页面上点过一次，提示音才能出声。
         </p>
       </section>
+
+      <EmbedSettings form={form} setForm={setForm} toast={toast}
+        header={groupHeader("embed", "网站嵌入（一行代码）")} />
 
       <section id="settings-security" aria-label="个人账号与安全" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
         {groupHeader("security", "个人 · 账号与安全", false)}

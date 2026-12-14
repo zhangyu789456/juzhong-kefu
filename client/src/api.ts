@@ -59,6 +59,13 @@ export function clearVisitorToken() {
   try { localStorage.removeItem(VISITOR_TOKEN_STORAGE_KEY); } catch { /* 忽略 */ }
 }
 
+/* 嵌入访客窗（客户站点 iframe，/?juzhong-embed=1）：绝不带客服登录会话。
+   同一浏览器若在客服域名登录过工作台，localStorage 里有会话令牌；
+   带上它 getConversation 会走客服模式下发内部字段，令牌过期还会让
+   访客聊天直接报错。嵌入模式一律以访客身份（visitorToken）访问。 */
+export const IS_EMBED = typeof window !== "undefined"
+  && new URLSearchParams(window.location.search).get("juzhong-embed") === "1";
+
 const rawApi = createActionClient<typeof Actions>();
 export const api = new Proxy(rawApi, {
   get(target, prop, receiver) {
@@ -66,8 +73,9 @@ export const api = new Proxy(rawApi, {
     if (typeof value !== "function") return value;
     return (args: Record<string, unknown> = {}) =>
       (value as (a: Record<string, unknown>) => unknown)({
-        sessionToken: storedSessionToken(),
+        sessionToken: IS_EMBED ? "" : storedSessionToken(),
         ...args,
+        ...(IS_EMBED ? { sessionToken: "" } : {}),
       });
   },
 }) as typeof rawApi;

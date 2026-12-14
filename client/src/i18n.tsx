@@ -422,14 +422,9 @@ const ZH = {
   docsCopyFail: "复制失败，请长按代码手动复制",
   docsCopyUnsupported: "当前环境不支持一键复制，请长按代码手动复制",
   docsS1Title: "1. 网页接入（一段 script）",
-  docsS1Body: "贴到网站任意页面，右下角出现聊天按钮。属性只有 data-channel-id（必填）、data-language、data-debug（调试开关示例，正式接入可移除）。外观与文案在「设置」里可视化配置，不写在代码里。",
-  docsSnippet: `<script async
-  src="https://cdn.your-domain.com/sdk/juzhong.js"
-  data-channel-id="__CHANNEL_ID__"
-  data-language="zh-CN"
-  data-debug="true">
-</script>`,
-  docsS1Note: "注意：cdn.your-domain.com 是占位 CDN 地址，不是可直接加载的真实地址；本预览内没有对外托管的 juzhong.js，SDK 仅在当前页面内运行（window.juzhong 已注入本页），也没有独立脚本解析上面的 data-* 属性。正式部署时需自行托管脚本并把域名换成你自己的部署域名。渠道 ID 可在「设置」中修改。CSP 需放行 script-src / connect-src（含 wss）/ img-src / media-src 的你的部署域名与 style-src 'unsafe-inline'。",
+  docsS1Body: "贴到网站任意页面（</body> 前即可），右下角出现悬浮客服按钮，点击展开悬浮对话框，访客直接聊天；新消息有未读角标，手机上展开全屏。样式/位置/主题色在后台「设置 → 网站嵌入」可视化配置并复制代码；单站可用 data-style（circle/pill/icon-text）、data-position（bottom-right/bottom-left）、data-color、data-label、data-offset-x/y、data-visitor-name、data-member-id、data-routing、data-language、data-form=1（先填表单）、data-auto-open=1、data-hide=1 覆盖。",
+  docsSnippet: `<script src="__ORIGIN__/embed.js" data-channel-id="__CHANNEL_ID__"></script>`,
+  docsS1Note: "上面域名即当前部署域名，可直接使用；换部署域名时把 src 换成新域名即可。渠道 ID 可在「设置」中修改。悬浮层在 Shadow DOM 中隔离宿主样式，聊天窗为 iframe，访客会话在客服域名下。宿主站 CSP 需放行 script-src 与 frame-src 的客服域名。",
   docsS2Title: "2. JS 命令对象",
   docsS2Body: "window.juzhong(cb) 与 window.juzhongLink(cb) 是同一个入口函数（同一引用，见第 3 节对话链接），回调收到同一个命令对象。也可监听一次性 DOM 事件 juzhong:ready（e.detail 即命令对象，它不在下面 20 个 on 事件之列）。加载前占位队列只对 window.juzhong 生效。",
   docsSdkExample: `// 占位队列：SDK 加载前先收集命令
@@ -1148,14 +1143,9 @@ const EN: Strings = {
   docsCopyFail: "Copy failed — long-press the code to copy it manually",
   docsCopyUnsupported: "One-tap copy isn't available here — long-press the code to copy it manually",
   docsS1Title: "1. Web embed (one script tag)",
-  docsS1Body: "Paste it into any page of your site and a chat button appears at the bottom right. The only attributes are data-channel-id (required), data-language, and data-debug (a debug switch shown as an example; you can drop it in production). Appearance and copy are configured visually in Settings, not in code.",
-  docsSnippet: `<script async
-  src="https://cdn.your-domain.com/sdk/juzhong.js"
-  data-channel-id="__CHANNEL_ID__"
-  data-language="en"
-  data-debug="true">
-</script>`,
-  docsS1Note: "Note: cdn.your-domain.com is a placeholder CDN host, not a real address you can load from. This preview has no externally hosted juzhong.js — the SDK runs in this page only (window.juzhong is already injected here) and no standalone script parses the data-* attributes above. For a real deployment you host the script yourself and replace the domain with your own. The channel ID can be changed in Settings. Your CSP must allow your deployment domain in script-src / connect-src (including wss) / img-src / media-src, plus style-src 'unsafe-inline'.",
+  docsS1Body: "Paste it into any page (before </body>) and a floating chat button appears at the bottom right; clicking opens a floating chat dialog with an unread badge, full-screen on mobile. Style/position/color are configured visually in Settings → Website embed, where you copy the snippet; per-site overrides: data-style (circle/pill/icon-text), data-position, data-color, data-label, data-offset-x/y, data-visitor-name, data-member-id, data-routing, data-language, data-form=1, data-auto-open=1, data-hide=1.",
+  docsSnippet: `<script src="__ORIGIN__/embed.js" data-channel-id="__CHANNEL_ID__"></script>`,
+  docsS1Note: "The domain above is this deployment and works as-is; swap the src domain if you move deployments. The channel ID is editable in Settings. The launcher runs in a Shadow DOM and the chat in an iframe on the support domain. Host CSP must allow the support domain in script-src and frame-src.",
   docsS2Title: "2. JS command object",
   docsS2Body: "window.juzhong(cb) and window.juzhongLink(cb) are the same entry function (the same reference; see section 3, Chat link), and the callback receives the same command object. You can also listen for the one-time DOM event juzhong:ready (e.detail is the command object; it is not one of the 20 on events below). The pre-load placeholder queue only works for window.juzhong.",
   docsSdkExample: `// Placeholder queue: collect commands before the SDK loads
