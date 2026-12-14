@@ -62,7 +62,7 @@ function readDb() {
 try {
   startServer();
   const health = await waitHealth();
-  check("health 2.5.1", health?.version === "2.5.1", JSON.stringify(health?.version));
+  check("health 2.6.0", health?.version === "2.6.0", JSON.stringify(health?.version));
   check("health ai 配额字段", health?.ai?.dailyLimit === 5000 && health?.ai?.usedToday === 0, JSON.stringify(health?.ai));
 
   const login = await action("login", { account: "admin", password: "admin123456" });
@@ -168,7 +168,7 @@ try {
   };
   startServer(llmEnv);
   const health2 = await waitHealth();
-  check("标准版 health 正常", health2?.version === "2.5.1");
+  check("标准版 health 正常", health2?.version === "2.6.0");
   const login3 = await action("login", { account: "admin", password: "TestPass123!" });
   const admin3 = login3.body.data?.sessionToken || "";
   for (const [name, args] of [

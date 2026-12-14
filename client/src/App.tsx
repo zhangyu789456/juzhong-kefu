@@ -11190,6 +11190,12 @@ function embedSnippet(settings: Settings): string {
   if (e.style !== "circle") attrs.push(`data-label="${e.label}"`);
   if (e.offsetX !== 20) attrs.push(`data-offset-x="${e.offsetX}"`);
   if (e.offsetY !== 20) attrs.push(`data-offset-y="${e.offsetY}"`);
+  // 主动邀请非默认才写进代码（默认 30 秒/默认文案由 embed.js 烘焙值生效）
+  if (e.proactiveDelaySec !== 30) attrs.push(`data-proactive-delay="${e.proactiveDelaySec}"`);
+  if (e.proactiveText !== "您好，有什么可以帮您？") {
+    const esc = e.proactiveText.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+    attrs.push(`data-proactive-text="${esc}"`);
+  }
   return `<script ${attrs.join(" ")}></script>`;
 }
 function EmbedLauncherPreview({ embed, color, open, badge }: {
@@ -11222,6 +11228,8 @@ function EmbedSettings({ form, setForm, toast, header }: {
   const e = form.embed;
   const color = e.color || form.widgetColor;
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewProactiveDismissed, setPreviewProactiveDismissed] = useState(false);
+  useEffect(() => { setPreviewProactiveDismissed(false); }, [e.proactiveDelaySec, e.proactiveText]);
   const [copied, setCopied] = useState(false);
   const snippet = embedSnippet(form);
   const patch = (p: Partial<Settings["embed"]>) => setForm({ ...form, embed: { ...e, ...p } });
@@ -11306,10 +11314,21 @@ function EmbedSettings({ form, setForm, toast, header }: {
                 value={e.offsetY}
                 onChange={(ev) => patch({ offsetY: Math.max(0, Math.min(80, Number(ev.target.value) || 0)) })} />
             </Field>
+            <Field label="主动邀请延迟（秒，0=关闭）">
+              <input aria-label="主动邀请延迟秒数" type="number" min={0} max={600} className={inputCls}
+                value={e.proactiveDelaySec}
+                onChange={(ev) => patch({ proactiveDelaySec: Math.max(0, Math.min(600, Math.round(Number(ev.target.value) || 0))) })} />
+            </Field>
+            <Field label="主动邀请文案（≤60 字）">
+              <input aria-label="主动邀请文案" className={inputCls} maxLength={60} value={e.proactiveText}
+                onChange={(ev) => patch({ proactiveText: ev.target.value })} placeholder="您好，有什么可以帮您？" />
+            </Field>
           </div>
           <p className="text-xs leading-relaxed text-[var(--dim)]">
             对话框宽 380px、高最高 600px、圆角 18px；屏幕宽 ≤640px 时展开全屏。
             渠道 ID 在「基础与聊天窗口」里改，改完重新复制代码。
+            主动邀请：访客停留达到延迟且未打开过聊天、未关闭过气泡时弹一次气泡，
+            点击打开聊天，关闭后本会话不再弹；延迟设 0 关闭。
           </p>
         </div>
 
@@ -11357,6 +11376,17 @@ function EmbedSettings({ form, setForm, toast, header }: {
                 </div>
               </div>
             )}
+            {!previewOpen && e.proactiveDelaySec > 0 && !previewProactiveDismissed && (
+              <div className="absolute max-w-[240px] rounded-[14px] border border-black/5 bg-white py-2.5 pl-3.5 pr-8 text-left shadow-xl"
+                style={{ [side]: Math.min(e.offsetX, 24), bottom: Math.min(e.offsetY, 24) + 68 } as CSSProperties}
+                aria-label="主动邀请气泡预览">
+                <p className="text-[13px] font-semibold text-[#1a2233]">{form.brandName}</p>
+                <p className="text-[13px] leading-relaxed text-slate-600">{e.proactiveText || "您好，有什么可以帮您？"}</p>
+                <button type="button" aria-label="关闭主动邀请预览"
+                  className="absolute right-1.5 top-1 px-1 text-base leading-none text-slate-400"
+                  onClick={() => setPreviewProactiveDismissed(true)}>×</button>
+              </div>
+            )}
             <button type="button" aria-label={previewOpen ? "收起预览" : "展开预览"}
               aria-expanded={previewOpen}
               className="absolute"
@@ -11394,6 +11424,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
       case "basic": return JSON.stringify({
         brandName: s.brandName, aiName: s.aiName, channelId: s.channelId, widgetColor: s.widgetColor,
         welcome: s.welcome, offlineMessage: s.offlineMessage, aiMode: s.aiMode,
+        intentAutoTag: s.intentAutoTag,
         accountStatus: s.accountStatus, notifyVisit: s.notifyVisit, notifyMessage: s.notifyMessage,
         soundReminder: s.soundReminder,
         quickButtons: isForm ? parsedQuick(quick) : s.quickButtons,
@@ -11429,7 +11460,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         next.brandName = settings.brandName; next.aiName = settings.aiName;
         next.channelId = settings.channelId; next.widgetColor = settings.widgetColor;
         next.welcome = settings.welcome; next.offlineMessage = settings.offlineMessage;
-        next.aiMode = settings.aiMode;
+        next.aiMode = settings.aiMode; next.intentAutoTag = settings.intentAutoTag;
         next.accountStatus = settings.accountStatus;
         next.notifyVisit = settings.notifyVisit; next.notifyMessage = settings.notifyMessage;
         next.soundReminder = settings.soundReminder;
@@ -11540,7 +11571,8 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         payload.brandName = form.brandName; payload.aiName = form.aiName;
         payload.channelId = form.channelId; payload.widgetColor = form.widgetColor;
         payload.welcome = form.welcome; payload.offlineMessage = form.offlineMessage;
-        payload.aiMode = form.aiMode; payload.quickButtons = parsedQuick(quickText);
+        payload.aiMode = form.aiMode; payload.intentAutoTag = form.intentAutoTag;
+        payload.quickButtons = parsedQuick(quickText);
         payload.accountStatus = form.accountStatus;
         payload.notifyVisit = form.notifyVisit; payload.notifyMessage = form.notifyMessage;
         payload.soundReminder = form.soundReminder;
@@ -11599,6 +11631,12 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
     if (group === "embed" && !form.embed.label.trim()) { toast("悬浮按钮文案不能为空"); return; }
     if (group === "embed" && form.embed.color && !/^#[0-9a-fA-F]{6}$/.test(form.embed.color)) {
       toast("悬浮按钮主题色不合法，请用取色器选择"); return;
+    }
+    if (group === "embed" && !(form.embed.proactiveDelaySec >= 0 && form.embed.proactiveDelaySec <= 600)) {
+      toast("主动邀请延迟需为 0–600 秒（0=关闭）"); return;
+    }
+    if (group === "embed" && form.embed.proactiveText.length > 60) {
+      toast("主动邀请文案最多 60 字"); return;
     }
         if (group === "channels" && form.channels.every((c) => !c.enabled)) { toast("至少启用一个接入渠道"); return; }
     if (group === "team" && (form.agents.length === 0 || form.agents.some((a) => !a.name.trim()))) {
@@ -11741,6 +11779,11 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
             <option value="off">关闭 AI，全部转人工</option>
           </select>
         </Field>
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={form.intentAutoTag} aria-label="访客意图自动打标"
+            onChange={(e) => setForm({ ...form, intentAutoTag: e.target.checked })} />
+          访客意图自动打标（访客消息命中退款/物流/发票等关键词时，会话自动加「意图:退款」等标签，可在列表按标签筛选）
+        </label>
         <Field label="账号状态（工作台顶部状态条）">
           <select aria-label="账号状态" className={inputCls} value={form.accountStatus}
             onChange={(e) => setForm({ ...form, accountStatus: e.target.value as Settings["accountStatus"] })}>

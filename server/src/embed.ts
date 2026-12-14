@@ -13,6 +13,12 @@
  *   data-language="zh-CN|en"  data-form="1"（先填表单再开聊，默认点开直聊）
  *   data-presend="预填消息"  data-auto-open="1"（进页自动展开）
  *   data-hide="1"（不显示悬浮按钮，只留 window.juzhong 命令）
+ *   data-proactive-delay="30"  停留主动邀请延迟秒（0=关闭，0–600）
+ *   data-proactive-text="您好，有什么可以帮您？"  主动邀请气泡文案（≤60 字）
+ *
+ * 主动邀请（v2.6.0）：页面停留达到延迟且未打开过聊天、未关闭过气泡、
+ * 无未读/邀请气泡在显时，弹一次气泡；点击打开聊天，点 × 关闭后本
+ * 会话不再弹（sessionStorage 按站点域名+渠道记忆，防串站）。
  *
  * 悬浮层跑在 Shadow DOM 里，客户站点 CSS 污染不进来、我们的样式也不外泄；
  * 聊天窗是 iframe（/?juzhong-embed=1），访客会话/令牌都在客服域名下，
@@ -42,12 +48,15 @@ export type EmbedDefaults = {
   label: string;
   offsetX: number;
   offsetY: number;
+  proactiveDelaySec: number;
+  proactiveText: string;
 };
 
 export const EMBED_FALLBACK: EmbedDefaults = {
   brandName: "聚众客服", channelId: "", widgetColor: "#2563eb",
   style: "circle", position: "bottom-right", color: "",
   label: "在线客服", offsetX: 20, offsetY: 20,
+  proactiveDelaySec: 30, proactiveText: "您好，有什么可以帮您？",
 };
 
 const HEX = /^#[0-9a-fA-F]{6}$/;
@@ -68,6 +77,13 @@ export function sanitizeEmbedDefaults(raw: unknown): EmbedDefaults {
     label: String(e.label || EMBED_FALLBACK.label).trim().slice(0, 12) || EMBED_FALLBACK.label,
     offsetX: clamp(e.offsetX, 20),
     offsetY: clamp(e.offsetY, 20),
+    // 主动邀请：旧 settings 无字段按默认 30 秒；显式 0 是关闭，不回落默认
+    proactiveDelaySec: e.proactiveDelaySec === undefined || e.proactiveDelaySec === null || e.proactiveDelaySec === ""
+      ? EMBED_FALLBACK.proactiveDelaySec
+      : Number.isFinite(Number(e.proactiveDelaySec))
+        ? Math.max(0, Math.min(600, Math.round(Number(e.proactiveDelaySec))))
+        : EMBED_FALLBACK.proactiveDelaySec,
+    proactiveText: String(e.proactiveText || "").trim().slice(0, 60) || EMBED_FALLBACK.proactiveText,
   };
 }
 
@@ -92,6 +108,11 @@ export function embedScript(defaults: EmbedDefaults): string {
   try { origin = new URL(script.src).origin; } catch (e) { origin = location.origin; }
   var HEX = /^#[0-9a-fA-F]{6}$/;
   function clamp(v, d) { var n = Number(v); return isFinite(n) ? Math.max(0, Math.min(80, Math.round(n))) : d; }
+  function clampDelay(v, d) {
+    if (v === undefined || v === null || v === "") return d;
+    var n = Number(v);
+    return isFinite(n) ? Math.max(0, Math.min(600, Math.round(n))) : d;
+  }
   var cfg = {
     channelId: ds.channelId || DEFAULTS.channelId || "",
     style: ["circle", "pill", "icon-text"].indexOf(ds.style) >= 0 ? ds.style : DEFAULTS.style,
@@ -108,7 +129,9 @@ export function embedScript(defaults: EmbedDefaults): string {
     memberId: ds.memberId || "",
     contact: ds.contact || "",
     routing: ds.routing || "",
-    presend: ds.presend || ""
+    presend: ds.presend || "",
+    proactiveDelay: clampDelay(ds.proactiveDelay, DEFAULTS.proactiveDelaySec),
+    proactiveText: (ds.proactiveText || DEFAULTS.proactiveText || "您好，有什么可以帮您？").slice(0, 60)
   };
   var left = cfg.position === "bottom-left";
   var side = left ? "left" : "right";
@@ -225,6 +248,20 @@ export function embedScript(defaults: EmbedDefaults): string {
     badge.textContent = unread > 99 ? "99+" : String(unread);
     badge.style.display = unread > 0 && !isOpen ? "block" : "none";
   }
+  /* 主动邀请（v2.6.0）：停留达延迟弹一次；打开过聊天/关过气泡/
+     已有未读或邀请气泡在显时不弹。关闭记忆按站点域名+渠道存
+     sessionStorage（本会话有效，换站/换渠道不串）。 */
+  var openedOnce = false;
+  var proactiveShown = false;
+  var proactiveTimer = null;
+  var proactiveKey = "juzhong-proactive-dismissed:" + location.hostname + ":" + (cfg.channelId || "default");
+  function proactiveDismissed() {
+    try { return sessionStorage.getItem(proactiveKey) === "1"; } catch (e) { return false; }
+  }
+  function markProactiveDismissed() {
+    try { sessionStorage.setItem(proactiveKey, "1"); } catch (e) {}
+    if (proactiveTimer) { clearTimeout(proactiveTimer); proactiveTimer = null; }
+  }
   function showBubble(title, text) {
     if (isOpen) return;
     bubble.querySelector("b").textContent = title;
@@ -233,12 +270,28 @@ export function embedScript(defaults: EmbedDefaults): string {
   }
   function hideBubble() { bubble.style.display = "none"; }
   bubble.addEventListener("click", function (e) {
-    if (e.target && e.target.className === "jz-bubble-x") { hideBubble(); return; }
+    if (e.target && e.target.className === "jz-bubble-x") {
+      hideBubble();
+      markProactiveDismissed();
+      return;
+    }
     openChat();
   });
+  if (cfg.proactiveDelay > 0 && !cfg.hide && !cfg.autoOpen && !proactiveDismissed()) {
+    proactiveTimer = setTimeout(function () {
+      proactiveTimer = null;
+      if (isOpen || openedOnce || proactiveShown || proactiveDismissed()) return;
+      if (bubble.style.display === "block") return;
+      proactiveShown = true;
+      showBubble(DEFAULTS.brandName || "在线客服", cfg.proactiveText);
+      emit("proactive:shown", cfg.proactiveText);
+    }, cfg.proactiveDelay * 1000);
+  }
 
   function openChat() {
     loadFrame();
+    openedOnce = true;
+    if (proactiveTimer) { clearTimeout(proactiveTimer); proactiveTimer = null; }
     if (isOpen) return;
     isOpen = true;
     hideBubble();

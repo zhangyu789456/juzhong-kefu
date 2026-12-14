@@ -68,10 +68,22 @@ const embedInnerSchema = z.object({
   label: z.string().trim().min(1).max(12).default("在线客服"),
   offsetX: z.number().int().min(0).max(80).default(20),
   offsetY: z.number().int().min(0).max(80).default(20),
+  /* 悬浮停留主动邀请（v2.6.0）：访客在客户页面停留达到延迟且未打开过
+     聊天、未关闭过气泡时弹一次气泡；0=关闭。旧 settings 无此字段时
+     默认 30 秒（embedInnerSchema 字段默认值 + loadSettings 合并默认）。 */
+  proactiveDelaySec: z.number().int().min(0).max(600).default(30),
+  proactiveText: z.string().trim().max(60).default("您好，有什么可以帮您？"),
 });
 const embedSchema = embedInnerSchema.default({
   style: "circle", position: "bottom-right", color: "",
   label: "在线客服", offsetX: 20, offsetY: 20,
+  proactiveDelaySec: 30, proactiveText: "您好，有什么可以帮您？",
+});
+/* saveSettings 专用：旧客户端保存 embed 时不带主动邀请字段，保留原值
+   不被默认值重置（与 embed 整体可选的保留逻辑同一口径）。 */
+const embedSaveSchema = embedInnerSchema.extend({
+  proactiveDelaySec: z.number().int().min(0).max(600).optional(),
+  proactiveText: z.string().trim().max(60).optional(),
 });
 
 const settingsSchema = z.object({
@@ -82,6 +94,10 @@ const settingsSchema = z.object({
   aiName: z.string().trim().min(1).max(30),
   widgetColor: z.string().max(20),
   embed: embedSchema,
+  /* 访客意图自动打标（v2.6.0）：访客消息命中关键词规则时给会话合并加
+     「意图:退款」等标签（见 INTENT_RULES）；旧 settings 无此字段默认开，
+     saveSettings 旧客户端不带时保留原值。 */
+  intentAutoTag: z.boolean().default(true),
   quickButtons: z.array(z.string().trim().min(1).max(40)).max(8),
   channels: z.array(z.object({ name: channelEnum, enabled: z.boolean() })).max(5),
   // 坐席：姓名/账号/技能组/在线状态（在线/忙碌/离线）/是否启用/同时接待上限
@@ -238,7 +254,8 @@ const defaultSettings: Settings = {
   aiMode: "always",
   aiName: "AI 客服",
   widgetColor: "#2563eb",
-  embed: { style: "circle", position: "bottom-right", color: "", label: "在线客服", offsetX: 20, offsetY: 20 },
+  embed: { style: "circle", position: "bottom-right", color: "", label: "在线客服", offsetX: 20, offsetY: 20, proactiveDelaySec: 30, proactiveText: "您好，有什么可以帮您？" },
+  intentAutoTag: true,
   quickButtons: ["怎么退款？", "查一下物流", "转人工客服"],
   channels: [
     { name: "网站", enabled: true },
@@ -1434,6 +1451,57 @@ async function aggregateCustomers(ctx: Ctx) {
 }
 function splitTagList(tags: string): string[] {
   return tags.split(/[,，、\s]+/).map((x) => x.trim()).filter(Boolean);
+}
+
+/* 访客意图自动打标（v2.6.0）：原创关键词规则（中文子串 + 常见英文词
+   按词边界匹配），访客消息命中即给会话合并加「意图:<类目>」标签。
+   去重、不覆盖人工标签；单会话意图标签上限 3 个（先到先得，规则顺序
+   即优先级）。开关 settings.intentAutoTag，默认开。工作台会话列表/
+   详情的标签展示与标签筛选直接复用，意图标签可筛。 */
+const INTENT_TAG_PREFIX = "意图:";
+const INTENT_TAG_LIMIT = 3;
+const INTENT_RULES: { label: string; keywords: string[] }[] = [
+  { label: "退款", keywords: ["退款", "退钱", "退货", "退单", "refund", "money back"] },
+  { label: "物流", keywords: ["物流", "快递", "包裹", "发货", "运单", "配送", "到哪了", "shipping", "delivery", "tracking", "parcel"] },
+  { label: "发票", keywords: ["发票", "开票", "invoice"] },
+  { label: "登录账号", keywords: ["登录", "登陆", "登不上", "账号", "账户", "密码", "验证码", "login", "log in", "sign in", "password", "account"] },
+  { label: "价格咨询", keywords: ["价格", "多少钱", "报价", "费用", "收费", "套餐", "优惠", "折扣", "price", "pricing", "how much", "discount", "cost"] },
+  { label: "售后维修", keywords: ["售后", "维修", "修理", "保修", "故障", "坏了", "repair", "warranty", "broken", "not working"] },
+  { label: "投诉", keywords: ["投诉", "举报", "差评", "维权", "complaint", "complain"] },
+  { label: "合作加盟", keywords: ["合作", "加盟", "代理", "批发", "招商", "partnership", "franchise", "wholesale", "distributor"] },
+];
+function detectIntents(body: string): string[] {
+  const lower = body.toLowerCase();
+  const hits: string[] = [];
+  for (const rule of INTENT_RULES) {
+    const matched = rule.keywords.some((k) => /^[a-z ]+$/.test(k)
+      ? new RegExp(`\\b${k.replace(/ /g, "\\s+")}\\b`).test(lower)
+      : lower.includes(k));
+    if (matched) hits.push(rule.label);
+  }
+  return hits;
+}
+/* 把命中的意图标签合并进会话 tags 并落库；同步更新内存 conv.tags，
+   让同一请求后续触发器等逻辑看到最新标签。无新增时不写库。 */
+async function applyIntentTags(ctx: Ctx, conv: ConvRow, body: string, s: Settings): Promise<void> {
+  if (!s.intentAutoTag) return;
+  const labels = detectIntents(body);
+  if (!labels.length) return;
+  const existing = splitTagList(conv.tags);
+  const merged = [...existing];
+  let intentCount = existing.filter((t) => t.startsWith(INTENT_TAG_PREFIX)).length;
+  for (const label of labels) {
+    const tag = `${INTENT_TAG_PREFIX}${label}`;
+    if (merged.includes(tag) || intentCount >= INTENT_TAG_LIMIT) continue;
+    merged.push(tag);
+    intentCount++;
+  }
+  if (merged.length === existing.length) return;
+  const db = ctx.db<typeof schema>();
+  await db.update(schema.conversations)
+    .set({ tags: merged.join(","), updatedAt: new Date() })
+    .where(eq(schema.conversations.id, conv.id));
+  conv.tags = merged.join(",");
 }
 function customerSummary(key: string, list: CustomerConvRow[], s: Settings) {
   const latest = list[0] as CustomerConvRow;
@@ -2671,6 +2739,14 @@ function assertCanAccept(s: Settings) {
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
 const CURRENT_VERSION_DATE = "2026-12-14";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "2.6.0", date: "2026-12-14",
+    notes: [
+      "访客意图自动打标：访客消息命中关键词规则（退款/物流/发票/登录账号/价格咨询/售后维修/投诉/合作加盟）时，会话自动加「意图:退款」等标签，工作台列表可见、可按标签筛选；不覆盖人工标签，单会话最多 3 个意图标签，设置「基础与聊天窗口」可关",
+      "悬浮停留主动邀请：客户页面停留达到设定秒数（默认 30 秒，0=关闭）且未打开过聊天、未关闭过气泡时，悬浮层弹一次邀请气泡，点击打开聊天，点关闭后本会话不再弹；延迟与文案在设置「网站嵌入」改，也可用 data-proactive-delay / data-proactive-text 逐站覆盖",
+      "行为变更：升级后意图打标与主动邀请默认开启（旧设置无此字段按默认），不需要可分别在设置中关闭或把延迟设为 0",
+    ],
+  },
   {
     version: "2.5.1", date: "2026-12-14",
     notes: [
@@ -4785,8 +4861,13 @@ export const Actions = {
     description: "保存客服系统设置",
     request: z.object({
       sessionToken: sessionTokenField,
-      // workHours 可选：旧客户端（桌面/移动）不带此字段保存时保留原排班
-      settings: settingsSchema.extend({ workHours: workHoursInnerSchema.optional(), embed: embedInnerSchema.optional() }) }),
+      // workHours/embed/intentAutoTag 可选：旧客户端（桌面/移动）不带
+      // 这些字段保存时保留原排班/原悬浮样式（含主动邀请）/原打标开关
+      settings: settingsSchema.extend({
+        workHours: workHoursInnerSchema.optional(),
+        embed: embedSaveSchema.optional(),
+        intentAutoTag: z.boolean().optional(),
+      }) }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken, { admin: true });
@@ -4795,7 +4876,14 @@ export const Actions = {
       const merged = {
         ...args.settings,
         workHours: args.settings.workHours ?? prev.workHours,
-        embed: args.settings.embed ?? prev.embed,
+        // embed 整体缺失保留原样式；带了但缺主动邀请字段（旧客户端）
+        // 时只补那两个字段的原值，其余按提交值
+        embed: args.settings.embed ? {
+          ...args.settings.embed,
+          proactiveDelaySec: args.settings.embed.proactiveDelaySec ?? prev.embed.proactiveDelaySec,
+          proactiveText: args.settings.embed.proactiveText ?? prev.embed.proactiveText,
+        } : prev.embed,
+        intentAutoTag: args.settings.intentAutoTag ?? prev.intentAutoTag,
         hasWechatSecret: false,
         wechatAppSecret: args.settings.wechatAppSecret || prev.wechatAppSecret || "",
         hasQqAppKey: false,
@@ -5797,6 +5885,10 @@ export const Actions = {
       /* 非工作时间（v2.2.0）：无人接待的会话留言自动转工单，不跑 AI/人工队列；
          已有客服接待中（active）的会话不受影响，照常对话。 */
       const whSettings = await loadSettings(ctx);
+      /* 意图自动打标（v2.6.0）：在所有状态分支（非工作时间/已结束重开/
+         人工队列/AI 接待）之前统一打，首条消息与后续消息都覆盖；
+         visitorStart 不带首问，访客首问必经 visitorSend。 */
+      await applyIntentTags(ctx, conv, args.body, whSettings);
       const wh = workHoursState(whSettings);
       if (wh.enabled && !wh.inHours && conv.status !== "active") {
         const { ticketId, created } = await offHoursTicket(ctx, conv, args.body, whSettings);
