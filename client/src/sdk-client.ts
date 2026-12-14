@@ -41,8 +41,10 @@ export function createActionClient<T extends Record<string, ActionDef<any, any>>
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({ action: prop, args }),
+            signal: AbortSignal.timeout(30000),
           });
-        } catch {
+        } catch (e) {
+          if (e instanceof DOMException && e.name === "TimeoutError") throw new Error("请求超时，请重试");
           throw new Error("网络连接失败，请检查网络后重试");
         }
         let body: { data?: unknown; error?: string } = {};

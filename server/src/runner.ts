@@ -213,7 +213,7 @@ const applied = new Set<string>(
   (sqlite.query("SELECT name FROM __migrations").all() as { name: string }[]).map((r) => r.name),
 );
 if (!existsSync(MIGRATIONS_DIR)) {
-  log("warn", "迁移目录不存在，请先 bun run build", { dir: MIGRATIONS_DIR });
+  log("error", "迁移目录不存在，请先 bun run build", { dir: MIGRATIONS_DIR }); process.exit(1);
 } else {
   for (const file of readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith(".sql")).sort()) {
     if (applied.has(file)) continue;
@@ -246,7 +246,7 @@ if (!existsSync(MIGRATIONS_DIR)) {
         log("info", "已应用迁移", { file });
       } else {
         sqlite.exec("ROLLBACK");
-        log("error", "迁移未完全成功，下次启动将重试", { file });
+        log("error", "迁移未完全成功，拒绝启动", { file }); process.exit(1);
       }
     } catch (e) {
       try { sqlite.exec("ROLLBACK"); } catch { /* 已回滚 */ }
@@ -1213,6 +1213,10 @@ const server = Bun.serve({
       if (req.method !== "POST") {
         return Response.json({ error: "只支持 POST" }, { status: 405, headers: SECURITY_HEADERS });
       }
+      // v2.7.2 审计 M3：防跨站简单请求触发副作用
+      if (!(req.headers.get("content-type") || "").includes("application/json")) return Response.json({ error: "只支持 application/json" }, { status: 415, headers: SECURITY_HEADERS });
+      const origin = req.headers.get("origin");
+      if (origin) { try { if (new URL(origin).host !== (req.headers.get("host") || "")) return Response.json({ error: "跨站请求已拒绝" }, { status: 403, headers: SECURITY_HEADERS }); } catch { return Response.json({ error: "跨站请求已拒绝" }, { status: 403, headers: SECURITY_HEADERS }); } }
       const declaredLen = Number(req.headers.get("content-length") || 0);
       if (declaredLen > MAX_BODY_BYTES) {
         return Response.json({ error: "请求体过大" }, { status: 413, headers: SECURITY_HEADERS });
@@ -1257,7 +1261,7 @@ const server = Bun.serve({
       const t0 = performance.now();
       inFlight++;
       try {
-        const requestHost = (req.headers.get("x-forwarded-host") || req.headers.get("host") || "").split(",")[0]?.trim() ?? "";
+        const requestHost = (req.headers.get("host") || "").split(",")[0]?.trim() ?? "";
         const data = await dispatch(actionName, body.args ?? {}, requestHost);
         const ms = performance.now() - t0;
         if (ms > 1000) log("warn", "慢动作", { action: actionName, ms: Math.round(ms) });

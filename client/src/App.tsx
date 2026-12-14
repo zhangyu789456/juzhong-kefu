@@ -251,7 +251,7 @@ function Avatar({ name, size = 36, className = "", kind }: {
   return (
     <span role="button" tabIndex={0} title={`更换${name}的头像`} aria-label={`${name}的头像，点击更换或删除`}
       onClick={open}
-      onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") open(e); }}
+      onKeyDown={(e) => { if ((e.key === "Enter" && !e.nativeEvent.isComposing) || e.key === " ") open(e); }}
       className={`relative inline-flex shrink-0 cursor-pointer overflow-hidden rounded-full ${className}`}
       style={{ width: size, height: size }}>
       {failedSrc === src ? (
@@ -1216,11 +1216,11 @@ export function App() {
    账号密码、验证码两种主登录方式，密码框下方有微信 / QQ 快捷登录图标；
    注册即开通普通客服；验证码或第三方渠道未配置时明确提示，不假装成功。 */
 type AuthStatus = ApiResponse<typeof api, "authStatus">;
-const authInputCls = "h-11 w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 text-sm max-md:text-base text-[var(--text)] outline-none transition focus:border-[var(--accent)] focus:ring-4 focus:ring-[var(--accent)]/15";
+const authInputCls = "h-9 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3.5 text-sm max-md:text-base text-[var(--text)] outline-none transition focus:border-[var(--accent)] focus:ring-4 focus:ring-[var(--accent)]/15";
 function AuthField({ label, children }: { label: string; children: ReactNode }) {
   return (
     <label className="block">
-      <span className="mb-1.5 block text-[13px] font-medium text-[var(--text)]">{label}</span>
+      <span className="mb-1 block text-xs font-medium text-[var(--text)]">{label}</span>
       {children}
     </label>
   );
@@ -1232,7 +1232,7 @@ const QUICK_LOGIN_STATE_KEY = "juzhong-quick-login-state";
 function QuickLoginIcon({ provider }: { provider: QuickLoginProvider }) {
   return (
     <img src={provider === "wechat" ? wechatLogoImg : qqLogoImg} alt="" aria-hidden
-      className="h-12 w-12 object-contain" draggable={false} />
+      className="h-8 w-8 object-contain" draggable={false} />
   );
 }
 function LoginPage({ status, statusLoading, onLogin }: {
@@ -1441,7 +1441,7 @@ function LoginPage({ status, statusLoading, onLogin }: {
         <input aria-label={label} type={showPassword ? "text" : "password"} autoComplete={autoComplete}
           className={`${authInputCls} pr-16`} placeholder={placeholder} value={value}
           onChange={(e) => setValue(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Enter" && onEnter) onEnter(); }} />
+          onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && onEnter) onEnter(); }} />
         <button type="button" aria-label={showPassword ? t.loginHidePassword : t.loginShowPassword}
           className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[var(--dim)] hover:bg-[var(--surface2)]"
           onClick={() => setShowPassword(!showPassword)}>
@@ -1457,7 +1457,7 @@ function LoginPage({ status, statusLoading, onLogin }: {
           className={authInputCls} placeholder={t.loginCodePh} value={code}
           onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))} />
         <button type="button" disabled={busy || countdown > 0}
-          className="h-11 shrink-0 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 text-sm font-medium text-[var(--accent)] disabled:opacity-50"
+          className="h-9 shrink-0 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3.5 text-sm font-medium text-[var(--accent)] disabled:opacity-50"
           onClick={() => void sendCode(purpose)}>
           {countdown > 0 ? t.loginResendCode(countdown) : t.loginSendCode}
         </button>
@@ -1468,20 +1468,20 @@ function LoginPage({ status, statusLoading, onLogin }: {
   const subtitle = mode === "register" ? t.registerSubtitle : mode === "forgot" ? t.forgotSubtitle : t.loginSubtitle;
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
-      <div className="mx-auto grid min-h-screen w-full max-w-6xl items-center gap-8 px-4 py-6 sm:px-6 lg:grid-cols-[1.05fr_1fr] lg:py-10">
+      <div className="mx-auto grid min-h-screen w-full max-w-6xl items-center gap-5 px-4 py-3 sm:px-6 lg:grid-cols-[1.05fr_1fr] lg:py-5">
         {/* 桌面品牌区 */}
-        <section aria-label={brandName} className="relative hidden h-[660px] overflow-hidden rounded-[28px] lg:block">
+        <section aria-label={brandName} className="relative hidden h-[330px] overflow-hidden rounded-[20px] lg:block">
           <img src={visitorHero} alt="客服人员佩戴耳机接待客户" className="absolute inset-0 h-full w-full object-cover" />
           <div className="absolute inset-0 bg-[var(--navy)]/72" />
-          <div className="relative flex h-full flex-col justify-between p-9 text-white">
+          <div className="relative flex h-full flex-col justify-between p-5 text-white">
             <div>
-              <p className="text-2xl font-bold">{brandName}</p>
+              <p className="text-xl font-bold">{brandName}</p>
               <p className="mt-1 text-sm text-white/70">{t.tagline}</p>
             </div>
-            <ul className="space-y-3.5 text-[15px] font-medium">
+            <ul className="space-y-2 text-sm font-medium">
               {[t.loginBrandLine1, t.loginBrandLine2, t.loginBrandLine3].map((line) => (
                 <li key={line} className="flex items-center gap-3">
-                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/15">
+                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-white/15">
                     <Icon name="bolt" size={15} />
                   </span>{line}
                 </li>
@@ -1491,23 +1491,23 @@ function LoginPage({ status, statusLoading, onLogin }: {
         </section>
 
         {/* 登录卡片 */}
-        <section aria-label={title} className="mx-auto w-full max-w-[460px] rounded-[24px] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-[0_18px_50px_rgba(22,35,63,0.12)] sm:p-8">
+        <section aria-label={title} className="mx-auto w-full max-w-[420px] rounded-[18px] border border-[var(--border)] bg-[var(--surface)] p-4 shadow-[0_12px_32px_rgba(22,35,63,0.12)] sm:p-5">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
-              <p className="truncate text-lg font-bold lg:hidden">{brandName}</p>
-              <h1 className="mt-1 text-[26px] font-bold leading-tight">{title}</h1>
-              <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">{subtitle}</p>
+              <p className="truncate text-base font-bold lg:hidden">{brandName}</p>
+              <h1 className="text-xl font-bold leading-tight">{title}</h1>
+              <p className="mt-0.5 text-xs leading-snug text-[var(--dim)]">{subtitle}</p>
             </div>
             <LanguageSwitch />
           </div>
           <img src={visitorHero} alt="客服人员佩戴耳机接待客户"
-            className="mt-5 h-28 w-full rounded-2xl object-cover lg:hidden" />
+            className="mt-3 h-14 w-full rounded-xl object-cover lg:hidden" />
 
           {mode === "login" && (
-            <div className="mt-6 grid grid-cols-2 rounded-full bg-[var(--surface2)] p-1" role="tablist" aria-label={t.loginSubmit}>
+            <div className="mt-3 grid grid-cols-2 rounded-full bg-[var(--surface2)] p-1" role="tablist" aria-label={t.loginSubmit}>
               {([["password", t.loginTabPassword], ["code", t.loginTabCode]] as const).map(([k, label]) => (
                 <button key={k} role="tab" aria-selected={tab === k}
-                  className={`h-9 rounded-full text-sm transition ${tab === k ? "bg-[var(--surface)] font-semibold shadow-sm" : "text-[var(--dim)]"}`}
+                  className={`h-8 rounded-full text-sm transition ${tab === k ? "bg-[var(--surface)] font-semibold shadow-sm" : "text-[var(--dim)]"}`}
                   onClick={() => { setTab(k); setError(""); setNotice(""); }}>
                   {label}
                 </button>
@@ -1516,13 +1516,13 @@ function LoginPage({ status, statusLoading, onLogin }: {
           )}
 
           {error && (
-            <p role="alert" className="mt-5 rounded-xl bg-red-500/10 px-3.5 py-2.5 text-sm font-medium leading-relaxed text-red-700 dark:text-red-300">{error}</p>
+            <p role="alert" className="mt-3 rounded-lg bg-red-500/10 px-3 py-1.5 text-sm font-medium leading-relaxed text-red-700 dark:text-red-300">{error}</p>
           )}
           {notice && (
-            <p role="status" className="mt-5 rounded-xl bg-emerald-500/10 px-3.5 py-2.5 text-sm font-medium leading-relaxed text-emerald-700 dark:text-emerald-300">{notice}</p>
+            <p role="status" className="mt-3 rounded-lg bg-emerald-500/10 px-3 py-1.5 text-sm font-medium leading-relaxed text-emerald-700 dark:text-emerald-300">{notice}</p>
           )}
 
-          <div className="mt-6 space-y-4">
+          <div className="mt-3 space-y-2.5">
             {mode === "register" && (
               <AuthField label={t.registerName}>
                 <input {...FIELDS.register.name} aria-label={t.registerName} autoComplete="name"
@@ -1535,7 +1535,7 @@ function LoginPage({ status, statusLoading, onLogin }: {
                   autoComplete="username" className={authInputCls}
                   placeholder={mode === "login" && tab === "password" ? t.loginAccountPh : t.loginCodeTargetPh}
                   value={account} onChange={(e) => setAccount(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === "Enter" && mode === "login" && tab === "password") void submitPassword(); }} />
+                  onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && mode === "login" && tab === "password") void submitPassword(); }} />
             </AuthField>
 
             {mode === "login" && tab === "password" && (
@@ -1552,7 +1552,7 @@ function LoginPage({ status, statusLoading, onLogin }: {
                     onClick={() => switchMode("forgot")}>{t.loginForgot}</button>
                 </div>
                 <button type="button" disabled={busy || statusLoading}
-                  className="h-11 w-full rounded-xl bg-[var(--accent)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
+                  className="h-9 w-full rounded-lg bg-[var(--accent)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
                   onClick={() => void submitPassword()}>
                   {busy ? t.loginSubmitting : t.loginSubmit}
                 </button>
@@ -1563,10 +1563,10 @@ function LoginPage({ status, statusLoading, onLogin }: {
                       <span className="text-xs font-medium text-[var(--dim)]">{t.quickLogin}</span>
                       <span className="h-px flex-1 bg-[var(--border)]" />
                     </div>
-                    <div className="mt-3 flex items-start justify-center gap-8">
+                    <div className="mt-2 flex items-start justify-center gap-6">
                       {status.quickLoginWechatEnabled && (
                         <button type="button" aria-label={t.quickLoginWechat} disabled={busy || statusLoading}
-                          className="group flex w-16 flex-col items-center gap-1.5 rounded-2xl py-1 text-sm font-medium text-[var(--text)] outline-none transition hover:bg-[var(--surface2)] focus-visible:ring-4 focus-visible:ring-emerald-500/20 disabled:opacity-50"
+                          className="group flex w-14 flex-col items-center gap-0.5 rounded-xl py-0.5 text-xs font-medium text-[var(--text)] outline-none transition hover:bg-[var(--surface2)] focus-visible:ring-4 focus-visible:ring-emerald-500/20 disabled:opacity-50"
                           onClick={() => startQuickLogin("wechat")}>
                           <QuickLoginIcon provider="wechat" />
                           <span>{t.quickLoginWechatName}</span>
@@ -1574,7 +1574,7 @@ function LoginPage({ status, statusLoading, onLogin }: {
                       )}
                       {status.quickLoginQqEnabled && (
                         <button type="button" aria-label={t.quickLoginQq} disabled={busy || statusLoading}
-                          className="group flex w-16 flex-col items-center gap-1.5 rounded-2xl py-1 text-sm font-medium text-[var(--text)] outline-none transition hover:bg-[var(--surface2)] focus-visible:ring-4 focus-visible:ring-sky-500/20 disabled:opacity-50"
+                          className="group flex w-14 flex-col items-center gap-0.5 rounded-xl py-0.5 text-xs font-medium text-[var(--text)] outline-none transition hover:bg-[var(--surface2)] focus-visible:ring-4 focus-visible:ring-sky-500/20 disabled:opacity-50"
                           onClick={() => startQuickLogin("qq")}>
                           <QuickLoginIcon provider="qq" />
                           <span>{t.quickLoginQqName}</span>
@@ -1582,15 +1582,15 @@ function LoginPage({ status, statusLoading, onLogin }: {
                       )}
                     </div>
                     {quickProvider === "wechat" && status.wechatConfigured && (
-                      <div className="mt-4 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface2)] p-4">
-                        <div id="login-wechat-qr" className="mx-auto flex min-h-[260px] items-center justify-center overflow-hidden rounded-xl bg-white" />
+                      <div className="mt-2 space-y-2 rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-4">
+                        <div id="login-wechat-qr" className="mx-auto flex min-h-[180px] items-center justify-center overflow-hidden rounded-xl bg-white" />
                         <p className="text-center text-sm font-medium">{t.wechatScanTip}</p>
                         <AuthField label={t.wechatCodeLabel}>
                           <input {...FIELDS.quickLogin.code} aria-label={t.wechatCodeLabel} className={authInputCls} value={quickCode}
                             onChange={(e) => setQuickCode(e.target.value)} />
                         </AuthField>
                         <button type="button" disabled={busy}
-                          className="h-11 w-full rounded-xl bg-[#07c160] text-[15px] font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
+                          className="h-9 w-full rounded-lg bg-[#07c160] text-[15px] font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
                           onClick={() => void submitWechatQuickCode()}>
                           {busy ? t.loginSubmitting : t.quickLoginWechatComplete}
                         </button>
@@ -1616,7 +1616,7 @@ function LoginPage({ status, statusLoading, onLogin }: {
                   {t.loginRemember}
                 </label>
                 <button type="button" disabled={busy}
-                  className="h-11 w-full rounded-xl bg-[var(--accent)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
+                  className="h-9 w-full rounded-lg bg-[var(--accent)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
                   onClick={() => void submitCode()}>
                   {busy ? t.loginSubmitting : t.loginCodeSubmit}
                 </button>
@@ -1634,7 +1634,7 @@ function LoginPage({ status, statusLoading, onLogin }: {
                 {passwordInput(t.registerPassword, password, setPassword, t.loginPasswordPh, "new-password")}
                 {passwordInput(t.registerConfirm, confirmPassword, setConfirmPassword, t.loginPasswordPh, "new-password", () => void submitRegister())}
                 <button type="button" disabled={busy}
-                  className="h-11 w-full rounded-xl bg-[var(--accent)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
+                  className="h-9 w-full rounded-lg bg-[var(--accent)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
                   onClick={() => void submitRegister()}>
                   {busy ? t.registerSubmitting : t.registerSubmit}
                 </button>
@@ -1652,7 +1652,7 @@ function LoginPage({ status, statusLoading, onLogin }: {
                 {passwordInput(t.forgotNewPassword, password, setPassword, t.loginPasswordPh, "new-password")}
                 {passwordInput(t.registerConfirm, confirmPassword, setConfirmPassword, t.loginPasswordPh, "new-password", () => void submitForgot())}
                 <button type="button" disabled={busy}
-                  className="h-11 w-full rounded-xl bg-[var(--accent)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
+                  className="h-9 w-full rounded-lg bg-[var(--accent)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
                   onClick={() => void submitForgot()}>
                   {busy ? t.forgotSubmitting : t.forgotSubmit}
                 </button>
@@ -1660,7 +1660,7 @@ function LoginPage({ status, statusLoading, onLogin }: {
             )}
           </div>
 
-          <p className="mt-6 text-center text-sm text-[var(--dim)]">
+          <p className="mt-3 text-center text-sm text-[var(--dim)]">
             {mode === "login" ? (
               status?.allowOpenRegistration ? (
                 <>{t.loginNoAccount}
@@ -1739,7 +1739,7 @@ function ForceChangePassword({ user, brandName, onDone, onLogout }: {
             <input {...FIELDS.changeAccountPassword.confirmPassword} aria-label={t.registerConfirm} type="password" autoComplete="new-password"
               className={authInputCls} value={confirmPassword}
               onChange={(e) => setConfirmPassword(e.target.value)}
-              onKeyDown={(e) => { if (e.key === "Enter") void submit(); }} />
+              onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) void submit(); }} />
           </AuthField>
           <button type="button" disabled={busy}
             className="h-11 w-full rounded-xl bg-[var(--accent)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
@@ -1779,7 +1779,7 @@ function WeChatLogin({ settings, goSettings, toast }: {
   const [codeError, setCodeError] = useState("");
   const [result, setResult] = useState("");
   const configured = Boolean(settings.quickLoginWechatEnabled && settings.wechatAppId && settings.hasWechatSecret && settings.wechatRedirectUri);
-  const [state] = useState(() => Math.random().toString(36).slice(2, 12));
+  const [state] = useState(() => crypto.randomUUID());
   useEffect(() => {
     if (!showQr || !configured) return;
     const render = () => {
@@ -5107,7 +5107,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                 <div className="flex items-end gap-2">
                   <textarea {...FIELDS.agentSend.body} aria-label={t.replyAria} className={`${inputCls} max-h-28 flex-1 resize-none max-md:h-11 max-md:rounded-full max-md:border-transparent max-md:bg-[var(--surface2)] max-md:px-4 max-md:py-2.5 max-md:text-base`} rows={2} value={draft}
                     placeholder={occupiedByOther && occupancy ? `该会话正由 ${occupancy.by} 处理` : t.replyPh} disabled={occupiedByOther} onChange={(e) => setDraft(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (draft.trim()) send.mutate({ body: draft.trim() }); } }} />
+                    onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && !e.shiftKey) { e.preventDefault(); if (draft.trim()) send.mutate({ body: draft.trim() }); } }} />
                   <button className={`${btnCls} max-md:h-11 max-md:shrink-0 max-md:rounded-full max-md:px-5`} disabled={occupiedByOther || !draft.trim() || send.isPending} onClick={() => send.mutate({ body: draft.trim() })}>{t.send}</button>
                 </div>
                 <p className="mt-1.5 hidden text-[11px] text-[var(--dim)] md:block">
@@ -6347,7 +6347,7 @@ function EmbedVisitorInner({ params, applyLocale }: {
                 className={`${inputCls} max-h-24 flex-1 resize-none ${dark ? "!bg-[#27334d] !text-white" : ""}`}
                 value={draft} placeholder={send.isPending ? t.aiReplyingPh : t.inputMsgPh}
                 onChange={(e) => setDraft(e.target.value)}
-                onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); doSend(draft); } }} />
+                onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && !e.shiftKey) { e.preventDefault(); doSend(draft); } }} />
               <button className={btnCls} style={{ background: color }}
                 disabled={!draft.trim() || send.isPending} onClick={() => doSend(draft)}>{t.send}</button>
             </div>
@@ -6813,7 +6813,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                     <textarea {...FIELDS.visitorSend.body} aria-label={t.inputMsgAria} className={`${inputCls} max-h-24 flex-1 resize-none max-md:h-11 max-md:rounded-full max-md:px-4 max-md:py-2.5 max-md:text-base ${dark ? "!bg-[#27334d] !text-white" : ""}`} rows={2}
                       value={draft} placeholder={send.isPending ? t.aiReplyingPh : t.inputMsgPh}
                       onChange={(e) => setDraft(e.target.value)}
-                      onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); doSend(draft); } }} />
+                      onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && !e.shiftKey) { e.preventDefault(); doSend(draft); } }} />
                     <button className={`${btnCls} max-md:h-11 max-md:shrink-0 max-md:rounded-full max-md:px-5`} style={{ background: settings.widgetColor }} disabled={!draft.trim() || send.isPending} onClick={() => doSend(draft)}>{t.send}</button>
                   </div>
                   <p className="mt-1.5 hidden text-[11px] opacity-60 md:block">Enter 发送 · Shift + Enter 换行</p>
@@ -7530,7 +7530,7 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
                       className={inputCls} placeholder="添加备注，如：已电话联系客户，等待回复"
                       value={noteDrafts[t.id] ?? ""}
                       onChange={(e) => setNoteDrafts((prev) => ({ ...prev, [t.id]: e.target.value }))}
-                      onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); const body = (noteDrafts[t.id] ?? "").trim(); if (body) addNote.mutate({ ticket: t, body }); else toast("请先填写备注内容"); } }} />
+                      onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) { e.preventDefault(); const body = (noteDrafts[t.id] ?? "").trim(); if (body) addNote.mutate({ ticket: t, body }); else toast("请先填写备注内容"); } }} />
                     <button className={`${btnCls} shrink-0`} disabled={addNote.isPending}
                       onClick={() => { const body = (noteDrafts[t.id] ?? "").trim(); if (!body) { toast("请先填写备注内容"); return; } addNote.mutate({ ticket: t, body }); }}>
                       添加备注
@@ -7962,7 +7962,7 @@ function VisitorMonitor({ toast, invalidate, openConversation }: {
           {shown.map((v) => (
             <div key={v.visitorId} role="button" tabIndex={0}
               onClick={() => openDetail(v)}
-              onKeyDown={(e) => { if (e.key === "Enter") openDetail(v); }}
+              onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) openDetail(v); }}
               className="flex min-h-14 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 border-b border-[var(--border)] px-4 py-3 text-sm last:border-b-0 hover:bg-[var(--surface2)]">
               <span aria-hidden className="h-2.5 w-2.5 shrink-0 rounded-full bg-green-500" />
               <span className="min-w-0 flex-1">
@@ -9800,7 +9800,7 @@ function AccountSecurity({ settings, currentUser, toast, invalidate }: {
                   <input {...FIELDS.verifyAccountPassword.password} aria-label="当前密码" type="password"
                     autoComplete="current-password" className={authInputCls} value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === "Enter" && password) verify.mutate(); }} />
+                    onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && password) verify.mutate(); }} />
                 </AuthField>
                 {error && <p role="alert" className="rounded-xl bg-red-500/10 px-3.5 py-2.5 text-sm font-medium text-red-700 dark:text-red-300">{error}</p>}
                 <div className="flex flex-wrap justify-end gap-2">
@@ -9841,7 +9841,7 @@ function AccountSecurity({ settings, currentUser, toast, invalidate }: {
                       <input {...FIELDS.changeAccountPassword.confirmPassword} aria-label="确认新密码" type="password"
                         autoComplete="new-password" className={authInputCls} value={confirmPassword}
                         onChange={(e) => setConfirmPassword(e.target.value)}
-                        onKeyDown={(e) => { if (e.key === "Enter") submitEdit(); }} />
+                        onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) submitEdit(); }} />
                     </AuthField>
                   </>
                 )}

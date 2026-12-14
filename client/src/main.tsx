@@ -1,6 +1,6 @@
 import { spaceQueryClient } from "./sdk-client";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { StrictMode } from "react";
+import { Component, StrictMode, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import "./theme.css";
@@ -17,11 +17,12 @@ if (!rootEl) {
 // `.hatch-space-root[data-hatch-space-root]` to apply mobile safe-area
 // insets (notches, gesture bars, etc.), correct viewport sizing, and the
 // hosting header/chrome offsets — dropping either breaks layout silently.
+class ErrorBoundary extends Component<{children:ReactNode},{err:boolean}>{override state={err:false};static getDerivedStateFromError(){return{err:true}}override render(){return this.state.err?<div style={{padding:24}}>页面出错，请刷新重试。<button onClick={()=>location.reload()}>刷新</button></div>:this.props.children}}
 createRoot(rootEl).render(
   <StrictMode>
     <QueryClientProvider client={spaceQueryClient}>
       <div className="hatch-space-root" data-hatch-space-root>
-        <App />
+        <ErrorBoundary><App /></ErrorBoundary>
       </div>
     </QueryClientProvider>
   </StrictMode>,

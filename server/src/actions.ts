@@ -2740,6 +2740,16 @@ function assertCanAccept(s: Settings) {
 const CURRENT_VERSION_DATE = "2026-12-14";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
   {
+    version: "2.7.2", date: "2026-12-14",
+    notes: ["全面审计修复：中文输入法选词回车不再误发、请求30秒超时、页面错误边界防白屏、允许缩放、微信登录state改强随机、版本号全仓同步"],
+  },
+  {
+    version: "2.7.1", date: "2026-12-14",
+    notes: [
+      "管理端登录页紧凑化：桌面品牌区高度减半（660px→330px），登录卡片内边距、标题、输入框与间距全面收紧，移动端头图减半，整页高度约缩短一半，一屏看全",
+    ],
+  },
+  {
     version: "2.7.0", date: "2026-12-14",
     notes: [
       "交付完整性：每次自动备份同时生成校验清单（juzhong-<时间戳>.manifest.json），记录数据库与上传文件包的大小和 SHA-256，恢复前可先验文件没损坏、没传错",
@@ -6283,6 +6293,11 @@ export const Actions = {
         if (!existing) throw new Error("对话不存在");
         await assertNotOccupiedByOther(ctx, existing, authUser.agentName, { allowAdmin: true, account: authUser });
         await assertAssignable(ctx, args.assignee, args.id);
+      }
+      // v2.7.2 审计 H2：非管理员不能改他人接待会话的指派/状态/评分
+      if (authUser.role !== "admin" && !args.intent) {
+        const cur = (await db.select().from(schema.conversations).where(eq(schema.conversations.id, args.id)))[0];
+        if (cur?.assignee && cur.assignee !== authUser.agentName && (args.assignee !== undefined || args.status !== undefined || args.satisfaction !== undefined || args.snoozeUntil !== undefined)) throw new Error("该会话由其他客服接待，无权修改指派/状态/评分");
       }
       const patch: Partial<ConvRow> = { updatedAt: new Date() };
       if (args.status) patch.status = args.status;
@@ -10801,7 +10816,7 @@ const label = args.type === "refund"? "退款": "扣款";
 const existing = await db.select().from(schema.afterSales)
 .where(eq(schema.afterSales.transactionId, args.transactionId)).limit(500);
 const used = existing
-.filter((r) => r.type === args.type && r.status!== "failed")
+.filter((r) => r.status!== "failed")
 .reduce((a, r) => a + r.amountCents, 0);
 const remaining = tx.amountCents - used;
 if (args.amountCents > remaining) {
@@ -10906,6 +10921,8 @@ const row = (await db.select().from(schema.afterSales)
 .where(eq(schema.afterSales.id, args.afterSaleId)))[0];
 if (!row) throw new Error("售后单不存在");
 if (row.status === "completed") throw new Error("售后单已完成，不能重复确认");
+const dupVoucher = (await db.select().from(schema.afterSales).where(eq(schema.afterSales.voucherNo, args.voucherNo)).limit(1))[0];
+if (dupVoucher && dupVoucher.id !== row.id) throw new Error("该打款凭证号已用于其他售后单");
 const updated = await db.update(schema.afterSales)
 .set({
 status: "completed", voucherNo: args.voucherNo,
