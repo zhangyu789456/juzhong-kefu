@@ -25,7 +25,7 @@ const port = 36000 + Math.floor(Math.random() * 400);
 const base = `http://127.0.0.1:${port}`;
 const proc = Bun.spawn(["bun", join(ROOT, "server.bundle.mjs")], {
   cwd: ROOT,
-  env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", DATA_DIR: dataDir },
+  env: { ...process.env, INITIAL_ADMIN_PASSWORD: "admin123456", HEALTH_DETAIL_TOKEN: "test-health-token", PORT: String(port), HOST: "127.0.0.1", DATA_DIR: dataDir },
   stdout: "pipe", stderr: "pipe",
 });
 for (const s of [proc.stdout, proc.stderr]) void (async () => {
@@ -41,7 +41,7 @@ async function action(name, args = {}) {
 try {
   let health = null;
   for (let i = 0; i < 100 && !health; i++) {
-    try { const r = await fetch(`${base}/health`); if (r.ok) health = await r.json(); } catch {}
+    try { const r = await fetch(`${base}/health`, { headers: { "x-health-token": "test-health-token" } }); if (r.ok) health = await r.json(); } catch {}
     if (!health) await Bun.sleep(200);
   }
   check("health ok", Boolean(health?.ok), JSON.stringify(health));

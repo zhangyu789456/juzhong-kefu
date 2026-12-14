@@ -1,5 +1,7 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "./sdk";
 import { lookup } from "node:dns/promises";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { and, asc, desc, eq, gt, inArray, lt, ne, or, sql } from "drizzle-orm";
 import { updateContracts } from "./privileged";
 import * as schema from "./schema";
@@ -73,17 +75,25 @@ const embedInnerSchema = z.object({
      默认 30 秒（embedInnerSchema 字段默认值 + loadSettings 合并默认）。 */
   proactiveDelaySec: z.number().int().min(0).max(600).default(30),
   proactiveText: z.string().trim().max(60).default("您好，有什么可以帮您？"),
+  /* v2.7.3 嵌入域名白名单：空=任意站点可嵌（兼容旧部署）；填了则
+     访客窗 frame-ancestors 只放行这些 origin，防任意站点框入冒充/
+     窃看消息预览。只接受 https origin（本机 http://localhost 例外）。 */
+  allowedOrigins: z.array(z.string().trim().max(200)
+    .regex(/^https:\/\/[a-z0-9.-]+(:\d+)?$|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i,
+      "白名单请填完整 origin，如 https://www.example.com")).max(20).default([]),
 });
 const embedSchema = embedInnerSchema.default({
   style: "circle", position: "bottom-right", color: "",
   label: "在线客服", offsetX: 20, offsetY: 20,
   proactiveDelaySec: 30, proactiveText: "您好，有什么可以帮您？",
+  allowedOrigins: [],
 });
 /* saveSettings 专用：旧客户端保存 embed 时不带主动邀请字段，保留原值
    不被默认值重置（与 embed 整体可选的保留逻辑同一口径）。 */
 const embedSaveSchema = embedInnerSchema.extend({
   proactiveDelaySec: z.number().int().min(0).max(600).optional(),
   proactiveText: z.string().trim().max(60).optional(),
+  allowedOrigins: embedInnerSchema.shape.allowedOrigins.optional(),
 });
 
 const settingsSchema = z.object({
@@ -254,7 +264,7 @@ const defaultSettings: Settings = {
   aiMode: "always",
   aiName: "AI 客服",
   widgetColor: "#2563eb",
-  embed: { style: "circle", position: "bottom-right", color: "", label: "在线客服", offsetX: 20, offsetY: 20, proactiveDelaySec: 30, proactiveText: "您好，有什么可以帮您？" },
+  embed: { style: "circle", position: "bottom-right", color: "", label: "在线客服", offsetX: 20, offsetY: 20, proactiveDelaySec: 30, proactiveText: "您好，有什么可以帮您？", allowedOrigins: [] },
   intentAutoTag: true,
   quickButtons: ["怎么退款？", "查一下物流", "转人工客服"],
   channels: [
@@ -574,14 +584,19 @@ async function verifyAccountPasswordHash(password: string, stored: string): Prom
 /* ================= 账号登录 / 会话 / 角色权限 =================
 密码 PBKDF2 加盐哈希存库；会话令牌随机生成、库里只存 SHA-256 哈希；
 输错 5 次锁定 15 分钟（按账号计数，成功登录清零）；
-默认管理员 admin / admin123456，首次登录强制改密码；
+v2.7.3 起不再内置公开默认口令（旧版 admin/admin123456 公网部署后
+主人首登前可被任何人抢先接管）：初始管理员密码取环境变量
+INITIAL_ADMIN_PASSWORD（至少 10 位，部署时由主人设定）；未设则随机
+生成 20 位并写入数据目录 initial-admin-password.txt（0600）+ 服务
+日志打印一次，主人首登强制改密后应删除该文件。已有账号的部署
+不受影响（不重置任何现有密码）。
 普通客服只能接待对话、处理工单、看自己的数据，管理员管全部。 */
 const DEFAULT_ADMIN_USERNAME = "admin";
-const DEFAULT_ADMIN_PASSWORD = "admin123456";
 const MAX_FAILED_ATTEMPTS = 5;
 const LOCK_MINUTES = 15;
-const SESSION_DAYS_REMEMBER = 30;
+const SESSION_DAYS_REMEMBER = 7; // v2.7.3：记住登录 30 天→7 天，缩小令牌泄露窗口
 const SESSION_DAYS_DEFAULT = 1;
+const unknownLoginFails = new Map<string, { count: number; at: number; lockedUntil: number }>();
 const CODE_TTL_MINUTES = 10;
 const CODE_MAX_ATTEMPTS = 5;
 const sessionTokenField = z.string().max(200).default("");
@@ -622,11 +637,24 @@ const db = ctx.db<typeof schema>();
 const existing = await db.select({ id: schema.accounts.id}).from(schema.accounts).limit(1);
 if (existing.length > 0) { defaultAdminEnsured = true; return; }
 const s = await loadSettings(ctx);
+/* v2.7.3 H1：初始密码不再是公开默认值。env 设定优先（太短直接
+   拒绝建号并报错，避免主人误设弱口令还以为生效）；未设则随机
+   生成并落盘 0600 + 日志打印一次，只有能看服务器文件/日志的
+   主人拿得到。 */
+const envPw = (process.env.INITIAL_ADMIN_PASSWORD || "").trim();
+if (envPw && envPw.length < 10) {
+  throw new Error("INITIAL_ADMIN_PASSWORD 至少 10 位，请改强口令后重启");
+}
+const initialPw = envPw || (() => {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+  const bytes = crypto.getRandomValues(new Uint8Array(20));
+  return [...bytes].map((b) => alphabet[b % alphabet.length]).join("");
+})();
 await db.insert(schema.accounts).values({
 username: DEFAULT_ADMIN_USERNAME,
 name: "管理员",
 role: "admin",
-passwordHash: await hashAccountPassword(DEFAULT_ADMIN_PASSWORD),
+passwordHash: await hashAccountPassword(initialPw),
 mustChangePassword: 1,
 enabled: 1,
 agentName: s.agents[0]?.name?? "管理员",
@@ -634,6 +662,17 @@ agentName: s.agents[0]?.name?? "管理员",
 phone: s.accountPhone,
 email: s.accountEmail,
 });
+if (!envPw) {
+  const dataDir = resolve(process.env.DATA_DIR || "./data");
+  const pwFile = join(dataDir, "initial-admin-password.txt");
+  try {
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(pwFile, `admin\n${initialPw}\n`, { mode: 0o600 });
+  } catch { /* 落盘失败仍靠日志 */ }
+  console.log(`[聚众客服] 初始管理员已创建：admin / ${initialPw}（已写入 ${pwFile}，首次登录强制改密，改完请删除该文件）`);
+} else {
+  console.log("[聚众客服] 初始管理员已创建（密码取自 INITIAL_ADMIN_PASSWORD），首次登录强制改密");
+}
 defaultAdminEnsured = true;
 }
 async function findAccountByLogin(ctx: Ctx, login: string): Promise<AccountRow | null> {
@@ -915,11 +954,11 @@ if (attempts >= MAX_FAILED_ATTEMPTS) {
 await db.update(schema.accounts).set({
 failedAttempts: 0, lockedUntil: new Date(Date.now() + LOCK_MINUTES * 60000), updatedAt: new Date(),
 }).where(eq(schema.accounts.id, account.id));
-return `密码错误次数过多，账号已锁定 ${LOCK_MINUTES} 分钟，请稍后再试`;
+return `尝试次数过多，请 ${LOCK_MINUTES} 分钟后再试`;
 }
 await db.update(schema.accounts).set({ failedAttempts: attempts, updatedAt: new Date()})
 .where(eq(schema.accounts.id, account.id));
-return `账号或密码不正确，还可尝试 ${MAX_FAILED_ATTEMPTS - attempts} 次`;
+return "账号或密码不正确，请检查后重试";
 }
 /* 登录成功收尾：清失败计数、查坐席、发会话。坐席满且非管理员时不发会话。 */
 async function finishLogin(ctx: Ctx, account: AccountRow, remember: boolean) {
@@ -1916,6 +1955,11 @@ function isPrivateIp(ip: string): boolean {
       if (groups.slice(0, 6).every((g) => g === 0)) {
         return isPrivateIp(embedded); // ::a.b.c.d 兼容形式
       }
+      if (groups[0] === 0x2001 && groups[1] === 0x0db8) return true; // 文档段
+      if (groups[0] === 0x2002) { // 6to4 内嵌 IPv4 在第 2-3 组
+        return isPrivateIp(`${groups[1]! >> 8}.${groups[1]! & 255}.${groups[2]! >> 8}.${groups[2]! & 255}`);
+      }
+      if (groups[0] === 0x2001 && groups[1] === 0x0000) return true; // Teredo 隧道
       return false;
     }
     return true; // 解析不了的 IPv6 按不安全处理
@@ -1924,11 +1968,15 @@ function isPrivateIp(ip: string): boolean {
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
     return true; // 解析不了的地址按不安全处理
   }
-  const [a, b] = parts as [number, number, number, number];
+  const [a, b, c] = parts as [number, number, number, number];
   return a === 0 || a === 10 || a === 127
     || (a === 169 && b === 254) // 链路本地/云元数据
     || (a === 172 && b >= 16 && b <= 31)
     || (a === 192 && b === 168)
+    || (a === 192 && b === 0 && c === 0) // 192.0.0.0/24 IETF 特殊用途
+    || (a === 192 && b === 0 && c === 2) // TEST-NET-1
+    || (a === 198 && b === 51 && c === 100) // TEST-NET-2
+    || (a === 203 && b === 0 && c === 113) // TEST-NET-3
     || (a === 100 && b >= 64 && b <= 127) // CGNAT
     || (a === 198 && (b === 18 || b === 19)) // 基准测试段
     || a >= 224; // 组播/保留
@@ -1938,6 +1986,7 @@ function isPrivateHostLiteral(host: string): boolean {
   if (h === "localhost" || h.endsWith(".local") || h.endsWith(".internal")
     || h.endsWith(".localhost")) return true;
   if (/^[0-9.]+$/.test(h) || h.includes(":")) return isPrivateIp(h);
+  if (/^(0x[0-9a-f]+|\d+)$/.test(h)) return true; // 整数形式 IP 字面量一律拒
   return false;
 }
 async function assertPublicHost(url: URL): Promise<void> {
@@ -2739,6 +2788,17 @@ function assertCanAccept(s: Settings) {
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
 const CURRENT_VERSION_DATE = "2026-12-14";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "2.7.3", date: "2026-12-14",
+    notes: [
+      "高危修复：取消公开默认管理员口令——全新部署初始密码取环境变量 INITIAL_ADMIN_PASSWORD，未设则随机生成写入数据目录 initial-admin-password.txt 并打印日志，公网部署不再能被抢先接管（已有账号不受影响）",
+      "健康检查脱敏：/health 公开只回 ok/version/uptime，DB/磁盘/备份/AI 配额细项须管理员会话或 HEALTH_DETAIL_TOKEN 才下发",
+      "普通客服设置脱敏：getSettings 对非管理员不再下发 AI 工具地址、验证码/更新服务地址、第三方 AppId、支付商户号、授权客户信息与全体客户会员等级",
+      "嵌入域名白名单：设置「网站嵌入」可填 allowedOrigins，填了访客窗只允许这些站点 iframe 嵌入（空=兼容旧部署任意站点）",
+      "防枚举与防刷：登录账号不存在/停用与密码错同文案；验证码账号存在与否同回「已发送」且频控按手机号/邮箱全用途合计加每日上限；访客建会话等敏感动作限流收紧",
+      "记住登录有效期 30 天缩短为 7 天；SSRF 补齐 TEST-NET/6to4/Teredo/整数 IP 等绕过段",
+    ],
+  },
   {
     version: "2.7.2", date: "2026-12-14",
     notes: ["全面审计修复：中文输入法选词回车不再误发、请求30秒超时、页面错误边界防白屏、允许缩放、微信登录state改强随机、版本号全仓同步"],
@@ -4258,8 +4318,26 @@ export const Actions = {
     async handler(ctx, args) {
       await ensureDefaultAdmin(ctx);
       const account = await findAccountByLogin(ctx, args.account);
-      if (!account) return { ok: false, sessionToken: "", user: null, message: "账号不存在，请检查后重试，或先注册", seatFull: false };
-      if (account.enabled !== 1) return { ok: false, sessionToken: "", user: null, message: "账号已被停用，请联系管理员", seatFull: false };
+      // v2.7.3 防账号枚举：不存在/停用与密码错同文案，不泄露账号是否存在
+      if (!account || account.enabled !== 1) {
+        // 不存在账号也走同样的失败计数/锁定节奏，防靠锁定差异枚举
+        const key = args.account.trim().toLowerCase();
+        const now = Date.now();
+        const rec = unknownLoginFails.get(key);
+        if (rec && rec.lockedUntil > now) {
+          return { ok: false, sessionToken: "", user: null, message: `尝试次数过多，请 ${LOCK_MINUTES} 分钟后再试`, seatFull: false };
+        }
+        const count = (rec && now - rec.at < LOCK_MINUTES * 60000 ? rec.count : 0) + 1;
+        unknownLoginFails.set(key, {
+          count, at: now,
+          lockedUntil: count >= MAX_FAILED_ATTEMPTS ? now + LOCK_MINUTES * 60000 : 0,
+        });
+        if (unknownLoginFails.size > 10000) unknownLoginFails.clear();
+        return { ok: false, sessionToken: "", user: null,
+          message: count >= MAX_FAILED_ATTEMPTS
+            ? `尝试次数过多，请 ${LOCK_MINUTES} 分钟后再试`
+            : "账号或密码不正确，请检查后重试", seatFull: false };
+      }
       try { assertLoginNotLocked(account); }
       catch (e) { return { ok: false, sessionToken: "", user: null, message: e instanceof Error ? e.message : "账号已锁定", seatFull: false }; }
       if (!(await verifyAccountPasswordHash(args.password, account.passwordHash))) {
@@ -4343,19 +4421,29 @@ export const Actions = {
         };
       }
       const existing = await findAccountByLogin(ctx, target);
-      if (args.purpose === "register" && existing) throw new Error("该手机号/邮箱已注册，请直接登录");
-      if (args.purpose !== "register" && !existing) throw new Error("未找到该手机号/邮箱绑定的账号");
-      if (existing && existing.enabled !== 1) throw new Error("账号已被停用，请联系管理员");
+      /* v2.7.3 防枚举：账号存在与否回同一句「已发送」；不该发的情况
+         （login/reset 无账号、register 已注册、账号停用）静默不发，
+         不再靠报错文案探出手机号/邮箱是否注册。 */
+      const shouldSend = args.purpose === "register"
+        ? !existing
+        : Boolean(existing && existing.enabled === 1);
+      if (!shouldSend) {
+        return { ok: true, configured: true, message: `验证码已发送，${CODE_TTL_MINUTES} 分钟内有效` };
+      }
       const db = ctx.db<typeof schema>();
-      const recent = (await db.select().from(schema.verificationCodes)
-        .where(eq(schema.verificationCodes.target, target)).orderBy(desc(schema.verificationCodes.id)).limit(20))
-        .filter((r) => r.purpose === args.purpose);
-      const last = recent[0];
+      // 频控按 target 全部 purpose 合计，防换 purpose 绕过 60 秒/每小时上限刷短信
+      const recentAll = await db.select().from(schema.verificationCodes)
+        .where(eq(schema.verificationCodes.target, target)).orderBy(desc(schema.verificationCodes.id)).limit(30);
+      const recent = recentAll.filter((r) => r.purpose === args.purpose);
+      const last = recentAll[0];
       if (last && Date.now() - last.createdAt.getTime() < 60000) {
         throw new Error("验证码发送太频繁，请 60 秒后再试");
       }
-      if (recent.filter((r) => Date.now() - r.createdAt.getTime() < 3600000).length >= 5) {
+      if (recentAll.filter((r) => Date.now() - r.createdAt.getTime() < 3600000).length >= 5) {
         throw new Error("验证码发送次数过多，请 1 小时后再试");
+      }
+      if (recentAll.filter((r) => Date.now() - r.createdAt.getTime() < 86400000).length >= 10) {
+        throw new Error("验证码发送次数过多，请明天再试");
       }
       // 新码作废旧码
       for (const r of recent) {
@@ -4850,10 +4938,27 @@ export const Actions = {
       for (const [name, key] of Object.entries(s.avatarOverrides)) {
         try { avatarUrls[name] = await ctx.blobs.getUrl(key); } catch { /* 头像文件缺失时前端回落默认照片 */ }
       }
+      const isAdmin = authUser.role === "admin";
       return { settings: {
         ...s,
+        /* v2.7.3 普通客服只拿接待所需字段：AI 工具地址、验证码/更新
+           服务地址、第三方 AppId、支付商户号、授权客户/域名、全体
+           客户会员等级、他人坐席账号一律不下发（管理员照常）。 */
+        ...(isAdmin ? {} : {
+          httpTools: [],
+          wechatAppId: "", wechatRedirectUri: "",
+          qqAppId: "", qqRedirectUri: "",
+          updateServerUrl: "", updateInstanceId: "", updateBlacklist: [],
+          verifySmsUrl: "", verifySmsTemplateId: "", verifySmsSignName: "",
+          verifyEmailUrl: "", verifyEmailFrom: "",
+          memberLevels: {}, avatarOverrides: {},
+          agents: s.agents.map((a) => ({
+            ...a, account: a.name === authUser.agentName ? a.account : "",
+          })),
+          licence: { ...s.licence, customer: "", domain: "", licenceId: "" },
+        }),
         licenceCode: "", hasLicenceCode: Boolean(s.licenceCode),
-        httpTools: s.httpTools.map((t) => ({ ...t, authValue: "", hasAuth: Boolean(t.authValue) })),
+        httpTools: isAdmin ? s.httpTools.map((t) => ({ ...t, authValue: "", hasAuth: Boolean(t.authValue) })) : [],
         wechatAppSecret: "", hasWechatSecret: Boolean(s.wechatAppSecret),
         qqAppKey: "", hasQqAppKey: Boolean(s.qqAppKey),
         // 验证码发送服务 token 只存服务端，回读只给是否已配置标记
@@ -4871,6 +4976,7 @@ export const Actions = {
             payApiKey: "", hasPayApiKey: Boolean(pay.apiKey),
           };
         })()),
+        ...(isAdmin ? {} : { payMerchantId: "", hasPayApiKey: false }),
         avatarUrls,
       } };
     },
@@ -4901,6 +5007,7 @@ export const Actions = {
           ...args.settings.embed,
           proactiveDelaySec: args.settings.embed.proactiveDelaySec ?? prev.embed.proactiveDelaySec,
           proactiveText: args.settings.embed.proactiveText ?? prev.embed.proactiveText,
+          allowedOrigins: args.settings.embed.allowedOrigins ?? prev.embed.allowedOrigins,
         } : prev.embed,
         intentAutoTag: args.settings.intentAutoTag ?? prev.intentAutoTag,
         hasWechatSecret: false,

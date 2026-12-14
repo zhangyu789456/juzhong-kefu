@@ -12,11 +12,11 @@ check("postMessage 限当前会话", app.includes("d.conversationId === selected
 check("前端无默认密码提示", !app.includes("defaultPasswordActive"));
 const dataDir=mkdtempSync(join(tmpdir(),"juzhong-v241-")); const port=35000+Math.floor(Math.random()*400);
 const base=`http://127.0.0.1:${port}`;
-const proc=Bun.spawn(["bun",join(ROOT,"server.bundle.mjs")],{cwd:ROOT,env:{...process.env,PORT:String(port),HOST:"127.0.0.1",DATA_DIR:dataDir},stdout:"pipe",stderr:"pipe"});
+const proc=Bun.spawn(["bun",join(ROOT,"server.bundle.mjs")],{cwd:ROOT,env: { ...process.env, INITIAL_ADMIN_PASSWORD: "admin123456", HEALTH_DETAIL_TOKEN: "test-health-token",PORT:String(port),HOST:"127.0.0.1",DATA_DIR:dataDir},stdout:"pipe",stderr:"pipe"});
 for(const s of [proc.stdout,proc.stderr]) void (async()=>{const r=s.getReader();for(;;){const{done}=await r.read();if(done)break;}})();
 async function action(name,args={}){const r=await fetch(`${base}/actions`,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({action:name,args})});return{status:r.status,body:await r.json().catch(()=>({}))};}
 try{
- let health=null; for(let i=0;i<100&&!health;i++){try{const r=await fetch(`${base}/health`);if(r.ok)health=await r.json();}catch{} if(!health)await Bun.sleep(200);}
+ let health=null; for(let i=0;i<100&&!health;i++){try{const r=await fetch(`${base}/health`, { headers: { "x-health-token": "test-health-token" } });if(r.ok)health=await r.json();}catch{} if(!health)await Bun.sleep(200);}
  check("health 版本与 package.json 一致",health?.version===JSON.parse(readFileSync(join(ROOT,"package.json"),"utf8")).version,JSON.stringify(health));
  const home=await fetch(`${base}/`);
  check("X-Frame-Options SAMEORIGIN",home.headers.get("x-frame-options")==="SAMEORIGIN",home.headers.get("x-frame-options"));

@@ -11324,6 +11324,18 @@ function EmbedSettings({ form, setForm, toast, header }: {
                 onChange={(ev) => patch({ proactiveText: ev.target.value })} placeholder="您好，有什么可以帮您？" />
             </Field>
           </div>
+          <Field label="允许嵌入的站点域名白名单（一行一个，留空=任意站点）">
+            <textarea aria-label="嵌入域名白名单" className={inputCls} rows={3}
+              value={(e.allowedOrigins ?? []).join("\n")}
+              onChange={(ev) => patch({
+                allowedOrigins: ev.target.value.split(/\s+/).map((s) => s.trim()).filter(Boolean).slice(0, 20),
+              })}
+              placeholder={"https://www.example.com\nhttps://shop.example.com"} />
+          </Field>
+          <p className="text-xs leading-relaxed text-[var(--dim)]">
+            填了白名单后，只有这些站点能把客服窗嵌进页面，其他站点框入会被浏览器拦截，
+            防冒充客服；客户站点域名变更时记得同步更新。格式为完整 origin（协议+域名，不带路径）。
+          </p>
           <p className="text-xs leading-relaxed text-[var(--dim)]">
             对话框宽 380px、高最高 600px、圆角 18px；屏幕宽 ≤640px 时展开全屏。
             渠道 ID 在「基础与聊天窗口」里改，改完重新复制代码。

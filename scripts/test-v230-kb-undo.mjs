@@ -27,7 +27,7 @@ let proc = null;
 function spawnServer() {
   proc = Bun.spawn(["bun", join(ROOT, "server.bundle.mjs")], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", DATA_DIR: dataDir },
+    env: { ...process.env, INITIAL_ADMIN_PASSWORD: "admin123456", HEALTH_DETAIL_TOKEN: "test-health-token", PORT: String(port), HOST: "127.0.0.1", DATA_DIR: dataDir },
     stdout: "pipe", stderr: "pipe",
   });
   for (const stream of [proc.stdout, proc.stderr]) {
@@ -48,7 +48,7 @@ async function waitHealth() {
   const deadline = Date.now() + 20000;
   for (;;) {
     try {
-      const r = await fetch(`${base}/health`);
+      const r = await fetch(`${base}/health`, { headers: { "x-health-token": "test-health-token" } });
       if (r.ok) return await r.json();
     } catch { /* 未起来 */ }
     if (Date.now() > deadline) throw new Error("服务启动超时");

@@ -38,7 +38,7 @@ async function startServer(env = {}) {
   const port = ++portSeq;
   const proc = Bun.spawn(["bun", join(ROOT, "server.bundle.mjs")], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", ...env },
+    env: { ...process.env, INITIAL_ADMIN_PASSWORD: "admin123456", HEALTH_DETAIL_TOKEN: "test-health-token", PORT: String(port), HOST: "127.0.0.1", ...env },
     stdout: "pipe", stderr: "pipe",
   });
   let log = "";
@@ -56,7 +56,7 @@ async function startServer(env = {}) {
   const deadline = Date.now() + 20000;
   for (;;) {
     try {
-      const r = await fetch(`${base}/health`);
+      const r = await fetch(`${base}/health`, { headers: { "x-health-token": "test-health-token" } });
       if (r.ok) break;
     } catch { /* 未起来 */ }
     if (Date.now() > deadline) throw new Error(`服务启动超时\n${log}`);
@@ -391,7 +391,7 @@ async function phaseFunctional() {
     DATA_DIR: dir, BACKUP_ENABLED: "false", SSE_ENABLED: "true",
   });
   try {
-    const health = await (await fetch(`${srv.base}/health`)).json();
+    const health = await (await fetch(`${srv.base}/health`, { headers: { "x-health-token": "test-health-token" } })).json();
     check("health 迁移数 >=25 / 备份 blobs 默认开 / 异地未配置如实关闭",
       health.db.migrations >= 25 && health.backup.blobs.enabled === true
       && health.backup.remote.configured === false,
@@ -615,7 +615,7 @@ async function phaseBackup() {
     const deadline = Date.now() + 40000;
     let health = null;
     for (;;) {
-      health = await (await fetch(`${srv.base}/health`)).json();
+      health = await (await fetch(`${srv.base}/health`, { headers: { "x-health-token": "test-health-token" } })).json();
       if (health.backup.retained >= 1 && health.backup.blobs.retained >= 1
         && health.backup.remote.lastUploadKey
         && health.backup.remote.blobs.lastUploadKey) break;
@@ -655,7 +655,7 @@ async function phaseBackup() {
       new TextDecoder().decode(untar.stderr));
     const srv2 = await startServer({ DATA_DIR: dir2, BACKUP_ENABLED: "false" });
     try {
-      const h2 = await (await fetch(`${srv2.base}/health`)).json();
+      const h2 = await (await fetch(`${srv2.base}/health`, { headers: { "x-health-token": "test-health-token" } })).json();
       check("恢复后 health 正常", h2.ok === true);
       const admin2 = await loginAdmin(srv2.base);
       check("恢复后可登录（数据不丢）", Boolean(admin2));
@@ -695,7 +695,7 @@ async function phaseUpgrade() {
   } finally { await srv.stop(); }
   srv = await startServer({ DATA_DIR: dir, BACKUP_ENABLED: "false" });
   try {
-    const health = await (await fetch(`${srv.base}/health`)).json();
+    const health = await (await fetch(`${srv.base}/health`, { headers: { "x-health-token": "test-health-token" } })).json();
     check("升级后迁移补齐", health.db.migrations >= 25,
       JSON.stringify(health.db));
     const admin = await loginAdmin(srv.base);

@@ -36,7 +36,7 @@ const dir = mkdtempSync(join(tmpdir(), "juzhong-licence-test-"));
 const port = 33500 + Math.floor(Math.random() * 400);
 const proc = Bun.spawn(["bun", join(ROOT, "server.bundle.mjs")], {
   cwd: ROOT,
-  env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", DATA_DIR: dir, BACKUP_ENABLED: "false" },
+  env: { ...process.env, INITIAL_ADMIN_PASSWORD: "admin123456", HEALTH_DETAIL_TOKEN: "test-health-token", PORT: String(port), HOST: "127.0.0.1", DATA_DIR: dir, BACKUP_ENABLED: "false" },
   stdout: "pipe", stderr: "pipe",
 });
 const base = `http://127.0.0.1:${port}`;
@@ -50,11 +50,11 @@ async function action(name, args = {}, headers = {}) {
 }
 try {
   for (let i = 0; ; i++) {
-    try { if ((await fetch(`${base}/health`)).ok) break; } catch { /* 等启动 */ }
+    try { if ((await fetch(`${base}/health`, { headers: { "x-health-token": "test-health-token" } })).ok) break; } catch { /* 等启动 */ }
     if (i > 100) throw new Error("服务启动超时");
     await Bun.sleep(200);
   }
-  const health = await (await fetch(`${base}/health`)).json();
+  const health = await (await fetch(`${base}/health`, { headers: { "x-health-token": "test-health-token" } })).json();
   check("health 版本与 package.json 一致", health.version === JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version, JSON.stringify(health));
   const login = await action("login", { account: "admin", password: "admin123456" });
   const admin = login.data.sessionToken;

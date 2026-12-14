@@ -27,7 +27,7 @@ let proc = null;
 function startServer() {
   proc = Bun.spawn(["bun", join(ROOT, "server.bundle.mjs")], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", DATA_DIR: dataDir },
+    env: { ...process.env, INITIAL_ADMIN_PASSWORD: "admin123456", HEALTH_DETAIL_TOKEN: "test-health-token", PORT: String(port), HOST: "127.0.0.1", DATA_DIR: dataDir },
     stdout: "pipe", stderr: "pipe",
   });
   for (const s of [proc.stdout, proc.stderr]) void (async () => {
@@ -43,7 +43,7 @@ async function stopServer() {
 }
 async function waitHealth() {
   for (let i = 0; i < 100; i++) {
-    try { const r = await fetch(`${base}/health`); if (r.ok) return await r.json(); } catch {}
+    try { const r = await fetch(`${base}/health`, { headers: { "x-health-token": "test-health-token" } }); if (r.ok) return await r.json(); } catch {}
     await Bun.sleep(200);
   }
   return null;
@@ -61,7 +61,7 @@ const splitTags = (t) => String(t || "").split(/[,，、\s]+/).filter(Boolean);
 try {
   startServer();
   const health = await waitHealth();
-  check("health version=2.7.0", health?.version === "2.7.2", JSON.stringify(health?.version));
+  check("health version=2.7.0", health?.version === "2.7.3", JSON.stringify(health?.version));
 
   // embed.js 默认烘焙 + 主动邀请逻辑
   const embedJs = await (await fetch(`${base}/embed.js`)).text();
@@ -218,7 +218,7 @@ try {
   }
   startServer();
   const health2 = await waitHealth();
-  check("旧 settings 重启 health 2.7.0", health2?.version === "2.7.2");
+  check("旧 settings 重启 health 2.7.0", health2?.version === "2.7.3");
   const login2 = await action("login", { account: "admin", password: "TestPass123!" });
   const admin2 = login2.body.data?.sessionToken || "";
   check("重启后管理员登录", Boolean(admin2), JSON.stringify(login2.body).slice(0, 200));

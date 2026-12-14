@@ -24,7 +24,7 @@ let proc = null;
 function startServer(dir) {
   proc = Bun.spawn(["bun", join(ROOT, "server.bundle.mjs")], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", DATA_DIR: dir },
+    env: { ...process.env, INITIAL_ADMIN_PASSWORD: "admin123456", HEALTH_DETAIL_TOKEN: "test-health-token", PORT: String(port), HOST: "127.0.0.1", DATA_DIR: dir },
     stdout: "pipe", stderr: "pipe",
   });
   for (const s of [proc.stdout, proc.stderr]) void (async () => {
@@ -40,7 +40,7 @@ async function stopServer() {
 }
 async function waitHealth() {
   for (let i = 0; i < 100; i++) {
-    try { const r = await fetch(`${base}/health`); if (r.ok) return await r.json(); } catch {}
+    try { const r = await fetch(`${base}/health`, { headers: { "x-health-token": "test-health-token" } }); if (r.ok) return await r.json(); } catch {}
     await Bun.sleep(200);
   }
   return null;
@@ -58,7 +58,7 @@ const sha256 = (f) => createHash("sha256").update(readFileSync(f)).digest("hex")
 try {
   startServer(dataDir);
   const health = await waitHealth();
-  check("全新安装 health version=2.7.0", health?.version === "2.7.2", JSON.stringify(health?.version));
+  check("全新安装 health version=2.7.0", health?.version === "2.7.3", JSON.stringify(health?.version));
   check("health 明示主密钥不在备份内",
     health?.backup?.masterKey?.includedInBackup === false
     && health?.backup?.masterKey?.present === true, JSON.stringify(health?.backup?.masterKey));
@@ -120,7 +120,7 @@ try {
   const manifestPath = join(backupDir, bkBody.manifest || "");
   check("清单文件存在", Boolean(bkBody.manifest) && existsSync(manifestPath));
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-  check("清单版本/主密钥标记", manifest.version === "2.7.2" && manifest.masterKeyIncluded === false);
+  check("清单版本/主密钥标记", manifest.version === "2.7.3" && manifest.masterKeyIncluded === false);
   check("清单含数据库与 blobs 包", manifest.files?.length === 2
     && manifest.files.some((f) => f.name.endsWith(".db"))
     && manifest.files.some((f) => f.name.endsWith(".tar.gz")),
@@ -152,7 +152,7 @@ try {
 
   startServer(restoreDir);
   const health2 = await waitHealth();
-  check("恢复后 health 2.7.0", health2?.version === "2.7.2");
+  check("恢复后 health 2.7.0", health2?.version === "2.7.3");
   const login2 = await action("login", { account: "admin", password: "DeliveryPass123!" });
   const admin2 = login2.body.data?.sessionToken || "";
   check("恢复后新密码登录", Boolean(admin2), JSON.stringify(login2.body).slice(0, 200));

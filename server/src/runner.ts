@@ -105,9 +105,9 @@ const ACTION_TIMEOUT_MS = envInt("ACTION_TIMEOUT_MS", 60000, 1000, 600000);
 const BODY_READ_TIMEOUT_MS = envInt("BODY_READ_TIMEOUT_MS", 30000, 1000, 300000);
 const SOCKET_IDLE_TIMEOUT_SEC = envInt("SOCKET_IDLE_TIMEOUT_SEC", 60, 5, 255);
 const RATE_GENERAL = envInt("RATE_LIMIT_GENERAL_PER_MIN", 3000, 0, 1000000);
-const RATE_AUTH = envInt("RATE_LIMIT_AUTH_PER_MIN", 60, 0, 1000000);
+const RATE_AUTH = envInt("RATE_LIMIT_AUTH_PER_MIN", 30, 0, 1000000); // v2.7.3 收紧
 const RATE_VISITOR = envInt("RATE_LIMIT_VISITOR_PER_MIN", 3000, 0, 1000000);
-const RATE_VISITOR_SENSITIVE = envInt("RATE_LIMIT_VISITOR_SENSITIVE_PER_MIN", 120, 0, 1000000);
+const RATE_VISITOR_SENSITIVE = envInt("RATE_LIMIT_VISITOR_SENSITIVE_PER_MIN", 30, 0, 1000000); // v2.7.3 建会话防刷收紧
 const BACKUP_ENABLED = envBool("BACKUP_ENABLED", true);
 const BACKUP_INTERVAL_HOURS = envInt("BACKUP_INTERVAL_HOURS", 24, 1, 24 * 30);
 const BACKUP_KEEP = envInt("BACKUP_KEEP", 7, 1, 365);
@@ -1090,6 +1090,24 @@ function healthBody() {
   };
 }
 
+/* 管理员会话判定（令牌哈希查库+角色+未改初始密码不放行）：
+   /health 细项与 /admin/backup 共用。 */
+function isAdminSession(req: Request): boolean {
+  const token = req.headers.get("x-session-token") ?? "";
+  if (!token) return false;
+  try {
+    const id = createHash("sha256").update(token).digest("hex");
+    const row = sqlite.query(
+      `SELECT a.role AS role, a.enabled AS enabled,
+              a.must_change_password AS mustChange
+       FROM sessions s JOIN accounts a ON a.id = s.account_id
+       WHERE s.id = ? AND s.expires_at > ?`).get(id, Date.now()) as
+      { role: string; enabled: number; mustChange: number } | null;
+    return Boolean(row && row.role === "admin" && row.enabled === 1
+      && row.mustChange === 0);
+  } catch { return false; }
+}
+
 // ---------- HTTP 服务 ----------
 const server = Bun.serve({
   port: PORT,
@@ -1104,7 +1122,17 @@ const server = Bun.serve({
 
     if (path === "/health") {
       const body = healthBody();
-      return Response.json(body, { status: body.ok ? 200 : 503, headers: SECURITY_HEADERS });
+      /* v2.7.3 健康检查脱敏：公开探活只回 ok/version/uptime（DB 大小、
+         磁盘、备份、AI 用量、锁队列等运维细项不再裸奔）。细项须带
+         管理员会话令牌（x-session-token）或运维令牌
+         （x-health-token = 环境变量 HEALTH_DETAIL_TOKEN）。 */
+      const detailToken = process.env.HEALTH_DETAIL_TOKEN || "";
+      const wantDetail = (detailToken
+          && req.headers.get("x-health-token") === detailToken)
+        || isAdminSession(req);
+      const out = wantDetail ? body
+        : { ok: body.ok, version: body.version, uptimeSeconds: body.uptimeSeconds };
+      return Response.json(out, { status: body.ok ? 200 : 503, headers: SECURITY_HEADERS });
     }
 
     if (path === "/admin/backup") {
@@ -1115,21 +1143,7 @@ const server = Bun.serve({
         return Response.json({ error: "请用 POST 触发备份" },
           { status: 405, headers: SECURITY_HEADERS });
       }
-      const token = req.headers.get("x-session-token") ?? "";
-      let isAdmin = false;
-      if (token) {
-        try {
-          const id = createHash("sha256").update(token).digest("hex");
-          const row = sqlite.query(
-            `SELECT a.role AS role, a.enabled AS enabled,
-                    a.must_change_password AS mustChange
-             FROM sessions s JOIN accounts a ON a.id = s.account_id
-             WHERE s.id = ? AND s.expires_at > ?`).get(id, Date.now()) as
-            { role: string; enabled: number; mustChange: number } | null;
-          isAdmin = Boolean(row && row.role === "admin" && row.enabled === 1
-            && row.mustChange === 0);
-        } catch { isAdmin = false; }
-      }
+      const isAdmin = isAdminSession(req);
       if (!isAdmin) {
         return Response.json({ error: "需要管理员登录会话" },
           { status: 401, headers: SECURITY_HEADERS });
@@ -1340,9 +1354,27 @@ const server = Bun.serve({
     if (path === "/" && url.searchParams.get("juzhong-embed") === "1") {
       const index = join(PUBLIC_DIR, "index.html");
       if (existsSync(index)) {
+        /* v2.7.3 嵌入域名白名单：后台填了 allowedOrigins 就只放行
+           这些 origin 框入访客窗；空=任意站点（兼容旧部署）。
+           白名单值在保存时已按 origin 格式校验，这里再过滤一遍防
+           旧数据/手改库注入 CSP。 */
+        let ancestors = "*";
+        try {
+          const row = sqlite.query("SELECT data FROM settings WHERE id = 1").get() as
+            { data: string } | null;
+          const list = row
+            ? (JSON.parse(row.data)?.embed?.allowedOrigins as unknown) : null;
+          if (Array.isArray(list) && list.length) {
+            const clean = list.filter((o): o is string => typeof o === "string"
+              && /^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(o)
+              || (typeof o === "string"
+                && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(o)));
+            ancestors = clean.length ? `'self' ${clean.join(" ")}` : "'self'";
+          }
+        } catch { ancestors = "'self'"; }
         return serveFile(index, false, {
           "x-frame-options": "",
-          "content-security-policy": "frame-ancestors *",
+          "content-security-policy": `frame-ancestors ${ancestors}`,
         });
       }
     }

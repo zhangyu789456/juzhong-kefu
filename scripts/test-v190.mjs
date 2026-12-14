@@ -40,7 +40,7 @@ async function startServer(env = {}) {
   const port = ++portSeq;
   const proc = Bun.spawn(["bun", join(ROOT, "server.bundle.mjs")], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", ...env },
+    env: { ...process.env, INITIAL_ADMIN_PASSWORD: "admin123456", HEALTH_DETAIL_TOKEN: "test-health-token", PORT: String(port), HOST: "127.0.0.1", ...env },
     stdout: "pipe", stderr: "pipe",
   });
   let log = "";
@@ -58,7 +58,7 @@ async function startServer(env = {}) {
   const deadline = Date.now() + 20000;
   for (;;) {
     try {
-      const r = await fetch(`${base}/health`);
+      const r = await fetch(`${base}/health`, { headers: { "x-health-token": "test-health-token" } });
       if (r.ok) break;
     } catch { /* 未起来 */ }
     if (Date.now() > deadline) throw new Error(`服务启动超时\n${log}`);
@@ -424,7 +424,7 @@ async function phaseFunctional() {
   const dir = mkdtempSync(join(tmpdir(), "jz190-fn-"));
   const srv = await startServer({ DATA_DIR: dir, BACKUP_ENABLED: "false" });
   try {
-    const health = await (await fetch(`${srv.base}/health`)).json();
+    const health = await (await fetch(`${srv.base}/health`, { headers: { "x-health-token": "test-health-token" } })).json();
     check("health 版本 ≥2.0.0 / 迁移 ≥23", health.version >= "2.0.0" && health.db.migrations >= 23,
       JSON.stringify(health.db));
     check("未配置异地同步如实关闭", health.backup.remote.configured === false);
@@ -580,7 +580,7 @@ async function waitHealth(base, pred, timeoutMs = 20000) {
   const deadline = Date.now() + timeoutMs;
   let health;
   while (Date.now() < deadline) {
-    health = await (await fetch(`${base}/health`)).json();
+    health = await (await fetch(`${base}/health`, { headers: { "x-health-token": "test-health-token" } })).json();
     if (pred(health)) return health;
     await Bun.sleep(300);
   }
@@ -650,7 +650,7 @@ async function phaseS3() {
   // 4) 配置不完整：启动报错退出
   const proc = Bun.spawn(["bun", join(ROOT, "server.bundle.mjs")], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(++portSeq), DATA_DIR: dir,
+    env: { ...process.env, INITIAL_ADMIN_PASSWORD: "admin123456", HEALTH_DETAIL_TOKEN: "test-health-token", PORT: String(++portSeq), DATA_DIR: dir,
       BACKUP_S3_ENDPOINT: "https://s3.example.com" },
     stdout: "pipe", stderr: "pipe",
   });
@@ -680,7 +680,7 @@ async function phaseUpgrade() {
   await srv.stop();
   srv = await startServer({ DATA_DIR: dir, BACKUP_ENABLED: "false" });
   try {
-    const health = await (await fetch(`${srv.base}/health`)).json();
+    const health = await (await fetch(`${srv.base}/health`, { headers: { "x-health-token": "test-health-token" } })).json();
     check("升级后迁移 ≥23 / 版本 ≥2.0.0",
       health.db.migrations >= 23 && health.version >= "2.0.0");
     const stats = await action(srv.base, "stats",

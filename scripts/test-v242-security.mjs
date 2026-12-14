@@ -26,7 +26,7 @@ const base = `http://127.0.0.1:${port}`;
 const PNG_1PX = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=";
 let proc = null;
 function startServer(extraEnv = {}) {
-  const env = { ...process.env, PORT: String(port), HOST: "127.0.0.1", DATA_DIR: dataDir };
+  const env = { ...process.env, INITIAL_ADMIN_PASSWORD: "admin123456", HEALTH_DETAIL_TOKEN: "test-health-token", PORT: String(port), HOST: "127.0.0.1", DATA_DIR: dataDir };
   for (const k of Object.keys(env)) if (k.startsWith("LLM_")) delete env[k];
   proc = Bun.spawn(["bun", join(ROOT, "server.bundle.mjs")],
     { cwd: ROOT, env: { ...env, ...extraEnv }, stdout: "pipe", stderr: "pipe" });
@@ -43,7 +43,7 @@ async function stopServer() {
 }
 async function waitHealth() {
   for (let i = 0; i < 100; i++) {
-    try { const r = await fetch(`${base}/health`); if (r.ok) return await r.json(); } catch {}
+    try { const r = await fetch(`${base}/health`, { headers: { "x-health-token": "test-health-token" } }); if (r.ok) return await r.json(); } catch {}
     await Bun.sleep(200);
   }
   return null;
@@ -62,7 +62,7 @@ function readDb() {
 try {
   startServer();
   const health = await waitHealth();
-  check("health 2.7.0", health?.version === "2.7.2", JSON.stringify(health?.version));
+  check("health 2.7.0", health?.version === "2.7.3", JSON.stringify(health?.version));
   check("health ai 配额字段", health?.ai?.dailyLimit === 5000 && health?.ai?.usedToday === 0, JSON.stringify(health?.ai));
 
   const login = await action("login", { account: "admin", password: "admin123456" });
@@ -168,7 +168,7 @@ try {
   };
   startServer(llmEnv);
   const health2 = await waitHealth();
-  check("标准版 health 正常", health2?.version === "2.7.2");
+  check("标准版 health 正常", health2?.version === "2.7.3");
   const login3 = await action("login", { account: "admin", password: "TestPass123!" });
   const admin3 = login3.body.data?.sessionToken || "";
   for (const [name, args] of [
@@ -188,7 +188,7 @@ try {
   const p3 = await action("polishReply", { sessionToken: admin3, text: "你好" });
   check("AI 配额内正常调用", p1.body.data?.polished === true && p2.body.data?.polished === true);
   check("AI 超每日配额降级不调用", p3.body.data?.polished === false && llmHits === 2, `hits=${llmHits}`);
-  const health3 = await (await fetch(`${base}/health`)).json();
+  const health3 = await (await fetch(`${base}/health`, { headers: { "x-health-token": "test-health-token" } })).json();
   check("health ai 用量=2/2", health3.ai.usedToday === 2 && health3.ai.dailyLimit === 2, JSON.stringify(health3.ai));
   // 重启不清零
   await stopServer(); startServer(llmEnv); await waitHealth();

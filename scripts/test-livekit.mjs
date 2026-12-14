@@ -23,7 +23,7 @@ async function runServer(extraEnv, fn) {
     return { status: r.status, body: await r.json().catch(() => ({})) };
   };
   try {
-    for (let i = 0; i < 100; i++) { try { const r = await fetch(`${base}/health`); if (r.ok) break; } catch {} await Bun.sleep(200); }
+    for (let i = 0; i < 100; i++) { try { const r = await fetch(`${base}/health`, { headers: { "x-health-token": "test-health-token" } }); if (r.ok) break; } catch {} await Bun.sleep(200); }
     const start = await action("visitorStart", { visitorName: "通话测试访客" });
     const convId = start.body.data.id, vt = start.body.data.visitorToken;
     const call = await action("startCall", { conversationId: convId, type: "voice", callerRole: "visitor", visitorToken: vt });
