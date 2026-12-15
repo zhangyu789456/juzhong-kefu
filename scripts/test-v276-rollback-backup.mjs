@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
-/** v2.7.6 回归：备份完整性校验/恢复演练接口（管理员鉴权、清单哈希、
+/** v2.7.7 回归：备份完整性校验/恢复演练接口（管理员鉴权、清单哈希、
     篡改检出、演练目录清理、health 记录）+ 在线更新回滚含数据库
-    （假更新服务签发坏新版 2.7.7 改库后健康检查失败，假 PM2 配合
+    （假更新服务签发坏新版 2.7.8 改库后健康检查失败，假 PM2 配合
     看护停服恢复：程序/migrations/数据库全部回到更新前，失败版库
     另存保留）。临时目录起服务，不碰生产数据。 */
 import {
@@ -66,14 +66,14 @@ for (const s of [procA.stdout, procA.stderr]) void (async () => {
   const r = s.getReader(); for (;;) { const { done } = await r.read(); if (done) break; }
 })();
 try {
-  const health = await waitHealth(baseA, "2.7.6");
-  check("health version 2.7.6", health?.version === "2.7.6", JSON.stringify(health));
+  const health = await waitHealth(baseA, "2.7.7");
+  check("health version 2.7.7", health?.version === "2.7.7", JSON.stringify(health));
   const action = makeAction(baseA);
   const admin = await adminLogin(action);
   check("管理员登录", Boolean(admin));
   const ver = await action("getVersionInfo", { sessionToken: admin });
-  check("版本历史首条 2.7.6",
-    ver.body.data?.currentVersion === "2.7.6" && ver.body.data?.history?.[0]?.version === "2.7.6",
+  check("版本历史首条 2.7.7",
+    ver.body.data?.currentVersion === "2.7.7" && ver.body.data?.history?.[0]?.version === "2.7.7",
     JSON.stringify(ver.body).slice(0, 200));
 
   const bk = await fetch(`${baseA}/admin/backup`, {
@@ -196,13 +196,13 @@ db.exec("INSERT INTO bad_marker_v277 VALUES ('bad')");
 db.query("INSERT INTO __migrations (name, applied_at) VALUES ('0030_fake.sql', ?) ON CONFLICT(name) DO NOTHING").run(Date.now());
 db.close();
 Bun.serve({ port: Number(process.env.PORT), hostname: "127.0.0.1",
-  fetch: () => Response.json({ ok: false, version: "2.7.7" }, { status: 500 }) });
+  fetch: () => Response.json({ ok: false, version: "2.7.8" }, { status: 500 }) });
 `;
 const migrationNames = readdirSync(join(deployRoot, "migrations"))
   .filter((f) => f.endsWith(".sql")).sort();
 const zip = makeZip([
   { name: "server.bundle.mjs", data: Buffer.from(brokenBundle) },
-  { name: "public/index.html", data: Buffer.from("<html>bad 2.7.7</html>") },
+  { name: "public/index.html", data: Buffer.from("<html>bad 2.7.8</html>") },
   ...migrationNames.map((n) => ({
     name: `migrations/${n}`, data: Buffer.from("-- fake migration\n"),
   })),
@@ -211,7 +211,7 @@ const zip = makeZip([
 const zipSha = createHash("sha256").update(zip).digest("hex");
 const { publicKey, privateKey } = generateKeyPairSync("ed25519");
 const publicPem = publicKey.export({ type: "spki", format: "pem" }).toString();
-const payload = ["juzhong-update-v1", "server", "2.7.7", "stable", "all",
+const payload = ["juzhong-update-v1", "server", "2.7.8", "stable", "all",
   zipSha, String(zip.length)].join("\n");
 const signature = sign(null, Buffer.from(payload, "utf8"), privateKey).toString("base64");
 const updateServer = Bun.serve({
@@ -220,7 +220,7 @@ const updateServer = Bun.serve({
     const url = new URL(req.url);
     if (url.pathname === "/api/updates/check") {
       return Response.json({
-        ok: true, updateAvailable: true, latestVersion: "2.7.7", changelog: ["坏版演练"],
+        ok: true, updateAvailable: true, latestVersion: "2.7.8", changelog: ["坏版演练"],
         forced: false, downloadUrl: "/pkg.zip", sha256: zipSha, size: zip.length,
         signature, keyId: "ed25519-1", channel: "stable",
       });
@@ -277,8 +277,8 @@ const pm2 = (cmd) => Bun.spawnSync([join(binDir, "pm2"), cmd, "juzhong-test"],
 
 try {
   pm2("restart");
-  const health = await waitHealth(baseB, "2.7.6");
-  check("部署布局服务启动 2.7.6", health?.version === "2.7.6", JSON.stringify(health));
+  const health = await waitHealth(baseB, "2.7.7");
+  check("部署布局服务启动 2.7.7", health?.version === "2.7.7", JSON.stringify(health));
   const action = makeAction(baseB);
   const admin = await adminLogin(action);
   check("部署布局管理员登录", Boolean(admin));
@@ -290,25 +290,25 @@ try {
     JSON.stringify(tx.body).slice(0, 200));
 
   const chk = await action("checkUpdate", { sessionToken: admin });
-  check("检查到坏新版 2.7.7", chk.body.data?.status === "update_available"
-    && chk.body.data?.latestVersion === "2.7.7", JSON.stringify(chk.body).slice(0, 300));
-  const applied = await action("applyUpdate", { sessionToken: admin, version: "2.7.7" });
+  check("检查到坏新版 2.7.8", chk.body.data?.status === "update_available"
+    && chk.body.data?.latestVersion === "2.7.8", JSON.stringify(chk.body).slice(0, 300));
+  const applied = await action("applyUpdate", { sessionToken: admin, version: "2.7.8" });
   check("安装坏新版被接受（将触发看护回滚）", applied.body.data?.ok === true,
     JSON.stringify(applied.body).slice(0, 300));
 
   // 等看护：3 次健康失败 -> 停服 -> 恢复程序/migrations/数据库 -> 重启旧版
   const updatesDir = join(dataDirB, "updates");
-  const failedRecord = join(updatesDir, "update-failed-2.7.7.json");
+  const failedRecord = join(updatesDir, "update-failed-2.7.8.json");
   let rolled = null;
   const deadline = Date.now() + 90000;
   while (Date.now() < deadline) {
     if (existsSync(failedRecord)) {
-      const h = await waitHealth(baseB, "2.7.6", 15000);
+      const h = await waitHealth(baseB, "2.7.7", 15000);
       if (h) { rolled = h; break; }
     }
     await sleep(1000);
   }
-  check("回滚后健康检查回到 2.7.6", rolled?.version === "2.7.6");
+  check("回滚后健康检查回到 2.7.7", rolled?.version === "2.7.7");
   const failedJson = existsSync(failedRecord)
     ? JSON.parse(readFileSync(failedRecord, "utf8")) : {};
   check("失败记录明示数据库已恢复", failedJson.dbRestored === true,
@@ -324,9 +324,9 @@ try {
     fdb.close();
     check("另存的失败版库含坏版改动", Boolean(bad));
   }
-  check("pending 标记已清理", !existsSync(join(updatesDir, "pending-2.7.7.json")));
+  check("pending 标记已清理", !existsSync(join(updatesDir, "pending-2.7.8.json")));
   check("新版迁移文件已删除", !existsSync(join(deployRoot, "migrations", "0030_fake.sql")));
-  const snapshotPath = join(updatesDir, "backup-2.7.6", "juzhong.db");
+  const snapshotPath = join(updatesDir, "backup-2.7.7", "juzhong.db");
   check("更新前数据库快照保留", existsSync(snapshotPath));
   if (existsSync(snapshotPath)) {
     const sdb = new Database(snapshotPath, { readonly: true });
@@ -355,5 +355,5 @@ try {
   await sleep(500);
   rmSync(deployRoot, { recursive: true, force: true });
 }
-console.log(`\nv2.7.6 回归: ${passed} 通过, ${failed} 失败`);
+console.log(`\nv2.7.7 回归: ${passed} 通过, ${failed} 失败`);
 process.exit(failed ? 1 : 0);

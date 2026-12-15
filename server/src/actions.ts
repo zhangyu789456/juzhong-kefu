@@ -651,6 +651,14 @@ async function verifyAccountPasswordHash(password: string, stored: string): Prom
   for (let i = 0; i < actual.length; i++) diff |= actual.charCodeAt(i) ^ expected.charCodeAt(i);
   return diff === 0;
 }
+/* v2.7.7 防时序枚举：账号不存在/停用时若立即返回，与「账号存在但
+   密码错」走 PBKDF2（12 万次迭代）的耗时差可被用来探账号是否存在，
+   同文案也白搭。未知账号同样跑一遍等价 PBKDF2 再返回（哑哈希为
+   固定盐的无效哈希，永不匹配）。 */
+const DUMMY_PASSWORD_HASH = `pbkdf2$120000$${"00".repeat(16)}$${"00".repeat(32)}`;
+async function burnPasswordHashTime(password: string): Promise<void> {
+  await verifyAccountPasswordHash(password || "x", DUMMY_PASSWORD_HASH);
+}
 /* ================= 账号登录 / 会话 / 角色权限 =================
 密码 PBKDF2 加盐哈希存库；会话令牌随机生成、库里只存 SHA-256 哈希；
 输错 5 次锁定 15 分钟（按账号计数，成功登录清零）；
@@ -1291,23 +1299,25 @@ const db = ctx.db<typeof schema>();
 const rows = await db.select().from(schema.verificationCodes)
 .where(eq(schema.verificationCodes.target, target)).orderBy(desc(schema.verificationCodes.id)).limit(20);
 const row = rows.find((r) => r.purpose === purpose &&!r.consumedAt);
-if (!row) throw new Error("验证码不存在或已失效，请重新获取");
+/* v2.7.7 防枚举：无码/过期/超次/错码统一文案（内部计次与作废
+   口径不变）。此前错码回「还可尝试 N 次」、无账号回「未找到」，
+   组合起来可探手机号/邮箱是否注册。 */
+const CODE_INVALID = "验证码不正确或已失效，请重新获取";
+if (!row) { await burnPasswordHashTime(code); throw new Error(CODE_INVALID); }
 if (row.expiresAt.getTime() <= Date.now()) {
 await db.update(schema.verificationCodes).set({ consumedAt: new Date()}).where(eq(schema.verificationCodes.id, row.id));
-throw new Error("验证码已过期，请重新获取");
+throw new Error(CODE_INVALID);
 }
 if (row.attempts >= CODE_MAX_ATTEMPTS) {
 await db.update(schema.verificationCodes).set({ consumedAt: new Date()}).where(eq(schema.verificationCodes.id, row.id));
-throw new Error("验证码尝试次数过多，已失效，请重新获取");
+throw new Error(CODE_INVALID);
 }
 if (!(await verifyAccountPasswordHash(code, row.codeHash))) {
 const attempts = row.attempts + 1;
 await db.update(schema.verificationCodes).set({
 attempts,...(attempts >= CODE_MAX_ATTEMPTS? { consumedAt: new Date()}: {}),
 }).where(eq(schema.verificationCodes.id, row.id));
-throw new Error(attempts >= CODE_MAX_ATTEMPTS
-? "验证码错误次数过多，已失效，请重新获取"
-: `验证码不正确，还可尝试 ${CODE_MAX_ATTEMPTS - attempts} 次`);
+throw new Error(CODE_INVALID);
 }
 await db.update(schema.verificationCodes).set({ consumedAt: new Date()}).where(eq(schema.verificationCodes.id, row.id));
 }
@@ -2561,21 +2571,40 @@ const KB_FILE_EXTS = [".txt", ".md", ".docx", ".pdf"] as const;
 function uint8ToStream(data: Uint8Array): ReadableStream<Uint8Array> {
   return new ReadableStream({ start(c) { c.enqueue(data); c.close(); } });
 }
-async function inflateRaw(data: Uint8Array): Promise<Uint8Array | null> {
+/* v2.7.7 解压炸弹防护：导入文件上限 2MB，但 deflate 可把 2MB 展开
+   成数 GB（docx 的 document.xml / PDF 流），旧实现 arrayBuffer()
+   全量读入内存才处理，一个构造文件即可 OOM 打崩整个客服服务。
+   流式读取并硬上限截断，超限返回 null 按「文件损坏/过大」报错。 */
+const KB_INFLATE_MAX_BYTES = 16 * 1024 * 1024;
+async function inflateCapped(
+  data: Uint8Array, format: "deflate-raw" | "deflate",
+): Promise<Uint8Array | null> {
   try {
-    const out = await new Response(
-      uint8ToStream(data).pipeThrough(new DecompressionStream("deflate-raw")),
-    ).arrayBuffer();
-    return new Uint8Array(out);
+    const stream = uint8ToStream(data).pipeThrough(new DecompressionStream(format));
+    const reader = stream.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > KB_INFLATE_MAX_BYTES) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+    return out;
   } catch { return null; }
 }
+async function inflateRaw(data: Uint8Array): Promise<Uint8Array | null> {
+  return inflateCapped(data, "deflate-raw");
+}
 async function inflateZlib(data: Uint8Array): Promise<Uint8Array | null> {
-  try {
-    const out = await new Response(
-      uint8ToStream(data).pipeThrough(new DecompressionStream("deflate")),
-    ).arrayBuffer();
-    return new Uint8Array(out);
-  } catch { return null; }
+  return inflateCapped(data, "deflate");
 }
 
 /* 最小 ZIP 读取：只取指定路径的条目，支持 stored(0) 与 deflate(8) 两种压缩方式。 */
@@ -2612,9 +2641,13 @@ async function unzipSingleFile(bytes: Uint8Array, wantPath: string): Promise<Uin
   return null;
 }
 function decodeXmlEntities(s: string): string {
+  // v2.7.7：非法码点（>0x10FFFF/代理区）fromCodePoint 会抛 RangeError
+  // 把整次导入打成 500，改为替换符保留其余内容
+  const safeCp = (n: number) => (Number.isInteger(n) && n >= 0 && n <= 0x10ffff
+    && !(n >= 0xd800 && n <= 0xdfff) ? String.fromCodePoint(n) : "\uFFFD");
   return s
-    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_m, dec: string) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => safeCp(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_m, dec: string) => safeCp(parseInt(dec, 10)))
     .replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&quot;/gi, '"')
     .replace(/&apos;/gi, "'").replace(/&amp;/gi, "&");
 }
@@ -2708,6 +2741,7 @@ async function extractPdfText(bytes: Uint8Array, fileName: string): Promise<stri
   const endMarker = new TextEncoder().encode("endstream");
   let pos = 0;
   let sawStream = false;
+  let totalChars = 0;
   while (true) {
     const sIdx = bytesIndexOf(bytes, streamMarker, pos);
     if (sIdx < 0) break;
@@ -2740,8 +2774,11 @@ async function extractPdfText(bytes: Uint8Array, fileName: string): Promise<stri
     const content = bytesToLatin1(contentBytes);
     for (const s of pdfStringsFromContent(content)) {
       const t = s.replace(/\s+/g, " ").trim();
-      if (t) lines.push(t);
+      if (t) { lines.push(t); totalChars += t.length; }
     }
+    // v2.7.7：多流 PDF 逐流解压累计同样设上限（导入只用前 20 万字），
+    // 防构造文件用成百上千个流把内存/耗时堆满
+    if (totalChars > KB_FILE_MAX_TEXT_CHARS * 2) break;
   }
   if (!sawStream) {
     for (const s of pdfStringsFromContent(bytesToLatin1(bytes))) {
@@ -2882,6 +2919,15 @@ function assertCanAccept(s: Settings) {
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
 const CURRENT_VERSION_DATE = "2026-12-15";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "2.7.7", date: "2026-12-15",
+    notes: [
+      "审计修复（解压炸弹）：知识库 docx/PDF 导入的解压改为流式限读（单流展开上限 16MB、PDF 多流累计上限），2MB 构造文件展开成数 GB 不再能打崩服务；非法 XML 实体码点不再让导入整批 500",
+      "审计修复（防枚举补齐）：验证码登录/重置密码账号不存在或停用时与验证码错误统一文案，登录与验证码校验未知账号也跑等价密码哈希耗时，不再靠文案/耗时探出手机号邮箱是否注册",
+      "审计修复（健壮性）：畸形百分号编码路径不再抛异常；大模型与更新服务响应改为流式限读；上传图片原子发布（临时文件+fsync+改名）崩溃不留半截图；管理备份接口加跨站 Origin 校验；健康检查运维令牌恒时比较",
+      "过期数据清理：过期登录会话与 7 天前验证码每小时自动清理，长期运行不再无界堆积（访客令牌过期行按防枚举口径保留）",
+    ],
+  },
   {
     version: "2.7.6", date: "2026-12-15",
     notes: [
@@ -4444,7 +4490,9 @@ export const Actions = {
       await ensureDefaultAdmin(ctx);
       const account = await findAccountByLogin(ctx, args.account);
       // v2.7.3 防账号枚举：不存在/停用与密码错同文案，不泄露账号是否存在
+      // v2.7.7 补时序：未知账号也跑等价 PBKDF2，耗时与密码错一致
       if (!account || account.enabled !== 1) {
+        await burnPasswordHashTime(args.password);
         // 不存在账号也走同样的失败计数/锁定节奏，防靠锁定差异枚举
         const key = args.account.trim().toLowerCase();
         const now = Date.now();
@@ -4607,8 +4655,13 @@ export const Actions = {
     async handler(ctx, args) {
       await ensureDefaultAdmin(ctx);
       const account = await findAccountByLogin(ctx, args.target.trim());
-      if (!account) return { ok: false, sessionToken: "", user: null, message: "未找到该手机号/邮箱绑定的账号", seatFull: false };
-      if (account.enabled !== 1) return { ok: false, sessionToken: "", user: null, message: "账号已被停用，请联系管理员", seatFull: false };
+      // v2.7.7 防枚举补齐：不存在/停用与验证码错误同文案+等价耗时，
+      // 不再靠「未找到账号/已停用」探出手机号/邮箱是否注册（与
+      // v2.7.3 登录/发码同口径）
+      if (!account || account.enabled !== 1) {
+        await burnPasswordHashTime(args.code.trim());
+        return { ok: false, sessionToken: "", user: null, message: "验证码不正确或已失效，请重新获取", seatFull: false };
+      }
       try { assertLoginNotLocked(account); }
       catch (e) { return { ok: false, sessionToken: "", user: null, message: e instanceof Error ? e.message : "账号已锁定", seatFull: false }; }
       await consumeVerificationCode(ctx, args.target.trim(), "login", args.code.trim());
@@ -4708,7 +4761,11 @@ export const Actions = {
       await ensureDefaultAdmin(ctx);
       if (args.newPassword !== args.confirmPassword) throw new Error("两次输入的新密码不一致，请重新输入");
       const account = await findAccountByLogin(ctx, args.target.trim());
-      if (!account) throw new Error("未找到该手机号/邮箱绑定的账号");
+      // v2.7.7 防枚举：账号不存在/停用与验证码错误同文案+等价耗时
+      if (!account || account.enabled !== 1) {
+        await burnPasswordHashTime(args.code.trim());
+        throw new Error("验证码不正确或已失效，请重新获取");
+      }
       await consumeVerificationCode(ctx, args.target.trim(), "reset", args.code.trim());
       const db = ctx.db<typeof schema>();
       await db.update(schema.accounts).set({

@@ -1,6 +1,6 @@
 /* 在线更新共享核心（纯逻辑，无宿主能力）：版本、地址校验、向更新服务查新版。
    动作层与宿主层共用同一份，避免版本号与校验规则两处漂移。 */
-export const CURRENT_VERSION = "2.7.6";
+export const CURRENT_VERSION = "2.7.7";
 
 /* 验签公钥为内置信任锚，绝不从网络取；部署方可用环境变量覆盖（宿主层读取） */
 export const UPDATE_PUBLIC_KEY_PEM = [
@@ -86,8 +86,31 @@ export async function fetchUpdateCheck(
       headers: { Accept: "application/json" }, signal: AbortSignal.timeout(10000),
     });
     if (!res.ok) return { kind: "error", message: UPDATE_CHECK_FAILED };
-    const text = await res.text();
-    if (text.length > 512 * 1024) return { kind: "error", message: UPDATE_CHECK_FAILED };
+    /* v2.7.7：流式限读 512KB，旧实现 text() 全量进内存后才查大小，
+       异常更新服务超大响应可打爆内存 */
+    let text: string;
+    if (!res.body) {
+      text = await res.text();
+      if (text.length > 512 * 1024) return { kind: "error", message: UPDATE_CHECK_FAILED };
+    } else {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > 512 * 1024) {
+          await reader.cancel().catch(() => {});
+          return { kind: "error", message: UPDATE_CHECK_FAILED };
+        }
+        chunks.push(value);
+      }
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+      text = new TextDecoder().decode(out);
+    }
     const parsed = JSON.parse(text) as unknown;
     if (!parsed || typeof parsed !== "object") return { kind: "error", message: UPDATE_CHECK_FAILED };
     data = parsed as Record<string, unknown>;

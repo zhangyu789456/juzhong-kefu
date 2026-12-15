@@ -35,7 +35,7 @@
 import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { z } from "zod";
-import { createHash, createHmac } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   chmodSync, closeSync, createReadStream, createWriteStream,
   existsSync, fsyncSync, openSync,
@@ -305,7 +305,17 @@ const blobs: Ctx["blobs"] = {
     const file = safeBlobPath(key);
     mkdirSync(dirname(file), { recursive: true });
     const buf = typeof data === "string" ? Buffer.from(data) : Buffer.from(data as ArrayBuffer);
-    writeFileSync(file, buf);
+    /* v2.7.7 原子发布：先写同目录临时文件+fsync 再 rename，崩溃/断电
+       或并发同 key 写入不再留下半截图片被签名 URL 正常下发。 */
+    const tmp = `${file}.tmp-${randomBytes(6).toString("hex")}`;
+    try {
+      const fd = openSync(tmp, "w", 0o600);
+      try { writeFileSync(fd, buf); fsyncSync(fd); } finally { closeSync(fd); }
+      renameSync(tmp, file);
+    } catch (e) {
+      try { rmSync(tmp, { force: true }); } catch { /* 清理失败忽略 */ }
+      throw e;
+    }
     writeFileSync(
       file + ".meta.json",
       JSON.stringify({
@@ -425,7 +435,30 @@ async function completeWithLlm<S extends z.ZodType>(
       signal: AbortSignal.timeout(LLM_TIMEOUT_MS),
     });
     if (!res.ok) throw new Error(`大模型接口返回 HTTP ${res.status}`);
-    const body: any = await res.json();
+    /* v2.7.7：上游响应流式限读（2MB），异常/恶意上游超大响应体
+       不再全量进内存（与 HTTP 工具 readBodyCapped 同口径） */
+    const raw = await (async (): Promise<Uint8Array | null> => {
+      if (!res.body) {
+        const b = new Uint8Array(await res.arrayBuffer());
+        return b.byteLength > 2 * 1024 * 1024 ? null : b;
+      }
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > 2 * 1024 * 1024) { await reader.cancel().catch(() => {}); return null; }
+        chunks.push(value);
+      }
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+      return out;
+    })();
+    if (!raw) throw new Error("大模型接口响应体过大，已降级处理");
+    const body: any = JSON.parse(new TextDecoder().decode(raw));
     const text: string = body?.choices?.[0]?.message?.content ?? "";
     if (!text) throw new Error("大模型返回为空");
     return options.schema.parse(extractJson(text));
@@ -614,6 +647,21 @@ setInterval(() => {
   const now = Date.now();
   for (const [k, b] of rateBuckets) if (now - b.windowStart >= 120000) rateBuckets.delete(k);
 }, 60000).unref?.();
+/* v2.7.7 过期数据清理：此前过期会话只在本人再访问时删、验证码行
+   永不删，长期运行两表无界增长（每次登录/发码留一行）。
+   每小时清：已过期会话；7 天前的验证码（频控只看 24 小时窗口，
+   留 7 天不影响口径）。visitor_tokens 过期行故意保留（删了
+   getVisitorToken 会误判从未签发可枚举补发，见 actions 注释）。 */
+function pruneExpiredAuthRows() {
+  try {
+    const now = Date.now();
+    sqlite.query("DELETE FROM sessions WHERE expires_at <= ?").run(now);
+    sqlite.query("DELETE FROM verification_codes WHERE created_at < ?")
+      .run(now - 7 * 86400000);
+  } catch { /* 表未迁移等异常不影响服务，下轮再试 */ }
+}
+setTimeout(pruneExpiredAuthRows, 10000).unref?.();
+setInterval(pruneExpiredAuthRows, 3600000).unref?.();
 
 function clientIp(req: Request, server: any): string {
   const peer: string = server?.requestIP?.(req)?.address ?? "";
@@ -1262,7 +1310,11 @@ function serveFile(file: string, immutable: boolean,
   });
 }
 function safePublicPath(urlPath: string): string | null {
-  const decoded = decodeURIComponent(urlPath);
+  // v2.7.7：畸形百分号编码（/%zz 等）decodeURIComponent 会抛 URIError
+  // 把请求打成未处理异常，改为按不存在处理回落首页
+  let decoded: string;
+  try { decoded = decodeURIComponent(urlPath); } catch { return null; }
+  if (decoded.includes("\0")) return null;
   const full = join(PUBLIC_DIR, decoded);
   if (!full.startsWith(PUBLIC_DIR + sep) && full !== PUBLIC_DIR) return null;
   return full;
@@ -1344,6 +1396,15 @@ function isAdminSession(req: Request): boolean {
   } catch { return false; }
 }
 
+/* v2.7.7：管理接口与 /actions 同口径跨站校验（自定义头本已挡简单
+   CSRF，再加 Origin 同源校验防 DNS rebinding 类跨站触发备份/校验） */
+function crossSiteRejected(req: Request): boolean {
+  const origin = req.headers.get("origin");
+  if (!origin) return false;
+  try { return new URL(origin).host !== (req.headers.get("host") || ""); }
+  catch { return true; }
+}
+
 // ---------- HTTP 服务 ----------
 const server = Bun.serve({
   port: PORT,
@@ -1363,9 +1424,13 @@ const server = Bun.serve({
          管理员会话令牌（x-session-token）或运维令牌
          （x-health-token = 环境变量 HEALTH_DETAIL_TOKEN）。 */
       const detailToken = process.env.HEALTH_DETAIL_TOKEN || "";
-      const wantDetail = (detailToken
-          && req.headers.get("x-health-token") === detailToken)
-        || isAdminSession(req);
+      // v2.7.7：运维令牌恒时比较（先哈希再 timingSafeEqual，长度差不泄露）
+      const givenHealth = req.headers.get("x-health-token") ?? "";
+      const healthTokenOk = Boolean(detailToken && givenHealth
+        && timingSafeEqual(
+          createHash("sha256").update(givenHealth).digest(),
+          createHash("sha256").update(detailToken).digest()));
+      const wantDetail = healthTokenOk || isAdminSession(req);
       const out = wantDetail ? body
         : { ok: body.ok, version: body.version, uptimeSeconds: body.uptimeSeconds };
       return Response.json(out, { status: body.ok ? 200 : 503, headers: SECURITY_HEADERS });
@@ -1375,6 +1440,10 @@ const server = Bun.serve({
       // v2.7.0 管理员手动备份：升级/迁移前不等定时任务，立即生成一份
       // 带校验清单的备份。只认管理员登录会话（令牌哈希查库+角色校验，
       // 初始密码未改的账号不放行），普通客服/访客一律拒绝。
+      if (crossSiteRejected(req)) {
+        return Response.json({ error: "跨站请求已拒绝" },
+          { status: 403, headers: SECURITY_HEADERS });
+      }
       if (req.method !== "POST") {
         return Response.json({ error: "请用 POST 触发备份" },
           { status: 405, headers: SECURITY_HEADERS });
@@ -1401,6 +1470,10 @@ const server = Bun.serve({
       /* v2.7.6 备份完整性校验+恢复演练：管理员带会话令牌 POST，
          可选 JSON 体 {"stamp":"YYYYMMDD-HHmmss"} 指定某份，缺省验
          最新一份。只读校验+隔离目录演练，不碰线上数据。 */
+      if (crossSiteRejected(req)) {
+        return Response.json({ error: "跨站请求已拒绝" },
+          { status: 403, headers: SECURITY_HEADERS });
+      }
       if (req.method !== "POST") {
         return Response.json({ error: "请用 POST 触发备份校验" },
           { status: 405, headers: SECURITY_HEADERS });
@@ -1562,7 +1635,10 @@ const server = Bun.serve({
     }
 
     if (path.startsWith("/blobs/")) {
-      const key = decodeURIComponent(path.slice("/blobs/".length));
+      // v2.7.7：畸形百分号编码不再抛 URIError，与无签名同为 404
+      let key = "";
+      try { key = decodeURIComponent(path.slice("/blobs/".length)); }
+      catch { return new Response("Not found", { status: 404, headers: SECURITY_HEADERS }); }
       // v2.5.1：图片直链须带有效签名（getUrl 下发，读时现签）；
       // 无签名/篡改/过期与不存在同为 404，不泄露文件是否存在。
       // 旧无签名 URL 不再可用，刷新页面即拿到新签名 URL。

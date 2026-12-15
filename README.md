@@ -1,6 +1,6 @@
 # 聚众客服
 
-当前版本：**v2.7.6**
+当前版本：**v2.7.7**
 
 100% 独立开发的在线客服系统：访客聊天窗、客服工作台、AI 知识库回复与转人工、知识库、工单、数据统计，JS SDK 为 `window.juzhong` / `window.juzhongLink`。
 
@@ -40,6 +40,14 @@
 - 一行嵌入 SDK：客户网站贴 `<script src="https://客服域名/embed.js" data-channel-id="渠道ID"></script>` 即出现悬浮客服按钮（圆形/胶囊/图标+文字、左右下、主题色、未读角标、移动端全屏），点击展开 iframe 悬浮对话框；样式在后台「设置 → 网站嵌入」选择预览并复制代码，`data-*` 可逐站覆盖，`window.juzhong` 命令契约不变
 - 本地 SDK 替代层：`server/src/sdk.ts` / `client/src/sdk-client.ts`（动作声明、特权契约、前端 RPC），全部原创实现，无外部平台依赖
 - 官方网站：`website/index.html`（单文件静态站，图片资源已内联，无需构建；含产品、解决方案、案例、价格、下载、帮助栏目）
+
+## v2.7.7 发布说明（全面审计修复）
+
+- **解压炸弹防护**：知识库 docx/PDF 导入解压改为流式限读（单流展开上限 16MB、PDF 多流累计设限）。此前 2MB 上限内的构造文件可展开成数 GB 打崩整个服务；非法 XML 实体码点也不再让导入整批报错 500。
+- **防枚举补齐**：验证码登录/重置密码在账号不存在或停用时与「验证码不正确或已失效」统一文案；登录与验证码校验对未知账号也跑等价 PBKDF2 耗时，不再靠文案或响应耗时探出手机号/邮箱是否注册。
+- **健壮性**：畸形百分号编码（`/%zz`、`/blobs/%zz`）不再抛异常；大模型接口与更新服务响应流式限读（2MB/512KB）；上传图片原子发布（临时文件 + fsync + 改名），崩溃/断电不留半截图片；`POST /admin/backup` 与 `/admin/backup/verify` 加跨站 Origin 校验；`/health` 运维令牌恒时比较。
+- **过期数据清理**：过期登录会话、7 天前验证码每小时自动清理（访客令牌过期行按防枚举口径保留不删）。
+- 回归脚本 `scripts/test-v277-audit.mjs`（含真实构造的解压炸弹 docx 样本）。
 
 ## v2.7.6 发布说明（更新回滚含数据库 + 备份校验/恢复演练）
 
@@ -201,7 +209,7 @@ curl http://127.0.0.1:3000/health   # 确认版本号变新
 
 服务默认每 24 小时把数据库一致性备份到 `data/backups/juzhong-YYYYMMDD-HHmmss.db`，保留最近 7 份（`.env` 可调 `BACKUP_ENABLED / BACKUP_INTERVAL_HOURS / BACKUP_KEEP`；上传文件 `data/blobs/` 默认一并打成同时间戳的 `juzhong-blobs-YYYYMMDD-HHmmss.tar.gz`（`BACKUP_BLOBS=false` 可关，只备数据库））。`curl http://127.0.0.1:3000/health` 的 `backup` 字段可看最近备份时间与保留份数。本地备份在同一块磁盘上，防误删/误升级，不防整机损坏。**异地同步**：在 `.env` 里填 S3 兼容对象存储（AWS S3 / MinIO / 阿里云 OSS / 腾讯云 COS 等）的 `BACKUP_S3_ENDPOINT / BACKUP_S3_BUCKET / BACKUP_S3_ACCESS_KEY_ID / BACKUP_S3_SECRET_ACCESS_KEY`（可选 `BACKUP_S3_PREFIX` 对象前缀、`BACKUP_S3_REGION`、`BACKUP_S3_PATH_STYLE`）后重启，之后每次本地备份完成会自动上传到异地（启动时也会把最新一份已有备份补传上去）；上传失败自动重试，`/health` 的 `backup.remote` 可看最近上传时间/对象 key/失败原因。四项全不填则如实只做本地备份，填一半启动会报错指明缺哪项。密钥只放 `.env`，不要写进仓库或发给无关的人；建议给备份桶单独建一个只有该桶写权限的密钥。异地同步同时上传数据库备份与 blobs 包两个对象，`/health` 的 `backup.blobs` 与 `backup.remote.blobs` 分别看本地/异地 blobs 状态。
 
-恢复前先校验（v2.7.6）：管理员会话令牌调 `POST /admin/backup/verify`（可带 `{"stamp":"YYYYMMDD-HHmmss"}` 指定某份）逐项验清单哈希、数据库完整性、blobs 包并隔离演练打开备份库，全部通过再恢复；也可手动 `sha256sum data/backups/juzhong-YYYYMMDD-HHmmss.db` 与同时间戳清单里的 sha256 对比，不一致说明备份文件已损坏/传错，不要用它恢复。
+恢复前先校验（v2.7.6 起）：管理员会话令牌调 `POST /admin/backup/verify`（可带 `{"stamp":"YYYYMMDD-HHmmss"}` 指定某份）逐项验清单哈希、数据库完整性、blobs 包并隔离演练打开备份库，全部通过再恢复；也可手动 `sha256sum data/backups/juzhong-YYYYMMDD-HHmmss.db` 与同时间戳清单里的 sha256 对比，不一致说明备份文件已损坏/传错，不要用它恢复。
 
 恢复步骤：
 
