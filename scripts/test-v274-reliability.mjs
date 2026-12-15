@@ -35,7 +35,7 @@ try {
     try { const r = await fetch(`${base}/health`); if (r.ok) health = await r.json(); } catch {}
     if (!health) await Bun.sleep(200);
   }
-  check("health version 2.7.4", health?.version === "2.7.7", JSON.stringify(health));
+  check("health version 2.7.4", health?.version === "2.7.8", JSON.stringify(health));
 
   await action("authStatus", {});
   const login = await action("login", { account: "admin", password: "InitialPass123!" });
@@ -117,7 +117,7 @@ try {
     readdirSync(backupDir).every((f) => !/\.tmp-\d+$/.test(f)),
     readdirSync(backupDir).join(","));
   const manifest = JSON.parse(readFileSync(join(backupDir, bkBody.manifest), "utf8"));
-  check("清单版本 2.7.4", manifest.version === "2.7.7");
+  check("清单版本 2.7.4", manifest.version === "2.7.8");
   for (const f of manifest.files) {
     const p = join(backupDir, f.name);
     check(`清单哈希一致 ${f.name}`, existsSync(p) && sha256(p) === f.sha256);

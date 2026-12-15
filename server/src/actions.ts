@@ -709,8 +709,19 @@ return bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
 /* v1.8.0：确认过账号表非空后进程内缓存，requireAuth 不再每次多查一遍；
    账号被全部删除的极端情况重启即恢复（删除动作本身要求登录，不会删到空后继续用）。 */
 let defaultAdminEnsured = false;
+/* v2.7.8：全新部署时 authStatus/getSession（只读并行）与 login 可同时
+   进来，两边都看到账号表为空、都建 admin：后到者撞 username 唯一索引
+   500，且随机初始密码文件被失败者覆写成与库里不一致的密码，主人拿
+   文件里的密码登不进去。进程内共享同一次创建，失败清掉允许重试。 */
+let defaultAdminEnsuring: Promise<void> | null = null;
 async function ensureDefaultAdmin(ctx: Ctx): Promise<void> {
 if (defaultAdminEnsured) return;
+if (defaultAdminEnsuring) return defaultAdminEnsuring;
+defaultAdminEnsuring = ensureDefaultAdminInner(ctx)
+  .catch((e) => { defaultAdminEnsuring = null; throw e; });
+return defaultAdminEnsuring;
+}
+async function ensureDefaultAdminInner(ctx: Ctx): Promise<void> {
 const db = ctx.db<typeof schema>();
 const existing = await db.select({ id: schema.accounts.id}).from(schema.accounts).limit(1);
 if (existing.length > 0) { defaultAdminEnsured = true; return; }
@@ -894,8 +905,16 @@ async function expireStaleInvites(ctx: Ctx, now: number, visitorId?: string): Pr
       ...(visitorId ? [eq(schema.visitorInvites.visitorId, visitorId)] : [])))
     .limit(200);
   for (const inv of stale) {
-    await db.update(schema.visitorInvites).set({ status: "expired" }).where(eq(schema.visitorInvites.id, inv.id));
-    await addVisitorEvent(ctx, inv.visitorId, "invite_expired", inv.agentName);
+    /* v2.7.8：条件更新——listVisitors 等只读动作并行触发本扫描，
+       或访客恰在此时回应邀请时，无条件更新会把 accepted 覆写成
+       expired 并重复记事件；只有真正从 pending 置过期的才记事件 */
+    const changed = await db.update(schema.visitorInvites).set({ status: "expired" })
+      .where(and(eq(schema.visitorInvites.id, inv.id),
+        eq(schema.visitorInvites.status, "pending")))
+      .returning({ id: schema.visitorInvites.id });
+    if (changed.length) {
+      await addVisitorEvent(ctx, inv.visitorId, "invite_expired", inv.agentName);
+    }
   }
 }
 /* 超过 3 分钟无心跳的访客视为离开：记离开事件、其待回应邀请过期、删会话行。
@@ -908,14 +927,26 @@ async function pruneOfflineVisitorsInner(ctx: Ctx, now: number): Promise<void> {
   const stale = await db.select().from(schema.visitorSessions)
     .where(lt(schema.visitorSessions.lastSeenAt, new Date(now - VISITOR_OFFLINE_AFTER_MS))).limit(200);
   for (const s of stale) {
+    /* v2.7.8：先条件删除（仍超过离线阈值才删）——扫描与访客心跳
+       并行时，心跳刚刷新 lastSeenAt 的在线访客不能被旧快照删掉
+       并误记离开/过期邀请；删不掉说明已回来，整条跳过 */
+    const removed = await db.delete(schema.visitorSessions)
+      .where(and(eq(schema.visitorSessions.id, s.id),
+        lt(schema.visitorSessions.lastSeenAt, new Date(now - VISITOR_OFFLINE_AFTER_MS))))
+      .returning({ id: schema.visitorSessions.id });
+    if (!removed.length) continue;
     await addVisitorEvent(ctx, s.visitorId, "left", s.currentTitle || s.currentUrl);
     const pendings = await db.select().from(schema.visitorInvites)
       .where(and(eq(schema.visitorInvites.visitorId, s.visitorId), eq(schema.visitorInvites.status, "pending")));
     for (const inv of pendings) {
-      await db.update(schema.visitorInvites).set({ status: "expired" }).where(eq(schema.visitorInvites.id, inv.id));
-      await addVisitorEvent(ctx, inv.visitorId, "invite_expired", inv.agentName);
+      const changed = await db.update(schema.visitorInvites).set({ status: "expired" })
+        .where(and(eq(schema.visitorInvites.id, inv.id),
+          eq(schema.visitorInvites.status, "pending")))
+        .returning({ id: schema.visitorInvites.id });
+      if (changed.length) {
+        await addVisitorEvent(ctx, inv.visitorId, "invite_expired", inv.agentName);
+      }
     }
-    await db.delete(schema.visitorSessions).where(eq(schema.visitorSessions.id, s.id));
   }
 }
 /* 访客新建对话的公共创建逻辑（visitorStart 与邀请接受共用）：
@@ -1264,12 +1295,16 @@ const post = async (url: string, headers: Record<string, string>, body: unknown)
 let parsed: URL;
 try { parsed = new URL(url);} catch { throw new Error("发送服务地址不合法，请管理员在设置中检查");}
 if (parsed.hostname === "169.254.169.254") throw new Error("发送服务地址不合法，请管理员在设置中检查");
+// v2.7.8：只允许 http/https，且不跟随重定向——公网网关 302 跳内网时
+// fetch 默认跟随会把验证码与 Bearer 令牌带到内网地址；3xx 按发送失败处理
+if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error("发送服务地址不合法，请管理员在设置中检查");
 let res: Response;
 try {
 res = await fetch(parsed.toString(), {
 method: "POST",
 headers: { "Content-Type": "application/json",...headers},
 body: JSON.stringify(body),
+redirect: "manual",
 signal: AbortSignal.timeout(10000),
 });
 } catch {
@@ -2311,9 +2346,15 @@ async function reflowExpiredSnoozesInner(ctx: Ctx) {
   const now = Date.now();
   for (const r of rows) {
     if (!r.snoozedUntil || r.snoozedUntil.getTime() <= now) {
+      /* v2.7.8：条件更新——客服恰在此时手动改了状态/重新暂停时，
+         旧快照不能把新状态覆写回 waiting */
       await db.update(schema.conversations)
         .set({ status: "waiting", snoozedUntil: null, updatedAt: new Date() })
-        .where(eq(schema.conversations.id, r.id));
+        .where(and(eq(schema.conversations.id, r.id),
+          eq(schema.conversations.status, "snoozed"),
+          r.snoozedUntil
+            ? eq(schema.conversations.snoozedUntil, r.snoozedUntil)
+            : sql`${schema.conversations.snoozedUntil} IS NULL`));
     }
   }
 }
@@ -2334,14 +2375,16 @@ async function touchActivity(ctx: Ctx, agentName: string): Promise<void> {
   if (!agentName) return;
   const db = ctx.db<typeof schema>();
   const now = new Date();
-  const existing = (await db.select({ agentName: schema.agentActivity.agentName })
-    .from(schema.agentActivity).where(eq(schema.agentActivity.agentName, agentName)).limit(1))[0];
-  if (existing) {
-    await db.update(schema.agentActivity).set({ lastActiveAt: now, updatedAt: now })
-      .where(eq(schema.agentActivity.agentName, agentName));
-  } else {
-    await db.insert(schema.agentActivity).values({ agentName, lastActiveAt: now, updatedAt: now });
-  }
+  /* v2.7.8：原子 upsert。旧实现先查后插，同一客服在两个会话并行
+     （会话分锁互不阻塞）首次操作时双双查到无行、双双插入撞主键，
+     后到者整个动作 500——且常发生在消息已落库之后，客服以为没发出去
+     重发即重复消息。 */
+  await db.insert(schema.agentActivity)
+    .values({ agentName, lastActiveAt: now, updatedAt: now })
+    .onConflictDoUpdate({
+      target: schema.agentActivity.agentName,
+      set: { lastActiveAt: now, updatedAt: now },
+    });
 }
 function occupancyOf(conv: ConvRow, s: Settings, activity: Map<string, number>, now = Date.now()): Occupancy | null {
   if (conv.status !== "active" || !conv.assignee) return null;
@@ -2396,9 +2439,17 @@ async function releaseStaleForConversation(ctx: Ctx, conv: ConvRow, s: Settings,
   const detail = reason === "offline"
     ? `客服 ${conv.assignee} 已离线，占用自动释放，会话回到等待队列`
     : `客服 ${conv.assignee} 超过 ${s.occupancyTimeoutMinutes} 分钟无操作，占用自动释放，会话回到等待队列`;
-  await db.update(schema.conversations).set({
+  /* v2.7.8：条件更新——本扫描在只读列表动作里与会话动作并行，
+     期间会话可能已被抢接/转接给新客服或已被原客服回复续活；
+     无条件更新会把新接待人清掉并误发释放消息/通知。只有仍是
+     原接待人且仍 active 才释放，没改动直接返回 false。 */
+  const changed = await db.update(schema.conversations).set({
     status: "waiting", assignee: "", handledAt: null, snoozedUntil: null, updatedAt: new Date(),
-  }).where(eq(schema.conversations.id, conv.id));
+  }).where(and(eq(schema.conversations.id, conv.id),
+    eq(schema.conversations.status, "active"),
+    eq(schema.conversations.assignee, conv.assignee)))
+    .returning({ id: schema.conversations.id });
+  if (!changed.length) return false;
   await addMessage(ctx, conv.id, "system", detail);
   await addConversationEvent(ctx, conv.id, "release", "系统", conv.assignee, "", detail);
   await notifyAgent(ctx, conv.assignee, conv.id, "released",
@@ -2459,9 +2510,14 @@ function assertPublicWebUrl(url: URL) {
   }
 }
 function decodeHtmlEntities(s: string): string {
+  // v2.7.8：与 decodeXmlEntities 同口径——非法码点（>0x10FFFF/代理区）
+  // fromCodePoint 会抛 RangeError，抓取的网页里一个 &#999999999; 就能
+  // 把整次知识库导入打成 500；改为替换符保留其余内容
+  const safeCp = (n: number) => (Number.isInteger(n) && n >= 0 && n <= 0x10ffff
+    && !(n >= 0xd800 && n <= 0xdfff) ? String.fromCodePoint(n) : "\uFFFD");
   return s
-    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_m, dec: string) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => safeCp(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_m, dec: string) => safeCp(parseInt(dec, 10)))
     .replace(/&nbsp;/gi, " ").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">")
     .replace(/&quot;/gi, '"').replace(/&apos;/gi, "'").replace(/&amp;/gi, "&");
 }
@@ -2917,8 +2973,17 @@ function assertCanAccept(s: Settings) {
 }
 /* 系统内置版本清单（自有文案）：当前版本、更新时间与历史更新记录。
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
-const CURRENT_VERSION_DATE = "2026-12-15";
+const CURRENT_VERSION_DATE = "2026-12-16";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "2.7.8", date: "2026-12-16",
+    notes: [
+      "审计修复（并发）：全新部署并发首访不再双建管理员（此前可能撞唯一索引报错、初始密码文件被失败者覆写成登不进去的密码）；同一客服在两个会话并行首次操作不再撞活跃记录主键导致动作失败/误重发",
+      "审计修复（数据一致）：占用释放、暂停回流、访客离线清理、邀请过期等懒扫描改条件更新——与抢接/转接/心跳/邀请回应并发时不再覆写新状态、误删在线访客或重复记事件",
+      "审计修复（健壮性）：知识库网页导入非法 HTML 实体码点不再整批 500；存量畸形图片路径不再让整段对话读不出来；更新包解压输出设硬上限防解压炸弹；验证码发送不跟随重定向，验证码与令牌不再被 302 带到内网地址",
+      "过期清理与前端：7 天前通话信令（含 SDP/ICE 网络地址）每小时自动清理，通话历史不受影响；工作台增量同步缓存设上限淘汰，长期不刷新页面不再无界堆积。管理端登录页未动",
+    ],
+  },
   {
     version: "2.7.7", date: "2026-12-15",
     notes: [
@@ -5900,10 +5965,16 @@ export const Actions = {
           kind: m.kind,
           // 图片落库为无签名 /blobs/<key>（旧数据同口径），下发时现签；
           // sticker:/外链原样。签名 URL 过期后刷新对话即重新签发。
+          // v2.7.8：存量行 imageUrl 若含畸形百分号编码，decodeURIComponent
+          // 同步抛 URIError 不在 getUrl 的 catch 范围内，整段对话读不出来；
+          // 解码失败按无图处理，不砖化会话
           imageUrl: m.imageUrl.startsWith("/blobs/")
-            ? await ctx.blobs.getUrl(
-              decodeURIComponent(m.imageUrl.slice("/blobs/".length).split("?")[0] ?? ""))
-              .catch(() => "")
+            ? await (async () => {
+              try {
+                return await ctx.blobs.getUrl(
+                  decodeURIComponent(m.imageUrl.slice("/blobs/".length).split("?")[0] ?? ""));
+              } catch { return ""; }
+            })()
             : m.imageUrl,
           deliveryStatus: m.deliveryStatus, failureReason: m.failureReason,
           sourceRef: visitorMode ? "" : m.sourceRef,

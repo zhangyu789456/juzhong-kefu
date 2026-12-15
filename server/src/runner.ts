@@ -650,13 +650,19 @@ setInterval(() => {
 /* v2.7.7 过期数据清理：此前过期会话只在本人再访问时删、验证码行
    永不删，长期运行两表无界增长（每次登录/发码留一行）。
    每小时清：已过期会话；7 天前的验证码（频控只看 24 小时窗口，
-   留 7 天不影响口径）。visitor_tokens 过期行故意保留（删了
-   getVisitorToken 会误判从未签发可枚举补发，见 actions 注释）。 */
+   留 7 天不影响口径）；v2.7.8 起加 7 天前的通话信令。
+   visitor_tokens 过期行故意保留（删了 getVisitorToken 会误判
+   从未签发可枚举补发，见 actions 注释）。 */
 function pruneExpiredAuthRows() {
   try {
     const now = Date.now();
     sqlite.query("DELETE FROM sessions WHERE expires_at <= ?").run(now);
     sqlite.query("DELETE FROM verification_codes WHERE created_at < ?")
+      .run(now - 7 * 86400000);
+    /* v2.7.8：通话信令（SDP/ICE，含双方 IP）只在通话期间有用，
+       此前永不清理、无界堆积且长期留存网络地址；7 天前的删掉，
+       通话历史（call_sessions）不受影响 */
+    sqlite.query("DELETE FROM call_signals WHERE created_at < ?")
       .run(now - 7 * 86400000);
   } catch { /* 表未迁移等异常不影响服务，下轮再试 */ }
 }

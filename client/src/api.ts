@@ -104,6 +104,15 @@ type ListCache = {
   lastFull: number;
 };
 const listCaches = new Map<string, ListCache>();
+/* v2.7.8：增量缓存设上限淘汰最旧——键含会话令牌/筛选组合，长期
+   不刷新页面、切账号/切筛选会无界堆积（详情缓存还含全部消息）。
+   Map 按插入序淘汰，超限删最旧的，行为口径不变（下次全量重拉）。 */
+function capCache<K, V>(map: Map<K, V>, max: number) {
+  while (map.size > max) {
+    const oldest = map.keys().next().value as K;
+    map.delete(oldest);
+  }
+}
 
 export async function listConversationsSync(
   args: { bucket?: "mine" | "waiting" | "all" | "snoozed" | "closed"; tag?: string; starredOnly?: boolean } = {},
@@ -129,6 +138,7 @@ export async function listConversationsSync(
   if (full || !cache) {
     cache = { rows: new Map(), since: 0, lastFull: Date.now() };
     listCaches.set(key, cache);
+    capCache(listCaches, 20);
   }
   for (const id of res.removedIds ?? []) cache.rows.delete(id);
   for (const c of res.conversations) {
@@ -176,9 +186,19 @@ export async function getConversationSync(
   if (full || !cache) {
     cache = { messages: new Map(), events: new Map(), lastMessageId: 0, lastEventId: 0, lastFull: Date.now() };
     detailCaches.set(key, cache);
+    capCache(detailCaches, 30);
   }
   for (const m of res.messages) cache.messages.set(m.id, m);
   for (const e of res.events) cache.events.set(e.id, e);
+  // 展示只用最近 1000 条/100 条，缓存本体同样按 id 截断不无界增长
+  // （事件下发为倒序，不能按插入序淘汰，会误删最新事件）
+  for (const map of [cache.messages, cache.events] as const) {
+    const max = map === cache.messages ? 1000 : 100;
+    if (map.size > max) {
+      const ids = [...map.keys()].sort((a, b) => a - b);
+      for (const id of ids.slice(0, map.size - max)) map.delete(id);
+    }
+  }
   cache.lastMessageId = Math.max(cache.lastMessageId, res.sync.lastMessageId);
   cache.lastEventId = Math.max(cache.lastEventId, res.sync.lastEventId);
   const messages = [...cache.messages.values()].sort((a, b) => a.id - b.id).slice(-1000);

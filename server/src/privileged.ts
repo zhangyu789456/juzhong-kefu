@@ -269,8 +269,15 @@ function unzipUpdatePackage(
     const compressed = bytes.subarray(dataStart, dataEnd);
     let data: Uint8Array;
     if (method === 0) data = new Uint8Array(compressed);
-    else if (method === 8) data = inflateRawSync(compressed);
-    else throw new Error("更新包压缩方式不受支持");
+    else if (method === 8) {
+      /* v2.7.8：解压输出硬上限=条目声明大小。旧实现 inflateRawSync
+         无上限，声明 uncompressedSize 造小、实际展开数 GB 的构造包
+         在事后长度校验前就已把内存打爆（与 v2.7.7 知识库解压炸弹
+         同类，更新包虽有签名仍做纵深防御）。 */
+      try {
+        data = inflateRawSync(compressed, { maxOutputLength: uncompressedSize });
+      } catch { throw new Error("更新包数据损坏"); }
+    } else throw new Error("更新包压缩方式不受支持");
     if (data.byteLength !== uncompressedSize) throw new Error("更新包数据损坏");
     entries.push({ name, data });
   }
