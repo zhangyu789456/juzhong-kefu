@@ -61,7 +61,7 @@ const splitTags = (t) => String(t || "").split(/[,，、\s]+/).filter(Boolean);
 try {
   startServer();
   const health = await waitHealth();
-  check("health version=2.7.0", health?.version === "2.7.5", JSON.stringify(health?.version));
+  check("health version=2.7.0", health?.version === "2.7.6", JSON.stringify(health?.version));
 
   // embed.js 默认烘焙 + 主动邀请逻辑
   const embedJs = await (await fetch(`${base}/embed.js`)).text();
@@ -218,7 +218,7 @@ try {
   }
   startServer();
   const health2 = await waitHealth();
-  check("旧 settings 重启 health 2.7.0", health2?.version === "2.7.5");
+  check("旧 settings 重启 health 2.7.0", health2?.version === "2.7.6");
   const login2 = await action("login", { account: "admin", password: "TestPass123!" });
   const admin2 = login2.body.data?.sessionToken || "";
   check("重启后管理员登录", Boolean(admin2), JSON.stringify(login2.body).slice(0, 200));

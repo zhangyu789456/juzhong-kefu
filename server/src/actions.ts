@@ -2880,8 +2880,16 @@ function assertCanAccept(s: Settings) {
 }
 /* 系统内置版本清单（自有文案）：当前版本、更新时间与历史更新记录。
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
-const CURRENT_VERSION_DATE = "2026-12-14";
+const CURRENT_VERSION_DATE = "2026-12-15";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "2.7.6", date: "2026-12-15",
+    notes: [
+      "在线更新回滚含数据库：安装新版前先给数据库做一致性快照（VACUUM INTO+完整性校验+SHA-256 记录，快照失败直接取消安装）；新版重启后健康检查连续失败时，看护先停掉失败版，再整体恢复上一版程序、迁移文件与更新前数据库快照（恢复前验快照哈希），失败版期间的数据库另存保留不静默丢弃。此前回滚只恢复程序文件，新版迁移改过的数据库会留在旧版上",
+      "备份完整性校验与恢复演练：管理员 POST /admin/backup/verify（可选指定 stamp，缺省验最新一份）按校验清单逐文件验大小与 SHA-256、数据库 integrity/foreign_key 检查与核心表计数、blobs 包流式解开验 tar 校验和与路径安全，并把备份库拷到隔离目录实际打开演练恢复，逐项返回结果；最近一次校验结果进 /health 细项 backup.verify",
+      "更新备份保留口径：data/updates 只保留最近一次更新的回滚备份（含整库快照），旧 backup-* 自动清理，不长期堆积整库副本",
+    ],
+  },
   {
     version: "2.7.5", date: "2026-12-14",
     notes: [

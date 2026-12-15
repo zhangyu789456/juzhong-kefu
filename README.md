@@ -1,6 +1,6 @@
 # 聚众客服
 
-当前版本：**v2.7.5**
+当前版本：**v2.7.6**
 
 100% 独立开发的在线客服系统：访客聊天窗、客服工作台、AI 知识库回复与转人工、知识库、工单、数据统计，JS SDK 为 `window.juzhong` / `window.juzhongLink`。
 
@@ -40,6 +40,12 @@
 - 一行嵌入 SDK：客户网站贴 `<script src="https://客服域名/embed.js" data-channel-id="渠道ID"></script>` 即出现悬浮客服按钮（圆形/胶囊/图标+文字、左右下、主题色、未读角标、移动端全屏），点击展开 iframe 悬浮对话框；样式在后台「设置 → 网站嵌入」选择预览并复制代码，`data-*` 可逐站覆盖，`window.juzhong` 命令契约不变
 - 本地 SDK 替代层：`server/src/sdk.ts` / `client/src/sdk-client.ts`（动作声明、特权契约、前端 RPC），全部原创实现，无外部平台依赖
 - 官方网站：`website/index.html`（单文件静态站，图片资源已内联，无需构建；含产品、解决方案、案例、价格、下载、帮助栏目）
+
+## v2.7.6 发布说明（更新回滚含数据库 + 备份校验/恢复演练）
+
+- **在线更新回滚含数据库**：安装新版前先给数据库做一致性快照（VACUUM INTO + 完整性校验 + SHA-256 记录，快照失败直接取消安装、当前版本不受影响）；新版重启后健康检查连续失败时，看护先停掉失败版，再整体恢复上一版程序、迁移文件与更新前数据库快照（恢复前验快照哈希，哈希对不上只恢复程序并如实记录）。失败版运行期间的数据库另存为 `data/updates/failed-db-<版本>-<时间戳>.db` 保留，不静默丢弃。此前回滚只恢复程序文件，新版迁移改过的数据库会留在旧版上。`data/updates` 只保留最近一次更新的回滚备份（含整库快照），旧 `backup-*` 自动清理。重启改为延迟 2 秒由独立子进程执行，安装结果能正常返回管理员（此前 PM2 重启会先杀掉正在回响应的进程）。
+- **备份完整性校验与恢复演练**：管理员 `POST /admin/backup/verify`（带 `x-session-token`，可选 JSON 体 `{"stamp":"YYYYMMDD-HHmmss"}` 指定某份、缺省验最新一份）按校验清单逐文件验大小与 SHA-256，数据库做 integrity/foreign_key 检查与核心表计数，blobs 包流式解开验 tar 校验和与条目路径安全，并把备份库拷到隔离目录实际打开演练恢复（不碰线上数据），逐项返回通过/失败与原因；最近一次校验结果在 `/health` 细项 `backup.verify`。普通客服/访客/初始密码未改账号一律拒绝。
+- 回归脚本 `scripts/test-v276-rollback-backup.mjs`（含假 PM2 + 假更新服务的完整回滚演练：坏新版改库后健康检查失败，程序/迁移/数据库全部回到更新前）。
 
 ## v2.7.5 发布说明（数据一致性 + 本地对账 + 路由历史）
 
@@ -195,7 +201,9 @@ curl http://127.0.0.1:3000/health   # 确认版本号变新
 
 服务默认每 24 小时把数据库一致性备份到 `data/backups/juzhong-YYYYMMDD-HHmmss.db`，保留最近 7 份（`.env` 可调 `BACKUP_ENABLED / BACKUP_INTERVAL_HOURS / BACKUP_KEEP`；上传文件 `data/blobs/` 默认一并打成同时间戳的 `juzhong-blobs-YYYYMMDD-HHmmss.tar.gz`（`BACKUP_BLOBS=false` 可关，只备数据库））。`curl http://127.0.0.1:3000/health` 的 `backup` 字段可看最近备份时间与保留份数。本地备份在同一块磁盘上，防误删/误升级，不防整机损坏。**异地同步**：在 `.env` 里填 S3 兼容对象存储（AWS S3 / MinIO / 阿里云 OSS / 腾讯云 COS 等）的 `BACKUP_S3_ENDPOINT / BACKUP_S3_BUCKET / BACKUP_S3_ACCESS_KEY_ID / BACKUP_S3_SECRET_ACCESS_KEY`（可选 `BACKUP_S3_PREFIX` 对象前缀、`BACKUP_S3_REGION`、`BACKUP_S3_PATH_STYLE`）后重启，之后每次本地备份完成会自动上传到异地（启动时也会把最新一份已有备份补传上去）；上传失败自动重试，`/health` 的 `backup.remote` 可看最近上传时间/对象 key/失败原因。四项全不填则如实只做本地备份，填一半启动会报错指明缺哪项。密钥只放 `.env`，不要写进仓库或发给无关的人；建议给备份桶单独建一个只有该桶写权限的密钥。异地同步同时上传数据库备份与 blobs 包两个对象，`/health` 的 `backup.blobs` 与 `backup.remote.blobs` 分别看本地/异地 blobs 状态。
 
-恢复步骤（先验清单：`sha256sum data/backups/juzhong-YYYYMMDD-HHmmss.db` 应与同时间戳 `juzhong-YYYYMMDD-HHmmss.manifest.json` 里记录的 sha256 一致，不一致说明备份文件已损坏/传错，不要用它恢复）：
+恢复前先校验（v2.7.6）：管理员会话令牌调 `POST /admin/backup/verify`（可带 `{"stamp":"YYYYMMDD-HHmmss"}` 指定某份）逐项验清单哈希、数据库完整性、blobs 包并隔离演练打开备份库，全部通过再恢复；也可手动 `sha256sum data/backups/juzhong-YYYYMMDD-HHmmss.db` 与同时间戳清单里的 sha256 对比，不一致说明备份文件已损坏/传错，不要用它恢复。
+
+恢复步骤：
 
 ```bash
 pm2 stop juzhong-kefu

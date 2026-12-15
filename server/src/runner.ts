@@ -49,7 +49,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
-import { createGzip } from "node:zlib";
+import { createGzip, createGunzip } from "node:zlib";
 import { Actions, drainSearchIndexDb } from "./actions";
 import { updateHandlers } from "./privileged";
 import { createPrivilegedExecutor, type Ctx, type PrivilegedContract } from "./sdk";
@@ -640,6 +640,9 @@ function clientIp(req: Request, server: any): string {
 const BACKUP_DIR = join(DATA_DIR, "backups");
 let lastBackupAt: string | null = null;
 let lastBlobsBackupAt: string | null = null;
+/* v2.7.6 最近一次备份校验/恢复演练结果（进程内，/health 细项可见） */
+let lastBackupVerify: { at: string; stamp: string; ok: boolean } | null = null;
+let backupVerifyInFlight = false;
 function listBackups(): string[] {
   if (!existsSync(BACKUP_DIR)) return [];
   return readdirSync(BACKUP_DIR).filter((f) => /^juzhong-\d{8}-\d{6}\.db$/.test(f)).sort();
@@ -849,6 +852,209 @@ async function runBackup(reason: string): Promise<
     return null;
   } finally {
     backupInFlight = false;
+  }
+}
+/* v2.7.6 备份完整性校验 + 恢复演练（管理员 POST /admin/backup/verify）：
+   按校验清单逐文件验大小与 SHA-256，数据库做 integrity_check/
+   foreign_key_check 与核心表计数，blobs 包流式解压验 tar 头校验和与
+   条目路径安全，最后把数据库拷到隔离演练目录实际打开读一遍（不碰
+   线上库），演练目录用完即删。任一项不过 ok=false 并逐项说明，
+   不把「文件在」冒充「能恢复」。 */
+type BackupCheck = { name: string; ok: boolean; detail: string };
+async function inspectBlobsTarGz(
+  file: string,
+): Promise<{ files: number; bytes: number; unsafe: string[] }> {
+  let files = 0;
+  let bytes = 0;
+  const unsafe: string[] = [];
+  let buf = Buffer.alloc(0);
+  let dataLeft = 0; // 当前条目数据+填充剩余字节
+  let sawEnd = false;
+  const gunzip = createGunzip();
+  const source = createReadStream(file);
+  source.pipe(gunzip);
+  for await (const chunk of gunzip) {
+    buf = Buffer.concat([buf, chunk as Buffer]);
+    for (;;) {
+      if (dataLeft > 0) {
+        const take = Math.min(dataLeft, buf.length);
+        buf = buf.subarray(take);
+        dataLeft -= take;
+        if (dataLeft > 0) break;
+        continue;
+      }
+      if (buf.length < 512) break;
+      const header = buf.subarray(0, 512);
+      buf = buf.subarray(512);
+      if (header.every((b) => b === 0)) { sawEnd = true; continue; }
+      // tar 头校验和：chksum 字段按空格计
+      let sum = 0;
+      for (let i = 0; i < 512; i++) sum += i >= 148 && i < 156 ? 0x20 : (header[i] ?? 0);
+      const stored = parseInt(
+        header.subarray(148, 156).toString("ascii").replace(/\0.*$/, "").trim(), 8);
+      const nameField = header.subarray(0, 100).toString("utf8").replace(/\0.*$/, "");
+      const prefix = header.subarray(345, 500).toString("utf8").replace(/\0.*$/, "");
+      const name = prefix ? `${prefix}/${nameField}` : nameField;
+      const size = parseInt(
+        header.subarray(124, 136).toString("ascii").replace(/\0.*$/, "").trim() || "0", 8);
+      const type = String.fromCharCode(header[156] ?? 0);
+      if (!Number.isFinite(size) || size < 0) throw new Error(`blobs 包条目大小不合法: ${name}`);
+      if (stored !== sum) throw new Error(`blobs 包 tar 头校验和不符: ${name}`);
+      if (!name.startsWith("blobs/") || name.split("/").some((s) => s === "..")
+        || name.startsWith("/")) {
+        unsafe.push(name);
+      }
+      if (type === "0" || type === "\0") { files++; bytes += size; }
+      dataLeft = size + ((512 - (size % 512)) % 512);
+    }
+  }
+  if (!sawEnd) throw new Error("blobs 包缺少 tar 结束标记（可能截断）");
+  return { files, bytes, unsafe };
+}
+async function verifyBackup(requestedStamp: string): Promise<
+  | { status: 200; body: Record<string, unknown> }
+  | { status: 400 | 404 | 409; body: { error: string } }
+> {
+  if (backupVerifyInFlight) {
+    return { status: 409, body: { error: "备份校验正在进行，请稍后再试" } };
+  }
+  const manifests = listBackupManifests();
+  const stamp = requestedStamp
+    || (manifests.at(-1)?.slice(8, 23) ?? "");
+  if (!stamp) {
+    return { status: 404, body: { error: "尚无带校验清单的备份可校验，请先做一次备份" } };
+  }
+  if (!/^\d{8}-\d{6}$/.test(stamp)) {
+    return { status: 400, body: { error: "stamp 格式应为 YYYYMMDD-HHmmss" } };
+  }
+  const manifestFile = join(BACKUP_DIR, `juzhong-${stamp}.manifest.json`);
+  if (!existsSync(manifestFile)) {
+    return { status: 404, body: { error: `找不到 ${stamp} 的备份校验清单` } };
+  }
+  backupVerifyInFlight = true;
+  const checks: BackupCheck[] = [];
+  const add = (name: string, ok: boolean, detail: string) =>
+    checks.push({ name, ok, detail });
+  let manifest: any = null;
+  let counts: Record<string, number> | null = null;
+  const drillDir = join(BACKUP_DIR, `.drill-${process.pid}-${Date.now()}`);
+  try {
+    try {
+      manifest = JSON.parse(readFileSync(manifestFile, "utf8"));
+      add("清单可解析", manifest?.product === "juzhong-kefu" && manifest?.stamp === stamp,
+        `版本 ${manifest?.version ?? "?"}，备份时间 ${manifest?.createdAt ?? "?"}`);
+    } catch (e) {
+      add("清单可解析", false, (e as Error).message);
+    }
+    add("主密钥不在备份内", manifest?.masterKeyIncluded === false,
+      "换机恢复须单独带走 data/.master-key 或 .env 的 SECRET_ENCRYPTION_KEY");
+    const files: any[] = Array.isArray(manifest?.files) ? manifest.files : [];
+    add("清单含数据库文件", files.some((f) => String(f?.name ?? "").endsWith(".db")),
+      `清单共 ${files.length} 个文件`);
+    let dbEntry: any = null;
+    let blobsEntry: any = null;
+    for (const f of files) {
+      const name = String(f?.name ?? "");
+      if (!/^juzhong-(blobs-)?\d{8}-\d{6}\.(db|tar\.gz)$/.test(name)
+        || !name.includes(stamp)) {
+        add(`清单条目 ${name || "(空)"}`, false, "文件名与时间戳不匹配，拒绝校验该条目");
+        continue;
+      }
+      if (name.endsWith(".db")) dbEntry = f;
+      if (name.endsWith(".tar.gz")) blobsEntry = f;
+      const file = join(BACKUP_DIR, name);
+      if (!existsSync(file)) { add(name, false, "文件缺失"); continue; }
+      const size = statSync(file).size;
+      if (size !== f.sizeBytes) {
+        add(name, false, `大小不一致：清单 ${f.sizeBytes}，实际 ${size}`);
+        continue;
+      }
+      const digest = await sha256FileHex(file);
+      add(name, digest === String(f.sha256 ?? "").toLowerCase(),
+        digest === String(f.sha256 ?? "").toLowerCase()
+          ? `大小与 SHA-256 一致（${size} 字节）` : "SHA-256 不一致，文件已损坏或被替换");
+    }
+    if (dbEntry && existsSync(join(BACKUP_DIR, dbEntry.name))) {
+      const dbFile = join(BACKUP_DIR, dbEntry.name);
+      try {
+        const check = new Database(dbFile, { readonly: true });
+        try {
+          const integrity = (check.query("PRAGMA integrity_check").get() as any)
+            ?.integrity_check;
+          add("数据库 integrity_check", integrity === "ok", String(integrity ?? "无结果"));
+          const fk = check.query("PRAGMA foreign_key_check").all() as unknown[];
+          add("数据库 foreign_key_check", fk.length === 0,
+            fk.length === 0 ? "无外键违规" : `${fk.length} 处外键违规`);
+          const tables = new Set((check.query(
+            "SELECT name FROM sqlite_master WHERE type = 'table'").all() as any[])
+            .map((r) => r.name));
+          const core = ["accounts", "conversations", "settings", "__migrations"];
+          const missing = core.filter((t) => !tables.has(t));
+          add("核心表齐全", missing.length === 0,
+            missing.length === 0 ? core.join(" / ") : `缺 ${missing.join(" / ")}`);
+          if (missing.length === 0) {
+            const countOf = (t: string) =>
+              (check.query(`SELECT COUNT(*) AS c FROM ${t}`).get() as any).c as number;
+            counts = {
+              accounts: countOf("accounts"), conversations: countOf("conversations"),
+              migrations: countOf("__migrations"),
+            };
+          }
+        } finally { check.close(); }
+      } catch (e) {
+        add("数据库可打开", false, (e as Error).message);
+      }
+      /* 恢复演练：拷到隔离目录按恢复后的样子打开读核心数据，
+         证明这份备份真能当数据库用；线上库全程不碰。 */
+      try {
+        mkdirSync(drillDir, { recursive: true });
+        const drillDb = join(drillDir, "juzhong.db");
+        writeFileSync(drillDb, readFileSync(dbFile), { mode: 0o600 });
+        const drillHash = await sha256FileHex(drillDb);
+        const drill = new Database(drillDb, { readonly: true });
+        try {
+          const integrity = (drill.query("PRAGMA integrity_check").get() as any)
+            ?.integrity_check;
+          const settingsRow = drill.query("SELECT COUNT(*) AS c FROM settings").get() as any;
+          add("恢复演练（隔离目录打开备份库）",
+            integrity === "ok" && drillHash === String(dbEntry.sha256).toLowerCase(),
+            `integrity=${integrity}，settings 行数=${settingsRow?.c ?? "?"}，演练副本哈希与清单一致=${drillHash === String(dbEntry.sha256).toLowerCase()}`);
+        } finally { drill.close(); }
+      } catch (e) {
+        add("恢复演练（隔离目录打开备份库）", false, (e as Error).message);
+      }
+    }
+    if (blobsEntry && existsSync(join(BACKUP_DIR, blobsEntry.name))) {
+      try {
+        const info = await inspectBlobsTarGz(join(BACKUP_DIR, blobsEntry.name));
+        add("blobs 包可解开且路径安全", info.unsafe.length === 0,
+          info.unsafe.length === 0
+            ? `${info.files} 个文件，共 ${info.bytes} 字节`
+            : `不安全条目: ${info.unsafe.slice(0, 3).join(", ")}`);
+      } catch (e) {
+        add("blobs 包可解开且路径安全", false, (e as Error).message);
+      }
+    } else if (BACKUP_BLOBS) {
+      add("blobs 包", false,
+        "清单无 blobs 包（备份时 BACKUP_BLOBS=false？）：恢复后头像/聊天图片会缺失");
+    }
+    const ok = checks.length > 0 && checks.every((c) => c.ok);
+    lastBackupVerify = { at: new Date().toISOString(), stamp, ok };
+    log(ok ? "info" : "warn", "备份校验/恢复演练完成", { stamp, ok });
+    return {
+      status: 200,
+      body: {
+        ok, stamp, version: manifest?.version ?? null,
+        createdAt: manifest?.createdAt ?? null, checks, counts,
+        masterKeyIncluded: false,
+        note: ok
+          ? "这份备份可用于恢复；换机恢复仍须单独带走主密钥"
+          : "这份备份有校验未通过项，不要用它恢复；请先做一份新备份并排查原因",
+      },
+    };
+  } finally {
+    backupVerifyInFlight = false;
+    try { rmSync(drillDir, { recursive: true, force: true }); } catch { /* 演练目录清理失败不影响结论 */ }
   }
 }
 /* v1.9.0 备份异地同步：本地备份成功后自动上传到 S3 兼容存储。
@@ -1097,6 +1303,7 @@ function healthBody() {
         retained: listBackupManifests().length,
         latest: listBackupManifests().at(-1) ?? null,
       },
+      verify: lastBackupVerify,
       masterKey: {
         present: existsSync(join(DATA_DIR, ".master-key"))
           || Boolean(process.env.SECRET_ENCRYPTION_KEY),
@@ -1188,6 +1395,38 @@ const server = Bun.serve({
       }
       return Response.json({ ok: true, ...result, masterKeyIncluded: false },
         { headers: SECURITY_HEADERS });
+    }
+
+    if (path === "/admin/backup/verify") {
+      /* v2.7.6 备份完整性校验+恢复演练：管理员带会话令牌 POST，
+         可选 JSON 体 {"stamp":"YYYYMMDD-HHmmss"} 指定某份，缺省验
+         最新一份。只读校验+隔离目录演练，不碰线上数据。 */
+      if (req.method !== "POST") {
+        return Response.json({ error: "请用 POST 触发备份校验" },
+          { status: 405, headers: SECURITY_HEADERS });
+      }
+      if (!isAdminSession(req)) {
+        return Response.json({ error: "需要管理员登录会话" },
+          { status: 401, headers: SECURITY_HEADERS });
+      }
+      let stamp = "";
+      const text = await req.text().catch(() => "");
+      if (text.trim()) {
+        if (text.length > 4096) {
+          return Response.json({ error: "请求体过大" },
+            { status: 413, headers: SECURITY_HEADERS });
+        }
+        try {
+          const parsed = JSON.parse(text) as { stamp?: unknown };
+          stamp = typeof parsed.stamp === "string" ? parsed.stamp.trim() : "";
+        } catch {
+          return Response.json({ error: "请求不是合法 JSON" },
+            { status: 400, headers: SECURITY_HEADERS });
+        }
+      }
+      const result = await verifyBackup(stamp);
+      return Response.json(result.body,
+        { status: result.status, headers: SECURITY_HEADERS });
     }
 
     if (path === "/events") {

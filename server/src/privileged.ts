@@ -5,7 +5,7 @@
 import { definePrivilegedContracts, definePrivilegedHandlers, z } from "./sdk";
 import { execFile, spawn } from "node:child_process";
 import { createHash, verify } from "node:crypto";
-import { existsSync } from "node:fs";
+import { createReadStream, existsSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { inflateRawSync } from "node:zlib";
@@ -290,11 +290,57 @@ async function detectPm2(): Promise<boolean> {
   return await runCommand(process.platform === "win32" ? "where" : "which", ["pm2"]);
 }
 
+/* v2.7.6 更新前数据库快照：VACUUM INTO 一致性快照落进本次更新备份目录
+   （与旧版程序文件同目录），完整性校验+fsync 后才改名发布，记录
+   SHA-256/大小供回滚前验真。快照失败返回 null，调用方必须取消安装
+   （没有可回滚的数据库就不许替换程序）。数据库文件不存在（全新部署
+   尚未落库）返回 "absent"，回滚时只恢复程序、不动数据库。 */
+type DbSnapshot = { file: string; sha256: string; sizeBytes: number };
+async function snapshotDatabaseForUpdate(
+  root: string, backupDir: string,
+): Promise<DbSnapshot | "absent" | null> {
+  const dbPath = path.join(resolveUpdateDataDir(root), "juzhong.db");
+  if (!existsSync(dbPath)) return "absent";
+  const tmpPath = path.join(backupDir, `juzhong.db.tmp-${process.pid}`);
+  const finalPath = path.join(backupDir, "juzhong.db");
+  try {
+    const src = new Database(dbPath, { readonly: true });
+    try {
+      src.exec("PRAGMA busy_timeout=10000;");
+      src.exec(`VACUUM INTO '${tmpPath.replace(/'/g, "''")}'`);
+    } finally { src.close(); }
+    const check = new Database(tmpPath, { readonly: true });
+    try {
+      const row = check.query("PRAGMA integrity_check").get() as
+        { integrity_check?: string } | null;
+      if (row?.integrity_check !== "ok") throw new Error("snapshot integrity failed");
+    } finally { check.close(); }
+    const handle = await fsp.open(tmpPath, "r");
+    try { await handle.sync(); } finally { await handle.close(); }
+    await fsp.rename(tmpPath, finalPath);
+    try { await fsp.chmod(finalPath, 0o600); } catch { /* 非 POSIX 忽略 */ }
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(finalPath)) hash.update(chunk as Buffer);
+    const stat = await fsp.stat(finalPath);
+    return { file: "juzhong.db", sha256: hash.digest("hex"), sizeBytes: stat.size };
+  } catch {
+    await fsp.rm(tmpPath, { force: true }).catch(() => {});
+    await fsp.rm(finalPath, { force: true }).catch(() => {});
+    return null;
+  }
+}
+
 /* 看护脚本（独立运行）：每 5 秒查 /health，最多 60 秒；版本对上写成功记录并删
-   pending 标记；连续 3 次失败用备份恢复并重启，写失败记录（进自动安装黑名单）。 */
+   pending 标记；连续 3 次失败自动回滚并重启，写失败记录（进自动安装黑名单）。
+   v2.7.6 回滚含数据库：先 pm2 stop 停掉失败版（绝不在运行中换库文件），
+   程序/public/migrations 整体恢复到更新前（migrations 必须删掉新版新增
+   文件，否则数据库快照恢复后旧版启动会把新迁移再跑一遍），数据库先验
+   快照 SHA-256 再恢复；失败版期间的数据库另存 failed-db-* 保留，不静默
+   丢弃。快照哈希对不上时只恢复程序、如实记录 dbRestored=false。 */
 function buildWatchdogScript(opts: {
   root: string; updatesDir: string; backupDir: string;
   targetVersion: string; port: number; pm2App: string;
+  dbPath: string; dbSnapshot: DbSnapshot | null;
 }): string {
   const constants = [
     `const ROOT = ${JSON.stringify(opts.root)};`,
@@ -303,11 +349,14 @@ function buildWatchdogScript(opts: {
     `const TARGET = ${JSON.stringify(opts.targetVersion)};`,
     `const PORT = ${JSON.stringify(opts.port)};`,
     `const APP = ${JSON.stringify(opts.pm2App)};`,
+    `const DB_PATH = ${JSON.stringify(opts.dbPath)};`,
+    `const DB_SNAPSHOT_SHA = ${JSON.stringify(opts.dbSnapshot?.sha256 ?? "")};`,
   ].join("\n");
-  return `// 聚众客服更新看护：重启后健康检查，失败自动回滚（由在线更新生成）
-import { cpSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+  return `// 聚众客服更新看护：重启后健康检查，失败自动回滚含数据库快照（由在线更新生成）
+import { chmodSync, cpSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 ${constants}
 let failures = 0;
 const deadline = Date.now() + 60000;
@@ -320,16 +369,50 @@ async function healthy() {
   } catch { return false; }
 }
 function rollback(reason) {
+  let dbRestored = false;
+  let dbNote = DB_SNAPSHOT_SHA ? "" : "更新前无数据库快照，仅恢复程序文件";
+  let failedDbPreserved = null;
+  // 先停失败版再换文件/数据库；停失败也继续恢复，重启时以恢复后文件为准
+  try { execFileSync("pm2", ["stop", APP], { timeout: 20000, stdio: "ignore" }); } catch {}
   try {
     cpSync(join(BACKUP, "server.bundle.mjs"), join(ROOT, "server.bundle.mjs"));
     rmSync(join(ROOT, "public"), { recursive: true, force: true });
     cpSync(join(BACKUP, "public"), join(ROOT, "public"), { recursive: true });
-    // migrations 只覆盖恢复旧文件，不删除新迁移（已执行的靠数据库记录幂等跳过）
-    for (const name of readdirSync(join(BACKUP, "migrations"))) {
-      cpSync(join(BACKUP, "migrations", name), join(ROOT, "migrations", name));
+    // migrations 整体恢复：删掉新版新增迁移，防快照库上重跑新迁移
+    rmSync(join(ROOT, "migrations"), { recursive: true, force: true });
+    cpSync(join(BACKUP, "migrations"), join(ROOT, "migrations"), { recursive: true });
+  } catch {}
+  if (DB_SNAPSHOT_SHA) {
+    try {
+      const snapshotPath = join(BACKUP, "juzhong.db");
+      const digest = createHash("sha256").update(readFileSync(snapshotPath)).digest("hex");
+      if (digest !== DB_SNAPSHOT_SHA) {
+        dbNote = "数据库快照 SHA-256 校验未通过，未恢复数据库，请用 data/backups 的备份手动恢复";
+      } else {
+        if (existsSync(DB_PATH)) {
+          const stamp = new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+          failedDbPreserved = "failed-db-" + TARGET + "-" + stamp + ".db";
+          cpSync(DB_PATH, join(UPDATES, failedDbPreserved));
+          try { chmodSync(join(UPDATES, failedDbPreserved), 0o600); } catch {}
+        }
+        rmSync(DB_PATH, { force: true });
+        rmSync(DB_PATH + "-wal", { force: true });
+        rmSync(DB_PATH + "-shm", { force: true });
+        cpSync(snapshotPath, DB_PATH);
+        try { chmodSync(DB_PATH, 0o600); } catch {}
+        dbRestored = true;
+        dbNote = "已恢复更新前数据库快照；失败版期间的数据保留在 "
+          + (failedDbPreserved || "（无）") + "，如需找回请联系管理员合并";
+      }
+    } catch (e) {
+      dbNote = "数据库快照恢复失败（" + (e && e.message ? e.message : "未知错误")
+        + "），快照保留在更新备份目录，请手动恢复";
     }
+  }
+  try {
     writeFileSync(join(UPDATES, "update-failed-" + TARGET + ".json"),
-      JSON.stringify({ version: TARGET, reason, at: new Date().toISOString() }, null, 2));
+      JSON.stringify({ version: TARGET, reason, at: new Date().toISOString(),
+        dbRestored, dbNote, failedDbPreserved }, null, 2));
     rmSync(join(UPDATES, "pending-" + TARGET + ".json"), { force: true });
   } catch {}
   execFile("pm2", ["restart", APP], () => {});
@@ -376,10 +459,28 @@ async function installDownloadedUpdate(
     await fsp.cp(path.join(root, "server.bundle.mjs"), path.join(backupDir, "server.bundle.mjs"));
     await fsp.cp(path.join(root, "public"), path.join(backupDir, "public"), { recursive: true });
     await fsp.cp(path.join(root, "migrations"), path.join(backupDir, "migrations"), { recursive: true });
+    /* v2.7.6：替换程序前先给数据库做一致性快照。快照失败=取消安装，
+       绝不带着「回滚只能恢复程序、数据库已被新迁移改过」的风险升级。 */
+    const snapshot = await snapshotDatabaseForUpdate(root, backupDir);
+    if (snapshot === null) {
+      return {
+        ok: false,
+        message: "更新前数据库快照失败，已取消安装（当前版本未受影响）；请确认磁盘空间与 data 目录权限后重试",
+      };
+    }
+    const dbSnapshot = snapshot === "absent" ? null : snapshot;
+    // 只保留本次更新的回滚备份：旧 backup-* 含整库快照，长期堆积既占
+    // 磁盘又扩大敏感数据面；可回滚的本来就只有最近一次更新前状态
+    for (const name of await fsp.readdir(updatesDir).catch(() => [] as string[])) {
+      if (/^backup-\d+\.\d+\.\d+$/.test(name) && name !== `backup-${CURRENT_VERSION}`) {
+        await fsp.rm(path.join(updatesDir, name), { recursive: true, force: true })
+          .catch(() => {});
+      }
+    }
     const pendingPath = path.join(updatesDir, `pending-${check.latestVersion}.json`);
     await fsp.writeFile(pendingPath, JSON.stringify({
       version: check.latestVersion, from: CURRENT_VERSION, backupDir,
-      at: new Date().toISOString(),
+      dbSnapshot, at: new Date().toISOString(),
     }, null, 2));
     // 解压到 staging 并校验内容完整性，校验不过删除解出目录、不动当前版本
     const extractDir = path.join(updatesDir, check.latestVersion);
@@ -428,20 +529,25 @@ async function installDownloadedUpdate(
         await fsp.cp(path.join(extractDir, "migrations", name), path.join(root, "migrations", name));
       }
     } catch {
+      /* 替换中途失败时新版尚未启动、数据库未被新迁移触碰，只需把程序
+         与 migrations 整体恢复到更新前（删掉已拷入的新迁移） */
       try {
         await fsp.cp(path.join(backupDir, "server.bundle.mjs"), path.join(root, "server.bundle.mjs"));
         await fsp.rm(path.join(root, "public"), { recursive: true, force: true });
         await fsp.cp(path.join(backupDir, "public"), path.join(root, "public"), { recursive: true });
+        await fsp.rm(path.join(root, "migrations"), { recursive: true, force: true });
+        await fsp.cp(path.join(backupDir, "migrations"), path.join(root, "migrations"),
+          { recursive: true });
       } catch { /* 恢复失败时备份目录保留，供管理员手动恢复 */ }
       await fsp.rm(pendingPath, { force: true }).catch(() => {});
-      return { ok: false, message: "安装更新时替换文件失败，已用备份恢复上一版；备份保留在 data/updates 目录" };
+      return { ok: false, message: "安装更新时替换文件失败，已用备份恢复上一版（数据库未被触碰）；备份保留在 data/updates 目录" };
     }
     // 重启：有 PM2 才自动重启并挂看护；无 PM2 绝不靠退出进程重启（如实提示手动重启）
     const pm2App = updateEnv("PM2_APP_NAME").trim() || "juzhong-kefu";
     if (!(await detectPm2())) {
       return {
         ok: true,
-        message: `更新文件已替换并备份旧版，但当前不是 PM2 守护运行，服务不会自动重启；请手动执行 pm2 restart ${pm2App} 或 bash start.sh 后刷新页面查看新版本`,
+        message: `更新文件已替换，旧版程序与更新前数据库快照已备份到 data/updates/backup-${CURRENT_VERSION}，但当前不是 PM2 守护运行，服务不会自动重启、也没有自动回滚看护；请手动执行 pm2 restart ${pm2App} 或 bash start.sh 后刷新页面查看新版本，新版异常时停服后用该备份目录手动恢复程序与数据库`,
       };
     }
     const port = Number(updateEnv("PORT")) || 3000;
@@ -449,21 +555,34 @@ async function installDownloadedUpdate(
       const watchdogPath = path.join(updatesDir, `watchdog-${check.latestVersion}.mjs`);
       await fsp.writeFile(watchdogPath, buildWatchdogScript({
         root, updatesDir, backupDir, targetVersion: check.latestVersion, port, pm2App,
+        dbPath: path.join(resolveUpdateDataDir(root), "juzhong.db"), dbSnapshot,
       }));
       const child = spawn(process.execPath || "bun", [watchdogPath], {
         detached: true, stdio: "ignore", cwd: root,
       });
       child.unref();
     } catch { /* 看护脚本启动失败不阻塞重启，pending 标记保留供启动自检 */ }
-    if (!(await runCommand("pm2", ["restart", pm2App]))) {
-      return {
-        ok: false,
-        message: `更新文件已替换并备份旧版，但执行 pm2 restart ${pm2App} 失败，请手动重启服务后刷新页面查看新版本；若新版健康检查失败将自动回滚`,
-      };
+    /* v2.7.6 延迟重启：直接在本进程里执行 pm2 restart 会先把自己杀掉，
+       applyUpdate 的 HTTP 响应永远发不出去（管理员只看到网络错误，
+       还可能与优雅停机的在途等待互相死等到超时）。改为独立子进程
+       延迟 2 秒重启，先让响应正常返回。 */
+    try {
+      const restarter = spawn(process.execPath || "bun", ["-e",
+        `setTimeout(() => { require("node:child_process")`
+        + `.execFile("pm2", ["restart", ${JSON.stringify(pm2App)}], () => {}); }, 2000);`],
+        { detached: true, stdio: "ignore", cwd: root });
+      restarter.unref();
+    } catch {
+      if (!(await runCommand("pm2", ["restart", pm2App]))) {
+        return {
+          ok: false,
+          message: `更新文件已替换并备份旧版与数据库快照，但执行 pm2 restart ${pm2App} 失败，请手动重启服务后刷新页面查看新版本；若新版健康检查失败将自动回滚程序与数据库`,
+        };
+      }
     }
     return {
       ok: true,
-      message: "更新包已安装，服务正在重启，约 10 秒后刷新页面查看新版本；若重启后健康检查失败将自动回滚",
+      message: "更新包已安装，服务正在重启，约 10 秒后刷新页面查看新版本；若重启后健康检查失败将自动回滚到上一版程序与更新前数据库快照",
     };
   } catch {
     return { ok: false, message: "安装更新失败，当前版本未被替换或已用备份恢复，请查看 data/updates 目录后重试" };
