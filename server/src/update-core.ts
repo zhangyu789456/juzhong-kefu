@@ -1,6 +1,6 @@
 /* 在线更新共享核心（纯逻辑，无宿主能力）：版本、地址校验、向更新服务查新版。
    动作层与宿主层共用同一份，避免版本号与校验规则两处漂移。 */
-export const CURRENT_VERSION = "2.7.9";
+export const CURRENT_VERSION = "2.7.10";
 
 /* 验签公钥为内置信任锚，绝不从网络取；部署方可用环境变量覆盖（宿主层读取） */
 export const UPDATE_PUBLIC_KEY_PEM = [
@@ -45,8 +45,15 @@ export function validateUpdateUrl(
   const privateHost = /^10\./.test(host) || /^192\.168\./.test(host)
     || /^172\.(1[6-9]|2\d|3[01])\./.test(host)
     || host.endsWith(".local") || host.endsWith(".internal")
-    || /^169\.254\./.test(host) || host === "0.0.0.0"
-    || host.startsWith("fe80:") || /^f[cd][0-9a-f]{2}:/.test(host);
+    || host.endsWith(".localhost")
+    || /^169\.254\./.test(host) || host === "0.0.0.0" || /^0\./.test(host)
+    || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host) // CGNAT
+    || /^192\.0\.[02]\./.test(host) || /^198\.(18|19)\./.test(host)
+    || /^198\.51\.100\./.test(host) || /^203\.0\.113\./.test(host)
+    || /^(22[4-9]|2[3-5]\d)\./.test(host) // 组播/保留
+    || host.startsWith("fe80:") || /^f[cd][0-9a-f]{2}:/.test(host)
+    || host.startsWith("ff") && host.includes(":") // IPv6 组播
+    || host.startsWith("::ffff:"); // IPv4 映射形式一律拒，防绕过字面校验
   if (privateHost && !loopback) {
     return { ok: false, message: "更新服务地址不能是内网地址，请填写公网更新服务地址（本机调试可用 localhost）" };
   }
@@ -82,9 +89,23 @@ export async function fetchUpdateCheck(
   });
   let data: Record<string, unknown>;
   try {
-    const res = await fetch(`${base}/api/updates/check?${query.toString()}`, {
-      headers: { Accept: "application/json" }, signal: AbortSignal.timeout(10000),
-    });
+    /* v2.7.10：手动跟随重定向并逐跳复检——此前 fetch 自动跟随，
+       公网更新服务 302 到 http://169.254.169.254/ 等内网地址时
+       服务端照样去请求（SSRF），与 HTTP 工具/验证码同口径。 */
+    let checkUrl = `${base}/api/updates/check?${query.toString()}`;
+    let res: Response | null = null;
+    for (let hop = 0; hop <= 3; hop++) {
+      if (!validateUpdateUrl(checkUrl).ok) return { kind: "error", message: UPDATE_CHECK_FAILED };
+      res = await fetch(checkUrl, {
+        headers: { Accept: "application/json" },
+        redirect: "manual", signal: AbortSignal.timeout(10000),
+      });
+      if (![301, 302, 303, 307, 308].includes(res.status)) break;
+      const loc = res.headers.get("location");
+      if (!loc || hop === 3) return { kind: "error", message: UPDATE_CHECK_FAILED };
+      checkUrl = new URL(loc, checkUrl).toString();
+    }
+    if (!res) return { kind: "error", message: UPDATE_CHECK_FAILED };
     if (!res.ok) return { kind: "error", message: UPDATE_CHECK_FAILED };
     /* v2.7.7：流式限读 512KB，旧实现 text() 全量进内存后才查大小，
        异常更新服务超大响应可打爆内存 */

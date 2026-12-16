@@ -251,7 +251,11 @@ if (!existsSync(MIGRATIONS_DIR)) {
       }
     } catch (e) {
       try { sqlite.exec("ROLLBACK"); } catch { /* 已回滚 */ }
-      log("error", "迁移事务异常，下次启动将重试", { file, error: (e as Error).message });
+      /* v2.7.10：迁移事务异常（COMMIT/登记失败等）此前只记日志
+         继续启动，服务跑在半迁移的表结构上，后续动作随机报错且
+         难排查；与语句失败同口径拒绝启动，修好后重启重试。 */
+      log("error", "迁移事务异常，拒绝启动", { file, error: (e as Error).message });
+      process.exit(1);
     }
   }
 }
@@ -613,6 +617,11 @@ async function dispatch(actionName: string, args: unknown, requestHost = "") {
 const AUTH_ACTIONS = new Set([
   "login", "register", "loginWithCode", "sendVerificationCode",
   "resetPasswordWithCode", "quickLogin", "wechatLoginExchange", "verifyAccountPassword",
+  /* v2.7.10：改密/改绑/双重认证开关同样要验当前密码，此前不在
+     auth 限流组（走 general 3000/分），会话被窃后可高速试当前
+     密码再改密接管账号；与 verifyAccountPassword 同口径收紧。 */
+  "changeAccountPassword", "changeAccountPhone", "changeAccountEmail",
+  "setTwoFactorEnabled",
 ]);
 /* 访客高频动作（发消息/心跳，多访客共用出口 IP 时量大）与低频敏感动作
    （建会话/领令牌/回应邀请，防刷）分开限流 */
@@ -664,9 +673,21 @@ function pruneExpiredAuthRows() {
        通话历史（call_sessions）不受影响 */
     sqlite.query("DELETE FROM call_signals WHERE created_at < ?")
       .run(now - 7 * 86400000);
+    /* v2.7.10：访客事件/邀请/已读通知此前永不清理——心跳是未
+       鉴权接口，刷随机 visitorId 即可无界写 visitor_events
+       撑爆磁盘。180 天前的访客事件、已处理邀请、已读通知删掉
+       （历史画像只看近 100 条事件，口径不受影响）。 */
+    sqlite.query("DELETE FROM visitor_events WHERE created_at < ?")
+      .run(now - 180 * 86400000);
+    sqlite.query(
+      "DELETE FROM visitor_invites WHERE status <> 'pending' AND created_at < ?")
+      .run(now - 180 * 86400000);
+    sqlite.query(
+      "DELETE FROM agent_notifications WHERE is_read = 1 AND created_at < ?")
+      .run(now - 180 * 86400000);
   } catch { /* 表未迁移等异常不影响服务，下轮再试 */ }
 }
-setTimeout(pruneExpiredAuthRows, 10000).unref?.();
+setTimeout(pruneExpiredAuthRows, 1000).unref?.();
 setInterval(pruneExpiredAuthRows, 3600000).unref?.();
 
 function clientIp(req: Request, server: any): string {

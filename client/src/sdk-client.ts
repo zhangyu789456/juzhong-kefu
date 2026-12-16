@@ -30,6 +30,13 @@ type ClientOf<T> = {
 export type ApiRequest<T, K extends keyof T> = T[K] extends (args: infer A) => unknown ? A : never;
 export type ApiResponse<T, K extends keyof T> = T[K] extends (...args: any[]) => Promise<infer R> ? R : never;
 
+const LONG_ACTIONS = new Set([
+  "visitorSend", "suggestReply", "polishReply", "getAiInsights",
+  "previewKnowledgeImport", "previewKnowledgeFileImport",
+  "executeMacro", "batchUpdateConversations", "testHttpTool",
+  "checkUpdate", "applyUpdate", "runQaSampling",
+]);
+
 export function createActionClient<T extends Record<string, ActionDef<any, any>>>(): ClientOf<T> {
   return new Proxy({} as ClientOf<T>, {
     get(_target, prop) {
@@ -41,7 +48,12 @@ export function createActionClient<T extends Record<string, ActionDef<any, any>>
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({ action: prop, args }),
-            signal: AbortSignal.timeout(30000),
+            /* v2.7.10：含 AI/工具调用的动作服务端最长跑 60 秒
+               （ACTION_TIMEOUT_MS 默认值），前端 30 秒先掐断会让
+               访客以为没发出去重发、客服看到假失败；长动作给
+               65 秒，其余仍 30 秒快失败。 */
+            signal: AbortSignal.timeout(
+              LONG_ACTIONS.has(prop) ? 65000 : 30000),
           });
         } catch (e) {
           if (e instanceof DOMException && e.name === "TimeoutError") throw new Error("请求超时，请重试");

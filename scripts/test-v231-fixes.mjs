@@ -21,7 +21,7 @@ async function action(name, args = {}) {
 try {
   let health = null;
   for (let i = 0; i < 100 && !health; i++) { try { const r = await fetch(`${base}/health`, { headers: { "x-health-token": "test-health-token" } }); if (r.ok) health = await r.json(); } catch {} if (!health) await Bun.sleep(200); }
-  check("health 版本 2.7.8", health?.version === "2.7.8", JSON.stringify(health));
+  check("health 版本 2.7.10", health?.version === "2.7.10", JSON.stringify(health));
   const start = await action("visitorStart", { visitorName: "测试访客" });
   check("visitorStart 成功签发令牌", start.status === 200 && !!start.body.data?.visitorToken, JSON.stringify(start));
   const id = start.body.data.id;

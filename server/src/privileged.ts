@@ -155,8 +155,25 @@ async function downloadAndVerifyUpdate(
   }
   let bytes: Uint8Array;
   try {
-    const res = await fetch(downloadUrl, { signal: AbortSignal.timeout(60000) });
-    if (!res.ok) return { ok: false, message: "更新包下载失败，请确认更新服务可访问后重试" };
+    /* v2.7.10：手动跟随重定向逐跳复检地址（合法 CDN 跳转放行，
+       跳内网/降 http 拒绝）；此前自动跟随可被 302 带到内网。 */
+    let current = downloadUrl;
+    let res: Response | null = null;
+    for (let hop = 0; hop <= 3; hop++) {
+      if (!validateUpdateUrl(current).ok) {
+        return { ok: false, message: "更新包下载地址不合法，已拒绝安装" };
+      }
+      res = await fetch(current, {
+        redirect: "manual", signal: AbortSignal.timeout(60000),
+      });
+      if (![301, 302, 303, 307, 308].includes(res.status)) break;
+      const loc = res.headers.get("location");
+      if (!loc || hop === 3) {
+        return { ok: false, message: "更新包下载失败，请确认更新服务可访问后重试" };
+      }
+      current = new URL(loc, current).toString();
+    }
+    if (!res || !res.ok) return { ok: false, message: "更新包下载失败，请确认更新服务可访问后重试" };
     const declared = Number(res.headers.get("content-length") ?? "");
     if (Number.isFinite(declared) && declared > UPDATE_MAX_PACKAGE_BYTES) {
       return { ok: false, message: "更新包超过 200MB，已拒绝下载" };

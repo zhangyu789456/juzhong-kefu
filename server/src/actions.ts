@@ -2976,6 +2976,14 @@ function assertCanAccept(s: Settings) {
 const CURRENT_VERSION_DATE = "2026-12-16";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
   {
+    version: "2.7.10", date: "2026-12-16",
+    notes: [
+      "审计修复（防枚举）：验证码发送频控对不存在/停用/已注册账号一律同节奏——此前 60 秒内连发两次即可探出手机号/邮箱是否注册；改密/改绑等验当前密码的动作纳入 auth 限流，会话被窃后不能高速试密码",
+      "审计修复（权限/一致性）：会话指派与宏指派一律走坐席校验（不存在/离线/已满拒绝），不再能把会话指派给假客服变无人能接；宏回复含敏感词阻止发送且校验在执行前完成不半执行，宏改暂停统一暂停 1 小时不再立即弹回；已结束会话拒绝转接不再复活；消息重发只认当前接待人/管理员",
+      "审计修复（数据/部署）：工单时间线与通话信令增量拉取改查最近数据，量大后新工单记录/新信令不再被最旧记录截断；已结束通话不再签发 LiveKit 令牌；在线更新检查与下载重定向逐跳复检防跳内网；迁移异常拒绝启动不再带病运行；180 天前访客事件/邀请/已读通知自动清理；前端长动作超时放宽到 65 秒与服务端对齐",
+    ],
+  },
+  {
     version: "2.7.9", date: "2026-12-16",
     notes: [
       "验收定版（D8）：客服结束对话后，访客再发消息会重新开启同一会话并转人工等待（不丢上下文、不让访客消息石沉大海），访客端状态栏明示「对话已结束 · 发消息可重新开启」；工作台批量关闭确认文案此前已同口径说明",
@@ -4673,9 +4681,6 @@ export const Actions = {
       const shouldSend = args.purpose === "register"
         ? !existing
         : Boolean(existing && existing.enabled === 1);
-      if (!shouldSend) {
-        return { ok: true, configured: true, message: `验证码已发送，${CODE_TTL_MINUTES} 分钟内有效` };
-      }
       const db = ctx.db<typeof schema>();
       // 频控按 target 全部 purpose 合计，防换 purpose 绕过 60 秒/每小时上限刷短信
       const recentAll = await db.select().from(schema.verificationCodes)
@@ -4690,6 +4695,20 @@ export const Actions = {
       }
       if (recentAll.filter((r) => Date.now() - r.createdAt.getTime() < 86400000).length >= 10) {
         throw new Error("验证码发送次数过多，请明天再试");
+      }
+      /* v2.7.10 防枚举补漏：此前不该发的 target 直接返回「已发送」且
+         不落频控记录，60 秒内第二次请求时真实账号报「太频繁」、
+         不存在账号仍回「已发送」，两次请求即可探出是否注册。
+         现在频控先行、不该发也落一条已作废标记行占频控窗口，
+         两类 target 的文案与频控节奏一致；标记行验证码为随机串
+         哈希且已消费，永远验不过。 */
+      if (!shouldSend) {
+        await db.insert(schema.verificationCodes).values({
+          target, purpose: args.purpose,
+          codeHash: await hashAccountPassword(randomToken()),
+          expiresAt: new Date(), consumedAt: new Date(),
+        });
+        return { ok: true, configured: true, message: `验证码已发送，${CODE_TTL_MINUTES} 分钟内有效` };
       }
       // 新码作废旧码
       for (const r of recent) {
@@ -6550,6 +6569,13 @@ export const Actions = {
       // 防冲突：该会话正被其他客服占用时，重发同样被拦截
       const conv = (await db.select().from(schema.conversations)
         .where(eq(schema.conversations.id, msg.conversationId)))[0];
+      /* v2.7.10：重发只认客服消息且须当前接待人/管理员（与撤回同
+         口径）；此前无人接待的会话里任何客服可重发他人失败消息，
+         访客/AI 消息也能被改送达状态。 */
+      if (msg.sender !== "agent") throw new Error("只能重发客服发送的消息");
+      if (authUser.role !== "admin" && conv?.assignee !== authUser.agentName) {
+        throw new Error("只有当前接待客服或管理员可以重发这条消息");
+      }
       if (conv) await assertNotOccupiedByOther(ctx, conv, authUser.agentName);
       await touchActivity(ctx, authUser.agentName);
       const failureReason = args.simulateFailure === "none" ? "" : FAILURE_REASONS[args.simulateFailure];
@@ -6694,6 +6720,14 @@ export const Actions = {
         const cur = (await db.select().from(schema.conversations).where(eq(schema.conversations.id, args.id)))[0];
         if (cur?.assignee && cur.assignee !== authUser.agentName && (args.assignee !== undefined || args.status !== undefined || args.satisfaction !== undefined || args.snoozeUntil !== undefined)) throw new Error("该会话由其他客服接待，无权修改指派/状态/评分");
       }
+      /* v2.7.10：不带 intent 直接传 assignee 此前绕过全部坐席校验，
+         可把会话指派给不存在/离线/已满的「客服」，会话从此无人能接
+         （占用判定还认这个假接待人）。指派变更一律走 assertAssignable
+         （指派给自己按自接端口径，离线自接不拦、容量仍拦）。 */
+      if (!args.intent && args.assignee) {
+        await assertAssignable(ctx, args.assignee, args.id,
+          args.assignee === authUser.agentName);
+      }
       const patch: Partial<ConvRow> = { updatedAt: new Date() };
       if (args.status) patch.status = args.status;
       // 暂停/取消暂停：传 ISO 时间置为已暂停；传 null 恢复等待中并清空到期时间
@@ -6704,6 +6738,7 @@ export const Actions = {
         } else {
           const until = new Date(args.snoozeUntil);
           if (Number.isNaN(until.getTime())) throw new Error("暂停时间不合法，请传 ISO 时间");
+          if (until.getTime() <= Date.now()) throw new Error("暂停时间须在未来，请重新选择");
           patch.status = "snoozed";
           patch.snoozedUntil = until;
         }
@@ -7747,6 +7782,9 @@ export const Actions = {
       const conv = (await db.select().from(schema.conversations)
         .where(eq(schema.conversations.id, record.conversationId)))[0];
       if (!conv) throw new Error("对话不存在");
+      /* v2.7.10：会话已结束时拒绝转接此前会把会话复活回接待中/
+         等待中（接手路径有此校验、拒绝路径漏了）。 */
+      if (conv.status === "closed") throw new Error("对话已结束，不能拒绝转接");
       const now = new Date();
       await db.update(schema.transferRecords)
         .set({ status: "rejected", rejectReason: args.reason, resolvedAt: now })
@@ -8407,7 +8445,15 @@ export const Actions = {
       await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.tickets).orderBy(desc(schema.tickets.updatedAt)).limit(300);
-      const events = await db.select().from(schema.ticketEvents).orderBy(asc(schema.ticketEvents.id)).limit(3000);
+      /* v2.7.10：此前取全表最旧 3000 条事件，事件总量超 3000 后
+         新工单的时间线永远空白。只查本页工单、取最近 3000 条再
+         正序分组，近期工单记录完整。 */
+      const ticketIds = rows.map((r) => r.id);
+      const events = ticketIds.length
+        ? (await db.select().from(schema.ticketEvents)
+          .where(inArray(schema.ticketEvents.ticketId, ticketIds))
+          .orderBy(desc(schema.ticketEvents.id)).limit(3000)).reverse()
+        : [];
       const byTicket = new Map<number, typeof events>();
       for (const e of events) {
         const arr = byTicket.get(e.ticketId) ?? [];
@@ -8724,6 +8770,23 @@ export const Actions = {
       if (!conv) throw new Error("对话不存在");
       // 防冲突：整条宏都在他人占用的会话上执行时拒绝（不只拦回复那一步）
       await assertNotOccupiedByOther(ctx, conv, authUser.agentName, { allowAdmin: true, account: authUser });
+      /* v2.7.10：宏指派/状态/敏感词先全部校验再执行任一步——此前
+         指派给不存在/离线客服照单全收（会话变无人能接），回复含
+         敏感词绕过 agentSend 的确认拦截直接发出，且校验失败时
+         回复已先发造成半执行。 */
+      if (macro.assignee) {
+        await assertAssignable(ctx, macro.assignee, conv.id,
+          macro.assignee === authUser.agentName);
+      }
+      if (macro.setStatus === "active" && !macro.assignee && !conv.assignee) {
+        throw new Error("宏要把会话改为接待中，但宏未指派客服且会话无人接待，请先在宏里指派客服");
+      }
+      if (macro.replyBody.trim()) {
+        const hits = matchSensitiveWords(await loadSensitiveWords(ctx), macro.replyBody);
+        if (hits.length) {
+          throw new Error(`宏回复命中敏感词（${hits.map((w) => w.word).join("、")}），已阻止发送，请管理员修改宏回复或敏感词库后重试`);
+        }
+      }
       await touchActivity(ctx, authUser.agentName);
       const applied: string[] = [];
       const patch: Partial<ConvRow> = { updatedAt: new Date() };
@@ -8760,7 +8823,11 @@ export const Actions = {
       // 4) 改状态
       if (macro.setStatus) {
         patch.status = macro.setStatus as ConvRow["status"];
-        if (macro.setStatus !== "snoozed") patch.snoozedUntil = null;
+        /* 宏改暂停此前不写到期时间，列表懒回流立即把会话弹回
+           等待中，暂停等于没暂停；宏无时长字段，统一暂停 1 小时。 */
+        if (macro.setStatus === "snoozed") {
+          patch.snoozedUntil = new Date(Date.now() + 3600000);
+        } else patch.snoozedUntil = null;
         if (macro.setStatus === "active" && (patch.assignee ?? conv.assignee)) patch.unread = 0;
         applied.push(`已改为状态 ${macro.setStatus}`);
       }
@@ -10622,6 +10689,11 @@ async handler(ctx, args) {
 await requirePro(ctx, "calls");
 const call = await getCallRow(ctx, args.sessionId);
 const party = await authorizeCallAccess(ctx, call, args.sessionToken, args.visitorToken);
+/* v2.7.10：已结束/已拒绝的通话不再签发 LiveKit 令牌——此前
+   凭旧 sessionId 可在通话结束后 2 小时内反复进同一房间。 */
+if (call.status !== "ringing" && call.status !== "accepted") {
+  throw new Error("通话已结束，无法获取通话令牌");
+}
 const cfg = liveKitConfig();
 if (!cfg) return { configured: false, url: "", token: "", room: "" };
 const room = `juzhong-call-${call.id}`;
@@ -10696,12 +10768,14 @@ async handler(ctx, args) {
 const call = await getCallRow(ctx, args.sessionId);
 await authorizeCallAccess(ctx, call, args.sessionToken, args.visitorToken);
 const db = ctx.db<typeof schema>();
+/* v2.7.10：增量条件进 SQL——此前取最旧 500 条再内存过滤，
+   信令超 500 条后新信令永远拉不到，通话协商中途卡死。 */
 const rows = await db.select().from(schema.callSignals)
-.where(eq(schema.callSignals.sessionId, args.sessionId))
-.orderBy(asc(schema.callSignals.id)).limit(500);
+.where(and(eq(schema.callSignals.sessionId, args.sessionId),
+  gt(schema.callSignals.id, args.afterId),
+  ...(args.fromRole ? [eq(schema.callSignals.sender, args.fromRole)] : [])))
+.orderBy(asc(schema.callSignals.id)).limit(200);
 const signals = rows
-.filter((r) => r.id > args.afterId && (!args.fromRole || r.sender === args.fromRole))
-.slice(0, 200)
 .map((r) => ({
 id: r.id, sessionId: r.sessionId, sender: r.sender, kind: r.kind,
 payload: r.payload, createdAt: r.createdAt.toISOString(),
