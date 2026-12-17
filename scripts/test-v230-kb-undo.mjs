@@ -12,6 +12,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Database } from "bun:sqlite";
+import { readFileSync as __rfs287 } from "node:fs";
+const CUR = JSON.parse(__rfs287(new URL("../package.json", import.meta.url), "utf8")).version; // v2.8.7 起当前版本以 package.json 为准，防升版假失败
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 let passed = 0, failed = 0;
@@ -76,7 +78,7 @@ async function expectFail(name, promise, includes) {
 try {
   spawnServer();
   const health = await waitHealth();
-  check("health 版本为 2.7.12", health.version === "2.7.12", JSON.stringify(health));
+  check("health 版本为（当前版本）", health.version === CUR, JSON.stringify(health));
 
   const login = await action("login", { account: "admin", password: "admin123456" });
   await action("changeAccountPassword", {
@@ -221,7 +223,7 @@ try {
   await stopServer();
   spawnServer();
   const health2 = await waitHealth();
-  check("重启后版本仍为 2.7.12（迁移幂等）", health2.version === "2.7.12");
+  check("重启后版本仍为（当前版本）（迁移幂等）", health2.version === CUR);
   const login2 = await action("login", { account: "admin", password: "admin-pass-230" });
   history = (await action("listKnowledgeImports", { sessionToken: login2.sessionToken })).items;
   check("重启后导入/撤销记录持久",

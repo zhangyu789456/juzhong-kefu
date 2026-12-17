@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Database } from "bun:sqlite";
+import { readFileSync as __rfs287 } from "node:fs";
+const CUR = JSON.parse(__rfs287(new URL("../package.json", import.meta.url), "utf8")).version; // v2.8.7 起当前版本以 package.json 为准，防升版假失败
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 let passed = 0, failed = 0;
 const check = (n, c, x = "") => { c ? (passed++, console.log(`  ✓ ${n}`)) : (failed++, console.log(`  ✗ ${n} ${x}`)); };
@@ -62,7 +64,7 @@ try {
     try { const r = await fetch(`${base}/health`); if (r.ok) health = await r.json(); } catch {}
     if (!health) await sleep(300);
   }
-  check("health version 2.7.12", health?.version === "2.7.12", JSON.stringify(health));
+  check("health version（当前版本）", health?.version === CUR, JSON.stringify(health));
 
   /* 并发首访：20 个 authStatus 同时进来，只建一个管理员且全成功 */
   const results = await Promise.all(
@@ -89,9 +91,9 @@ try {
   const admin = relogin.body.data?.sessionToken || "";
   check("管理员改密后登录", Boolean(admin));
   const ver = await action("getVersionInfo", { sessionToken: admin });
-  check("版本历史首条 2.7.12",
-    ver.body.data?.currentVersion === "2.7.12"
-    && ver.body.data?.history?.[0]?.version === "2.7.12",
+  check("版本历史首条（当前版本）",
+    ver.body.data?.currentVersion === CUR
+    && ver.body.data?.history?.[0]?.version === CUR,
     JSON.stringify(ver.body).slice(0, 200));
 
   /* 通话信令清理样本埋下后重启：首轮清理在启动后 1 秒、之后

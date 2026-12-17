@@ -8,6 +8,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Database } from "bun:sqlite";
+import { readFileSync as __rfs287 } from "node:fs";
+const CUR = JSON.parse(__rfs287(new URL("../package.json", import.meta.url), "utf8")).version; // v2.8.7 起当前版本以 package.json 为准，防升版假失败
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 let passed = 0, failed = 0;
 const check = (n, c, x = "") => { c ? (passed++, console.log(`  ✓ ${n}`)) : (failed++, console.log(`  ✗ ${n} ${x}`)); };
@@ -34,7 +36,7 @@ try {
     try { const r = await fetch(`${base}/health`); if (r.ok) health = await r.json(); } catch {}
     if (!health) await Bun.sleep(200);
   }
-  check("health version 2.7.5", health?.version === "2.7.12", JSON.stringify(health));
+  check("health 当前版本", health?.version === CUR, JSON.stringify(health));
 
   await action("authStatus", {});
   const login = await action("login", { account: "admin", password: "InitialPass123!" });
@@ -49,7 +51,7 @@ try {
 
   const ver = await action("getVersionInfo", { sessionToken: admin });
   check("版本历史首条 2.7.5",
-    ver.body.data?.currentVersion === "2.7.12" && ver.body.data?.history?.[0]?.version === "2.7.12",
+    ver.body.data?.currentVersion === CUR && ver.body.data?.history?.[0]?.version === CUR,
     JSON.stringify(ver.body).slice(0, 200));
 
   // ---- 建订单 + 订单号防重 ----

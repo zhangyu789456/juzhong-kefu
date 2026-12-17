@@ -7,6 +7,8 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readFileSync as __rfs287 } from "node:fs";
+const CUR = JSON.parse(__rfs287(new URL("../package.json", import.meta.url), "utf8")).version; // v2.8.7 起当前版本以 package.json 为准，防升版假失败
 
 const root = new URL("..", import.meta.url).pathname;
 let pass = 0, fail = 0;
@@ -66,7 +68,7 @@ const loginAs = async (account, password) => {
 try {
   startServer();
   const health = await waitHealth();
-  check("服务启动且版本 2.8.4", health?.ok && health?.version === "2.8.4",
+  check("服务启动且版本（当前版本）", health?.ok && health?.version === CUR,
     JSON.stringify(health));
   const admin = await loginAs("admin", "TestPass123!");
   check("管理员登录", Boolean(admin));

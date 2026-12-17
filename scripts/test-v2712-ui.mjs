@@ -115,7 +115,7 @@ for (const dark of [false, true]) {
 }
 
 // —— 访客悬浮窗触摸区：关闭钮/星级/引用取消 ≥36px ——
-ok((app.match(/aria-label=\{t\.closeChat\} className="flex h-9 w-9/g) ?? []).length >= 2,
+ok((app.match(/aria-label=\{(?:vt|t)\.closeChat\} className="flex h-9 w-9/g) ?? []).length >= 2,
   "访客窗关闭钮 36×36（嵌入+预览两处）");
 ok((app.match(/flex h-9 w-9 items-center justify-center text-xl/g) ?? []).length >= 2,
   "满意度星级触摸区 36×36（两处）");

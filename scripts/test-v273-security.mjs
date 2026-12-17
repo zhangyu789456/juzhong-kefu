@@ -5,6 +5,8 @@ import { mkdtempSync, rmSync, readFileSync, existsSync, statSync } from "node:fs
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readFileSync as __rfs287 } from "node:fs";
+const CUR = JSON.parse(__rfs287(new URL("../package.json", import.meta.url), "utf8")).version; // v2.8.7 起当前版本以 package.json 为准，防升版假失败
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 let passed = 0, failed = 0;
 const check = (n, c, x = "") => { c ? (passed++, console.log(`  ✓ ${n}`)) : (failed++, console.log(`  ✗ ${n} ${x}`)); };
@@ -31,7 +33,7 @@ try {
     try { const r = await fetch(`${base}/health`); if (r.ok) health = await r.json(); } catch {}
     if (!health) await Bun.sleep(200);
   }
-  check("health version 2.7.4", health?.version === "2.7.12", JSON.stringify(health));
+  check("health 当前版本", health?.version === CUR, JSON.stringify(health));
   check("公开 health 无运维细项", health && !("db" in health) && !("backup" in health) && !("ai" in health));
   const detail = await (await fetch(`${base}/health`,
     { headers: { "x-health-token": "test-health-token" } })).json();

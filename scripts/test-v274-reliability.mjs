@@ -8,6 +8,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Database } from "bun:sqlite";
+import { readFileSync as __rfs287 } from "node:fs";
+const CUR = JSON.parse(__rfs287(new URL("../package.json", import.meta.url), "utf8")).version; // v2.8.7 起当前版本以 package.json 为准，防升版假失败
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 let passed = 0, failed = 0;
 const check = (n, c, x = "") => { c ? (passed++, console.log(`  ✓ ${n}`)) : (failed++, console.log(`  ✗ ${n} ${x}`)); };
@@ -35,7 +37,7 @@ try {
     try { const r = await fetch(`${base}/health`); if (r.ok) health = await r.json(); } catch {}
     if (!health) await Bun.sleep(200);
   }
-  check("health version 2.7.4", health?.version === "2.7.12", JSON.stringify(health));
+  check("health 当前版本", health?.version === CUR, JSON.stringify(health));
 
   await action("authStatus", {});
   const login = await action("login", { account: "admin", password: "InitialPass123!" });
@@ -117,7 +119,7 @@ try {
     readdirSync(backupDir).every((f) => !/\.tmp-\d+$/.test(f)),
     readdirSync(backupDir).join(","));
   const manifest = JSON.parse(readFileSync(join(backupDir, bkBody.manifest), "utf8"));
-  check("清单版本 2.7.4", manifest.version === "2.7.12");
+  check("清单当前版本", manifest.version === CUR);
   for (const f of manifest.files) {
     const p = join(backupDir, f.name);
     check(`清单哈希一致 ${f.name}`, existsSync(p) && sha256(p) === f.sha256);

@@ -9,6 +9,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
 import { Database } from "bun:sqlite";
+import { readFileSync as __rfs287 } from "node:fs";
+const CUR = JSON.parse(__rfs287(new URL("../package.json", import.meta.url), "utf8")).version; // v2.8.7 起当前版本以 package.json 为准，防升版假失败
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 let passed = 0, failed = 0;
 const check = (n, c, x = "") => { c ? (passed++, console.log(`  ✓ ${n}`)) : (failed++, console.log(`  ✗ ${n} ${x}`)); };
@@ -73,7 +75,7 @@ try {
     try { const r = await fetch(`${base}/health`); if (r.ok) health = await r.json(); } catch {}
     if (!health) await sleep(300);
   }
-  check("health version 2.7.12", health?.version === "2.7.12", JSON.stringify(health));
+  check("health version（当前版本）", health?.version === CUR, JSON.stringify(health));
   check("health 公开无细项", health && !("db" in health) && !("backup" in health));
   const wrongTok = await (await fetch(`${base}/health`,
     { headers: { "x-health-token": "wrong-token" } })).json();
@@ -117,9 +119,9 @@ try {
   const admin = relogin.body.data?.sessionToken || "";
   check("管理员登录", Boolean(admin));
   const ver = await action("getVersionInfo", { sessionToken: admin });
-  check("版本历史首条 2.7.12",
-    ver.body.data?.currentVersion === "2.7.12"
-    && ver.body.data?.history?.[0]?.version === "2.7.12",
+  check("版本历史首条（当前版本）",
+    ver.body.data?.currentVersion === CUR
+    && ver.body.data?.history?.[0]?.version === CUR,
     JSON.stringify(ver.body).slice(0, 200));
 
   /* /admin/backup 跨站 Origin 拒绝、同源放行到鉴权层 */
@@ -162,7 +164,7 @@ try {
     String(bombRes.body.error || "").includes("Word"),
     `${bombRes.status} ${JSON.stringify(bombRes.body).slice(0, 200)}`);
   const alive = await fetch(`${base}/health`);
-  check("炸弹后服务存活", alive.ok && (await alive.json()).version === "2.7.12");
+  check("炸弹后服务存活", alive.ok && (await alive.json()).version === CUR);
 
   /* 过期会话/旧验证码清理：首轮在启动后 1 秒、之后每小时一轮。
      样本在服务运行中插入会错过首轮（旧测试靠等首轮时序、服务

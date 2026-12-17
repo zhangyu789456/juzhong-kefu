@@ -8,6 +8,8 @@ import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readFileSync as __rfs287 } from "node:fs";
+const CUR = JSON.parse(__rfs287(new URL("../package.json", import.meta.url), "utf8")).version; // v2.8.7 起当前版本以 package.json 为准，防升版假失败
 
 const root = new URL("..", import.meta.url).pathname;
 let pass = 0, fail = 0;
@@ -53,7 +55,7 @@ const dataOf = (res) => res.body.data ?? {};
 try {
   startServer();
   const health = await waitHealth();
-  check("服务启动且版本 2.8.3", health?.ok && health?.version === "2.8.3",
+  check("服务启动且版本（当前版本）", health?.ok && health?.version === CUR,
     JSON.stringify(health));
   const t0 = dataOf(await action("login",
     { account: "admin", password: "TestPass123!" })).sessionToken;

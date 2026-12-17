@@ -4,6 +4,8 @@
 import { mkdtempSync, rmSync, readFileSync, statSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os"; import { dirname, join } from "node:path"; import { fileURLToPath } from "node:url";
 import { Database } from "bun:sqlite";
+import { readFileSync as __rfs287 } from "node:fs";
+const CUR = JSON.parse(__rfs287(new URL("../package.json", import.meta.url), "utf8")).version; // v2.8.7 起当前版本以 package.json 为准，防升版假失败
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 let passed = 0, failed = 0;
 const check = (n, c, x = "") => { c ? (passed++, console.log(`  ✓ ${n}`)) : (failed++, console.log(`  ✗ ${n} ${x}`)); };
@@ -62,7 +64,7 @@ function readDb() {
 try {
   startServer();
   const health = await waitHealth();
-  check("health 2.7.0", health?.version === "2.7.12", JSON.stringify(health?.version));
+  check("health 当前版本", health?.version === CUR, JSON.stringify(health?.version));
   check("health ai 配额字段", health?.ai?.dailyLimit === 5000 && health?.ai?.usedToday === 0, JSON.stringify(health?.ai));
 
   const login = await action("login", { account: "admin", password: "admin123456" });
@@ -168,7 +170,7 @@ try {
   };
   startServer(llmEnv);
   const health2 = await waitHealth();
-  check("标准版 health 正常", health2?.version === "2.7.12");
+  check("标准版 health 正常", health2?.version === CUR);
   const login3 = await action("login", { account: "admin", password: "TestPass123!" });
   const admin3 = login3.body.data?.sessionToken || "";
   for (const [name, args] of [

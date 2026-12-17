@@ -7,13 +7,15 @@ import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readFileSync as __rfs287 } from "node:fs";
+const CUR = JSON.parse(__rfs287(new URL("../package.json", import.meta.url), "utf8")).version; // v2.8.7 起当前版本以 package.json 为准，防升版假失败
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 let passed = 0, failed = 0;
 const check = (n, c, x = "") => { c ? (passed++, console.log(`  ✓ ${n}`)) : (failed++, console.log(`  ✗ ${n} ${x}`)); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const site = readFileSync(join(ROOT, "website/index.html"), "utf8");
-check("官网版本 v2.7.12", site.includes("v2.7.12") && !site.includes("v2.7.9"));
+check("官网版本（当前版本）", site.includes(`v${CUR}`) && !site.includes("v2.7.9"));
 check("官网购买流程五步", ["购买流程", "1. 选套餐", "2. 商务咨询确认", "3. 付款", "4. 发授权码", "5. 部署与交付"]
   .every((k) => site.includes(k)));
 check("官网商务邮箱与诚实口径", site.includes("lux-3557@muse.ai")
@@ -48,7 +50,7 @@ try {
     try { const r = await fetch(`${base}/health`); if (r.ok) health = await r.json(); } catch {}
     if (!health) await sleep(300);
   }
-  check("health version 2.7.12", health?.version === "2.7.12", JSON.stringify(health));
+  check("health version（当前版本）", health?.version === CUR, JSON.stringify(health));
   const login = await action("login", { account: "admin", password: "TestPass123!" });
   const t0 = login.body.data?.sessionToken || "";
   await action("changeAccountPassword", { sessionToken: t0,
@@ -58,8 +60,8 @@ try {
   const admin = relogin.body.data?.sessionToken || "";
   check("管理员登录", Boolean(admin), JSON.stringify(login.body).slice(0, 200));
   const ver = await action("getVersionInfo", { sessionToken: admin });
-  check("版本历史首条 2.7.12", ver.body.data?.currentVersion === "2.7.12"
-    && ver.body.data?.history?.[0]?.version === "2.7.12",
+  check("版本历史首条（当前版本）", ver.body.data?.currentVersion === CUR
+    && ver.body.data?.history?.[0]?.version === CUR,
     JSON.stringify(ver.body).slice(0, 200));
 
   const vs = await action("visitorStart", { visitorName: "重开测试访客" });

@@ -4,6 +4,8 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readFileSync as __rfs287 } from "node:fs";
+const CUR = JSON.parse(__rfs287(new URL("../package.json", import.meta.url), "utf8")).version; // v2.8.7 起当前版本以 package.json 为准，防升版假失败
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (p) => readFileSync(join(root, p), "utf8");
@@ -83,10 +85,10 @@ for (const dark of [false, true]) {
 }
 
 // —— 版本一致 ——
-ok(pkg.version === "2.7.12", `package.json 版本 ${pkg.version}`);
-ok(read("server/src/update-core.ts").includes('CURRENT_VERSION = "2.7.12"'), "update-core 版本 2.7.12");
-ok(site.includes("v2.7.12"), "官网版本 v2.7.12");
-ok(read("README.md").includes("v2.7.12"), "README 版本 v2.7.12");
+ok(pkg.version === CUR, `package.json 版本 ${pkg.version}`);
+ok(read("server/src/update-core.ts").includes(`CURRENT_VERSION = "${CUR}"`), "update-core 版本 2.7.12");
+ok(site.includes(`v${CUR}`), "官网版本 v2.7.12");
+ok(read("README.md").includes(`v${CUR}`), "README 版本 v2.7.12");
 
 // —— 登录页尺寸未动（用户曾取消改长度指令） ——
 ok(app.includes("h-[330px]"), "登录品牌区 330px 未动");

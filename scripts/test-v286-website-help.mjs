@@ -18,20 +18,21 @@ const read = (p) => readFileSync(join(root, p), "utf8");
 const site = read("website/index.html");
 const docs = read("docs/售后支持与常见问题.md");
 const pkg = JSON.parse(read("package.json"));
+const CUR = pkg.version; // v2.8.7 起当前版本以 package.json 为准
 
 /* ---- 版本一致 ---- */
-check("package.json 版本 2.8.6", pkg.version === "2.8.6", pkg.version);
-check("update-core 版本 2.8.6",
-  read("server/src/update-core.ts").includes('CURRENT_VERSION = "2.8.6"'));
-check("官网无陈旧版本号", !site.includes("v2.8.5") && !site.includes("v2.8<em>.1"));
-check("官网当前版本 2.8.6 多处一致",
-  (site.match(/v2\.8\.6/g) || []).length >= 4 &&
-  site.includes("v2.8<em>.6</em>"));
+check("package.json 版本为当前版本", /^2\.8\.\d+$/.test(pkg.version), pkg.version);
+check("update-core 版本与 package.json 一致",
+  read("server/src/update-core.ts").includes(`CURRENT_VERSION = "${CUR}"`));
+check("官网无陈旧版本号", !site.includes("v2.8.5") && !site.includes("v2.8.6") && !site.includes("v2.8<em>.1"));
+check("官网当前版本多处一致",
+  (site.match(new RegExp("v" + CUR.replace(/\./g, "\."), "g")) || []).length >= 4 &&
+  site.includes(`v${CUR.split(".").slice(0, 2).join(".")}<em>.${CUR.split(".")[2]}</em>`));
 check("README 版本与发布说明",
-  read("README.md").includes("当前版本：**v2.8.6**") &&
-  read("README.md").includes("## v2.8.6 发布说明"));
-check("版本清单含 2.8.6",
-  read("server/src/actions.ts").includes('version: "2.8.6"'));
+  read("README.md").includes(`当前版本：**v${CUR}**`) &&
+  read("README.md").includes(`## v${CUR} 发布说明`));
+check("版本清单含当前版本",
+  read("server/src/actions.ts").includes(`version: "${CUR}"`));
 
 /* ---- 首页顺序：定位→渠道→AI→工作台→多端→数据→矩阵→上手→FAQ→CTA ---- */
 const anchors = [
@@ -111,7 +112,7 @@ try {
     } catch { /* 未就绪 */ }
     if (!health) await new Promise((r) => setTimeout(r, 250));
   }
-  check("服务启动且版本 2.8.6", health?.ok && health?.version === "2.8.6",
+  check("服务启动且版本与 package.json 一致", health?.ok && health?.version === CUR,
     JSON.stringify(health));
 } finally {
   proc.kill("SIGTERM");

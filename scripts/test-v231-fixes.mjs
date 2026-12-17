@@ -4,6 +4,8 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readFileSync as __rfs287 } from "node:fs";
+const CUR = JSON.parse(__rfs287(new URL("../package.json", import.meta.url), "utf8")).version; // v2.8.7 起当前版本以 package.json 为准，防升版假失败
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 let passed = 0, failed = 0;
 const check = (n, c, x = "") => { c ? (passed++, console.log(`  ✓ ${n}`)) : (failed++, console.log(`  ✗ ${n} ${x}`)); };
@@ -21,7 +23,7 @@ async function action(name, args = {}) {
 try {
   let health = null;
   for (let i = 0; i < 100 && !health; i++) { try { const r = await fetch(`${base}/health`, { headers: { "x-health-token": "test-health-token" } }); if (r.ok) health = await r.json(); } catch {} if (!health) await Bun.sleep(200); }
-  check("health 版本 2.7.12", health?.version === "2.7.12", JSON.stringify(health));
+  check("health 版本（当前版本）", health?.version === CUR, JSON.stringify(health));
   const start = await action("visitorStart", { visitorName: "测试访客" });
   check("visitorStart 成功签发令牌", start.status === 200 && !!start.body.data?.visitorToken, JSON.stringify(start));
   const id = start.body.data.id;

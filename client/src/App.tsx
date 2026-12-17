@@ -2403,6 +2403,21 @@ function AccountStatusCard({ currentUser, toast, invalidate, go }: {
     },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "发布失败，请重试"),
   });
+  /* v2.8.7 审计修复：此前管理员只能发布系统通知、前端无下线入口
+     （服务端 deactivateSystemNotice 已有），发错只能等过期。发布
+     面板内列出生效中的人工通知并可下线，派生通知由状态自动管理
+     不在此下线（下线后同状态当天不重复生成，口径见服务端）。 */
+  const noticesQ = useQuery({
+    queryKey: ["systemNotices", "admin-manage"],
+    queryFn: () => api.listSystemNotices({}),
+    enabled: showPublish && currentUser.role === "admin",
+  });
+  const deactivate = useMutation({
+    mutationFn: (id: number) => api.deactivateSystemNotice({ id }),
+    onSuccess: () => { toast("系统通知已下线"); void noticesQ.refetch(); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "下线失败，请重试"),
+  });
+  const manualNotices = (noticesQ.data?.items ?? []).filter((n) => n.kind === "manual");
   if (!d) return null;
   const cls = d.severity === "critical"
     ? "border-red-500/30 bg-red-500/8 text-red-700 dark:text-red-300"
@@ -2455,6 +2470,23 @@ function AccountStatusCard({ currentUser, toast, invalidate, go }: {
             <button className={btnCls} disabled={!title.trim() || publish.isPending}
               onClick={() => publish.mutate()}>{publish.isPending ? "发布中…" : "发布"}</button>
           </div>
+          {manualNotices.length > 0 && (
+            <div className="border-t border-[var(--border)] pt-2">
+              <p className="text-xs font-semibold opacity-80">生效中的人工通知（可下线）</p>
+              <ul className="mt-1.5 space-y-1.5">
+                {manualNotices.map((n) => (
+                  <li key={n.id} className="flex items-center gap-2 text-[13px]">
+                    <span className="min-w-0 flex-1 truncate">{n.title}
+                      <span className="opacity-60">（{n.audience === "admin" ? "仅管理员" : "全体客服"}）</span>
+                    </span>
+                    <button className="shrink-0 text-xs font-semibold underline"
+                      disabled={deactivate.isPending}
+                      onClick={() => deactivate.mutate(n.id)}>下线</button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
       )}
     </section>

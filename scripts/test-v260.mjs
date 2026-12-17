@@ -7,6 +7,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Database } from "bun:sqlite";
+import { readFileSync as __rfs287 } from "node:fs";
+const CUR = JSON.parse(__rfs287(new URL("../package.json", import.meta.url), "utf8")).version; // v2.8.7 起当前版本以 package.json 为准，防升版假失败
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 let passed = 0, failed = 0;
 const check = (n, c, x = "") => { c ? (passed++, console.log(`  ✓ ${n}`)) : (failed++, console.log(`  ✗ ${n} ${x}`)); };
@@ -61,7 +63,7 @@ const splitTags = (t) => String(t || "").split(/[,，、\s]+/).filter(Boolean);
 try {
   startServer();
   const health = await waitHealth();
-  check("health version=2.7.0", health?.version === "2.7.12", JSON.stringify(health?.version));
+  check("health version=当前版本", health?.version === CUR, JSON.stringify(health?.version));
 
   // embed.js 默认烘焙 + 主动邀请逻辑
   const embedJs = await (await fetch(`${base}/embed.js`)).text();
@@ -218,7 +220,7 @@ try {
   }
   startServer();
   const health2 = await waitHealth();
-  check("旧 settings 重启 health 2.7.0", health2?.version === "2.7.12");
+  check("旧 settings 重启 health 当前版本", health2?.version === CUR);
   const login2 = await action("login", { account: "admin", password: "TestPass123!" });
   const admin2 = login2.body.data?.sessionToken || "";
   check("重启后管理员登录", Boolean(admin2), JSON.stringify(login2.body).slice(0, 200));

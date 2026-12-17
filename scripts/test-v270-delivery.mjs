@@ -12,6 +12,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { Database } from "bun:sqlite";
+import { readFileSync as __rfs287 } from "node:fs";
+const CUR = JSON.parse(__rfs287(new URL("../package.json", import.meta.url), "utf8")).version; // v2.8.7 起当前版本以 package.json 为准，防升版假失败
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 let passed = 0, failed = 0;
 const check = (n, c, x = "") => { c ? (passed++, console.log(`  ✓ ${n}`)) : (failed++, console.log(`  ✗ ${n} ${x}`)); };
@@ -58,7 +60,7 @@ const sha256 = (f) => createHash("sha256").update(readFileSync(f)).digest("hex")
 try {
   startServer(dataDir);
   const health = await waitHealth();
-  check("全新安装 health version=2.7.0", health?.version === "2.7.12", JSON.stringify(health?.version));
+  check("全新安装 health version=当前版本", health?.version === CUR, JSON.stringify(health?.version));
   check("health 明示主密钥不在备份内",
     health?.backup?.masterKey?.includedInBackup === false
     && health?.backup?.masterKey?.present === true, JSON.stringify(health?.backup?.masterKey));
@@ -120,7 +122,7 @@ try {
   const manifestPath = join(backupDir, bkBody.manifest || "");
   check("清单文件存在", Boolean(bkBody.manifest) && existsSync(manifestPath));
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-  check("清单版本/主密钥标记", manifest.version === "2.7.12" && manifest.masterKeyIncluded === false);
+  check("清单版本/主密钥标记", manifest.version === CUR && manifest.masterKeyIncluded === false);
   check("清单含数据库与 blobs 包", manifest.files?.length === 2
     && manifest.files.some((f) => f.name.endsWith(".db"))
     && manifest.files.some((f) => f.name.endsWith(".tar.gz")),
@@ -152,7 +154,7 @@ try {
 
   startServer(restoreDir);
   const health2 = await waitHealth();
-  check("恢复后 health 2.7.0", health2?.version === "2.7.12");
+  check("恢复后 health 当前版本", health2?.version === CUR);
   const login2 = await action("login", { account: "admin", password: "DeliveryPass123!" });
   const admin2 = login2.body.data?.sessionToken || "";
   check("恢复后新密码登录", Boolean(admin2), JSON.stringify(login2.body).slice(0, 200));
