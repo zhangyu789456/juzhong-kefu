@@ -33,9 +33,9 @@
  * 视觉量测（visual_reference_first_build，2026-12-14 实看参考图）：
  * Intercom 官方帮助截图 / Crisp 官网图：圆形启动钮约 56px、距边约 20px、
  * 面板宽 340–400px、圆角 16–18px、面板底边在启动钮上方约 12px、
- * 柔和多层阴影；合从官网为示意图（非实机截图）：蓝顶栏+右下圆钮。
+ * 柔和多层阴影；同类产品公开示意图的通行形态为蓝顶栏+右下圆钮，本实现为原创。
  * 本实现取原创参数：钮 56px（胶囊高 52px）、面板 380×min(600px,100dvh-116px)、
- * 圆角 18px、距边默认 20px、移动端（≤640px）展开全屏。文案/图标/代码原创。
+ * 圆角 16px、距边默认 20px、移动端（≤640px）展开全屏。文案/图标/代码原创。
  */
 
 export type EmbedDefaults = {
@@ -153,15 +153,16 @@ export function embedScript(defaults: EmbedDefaults): string {
     ".jz-launcher:focus-visible{outline:3px solid " + cfg.color + "66;outline-offset:2px}",
     ".jz-circle{width:56px;height:56px;border-radius:50%}",
     ".jz-pill{height:52px;border-radius:999px;padding:0 22px;font-size:15px;font-weight:600;letter-spacing:.02em}",
-    ".jz-icon-text{height:56px;border-radius:18px;padding:0 18px;font-size:15px;font-weight:600}",
-    ".jz-badge{position:absolute;top:-4px;" + (left ? "left" : "right") + ":-4px;min-width:20px;height:20px;padding:0 5px;border-radius:999px;background:#ef4444;color:#fff;font-size:12px;font-weight:700;line-height:20px;text-align:center;border:2px solid #fff;display:none}",
+    ".jz-icon-text{height:56px;border-radius:16px;padding:0 18px;font-size:15px;font-weight:600}",
+    ".jz-badge{position:absolute;top:-4px;" + (left ? "left" : "right") + ":-4px;min-width:20px;height:20px;padding:0 5px;border-radius:999px;background:#c81e1e;color:#fff;font-size:12px;font-weight:700;line-height:20px;text-align:center;border:2px solid #fff;display:none}",
     ".jz-wrap{position:relative;display:flex}",
-    ".jz-panel{position:fixed;bottom:" + (cfg.offsetY + 68) + "px;" + side + ":" + cfg.offsetX + "px;width:min(380px,calc(100vw - 24px));height:min(600px,calc(100dvh - 116px));border:0;border-radius:18px;box-shadow:0 18px 50px rgba(15,23,42,.30),0 4px 14px rgba(15,23,42,.18);background:#fff;opacity:0;transform:translateY(14px) scale(.98);transform-origin:bottom " + side + ";pointer-events:none;transition:opacity .2s ease,transform .2s ease}",
+    ".jz-panel{position:fixed;bottom:" + (cfg.offsetY + 68) + "px;" + side + ":" + cfg.offsetX + "px;width:min(380px,calc(100vw - 24px));height:min(600px,calc(100dvh - 116px));border:0;border-radius:16px;box-shadow:0 18px 50px rgba(15,23,42,.30),0 4px 14px rgba(15,23,42,.18);background:#fff;opacity:0;transform:translateY(14px) scale(.98);transform-origin:bottom " + side + ";pointer-events:none;transition:opacity .2s ease,transform .2s ease}",
     ".jz-panel.jz-open{opacity:1;transform:none;pointer-events:auto}",
-    ".jz-bubble{position:fixed;bottom:" + (cfg.offsetY + 68) + "px;" + side + ":" + cfg.offsetX + "px;max-width:min(280px,calc(100vw - 100px));background:#fff;color:#1a2233;border:1px solid rgba(15,23,42,.08);border-radius:14px;box-shadow:0 12px 34px rgba(15,23,42,.22);padding:11px 34px 11px 14px;font-size:14px;line-height:1.5;cursor:pointer;display:none;text-align:left}",
+    ".jz-bubble{position:fixed;bottom:" + (cfg.offsetY + 68) + "px;" + side + ":" + cfg.offsetX + "px;max-width:min(280px,calc(100vw - 100px));background:#fff;color:#16233f;border:1px solid rgba(15,23,42,.08);border-radius:12px;box-shadow:0 12px 34px rgba(15,23,42,.22);padding:11px 34px 11px 14px;font-size:14px;line-height:1.5;cursor:pointer;display:none;text-align:left}",
     ".jz-bubble b{display:block;font-size:13px;margin-bottom:1px}",
     ".jz-bubble span{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;color:#475569}",
-    ".jz-bubble-x{position:absolute;top:4px;right:6px;border:0;background:none;color:#94a3b8;font-size:16px;line-height:1;cursor:pointer;padding:4px}",
+    ".jz-bubble-x{position:absolute;top:2px;right:4px;min-width:28px;min-height:28px;border:0;background:none;color:#64748b;font-size:16px;line-height:1;cursor:pointer;padding:4px}",
+    ".jz-bubble-x:focus-visible{outline:2px solid #2563eb;outline-offset:1px;border-radius:6px}",
     "@media (max-width:640px){.jz-panel{inset:0;width:100vw;height:100dvh;border-radius:0;transform:translateY(24px)}.jz-panel.jz-open{transform:none}}",
     "@media (prefers-reduced-motion:reduce){.jz-launcher,.jz-panel{transition:none}}"
   ].join("\\n");

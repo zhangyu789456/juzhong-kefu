@@ -52,7 +52,7 @@ try {
     try { const r = await fetch(`${base}/health`); if (r.ok) health = await r.json(); } catch {}
     if (!health) await sleep(300);
   }
-  check("health version 2.7.10", health?.version === "2.7.10", JSON.stringify(health));
+  check("health version 2.7.11", health?.version === "2.7.11", JSON.stringify(health));
 
   /* 并发首访：20 个 authStatus 同时进来，只建一个管理员且全成功 */
   const results = await Promise.all(
@@ -79,9 +79,9 @@ try {
   const admin = relogin.body.data?.sessionToken || "";
   check("管理员改密后登录", Boolean(admin));
   const ver = await action("getVersionInfo", { sessionToken: admin });
-  check("版本历史首条 2.7.10",
-    ver.body.data?.currentVersion === "2.7.10"
-    && ver.body.data?.history?.[0]?.version === "2.7.10",
+  check("版本历史首条 2.7.11",
+    ver.body.data?.currentVersion === "2.7.11"
+    && ver.body.data?.history?.[0]?.version === "2.7.11",
     JSON.stringify(ver.body).slice(0, 200));
 
   /* 通话信令清理样本先埋下（启动 10 秒后首轮清理） */

@@ -15,7 +15,7 @@
   --brand:#2563eb; --brand-hover:#1d4ed8; --brand-active:#1e40af;
   --brand-tint:#eff6ff; --brand-tint-2:#dbeafe;
   --bg:#ffffff; --bg2:#f6f8fc; --surface:#ffffff;
-  --ink:#1d2129; --ink2:#5b6472; --ink3:#9aa1ad;
+  --ink:#16233f; --ink2:#4d6076; --ink3:#5f6f84; /* ink3 白底对比度 ≥4.9:1，旧 #9aa1ad 仅 2.6:1 */
   --line:#e3e9f2; --blue:#2563eb; --blue-dark:#1d4ed8; --blue-soft:#eff6ff;
   --navy:#0a1f44; --dark-2:#071633; --dark-body:#a9b4c6;
   --teal:#0aa79a; --amber:#f59e0b; --red:#e5484d; --success:#22c55e;
@@ -23,12 +23,12 @@
   --shadow-card:0 8px 24px rgba(31,45,80,.06);
   --shadow-panel:0 24px 60px rgba(30,64,175,.14);
   --shadow:var(--shadow-panel);
-  --radius-lg:24px; --radius-md:18px; --radius-sm:12px; --radius:24px;
+  --radius-xl:24px; --radius-lg:20px; --radius-md:16px; --radius-sm:12px; --radius-xs:8px; --radius:20px;
   --container:1280px; --container-narrow:1040px; --section-y:120px; --gutter:20px;
 }
 @media (prefers-color-scheme: dark){
   :root{--bg:#0a1526;--bg2:#0d1c33;--surface:#101f38;--ink:#e9f1fc;--ink2:#a9bed8;
-    --ink3:#748cab;--line:#1e3557;--blue-soft:#14294d;--shadow:0 24px 50px -22px rgba(0,0,0,.65)}
+    --ink3:#93a9c4;--line:#1e3557;--blue-soft:#14294d;--shadow:0 24px 50px -22px rgba(0,0,0,.65)}
 }
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
@@ -39,10 +39,15 @@ body{margin:0;background:var(--bg);color:var(--ink);
   line-height:1.7;-webkit-font-smoothing:antialiased;
   padding-bottom:max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px))}
 a{color:inherit;text-decoration:none}
+body{overflow-x:clip}
+img,video{max-width:100%;height:auto}
+:focus-visible{outline:2px solid var(--brand);outline-offset:2px;border-radius:4px}
+::selection{background:rgba(37,99,235,.22)}
 button{font-family:inherit;cursor:pointer;min-height:2.25rem}
 .wrap{max-width:var(--container);margin:0 auto;padding:0 var(--gutter)}
 section{padding:var(--section-y) 0}
-@media(max-width:760px){section{padding:72px 0}}
+@media(max-width:760px){section{padding:72px 0}:root{--gutter:16px;--section-y:72px}}
+@media(max-width:420px){.btn{min-width:0;padding:13px 22px}}
 section.alt{background:var(--bg2)}
 h1{font-size:clamp(38px,4.6vw,56px);font-weight:700;line-height:1.25;margin:0;letter-spacing:-.02em}
 h2{font-size:clamp(30px,3.4vw,40px);font-weight:700;line-height:1.3;margin:0;letter-spacing:-.01em}
@@ -138,7 +143,7 @@ header.hidden{transform:translateY(-100%)}
 .mock-bar i{width:11px;height:11px;border-radius:50%;background:#d5e1ec}
 .mock-bar i:first-child{background:#f08a8d}.mock-bar i:nth-child(2){background:#f5c86b}.mock-bar i:nth-child(3){background:#5fd3c4}
 .mock-bar .url{margin-left:10px;background:#fff;border:1px solid #e2ecf4;border-radius:999px;
-  padding:3px 14px;color:#7c8ea9;font-size:12px;font-family:"JetBrains Mono",monospace;
+  padding:3px 14px;color:#546a86;font-size:12px;font-family:"JetBrains Mono",monospace;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .mock-body{display:grid;grid-template-columns:56px 184px minmax(0,1fr) 164px;min-height:392px}
 .mock-rail{background:#0e2450;display:flex;flex-direction:column;align-items:center;padding:16px 0;gap:18px}
@@ -154,14 +159,14 @@ header.hidden{transform:translateY(-100%)}
 .conv.on{background:#e8effd}
 .conv .ava{width:34px;height:34px;border-radius:50%;flex:none;display:grid;place-items:center;color:#fff;font-weight:700;font-size:13px}
 .conv .nm{font-weight:700;font-size:13px;display:flex;justify-content:space-between;gap:6px;white-space:nowrap}
-.conv .nm time{color:#9db1c7;font-weight:400;font-size:11px}
-.conv .pv{color:#7c8ea9;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:112px}
+.conv .nm time{color:#5f7189;font-weight:400;font-size:11px}
+.conv .pv{color:#546a86;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:112px}
 .conv .bdg{margin-left:auto;background:#e5484d;color:#fff;font-size:10px;min-width:17px;height:17px;
   border-radius:9px;display:grid;place-items:center;padding:0 5px;flex:none}
 .mock-chat{display:flex;flex-direction:column;background:#f6fafc;min-width:0}
 .chat-head{padding:13px 18px;background:#fff;border-bottom:1px solid #e6eef5;display:flex;align-items:center;gap:10px}
 .chat-head .nm{font-weight:700;white-space:nowrap}
-.chat-head .st{color:#0aa79a;font-size:12px;white-space:nowrap}
+.chat-head .st{color:#0b7a6e;font-size:12px;white-space:nowrap}
 .chat-head .acts{margin-left:auto;display:flex;gap:7px}
 .chat-head .acts span{border:1px solid #dbe6f0;border-radius:999px;padding:4px 12px;font-size:12px;color:#43597a;background:#fff;white-space:nowrap}
 .chat-msgs{padding:18px;display:flex;flex-direction:column;gap:13px;flex:1}
@@ -170,14 +175,14 @@ header.hidden{transform:translateY(-100%)}
 .msg.out{background:#2563eb;color:#fff;border-bottom-right-radius:5px;align-self:flex-end}
 .msg.ai{background:#eef4ff;border:1px solid #cfdefb;border-bottom-left-radius:5px;align-self:flex-start}
 .msg .who{font-size:11px;font-weight:700;color:#2563eb;margin-bottom:3px}
-.msg .src{font-size:11px;color:#7c8ea9;margin-top:6px;border-top:1px dashed #cfdefb;padding-top:5px}
+.msg .src{font-size:11px;color:#546a86;margin-top:6px;border-top:1px dashed #cfdefb;padding-top:5px}
 .chat-input{margin:0 16px 16px;background:#fff;border:1px solid #dbe6f0;border-radius:999px;
-  padding:10px 8px 10px 18px;color:#9db1c7;display:flex;justify-content:space-between;align-items:center;gap:8px}
+  padding:10px 8px 10px 18px;color:#5f7189;display:flex;justify-content:space-between;align-items:center;gap:8px}
 .chat-input span:first-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .chat-input .send{background:#2563eb;color:#fff;border-radius:999px;padding:6px 18px;font-weight:700;font-size:12px;flex:none}
 .mock-side{border-left:1px solid #e6eef5;padding:16px 14px;background:#fff}
 .mock-side h4{margin:0 0 12px;font-size:13px;color:#43597a}
-.kv{display:flex;justify-content:space-between;gap:8px;font-size:12px;padding:7px 0;border-bottom:1px dashed #e6eef5;color:#7c8ea9;white-space:nowrap}
+.kv{display:flex;justify-content:space-between;gap:8px;font-size:12px;padding:7px 0;border-bottom:1px dashed #e6eef5;color:#546a86;white-space:nowrap}
 .kv b{color:#16283f;font-weight:600}
 .chip{display:inline-block;background:#e8effd;color:#1d4fc4;border-radius:999px;padding:2px 10px;font-size:11px;font-weight:700;margin:8px 4px 0 0}
 .chip.amber{background:#fdf0d7;color:#9a6a0d}
@@ -199,7 +204,7 @@ header.hidden{transform:translateY(-100%)}
 .qchip:hover{background:#e8effd}
 .qchip:disabled{opacity:.45;cursor:default}
 .phone-input{margin:0 12px 12px;background:#fff;border:1px solid #dbe6f0;border-radius:999px;
-  padding:10px 16px;color:#9db1c7;font-size:13px;display:flex;justify-content:space-between;align-items:center}
+  padding:10px 16px;color:#5f7189;font-size:13px;display:flex;justify-content:space-between;align-items:center}
 </style>
 </head>
 <body>
@@ -299,7 +304,7 @@ a.card:hover{border-color:var(--brand-tint-2);transform:translateY(-2px);box-sha
 .mini-row:last-child{margin-bottom:0}
 .mini-row .grow{flex:1;min-width:0}
 .mini-row .t{font-weight:700}
-.mini-row .d{color:#7c8ea9;font-size:12px}
+.mini-row .d{color:#546a86;font-size:12px}
 .pill{min-height:28px;display:inline-flex;align-items:center;font-size:12px;font-weight:700;border-radius:999px;padding:3px 11px;flex:none;white-space:nowrap}
 .pill.blue{background:#e8effd;color:#1d4fc4}.pill.teal{background:#e0f6f3;color:#0a7d72}
 .pill.amber{background:#fdf0d7;color:#9a6a0d}.pill.red{background:#fde8e9;color:#c62f35}
@@ -384,7 +389,8 @@ a.card:hover{border-color:var(--brand-tint-2);transform:translateY(-2px);box-sha
 .crumb a:hover{color:var(--blue)}
 
 /* compare table */
-.table-wrap{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+.table-wrap{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);overflow-x:auto;-webkit-overflow-scrolling:touch}
+.table-wrap table{min-width:640px}
 table{width:100%;border-collapse:collapse;font-size:15px}
 th,td{padding:16px 20px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
 thead th{background:var(--bg2);font-size:16px}
@@ -462,7 +468,7 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
 <div class="hero">
   <div class="wrap hero-grid">
     <div>
-      <span class="eyebrow">当前版本 v2.7.10 · 独立部署</span>
+      <span class="eyebrow">当前版本 v2.7.11 · 独立部署</span>
       <h1>把客服系统<br>装进<span class="hl">自己的服务器</span></h1>
       <p class="hero-sub">聚众客服是一套可独立部署的智能客服系统：AI 知识库先接待并标注出处，答不上来转人工，访客聊天、工作台、工单、质检与数据统计一应俱全。</p>
       <div class="hero-cta">
@@ -720,7 +726,7 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
       <div class="mini-row"><div class="grow"><div class="t">AI 独立解决率</div><div class="bar"><i style="width:63%"></i></div></div><span class="score">63%</span></div>
       <div class="mini-row"><div class="grow"><div class="t">平均首次响应</div><div class="bar"><i style="width:88%"></i></div></div><span class="score">18s</span></div>
       <div class="mini-row"><div class="grow"><div class="t">访客满意度</div><div class="bar"><i style="width:94%"></i></div></div><span class="score">4.9</span></div>
-      <p style="color:#7c8ea9;font-size:12px;margin:14px 2px 0">界面示意，数据为演示填充。</p>
+      <p style="color:#546a86;font-size:12px;margin:14px 2px 0">界面示意，数据为演示填充。</p>
     </div>
   </div>
 </section>
@@ -755,7 +761,7 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
       <div><span class="c"># 首次部署</span></div>
       <div><span class="p">$</span> git clone https://github.com/zhangyu789456/juzhong-kefu</div>
       <div><span class="p">$</span> 安装依赖 &amp;&amp; 构建 &amp;&amp; 启动服务</div>
-      <div><span class="ok">✓ 聚众客服 v2.7.10 已启动</span></div>
+      <div><span class="ok">✓ 聚众客服 v2.7.11 已启动</span></div>
       <div style="margin-top:10px"><span class="c"># 日常升级（数据目录不动，迁移自动执行）</span></div>
       <div><span class="p">$</span> git pull &amp;&amp; 安装依赖 &amp;&amp; 构建 &amp;&amp; 重启</div>
     </div>
@@ -1000,7 +1006,7 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
         <a href="#/cases">客户案例</a><a href="#/solutions">解决方案</a>
         <a href="https://github.com/zhangyu789456/juzhong-kefu" target="_blank" rel="noopener">GitHub 仓库</a></div>
       <div class="foot-col"><h4>联系方式</h4>
-        <p>部署与试用：GitHub 仓库<br>商务咨询：lux-3557@muse.ai（标准版 ¥9,800 起，购买流程见价格页）<br>当前版本：v2.7.10</p></div>
+        <p>部署与试用：GitHub 仓库<br>商务咨询：lux-3557@muse.ai（标准版 ¥9,800 起，购买流程见价格页）<br>当前版本：v2.7.11</p></div>
     </div>
     <div class="foot-base">
       <span>© 聚众客服 · 独立部署 · 数据自有</span>

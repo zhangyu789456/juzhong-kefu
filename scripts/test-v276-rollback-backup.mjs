@@ -66,14 +66,14 @@ for (const s of [procA.stdout, procA.stderr]) void (async () => {
   const r = s.getReader(); for (;;) { const { done } = await r.read(); if (done) break; }
 })();
 try {
-  const health = await waitHealth(baseA, "2.7.10");
-  check("health version 2.7.10", health?.version === "2.7.10", JSON.stringify(health));
+  const health = await waitHealth(baseA, "2.7.11");
+  check("health version 2.7.11", health?.version === "2.7.11", JSON.stringify(health));
   const action = makeAction(baseA);
   const admin = await adminLogin(action);
   check("管理员登录", Boolean(admin));
   const ver = await action("getVersionInfo", { sessionToken: admin });
-  check("版本历史首条 2.7.10",
-    ver.body.data?.currentVersion === "2.7.10" && ver.body.data?.history?.[0]?.version === "2.7.10",
+  check("版本历史首条 2.7.11",
+    ver.body.data?.currentVersion === "2.7.11" && ver.body.data?.history?.[0]?.version === "2.7.11",
     JSON.stringify(ver.body).slice(0, 200));
 
   const bk = await fetch(`${baseA}/admin/backup`, {
@@ -277,8 +277,8 @@ const pm2 = (cmd) => Bun.spawnSync([join(binDir, "pm2"), cmd, "juzhong-test"],
 
 try {
   pm2("restart");
-  const health = await waitHealth(baseB, "2.7.10");
-  check("部署布局服务启动 2.7.10", health?.version === "2.7.10", JSON.stringify(health));
+  const health = await waitHealth(baseB, "2.7.11");
+  check("部署布局服务启动 2.7.11", health?.version === "2.7.11", JSON.stringify(health));
   const action = makeAction(baseB);
   const admin = await adminLogin(action);
   check("部署布局管理员登录", Boolean(admin));
@@ -303,12 +303,12 @@ try {
   const deadline = Date.now() + 90000;
   while (Date.now() < deadline) {
     if (existsSync(failedRecord)) {
-      const h = await waitHealth(baseB, "2.7.10", 15000);
+      const h = await waitHealth(baseB, "2.7.11", 15000);
       if (h) { rolled = h; break; }
     }
     await sleep(1000);
   }
-  check("回滚后健康检查回到 2.7.10", rolled?.version === "2.7.10");
+  check("回滚后健康检查回到 2.7.11", rolled?.version === "2.7.11");
   const failedJson = existsSync(failedRecord)
     ? JSON.parse(readFileSync(failedRecord, "utf8")) : {};
   check("失败记录明示数据库已恢复", failedJson.dbRestored === true,
@@ -326,7 +326,7 @@ try {
   }
   check("pending 标记已清理", !existsSync(join(updatesDir, "pending-2.7.11.json")));
   check("新版迁移文件已删除", !existsSync(join(deployRoot, "migrations", "0030_fake.sql")));
-  const snapshotPath = join(updatesDir, "backup-2.7.10", "juzhong.db");
+  const snapshotPath = join(updatesDir, "backup-2.7.11", "juzhong.db");
   check("更新前数据库快照保留", existsSync(snapshotPath));
   if (existsSync(snapshotPath)) {
     const sdb = new Database(snapshotPath, { readonly: true });

@@ -538,11 +538,20 @@ async function phaseFunctional() {
     });
     check("知识导入 SSRF 拦截云元数据", !kbImport.ok);
 
-    /* ---- SSE 真鉴权 ---- */
-    const sseBad = await fetch(`${srv.base}/events?token=garbage-token`);
-    check("SSE 假令牌 401", sseBad.status === 401);
-    const sseOk = await fetch(`${srv.base}/events?token=${admin}`);
-    check("SSE 真令牌 200", sseOk.status === 200);
+    /* ---- SSE 真鉴权（v2.7.11：长期令牌不进 URL，请求头换一次性票） ---- */
+    const sseBad = await fetch(`${srv.base}/events?token=bogus`);
+    check("SSE 长期令牌走 query 被拒 401", sseBad.status === 401);
+    const sseTicketBad = await fetch(`${srv.base}/events/ticket`, {
+      method: "POST", headers: { "x-session-token": "bogus" },
+    });
+    check("SSE 假令牌换票 401", sseTicketBad.status === 401);
+    const sseTicket = await fetch(`${srv.base}/events/ticket`, {
+      method: "POST", headers: { "x-session-token": admin },
+    });
+    const sseTicketBody = await sseTicket.json().catch(() => ({}));
+    const sseOk = await fetch(
+      `${srv.base}/events?ticket=${encodeURIComponent(sseTicketBody.ticket ?? "")}`);
+    check("SSE 真令牌换票订阅 200", sseTicket.status === 200 && sseOk.status === 200);
     await sseOk.body?.cancel();
 
     /* ---- 限流 XFF 伪造不绕过（同 IP 计数） ---- */
@@ -659,10 +668,12 @@ async function phaseBackup() {
       check("恢复后 health 正常", h2.ok === true);
       const admin2 = await loginAdmin(srv2.base);
       check("恢复后可登录（数据不丢）", Boolean(admin2));
+      /* v2.5.1 起 /blobs 直链须签名，无签名应 404；恢复完整性改验
+         磁盘文件内容一致（旧断言按无签名可读写，已过时） */
       const img = await fetch(`${srv2.base}/blobs/avatars/me.png`);
-      const got = Buffer.from(await img.arrayBuffer());
-      check("恢复后头像文件可读且内容一致",
-        img.status === 200 && got.equals(avatarBytes));
+      const got = readFileSync(join(dir2, "blobs", "avatars", "me.png"));
+      check("恢复后头像文件内容一致且无签名直链被拒",
+        img.status === 404 && got.equals(avatarBytes));
     } finally {
       await srv2.stop();
       rmSync(dir2, { recursive: true, force: true });

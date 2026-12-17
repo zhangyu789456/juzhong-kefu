@@ -1,4 +1,4 @@
-/* v2.7.10 全面审计修复回归：
+/* v2.7.11 全面审计修复回归：
    验证码防枚举频控、改密类动作 auth 限流、指派/宏坐席校验与
    敏感词/暂停口径、已关闭会话拒绝转接不复活、消息重发权限、
    工单时间线/通话信令大表截断、已结束通话令牌、更新重定向
@@ -74,7 +74,7 @@ const fake = Bun.serve({
 try {
   startServer();
   const health = await waitHealth();
-  check("health version 2.7.10", health?.version === "2.7.10", JSON.stringify(health));
+  check("health version 2.7.11", health?.version === "2.7.11", JSON.stringify(health));
 
   const login = await action("login", { account: "admin", password: "TestPass123!" });
   const t0 = login.body.data?.sessionToken;
@@ -87,21 +87,21 @@ try {
   check("管理员登录", Boolean(admin));
 
   const ver = await action("getVersionInfo", { sessionToken: admin });
-  check("版本历史首条 2.7.10",
-    ver.body.data?.currentVersion === "2.7.10"
-    && ver.body.data?.history?.[0]?.version === "2.7.10",
+  check("版本历史首条 2.7.11",
+    ver.body.data?.currentVersion === "2.7.11"
+    && ver.body.data?.history?.[0]?.version === "2.7.11",
     JSON.stringify(ver.body).slice(0, 200));
 
   const site = readFileSync(join(root, "website/index.html"), "utf8");
-  check("官网版本 v2.7.10 且无旧版",
-    site.includes("v2.7.10") && !site.includes("v2.7.9"));
+  check("官网版本 v2.7.11 且无旧版",
+    site.includes("v2.7.11") && !site.includes("v2.7.9"));
   check("官网价格对比无重复行",
     (site.match(/\['转账红包与交易资金',0,1,1\]/g) ?? []).length === 1);
   check("官网帮助为初始密码口径",
     site.includes("initial-admin-password.txt") && !site.includes("默认管理员账号"));
   const readme = readFileSync(join(root, "README.md"), "utf8");
-  check("README 当前版本 v2.7.10 且含发布说明",
-    readme.includes("当前版本：**v2.7.10**") && readme.includes("## v2.7.10 发布说明"));
+  check("README 当前版本 v2.7.11 且含发布说明",
+    readme.includes("当前版本：**v2.7.11**") && readme.includes("## v2.7.11 发布说明"));
   const sdkClient = readFileSync(join(root, "client/src/sdk-client.ts"), "utf8");
   check("前端长动作超时 65 秒", sdkClient.includes("65000") && sdkClient.includes("LONG_ACTIONS"));
 
@@ -330,7 +330,7 @@ try {
   await stopServer();
   startServer();
   const health2 = await waitHealth();
-  check("重启后 health 仍为 2.7.10（迁移幂等）", health2?.version === "2.7.10",
+  check("重启后 health 仍为 2.7.11（迁移幂等）", health2?.version === "2.7.11",
     JSON.stringify(health2));
   await new Promise((r) => setTimeout(r, 2000));
   const db2 = new Database(join(dataDir, "juzhong.db"), { readonly: true });
@@ -346,5 +346,5 @@ try {
   fake.stop(true);
   rmSync(dataDir, { recursive: true, force: true });
 }
-console.log(`\nv2.7.10 审计回归：${pass} 通过，${fail} 失败`);
+console.log(`\nv2.7.11 审计回归：${pass} 通过，${fail} 失败`);
 process.exit(fail ? 1 : 0);

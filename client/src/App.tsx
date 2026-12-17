@@ -357,7 +357,7 @@ function Icon({ name, size = 22 }: { name: string; size?: number }) {
   );
 }
 /* 手机端输入框统一 16px（max-md:text-base），防 iOS 聚焦自动放大；桌面端保持 text-sm */
-const inputCls = "w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm max-md:text-base text-[var(--text)] outline-none focus:border-[var(--accent)]";
+const inputCls = "w-full rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm max-md:text-base text-[var(--text)] outline-none transition-colors placeholder:text-[var(--faint)] hover:border-[var(--border-strong)] focus:border-[var(--accent)]";
 /* iOS 键盘避让：聊天容器保持 100dvh，监听 visualViewport 算键盘高度，
    输入框聚焦时把输入区（含快捷回复 chips）垫到键盘上方并滚动可见；键盘收起/失焦后 inset 归零、布局恢复。
    Android 靠 viewport 的 interactive-widget=resizes-content 收缩布局，此时 inset≈0 不重复垫高；桌面端不生效。 */
@@ -404,15 +404,15 @@ function useKeyboardInset() {
   }, []);
   return { ref, inset };
 }
-const btnCls = "rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--on-accent)] disabled:opacity-50";
-const ghostCls = "rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--text)] disabled:opacity-50";
+const btnCls = "rounded-[var(--radius-sm)] bg-[var(--accent-bg)] px-4 py-2 text-sm font-medium text-[var(--on-accent)] shadow-[var(--shadow-sm)] hover:bg-[var(--accent-bg-hover)] active:bg-[var(--accent-bg-active)] disabled:opacity-50 disabled:shadow-none";
+const ghostCls = "rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--text)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] disabled:opacity-50";
 function Field({ label, children }: { label: string; children: ReactNode }) {
   return <label className="block"><span className="mb-1 block text-xs font-medium text-[var(--dim)]">{label}</span>{children}</label>;
 }
 function Empty({ text, action, image, imageAlt }: { text: string; action?: ReactNode; image?: string; imageAlt?: string }) {
   return (
     <div className="flex flex-col items-center gap-3 px-6 py-10 text-center text-sm text-[var(--dim)]">
-      {image && <img src={image} alt={imageAlt ?? ""} className="h-40 w-full max-w-sm rounded-2xl bg-white object-contain" loading="lazy" />}
+      {image && <img src={image} alt={imageAlt ?? ""} className="h-40 w-full max-w-sm rounded-[var(--radius-lg)] bg-[var(--surface)] object-contain" loading="lazy" />}
       <p>{text}</p>{action}
     </div>
   );
@@ -505,7 +505,7 @@ function PhraseScopeTabs({ value, onChange, items, ariaLabel, large = false }: {
     <div className="flex gap-1.5" role="tablist" aria-label={ariaLabel}>
       {tabs.map(([k, label]) => (
         <button key={k} role="tab" aria-selected={value === k} onClick={() => onChange(k)}
-          className={`rounded-full text-xs ${large ? "min-h-11 px-3.5 py-2" : "px-2.5 py-1"} ${value === k ? "bg-[var(--accent)] font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}>
+          className={`rounded-full text-xs ${large ? "min-h-11 px-3.5 py-2" : "px-2.5 py-1"} ${value === k ? "bg-[var(--accent-bg)] font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}>
           {label}
         </button>
       ))}
@@ -524,7 +524,7 @@ function PhraseScopeBadge({ phrase }: { phrase: Phrase }) {
 /* 演示标记徽标：演示对话/工单与模板问答/话术统一打标 */
 function DemoBadge({ template = false }: { template?: boolean }) {
   const { t } = useLocale();
-  return <span className="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-700">{template ? t.template : t.demo}</span>;
+  return <span className="shrink-0 rounded-full bg-[var(--warning-soft)] px-2 py-0.5 text-xs font-medium text-[var(--warning)]">{template ? t.template : t.demo}</span>;
 }
 
 /* 状态胶囊标签：颜色 + 文字双通道（语义色令牌见 theme.css），小号圆角胶囊全站统一 */
@@ -1133,10 +1133,10 @@ export function App() {
     <AvatarContext.Provider value={{ urls: settings?.avatarUrls ?? {}, openEditor: setAvatarEditName }}>
     <div className="flex min-h-screen bg-[var(--bg)] text-[var(--text)]">
       {/* 桌面侧栏 */}
-      <aside className="sticky top-0 hidden h-screen w-52 shrink-0 flex-col bg-[var(--navy)] text-white md:flex">
+      <aside className="sticky top-0 hidden h-screen w-[var(--layout-nav-w)] shrink-0 flex-col bg-[var(--navy)] text-white md:flex">
         <div className="px-5 pb-2 pt-safe">
           <div className="pt-5 text-lg font-bold">{settings?.brandName ?? "聚众客服"}</div>
-          <div className="mt-1 flex items-center gap-1.5 text-xs text-white/60">
+          <div className="mt-1 flex items-center gap-1.5 text-xs text-[color:var(--nav-text-dim)]">
             <span className="inline-block h-2 w-2 rounded-full bg-green-400" />
             {settings?.aiMode === "off" ? t.aiOff : t.aiOnline} · {t.waitingCount(waitingCount)}
           </div>
@@ -1147,12 +1147,12 @@ export function App() {
             if (items.length === 0) return null;
             return (
               <div key={group} className="mt-3 first:mt-1">
-                <p className="px-3 pb-1 text-[11px] font-semibold tracking-widest text-white/40">{group}</p>
+                <p className="px-3 pb-1 text-[11px] font-semibold tracking-widest text-[color:var(--nav-text-dim)]">{group}</p>
                 <div className="space-y-0.5">
                   {items.map((n) => (
                     <button key={n.key} onClick={() => navigate(n.key)} aria-current={view === n.key}
                       title={n.pro && proLocked ? "专业版功能，升级后可用" : undefined}
-                      className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm ${view === n.key ? "bg-white/15 font-semibold" : "text-white/70 hover:bg-white/10"} ${n.pro && proLocked ? "opacity-45" : ""}`}>
+                      className={`jz-nav-item flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm ${n.pro && proLocked ? "opacity-45" : ""}`}>
                       <Icon name={n.icon} size={18} />{n.label}
                       {n.pro && proLocked ? <span className="rounded-full bg-white/15 px-1.5 py-0.5 text-[10px]">专业版</span> : null}
                       {n.dot ? <span aria-hidden className="ml-auto h-2 w-2 shrink-0 rounded-full bg-red-500" /> : null}
@@ -1165,13 +1165,13 @@ export function App() {
         </nav>
         <div className="px-3 pb-2">
           <button onClick={() => navigate("mine")} aria-current={view === "mine"}
-            className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-sm ${view === "mine" ? "bg-white/15 font-semibold" : "text-white/70 hover:bg-white/10"}`}>
+            className="jz-nav-item flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm">
             <Icon name="user" size={19} />{t.sysNotifications}
             {unreadNotifications > 0 ? <span aria-hidden className="ml-auto h-2 w-2 shrink-0 rounded-full bg-red-500" /> : null}
           </button>
           {isAdmin && (
             <button onClick={() => navigate("login")} aria-current={view === "login"}
-              className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-sm ${view === "login" ? "bg-white/15 font-semibold" : "text-white/70 hover:bg-white/10"}`}>
+              className="jz-nav-item flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm">
               <Icon name="bolt" size={19} />{t.wechatLogin}
             </button>
           )}
@@ -1179,7 +1179,7 @@ export function App() {
             <Avatar name={currentUser.agentName} size={32} />
             <span className="min-w-0 flex-1">
               <span className="block truncate text-sm font-semibold">{currentUser.name}</span>
-              <span className="block truncate text-[11px] text-white/60">
+              <span className="block truncate text-[11px] text-[color:var(--nav-text-dim)]">
                 {currentUser.role === "admin" ? t.roleAdmin : t.roleAgent} · {currentUser.username}
               </span>
             </span>
@@ -1192,13 +1192,13 @@ export function App() {
         </div>
         <div className="flex gap-1 px-3 pb-1">
           <button onClick={() => setGuideOpen(true)}
-            className="flex-1 rounded-lg px-2 py-1.5 text-left text-xs text-white/60 hover:bg-white/10 hover:text-white">新手引导</button>
+            className="jz-nav-item flex-1 px-2 py-1.5 text-left text-xs">新手引导</button>
           <button onClick={() => setHelpOpen(true)} title="快捷键（按 ? 打开）"
-            className="flex-1 rounded-lg px-2 py-1.5 text-left text-xs text-white/60 hover:bg-white/10 hover:text-white">快捷键 <span aria-hidden>?</span></button>
+            className="jz-nav-item flex-1 px-2 py-1.5 text-left text-xs">快捷键 <span aria-hidden>?</span></button>
         </div>
         <div className="px-5 pb-5">
           <LanguageSwitch dark />
-          <p className="mt-3 text-[11px] leading-relaxed text-white/40">{t.tagline}</p>
+          <p className="mt-3 text-[11px] leading-relaxed text-[color:var(--nav-text-dim)]">{t.tagline}</p>
         </div>
       </aside>
 
@@ -1250,7 +1250,7 @@ export function App() {
 
       {/* 手机底栏：5 个入口；打开对话时隐藏，聊天全屏 */}
       {!chatOpenMobile && (
-        <nav aria-label={t.mainNav} className={`fixed inset-x-0 bottom-0 z-40 grid ${mobileNav.length === 5 ? "grid-cols-5" : "grid-cols-4"} border-t border-[var(--border)] bg-[var(--surface)] pb-safe md:hidden`}>
+        <nav aria-label={t.mainNav} className={`fixed inset-x-0 bottom-0 z-40 grid ${mobileNav.length === 5 ? "grid-cols-5" : "grid-cols-4"} border-t border-[var(--border)] bg-[var(--surface)]/95 shadow-[0_-4px_16px_rgba(22,40,63,.06)] backdrop-blur pb-safe md:hidden`}>
           {mobileNav.map((n) => (
             <button key={n.key} onClick={() => navigate(n.key)} aria-current={mobileActive === n.key}
               className={`relative flex min-w-0 flex-col items-center gap-0.5 py-1.5 text-[11px] transition-colors active:opacity-60 ${mobileActive === n.key ? "font-semibold text-[var(--accent)]" : "text-[var(--dim)]"}`}>
@@ -1673,7 +1673,7 @@ function LoginPage({ status, statusLoading, onLogin }: {
                     onClick={() => switchMode("forgot")}>{t.loginForgot}</button>
                 </div>
                 <button type="button" disabled={busy || statusLoading}
-                  className="h-9 w-full rounded-lg bg-[var(--accent)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
+                  className="h-9 w-full rounded-lg bg-[var(--accent-bg)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
                   onClick={() => void submitPassword()}>
                   {busy ? t.loginSubmitting : t.loginSubmit}
                 </button>
@@ -1737,7 +1737,7 @@ function LoginPage({ status, statusLoading, onLogin }: {
                   {t.loginRemember}
                 </label>
                 <button type="button" disabled={busy}
-                  className="h-9 w-full rounded-lg bg-[var(--accent)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
+                  className="h-9 w-full rounded-lg bg-[var(--accent-bg)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
                   onClick={() => void submitCode()}>
                   {busy ? t.loginSubmitting : t.loginCodeSubmit}
                 </button>
@@ -1755,7 +1755,7 @@ function LoginPage({ status, statusLoading, onLogin }: {
                 {passwordInput(t.registerPassword, password, setPassword, t.loginPasswordPh, "new-password")}
                 {passwordInput(t.registerConfirm, confirmPassword, setConfirmPassword, t.loginPasswordPh, "new-password", () => void submitRegister())}
                 <button type="button" disabled={busy}
-                  className="h-9 w-full rounded-lg bg-[var(--accent)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
+                  className="h-9 w-full rounded-lg bg-[var(--accent-bg)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
                   onClick={() => void submitRegister()}>
                   {busy ? t.registerSubmitting : t.registerSubmit}
                 </button>
@@ -1773,7 +1773,7 @@ function LoginPage({ status, statusLoading, onLogin }: {
                 {passwordInput(t.forgotNewPassword, password, setPassword, t.loginPasswordPh, "new-password")}
                 {passwordInput(t.registerConfirm, confirmPassword, setConfirmPassword, t.loginPasswordPh, "new-password", () => void submitForgot())}
                 <button type="button" disabled={busy}
-                  className="h-9 w-full rounded-lg bg-[var(--accent)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
+                  className="h-9 w-full rounded-lg bg-[var(--accent-bg)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
                   onClick={() => void submitForgot()}>
                   {busy ? t.forgotSubmitting : t.forgotSubmit}
                 </button>
@@ -1863,7 +1863,7 @@ function ForceChangePassword({ user, brandName, onDone, onLogout }: {
               onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) void submit(); }} />
           </AuthField>
           <button type="button" disabled={busy}
-            className="h-11 w-full rounded-xl bg-[var(--accent)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
+            className="h-11 w-full rounded-xl bg-[var(--accent-bg)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
             onClick={() => void submit()}>
             {busy ? t.loginSubmitting : t.forceChangeSubmit}
           </button>
@@ -2084,7 +2084,7 @@ function UpdatePanel({ settings, toast, invalidate, showServerConfig = false }: 
               {([["stable", "正式版"], ["beta", "内测版"]] as const).map(([value, label]) => (
                 <button key={value} type="button" aria-pressed={channel === value}
                   className={`min-h-11 rounded-lg border px-4 py-2 text-sm ${channel === value
-                    ? "border-[var(--accent)] bg-[var(--accent)] font-medium text-[var(--on-accent)]"
+                    ? "border-[var(--accent)] bg-[var(--accent-bg)] font-medium text-[var(--on-accent)]"
                     : "border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"}`}
                   onClick={() => setChannel(value)}>
                   {label}<span className="ml-1.5 text-xs opacity-75">{value}</span>
@@ -4553,7 +4553,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
             <div className="scrollx-hide -mx-1 flex gap-1.5 overflow-x-auto px-1 md:flex-wrap md:overflow-visible" role="tablist" aria-label="对话分桶">
               {filterTabs.map(([k, label]) => (
                 <button key={k} role="tab" aria-selected={bucket === k} onClick={() => setFilter(k)}
-                  className={`shrink-0 whitespace-nowrap rounded-full px-2.5 py-1 text-xs max-md:min-h-9 max-md:px-3 max-md:text-[13px] ${bucket === k ? "bg-[var(--accent)] font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}>{label}</button>
+                  className={`shrink-0 whitespace-nowrap rounded-full px-2.5 py-1 text-xs max-md:min-h-9 max-md:px-3 max-md:text-[13px] ${bucket === k ? "bg-[var(--accent-bg)] font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}>{label}</button>
               ))}
             </div>
             {/* 次级筛选收起：日常只露搜索+分桶，渠道/星标/批量/标签/演示点开再用，功能不变 */}
@@ -4579,7 +4579,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
               </button>
               <span className="text-[11px] text-[var(--dim)]">置顶会话排在列表最前</span>
               <button aria-pressed={batchMode}
-                className={`ml-auto shrink-0 rounded-full px-2.5 py-1 text-xs max-md:min-h-9 max-md:px-3 max-md:text-[13px] ${batchMode ? "bg-[var(--accent)] font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}
+                className={`ml-auto shrink-0 rounded-full px-2.5 py-1 text-xs max-md:min-h-9 max-md:px-3 max-md:text-[13px] ${batchMode ? "bg-[var(--accent-bg)] font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}
                 onClick={() => batchMode ? exitBatchMode() : setBatchMode(true)}>
                 {batchMode ? "退出批量" : "批量操作"}
               </button>
@@ -4764,7 +4764,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
         <section aria-label={t.convContent} className={`relative min-w-0 flex-1 flex-col bg-[var(--bg)] ${selected == null ? "hidden sm:flex" : "flex"}`}>
           {!conv ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-10 text-center">
-              <img src={emptyChatPng} alt="小聚聊天空状态" className="h-40 w-full max-w-sm rounded-2xl bg-white object-contain" loading="lazy" />
+              <img src={emptyChatPng} alt="小聚聊天空状态" className="h-40 w-full max-w-sm rounded-[var(--radius-lg)] bg-[var(--surface)] object-contain" loading="lazy" />
               <p className="text-sm font-medium">{t.selectConv}</p>
               <ol className="max-w-sm space-y-1 text-left text-[13px] leading-relaxed text-[var(--dim)]">
                 <li>1. 在左栏点开一条会话（或按 <Kbd>J</Kbd> / <Kbd>K</Kbd> 切换）</li>
@@ -5246,7 +5246,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
         </section>
 
         {/* 客户档案栏（lg 以上三栏的右栏，可收起给聊天区让宽） */}
-        <aside aria-label={t.profileAria} className={`hidden w-72 shrink-0 overflow-y-auto border-l border-[var(--border)] bg-[var(--surface)] p-4 ${profileOpen ? "lg:block" : ""}`}>
+        <aside aria-label={t.profileAria} className={`scrollthin hidden w-[var(--layout-profile-w)] shrink-0 overflow-y-auto border-l border-[var(--border)] bg-[var(--surface)] p-4 ${profileOpen ? "lg:block" : ""}`}>
           <div className="mb-3 flex items-center justify-between">
             <span className="text-sm font-semibold">{t.profileAria}</span>
             <button className={`${ghostCls} !px-2 !py-1 text-xs`} aria-label={t.collapseProfile} onClick={toggleProfilePanel}>
@@ -6972,7 +6972,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
 
         {/* 悬浮按钮 */}
         <button aria-label={sdk.open ? t.launcherClose : t.launcherOpen}
-          className="absolute bottom-5 right-5 flex h-14 w-14 items-center justify-center rounded-full text-2xl text-white shadow-xl"
+          className="absolute bottom-5 right-5 flex h-[var(--launcher-size)] w-[var(--launcher-size)] items-center justify-center rounded-full text-2xl text-white shadow-[var(--shadow-lg)] transition-transform hover:-translate-y-0.5"
           style={{ background: settings.widgetColor }}
           onClick={() => { emit("launcher:click"); window.juzhong?.((jz) => jz.toggle()); }}>
           {sdk.open ? "×" : <Icon name="chat" size={26} />}
@@ -7200,7 +7200,7 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
           <div className="flex gap-1.5" role="tablist" aria-label={t.kbImportMethod}>
             {([["url", t.kbImportUrlTab], ["text", t.kbImportTextTab], ["file", t.kbImportFileTab]] as const).map(([k, label]) => (
               <button key={k} role="tab" aria-selected={importTab === k} onClick={() => { setImportTab(k); setImportError(""); setFileError(""); }}
-                className={`rounded-full px-3 py-1.5 text-sm ${importTab === k ? "bg-[var(--accent)] font-semibold text-white" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}>{label}</button>
+                className={`rounded-full px-3 py-1.5 text-sm ${importTab === k ? "bg-[var(--accent-bg)] font-semibold text-white" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}>{label}</button>
             ))}
           </div>
           {importTab === "url" ? (
@@ -7265,9 +7265,9 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
                       <span className="text-xs text-[var(--dim)]">{t.kbDuplicateOf(d.duplicateOf.question)}</span>
                       <span className="ml-auto flex gap-1.5" role="group" aria-label={t.kbDuplicateBadge}>
                         <button onClick={() => patchFileEntry(d.key, { action: "skip" })}
-                          className={`rounded-full px-3 py-1 text-xs ${d.action === "skip" ? "bg-[var(--accent)] font-semibold text-white" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}>{t.kbDupSkip}</button>
+                          className={`rounded-full px-3 py-1 text-xs ${d.action === "skip" ? "bg-[var(--accent-bg)] font-semibold text-white" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}>{t.kbDupSkip}</button>
                         <button onClick={() => patchFileEntry(d.key, { action: "overwrite" })}
-                          className={`rounded-full px-3 py-1 text-xs ${d.action === "overwrite" ? "bg-[var(--accent)] font-semibold text-white" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}>{t.kbDupOverwrite}</button>
+                          className={`rounded-full px-3 py-1 text-xs ${d.action === "overwrite" ? "bg-[var(--accent-bg)] font-semibold text-white" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}>{t.kbDupOverwrite}</button>
                       </span>
                     </div>
                   )}
@@ -7385,7 +7385,7 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
         <div className="mt-3 flex flex-wrap gap-1.5" role="tablist" aria-label={t.kbCategoryFilter}>
           {categories.map((c) => (
             <button key={c} role="tab" aria-selected={cat === c} onClick={() => setCat(c)}
-              className={`rounded-full px-3 py-1.5 text-sm ${cat === c ? "bg-[var(--accent)] font-semibold text-white" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}>{c === "全部" ? t.allLabel : c}</button>
+              className={`rounded-full px-3 py-1.5 text-sm ${cat === c ? "bg-[var(--accent-bg)] font-semibold text-white" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}>{c === "全部" ? t.allLabel : c}</button>
           ))}
         </div>
       )}
@@ -7518,7 +7518,7 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
       <div className="mt-3 flex flex-wrap gap-1.5" role="tablist" aria-label="工单状态筛选">
         {["全部", "待处理", "处理中", "已解决", "已关闭"].map((s) => (
           <button key={s} role="tab" aria-selected={filter === s} onClick={() => setFilter(s)}
-            className={`rounded-full px-3 py-1.5 text-sm ${filter === s ? "bg-[var(--accent)] font-semibold text-white" : "bg-[var(--surface)] text-[var(--dim)] border border-[var(--border)]"}`}>{s}</button>
+            className={`rounded-full px-3 py-1.5 text-sm ${filter === s ? "bg-[var(--accent-bg)] font-semibold text-white" : "bg-[var(--surface)] text-[var(--dim)] border border-[var(--border)]"}`}>{s}</button>
         ))}
       </div>
       {showForm && (
@@ -8068,7 +8068,7 @@ function VisitorMonitor({ toast, invalidate, openConversation }: {
         <div className="flex gap-1.5" role="tablist" aria-label={t.vmTitle}>
           {([["all", t.vmFilterAll], ["unchatted", t.vmFilterUnchatted]] as const).map(([k, label]) => (
             <button key={k} role="tab" aria-selected={filter === k} onClick={() => setFilter(k)}
-              className={`rounded-full px-2.5 py-1 text-xs ${filter === k ? "bg-[var(--accent)] font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}>{label}</button>
+              className={`rounded-full px-2.5 py-1 text-xs ${filter === k ? "bg-[var(--accent-bg)] font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}>{label}</button>
           ))}
         </div>
         <input aria-label={t.vmSearchPh} className={`${inputCls} w-56 max-md:w-full`} value={search}
@@ -8224,7 +8224,7 @@ function Stats({ currentUser }: { currentUser: CurrentUser }) {
     <div className="flex rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1" role="group" aria-label={t.statsRangeAria}>
       {STATS_RANGES.map((r) => (
         <button key={r.key} aria-pressed={range === r.key} onClick={() => setRange(r.key)}
-          className={`min-h-9 rounded-lg px-3 text-sm ${range === r.key ? "bg-[var(--accent)] font-semibold text-[var(--on-accent)]" : "text-[var(--dim)]"}`}>
+          className={`min-h-9 rounded-lg px-3 text-sm ${range === r.key ? "bg-[var(--accent-bg)] font-semibold text-[var(--on-accent)]" : "text-[var(--dim)]"}`}>
           {r.label}
         </button>
       ))}
@@ -8676,7 +8676,7 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
       <div className="mt-4 flex gap-2" role="tablist" aria-label="质检中心">
         {(["queue", "report", "words"] as const).map((k) => (
           <button key={k} role="tab" aria-selected={tab === k} onClick={() => setTab(k)}
-            className={`rounded-lg px-3 py-2 text-sm ${tab === k ? "bg-[var(--accent)] font-semibold text-[var(--on-accent)]" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}>
+            className={`rounded-lg px-3 py-2 text-sm ${tab === k ? "bg-[var(--accent-bg)] font-semibold text-[var(--on-accent)]" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}>
             {k === "queue" ? `质检队列（待复核 ${counts.pending}）` : k === "report" ? "服务评分报表" : "敏感词库"}
           </button>
         ))}
@@ -9367,7 +9367,7 @@ function Funds({ currentUser, toast, invalidate }: {
           <h2 className="min-w-0 flex-1 font-semibold">资金汇总</h2>
           {([["all", "全部"], ["7d", "近 7 天"], ["30d", "近 30 天"]] as const).map(([key, label]) => (
             <button key={key} aria-pressed={summaryRange === key} onClick={() => setSummaryRange(key)}
-              className={`min-h-9 rounded-full px-3 py-1.5 text-xs ${summaryRange === key ? "bg-[var(--accent)] font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}>
+              className={`min-h-9 rounded-full px-3 py-1.5 text-xs ${summaryRange === key ? "bg-[var(--accent-bg)] font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}>
               {label}
             </button>
           ))}
@@ -9468,7 +9468,7 @@ function Funds({ currentUser, toast, invalidate }: {
       <div className="scrollx-hide mt-4 flex gap-1.5 overflow-x-auto" role="tablist" aria-label="交易资金分区">
         {tabs.map((item) => (
           <button key={item.key} role="tab" aria-selected={tab === item.key} onClick={() => setTab(item.key)}
-            className={`min-h-11 shrink-0 rounded-full px-4 py-2 text-sm ${tab === item.key ? "bg-[var(--accent)] font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}>
+            className={`min-h-11 shrink-0 rounded-full px-4 py-2 text-sm ${tab === item.key ? "bg-[var(--accent-bg)] font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}>
             {item.label}
           </button>
         ))}
@@ -11959,7 +11959,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
             <button key={g.key} aria-current={activeGroup === g.key} onClick={() => scrollToGroup(g.key)}
               className={`flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-3 py-2 text-left text-sm lg:w-full ${
                 activeGroup === g.key
-                  ? "bg-[var(--accent)] font-semibold text-[var(--on-accent)]"
+                  ? "bg-[var(--accent-bg)] font-semibold text-[var(--on-accent)]"
                   : "bg-[var(--surface)] text-[var(--dim)] lg:bg-transparent lg:hover:bg-[var(--surface2)]"}`}>
               <span className="flex-1">{g.label}</span>
               {dirty[g.key] && <span role="img" aria-label={str.unsaved} title={str.unsaved} className="h-2 w-2 shrink-0 rounded-full bg-amber-500" />}

@@ -13,7 +13,7 @@ const check = (n, c, x = "") => { c ? (passed++, console.log(`  ✓ ${n}`)) : (f
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const site = readFileSync(join(ROOT, "website/index.html"), "utf8");
-check("官网版本 v2.7.10", site.includes("v2.7.10") && !site.includes("v2.7.9"));
+check("官网版本 v2.7.11", site.includes("v2.7.11") && !site.includes("v2.7.9"));
 check("官网购买流程五步", ["购买流程", "1. 选套餐", "2. 商务咨询确认", "3. 付款", "4. 发授权码", "5. 部署与交付"]
   .every((k) => site.includes(k)));
 check("官网商务邮箱与诚实口径", site.includes("lux-3557@muse.ai")
@@ -48,7 +48,7 @@ try {
     try { const r = await fetch(`${base}/health`); if (r.ok) health = await r.json(); } catch {}
     if (!health) await sleep(300);
   }
-  check("health version 2.7.10", health?.version === "2.7.10", JSON.stringify(health));
+  check("health version 2.7.11", health?.version === "2.7.11", JSON.stringify(health));
   const login = await action("login", { account: "admin", password: "TestPass123!" });
   const t0 = login.body.data?.sessionToken || "";
   await action("changeAccountPassword", { sessionToken: t0,
@@ -58,8 +58,8 @@ try {
   const admin = relogin.body.data?.sessionToken || "";
   check("管理员登录", Boolean(admin), JSON.stringify(login.body).slice(0, 200));
   const ver = await action("getVersionInfo", { sessionToken: admin });
-  check("版本历史首条 2.7.10", ver.body.data?.currentVersion === "2.7.10"
-    && ver.body.data?.history?.[0]?.version === "2.7.10",
+  check("版本历史首条 2.7.11", ver.body.data?.currentVersion === "2.7.11"
+    && ver.body.data?.history?.[0]?.version === "2.7.11",
     JSON.stringify(ver.body).slice(0, 200));
 
   const vs = await action("visitorStart", { visitorName: "重开测试访客" });

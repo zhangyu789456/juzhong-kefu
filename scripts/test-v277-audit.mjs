@@ -64,7 +64,7 @@ try {
     try { const r = await fetch(`${base}/health`); if (r.ok) health = await r.json(); } catch {}
     if (!health) await sleep(300);
   }
-  check("health version 2.7.10", health?.version === "2.7.10", JSON.stringify(health));
+  check("health version 2.7.11", health?.version === "2.7.11", JSON.stringify(health));
   check("health 公开无细项", health && !("db" in health) && !("backup" in health));
   const wrongTok = await (await fetch(`${base}/health`,
     { headers: { "x-health-token": "wrong-token" } })).json();
@@ -108,9 +108,9 @@ try {
   const admin = relogin.body.data?.sessionToken || "";
   check("管理员登录", Boolean(admin));
   const ver = await action("getVersionInfo", { sessionToken: admin });
-  check("版本历史首条 2.7.10",
-    ver.body.data?.currentVersion === "2.7.10"
-    && ver.body.data?.history?.[0]?.version === "2.7.10",
+  check("版本历史首条 2.7.11",
+    ver.body.data?.currentVersion === "2.7.11"
+    && ver.body.data?.history?.[0]?.version === "2.7.11",
     JSON.stringify(ver.body).slice(0, 200));
 
   /* /admin/backup 跨站 Origin 拒绝、同源放行到鉴权层 */
@@ -153,7 +153,7 @@ try {
     String(bombRes.body.error || "").includes("Word"),
     `${bombRes.status} ${JSON.stringify(bombRes.body).slice(0, 200)}`);
   const alive = await fetch(`${base}/health`);
-  check("炸弹后服务存活", alive.ok && (await alive.json()).version === "2.7.10");
+  check("炸弹后服务存活", alive.ok && (await alive.json()).version === "2.7.11");
 
   /* 过期会话/旧验证码清理（启动 10 秒后首轮） */
   const db = new Database(join(dataDir, "juzhong.db"));

@@ -2973,8 +2973,18 @@ function assertCanAccept(s: Settings) {
 }
 /* 系统内置版本清单（自有文案）：当前版本、更新时间与历史更新记录。
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
-const CURRENT_VERSION_DATE = "2026-12-16";
+const CURRENT_VERSION_DATE = "2026-12-17";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "2.7.11", date: "2026-12-17",
+    notes: [
+      "审计修复（已关闭会话）：客服回复/发图/自动分配/执行宏对已结束会话一律拒绝，不再静默把已关闭会话复活为接待中（此前客服在已关闭列表误发一条，会话无系统消息直接变回接待中，访客与统计口径都被打乱）；访客再发消息重新开启的既有口径不变，客服显式改状态重新开启会留系统消息",
+      "审计修复（访客工单）：访客留言新建工单的状态与优先级由服务端固定为「待处理/普通」，访客自设「已关闭/紧急」不再生效（此前访客可建一张出生即已关闭或紧急的工单，绕过处理队列与 SLA 口径）；客服新建/更新工单口径不变",
+      "审计修复（SSE 令牌）：实时通知订阅不再把客服/访客长期令牌放在 URL 查询串里（会进反代/浏览器日志），改为先用请求头换 60 秒一次性订阅票再订阅，票用过即废、断线换新票重连；旧版客户端带长期令牌订阅会被拒绝并自动回退轮询，升级前端后恢复 SSE。SSE 仍默认关闭、须 .env 开启",
+      "审计修复（会话搜索）：对话列表本地搜索文本改按会话公平取最近消息，不再全局只取最新 1000 条——此前一个话痨会话刷满 1000 条后，其他会话在列表里搜不到任何内容、预览也要逐条补查；现在每个会话都有自己的最近消息进搜索文本",
+      "UI 全面重构：管理端/访客端/悬浮窗/官网统一原创设计令牌（颜色/字号/间距/圆角/阴影/状态色，见 docs/DESIGN-SYSTEM.md），工作台三栏框架与导航选中态规范化，修复侧栏与官网小字对比度、深色按钮白字对比度、官网对比表窄屏挤压；登录页尺寸未动，微信/QQ/在线支付未配置状态不变",
+    ],
+  },
   {
     version: "2.7.10", date: "2026-12-16",
     notes: [
@@ -5862,15 +5872,27 @@ export const Actions = {
       // 增量模式下变更后已不属于当前筛选的对话，通知客户端从本地列表移除
       const removedIds = incremental ? changed.filter((r) => !matches(r)).map((r) => r.id) : [];
       const rowIds = rows.map((r) => r.id);
-      // 只取预览/搜索需要的列，不再整行拉取（v1.8.0）
+      /* v2.7.11：预览/搜索消息按会话公平取最近 50 条（窗口函数），
+         不再全局 limit 1000——此前一个会话刷满最新 1000 条后，其余
+         会话 searchText 为空在列表里搜不到、预览还要逐条补查。
+         非最后一条的正文截 500 字（searchText 本就封顶 4000 字/会话），
+         最后一条保留全文作预览。 */
       const msgs = rowIds.length
-        ? await db.select({
-            id: schema.messages.id, conversationId: schema.messages.conversationId,
-            body: schema.messages.body, sourceRef: schema.messages.sourceRef,
-            recalledAt: schema.messages.recalledAt,
-          }).from(schema.messages)
-          .where(inArray(schema.messages.conversationId, rowIds))
-          .orderBy(desc(schema.messages.id)).limit(1000)
+        ? rawDb(ctx).all(sql`
+            SELECT id, conversation_id AS conversationId,
+              CASE WHEN rn = 1 THEN body ELSE substr(body, 1, 500) END AS body,
+              source_ref AS sourceRef, recalled_at AS recalledAt
+            FROM (
+              SELECT id, conversation_id, body, source_ref, recalled_at,
+                ROW_NUMBER() OVER (PARTITION BY conversation_id ORDER BY id DESC) AS rn
+              FROM messages
+              WHERE conversation_id IN (${sql.join(rowIds.map((id) => sql`${id}`), sql`, `)})
+            ) WHERE rn <= 50
+            ORDER BY id DESC`).map((r) => ({
+            id: Number(r.id), conversationId: Number(r.conversationId),
+            body: String(r.body ?? ""), sourceRef: String(r.sourceRef ?? ""),
+            recalledAt: r.recalledAt == null ? null : new Date(Number(r.recalledAt)),
+          }))
         : [];
       const last = new Map<number, string>();
       const lastSource = new Map<number, string>();
@@ -5890,8 +5912,8 @@ export const Actions = {
           searchLen.set(m.conversationId, len + (m.recalledAt ? 0 : m.body.length + 1));
         }
       }
-      // 上面的批量查询有 1000 条上限：消息量大时个别会话的最后一条可能不在其中，
-      // 逐条补查这些会话的真实最后一条，保证预览正文与来源（lastMessageSourceRef）不丢
+      // 按会话取数后每个有消息的会话必含最后一条；此处仅兜底无消息
+      // 会话（查不到即无预览）与极端并发下刚落库的消息，保证预览不丢
       for (const r of rows) {
         if (last.has(r.id)) continue;
         const latest = (await db.select({
@@ -6519,6 +6541,13 @@ export const Actions = {
       }
       // 接待身份以登录账号为准，不信任前端传入的 agentName
       const agentName = authUser.agentName;
+      /* v2.7.11：已结束会话拒绝客服直接回复——此前回复会无系统消息
+         静默把 closed 复活为 active。访客再发消息重新开启（D8 口径）
+         或客服显式改状态重新开启后才能回复。幂等重试已在上方返回
+         原结果，不受此拦截影响。 */
+      if (conv.status === "closed") {
+        throw new Error("对话已结束，不能直接回复；访客再发消息会自动重新开启，或先把会话状态改回等待中再回复");
+      }
       // 防冲突：已被另一位客服占用时拒绝发送（占用过期会先自动释放，不挡正常操作）
       await assertNotOccupiedByOther(ctx, conv, agentName);
       if (conv.status !== "active") assertCanAccept(await loadSettings(ctx));
@@ -6599,6 +6628,8 @@ export const Actions = {
       const conv = (await db.select().from(schema.conversations)
         .where(eq(schema.conversations.id, args.conversationId)))[0];
       if (!conv) throw new Error("对话不存在");
+      // v2.7.11：已结束会话不自动分配（此前会静默复活为接待中）
+      if (conv.status === "closed") throw new Error("对话已结束，不能自动分配");
       if (conv.status === "active" && conv.assignee) {
         return { assigned: conv.assignee, message: `对话已由 ${conv.assignee} 接待` };
       }
@@ -6702,6 +6733,8 @@ export const Actions = {
         const existing = (await db.select().from(schema.conversations)
           .where(eq(schema.conversations.id, args.id)))[0];
         if (!existing) throw new Error("对话不存在");
+        // v2.7.11：已结束会话不能直接接入复活，须先显式改状态重新开启
+        if (existing.status === "closed") throw new Error("对话已结束，不能直接接入；请先把会话状态改回等待中重新开启");
         // 防冲突：已被另一位客服占用时明确提示，不静默抢走（想接手请走抢接流程）
         await assertNotOccupiedByOther(ctx, existing, authUser.agentName);
         assertCanAccept(await loadSettings(ctx));
@@ -6712,6 +6745,7 @@ export const Actions = {
         const existing = (await db.select().from(schema.conversations)
           .where(eq(schema.conversations.id, args.id)))[0];
         if (!existing) throw new Error("对话不存在");
+        if (existing.status === "closed") throw new Error("对话已结束，不能转交");
         await assertNotOccupiedByOther(ctx, existing, authUser.agentName, { allowAdmin: true, account: authUser });
         await assertAssignable(ctx, args.assignee, args.id);
       }
@@ -6776,7 +6810,13 @@ export const Actions = {
         await addConversationEvent(ctx, args.id, "accept", authUser.agentName, prev.assignee, patch.assignee,
           `客服 ${patch.assignee} 接入会话${args.intent === "transfer" ? "（转交）" : ""}`);
       }
-      if (args.status === "closed") await addMessage(ctx, args.id, "system", "对话已结束，感谢您的咨询");
+      if (args.status === "closed" && prev?.status !== "closed") await addMessage(ctx, args.id, "system", "对话已结束，感谢您的咨询");
+      /* v2.7.11：客服显式把已关闭会话改回非关闭=重新开启，留系统
+         消息明示（此前无痕复活）；active+指派的「已接入」消息在下。 */
+      if (prev?.status === "closed" && patch.status && patch.status !== "closed"
+        && !(args.status === "active" && args.assignee)) {
+        await addMessage(ctx, args.id, "system", "对话已重新开启");
+      }
       // 状态变为已关闭时尽力生成 AI 摘要与质检（失败不阻塞关闭）
       if (patch.status === "closed" && prev && prev.status !== "closed") {
         await runCloseAi(ctx, args.id);
@@ -8503,7 +8543,12 @@ export const Actions = {
         await requireVisitorToken(ctx, args.conversationId, args.visitorToken);
       }
       const db = ctx.db<typeof schema>();
-      args = { ...args, agentName: authUser?.agentName ?? "" };
+      /* v2.7.11：访客新建工单状态/优先级服务端固定——此前访客可自设
+         status=已关闭（出生即关闭、永不进处理队列）或 priority=紧急
+         （SLA 到期按紧急算、插队）。客服口径不变。 */
+      args = authUser
+        ? { ...args, agentName: authUser.agentName }
+        : { ...args, agentName: "", status: "待处理" as const, priority: "普通" as const };
       if (args.id) {
         const existing = await getTicket(ctx, args.id);
         assertTicketStatusForward(existing.status, args.status);
@@ -8768,6 +8813,8 @@ export const Actions = {
       const conv = (await db.select().from(schema.conversations)
         .where(eq(schema.conversations.id, args.conversationId)))[0];
       if (!conv) throw new Error("对话不存在");
+      // v2.7.11：已结束会话不执行宏（此前宏回复/指派会静默复活）
+      if (conv.status === "closed") throw new Error("对话已结束，不能执行宏；请先重新开启会话");
       // 防冲突：整条宏都在他人占用的会话上执行时拒绝（不只拦回复那一步）
       await assertNotOccupiedByOther(ctx, conv, authUser.agentName, { allowAdmin: true, account: authUser });
       /* v2.7.10：宏指派/状态/敏感词先全部校验再执行任一步——此前
@@ -8842,8 +8889,9 @@ export const Actions = {
         }
       }
       await db.update(schema.conversations).set(patch).where(eq(schema.conversations.id, conv.id));
-      // 宏把会话改为已关闭时同样尽力生成 AI 摘要与质检（失败不阻塞）
-      if (patch.status === "closed" && conv.status !== "closed") {
+      // 宏把会话改为已关闭时同样尽力生成 AI 摘要与质检（失败不阻塞；
+      // 已关闭会话在上方已被拒绝，能走到这里必为本次关闭）
+      if (patch.status === "closed") {
         await runCloseAi(ctx, conv.id);
       }
       ctx.invalidateQueries();
@@ -10551,6 +10599,11 @@ sendImageMessage: defineAction({
     }
     // 防冲突：客服发图/表情前先拦截（放上传之前，被拒不产生孤儿图片）
     if (role === "agent") {
+      // v2.7.11：已结束会话拒绝客服发图/表情，不静默复活（访客发图
+      // 重新开启口径不变，见下方 visitor 分支）
+      if (conv.status === "closed") {
+        throw new Error("对话已结束，不能直接发送；访客再发消息会自动重新开启，或先把会话状态改回等待中");
+      }
       await assertNotOccupiedByOther(ctx, conv, authUser?.agentName ?? "客服");
     }
     let imageUrl = "";

@@ -1,38 +1,88 @@
 @import "tailwindcss";
 @import "tailwindcss-safe-area";
 
+/* ==========================================================================
+   聚众客服设计令牌 v2.7.11（原创设计系统，见 docs/DESIGN-SYSTEM.md）
+   调研依据（公开页面/文档，仅取通用布局规律，不抄任何产品代码/文案/UI）：
+   - 主流客服收件箱普遍是「导航 / 会话列表 / 对话 / 客户上下文」多栏，
+     右栏可折叠、窄屏堆叠为单栏（Intercom/Freshchat 公开说明）。
+   - 访客悬浮窗通行尺寸约 380×600、启动钮 52–56px、移动端全屏抽屉。
+   本文件是全项目唯一令牌源：管理端、访客端、悬浮窗共用；官网
+   website/index.html 用同族语义令牌与之对齐。
+   改颜色/间距/圆角/阴影只改这里，组件里禁止再写裸色值（品牌色除外）。
+   ========================================================================== */
+
 @theme {
+  --text-2xs: 11px; --text-2xs--line-height: 15px;
   --text-xs: 12px; --text-xs--line-height: 16px;
   --text-sm: 14px; --text-sm--line-height: 20px;
   --text-base: 16px; --text-base--line-height: 24px;
-  --text-lg: 18px; --text-lg--line-height: 28px;
+  --text-lg: 18px; --text-lg--line-height: 26px;
   --text-xl: 20px; --text-xl--line-height: 28px;
   --text-2xl: 24px; --text-2xl--line-height: 32px;
   --text-3xl: 30px; --text-3xl--line-height: 36px;
+  --spacing: 4px;
 }
 
 :root {
   color-scheme: light dark;
-  --bg: #f8fafc;
-  --surface: #ffffff;
-  --surface2: #f1f5f9;
-  --text: #0f172a;
-  --dim: #52657d; /* v2.7.4 对比度：白/surface2/bg 上均 ≥5.4:1（旧 #64748b 在 surface2 上仅 4.34:1） */
-  --border: #e2e8f0;
   --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-active: #1e40af;
+  --accent-soft: #eff6ff;
+  --accent-bg: #2563eb; --accent-bg-hover: #1d4ed8; --accent-bg-active: #1e40af; /* 按钮底：白字对比度 ≥5.1:1 */
   --on-accent: #ffffff;
-  --navy: #1e293b;
-  /* 语义色：成功绿 / 警示琥珀 / 危险红 / 信息蓝 / 暂停紫，状态胶囊颜色+文字双通道 */
-  --success: #15803d;
-  --warning: #b45309;
-  --danger: #dc2626;
-  --info: #2563eb;
-  --violet: #7c3aed;
-  --radius: 12px;
+  --bg: #f6f8fb;
+  --surface: #ffffff;
+  --surface2: #eef2f7;
+  --surface-hover: #f1f5f9;
+  --surface-selected: var(--accent-soft);
+  --text: #16233f;
+  --dim: #4d6076; /* 白/surface2/bg 上对比度均 ≥5.4:1 */
+  --faint: #64748b; /* 仅大字/图标，白上 ≥4.5:1 */
+  --border: #dde5ef;
+  --border-strong: #c3d0e0;
+  --navy: #16283f;
+  --nav-text: rgba(255,255,255,.78);
+  --nav-text-dim: rgba(255,255,255,.58); /* navy 上 ≥4.5:1（旧 white/40 仅约 2.9:1） */
+  --nav-hover: rgba(255,255,255,.09);
+  --nav-selected: rgba(255,255,255,.16);
+  /* 语义状态色：颜色+文字双通道，禁止只靠颜色传达状态 */
+  --success: #14713a;  --success-soft: #e8f6ec;
+  --warning: #a34a08;  --warning-soft: #fdf0d7;
+  --danger: #c81e1e;   --danger-soft: #fdecec;
+  --info: #1d4ed8;     --info-soft: #eff6ff;
+  --violet: #6d28d9;   --violet-soft: #f1eafd;
+  --online: #16a34a;
+  --offline: #94a3b8;
+  --bubble-own: var(--accent-bg);
+  --bubble-own-text: #ffffff;
+  --bubble-peer: var(--surface);
+  --bubble-ai: var(--accent-soft);
+  --radius-xs: 6px;
   --radius-sm: 8px;
+  --radius: 12px;
   --radius-lg: 16px;
+  --radius-xl: 20px;
+  --radius-pill: 999px;
+  --shadow-sm: 0 1px 2px rgba(22,40,63,.06);
+  --shadow-md: 0 8px 24px rgba(22,40,63,.08);
+  --shadow-lg: 0 18px 50px rgba(22,40,63,.18), 0 4px 14px rgba(22,40,63,.10);
+  --shadow-pop: 0 12px 32px rgba(22,35,63,.12);
+  --z-nav: 40; --z-toast: 50; --z-drawer: 70; --z-modal: 80;
+  /* 布局框架：三栏工作台 + 访客窗，窄屏自动堆叠 */
+  --layout-nav-w: 224px;
+  --layout-list-w: 320px;
+  --layout-profile-w: 288px;
+  --layout-content-max: 1200px;
+  --layout-page-pad: 16px;
+  --visitor-panel-w: 380px;
+  --visitor-panel-h: 600px;
+  --launcher-size: 56px;
+  --motion-fast: .12s; --motion: .18s; --motion-slow: .24s;
   --focus-ring: var(--accent);
   --disabled-opacity: .5;
+  /* 兼容旧令牌名（存量组件仍在引用，勿删） */
   --space-surface: var(--surface);
   --space-surface-alt: var(--surface2);
   --space-muted: var(--dim);
@@ -42,71 +92,97 @@
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #0d1220; --surface: #161e30; --surface2: #1e2942;
-    --text: #e8edf7; --dim: #93a0b8; --border: #27334d;
-    --accent: #3b82f6; --on-accent: #ffffff; --navy: #0f172a;
-    --success: #4ade80; --warning: #fbbf24; --danger: #f87171;
-    --info: #60a5fa; --violet: #a78bfa;
+    --surface-hover: #1c2740; --surface-selected: #1d2c4d;
+    --text: #e8edf7; --dim: #a3b1c9; --faint: #93a0b8; --border: #27334d;
+    --border-strong: #35466a;
+    --accent: #3b82f6; --accent-hover: #60a5fa; --accent-active: #2563eb;
+    --accent-soft: #1d2c4d;
+    --accent-bg: #2563eb; --accent-bg-hover: #1d4ed8; --accent-bg-active: #1e40af; /* 深色下按钮底不随链接色变亮，白字仍 ≥5.1:1 */
+    --on-accent: #ffffff; --navy: #0f172a;
+    --success: #4ade80; --success-soft: #12301f;
+    --warning: #fbbf24; --warning-soft: #3a2c10;
+    --danger: #f87171;  --danger-soft: #3d1a1a;
+    --info: #60a5fa;    --info-soft: #1d2c4d;
+    --violet: #a78bfa;  --violet-soft: #2b2145;
+    --online: #4ade80;  --offline: #64748b;
+    --bubble-peer: #1e2942; --bubble-ai: #1d2c4d;
+    --shadow-sm: 0 1px 2px rgba(0,0,0,.35);
+    --shadow-md: 0 8px 24px rgba(0,0,0,.4);
+    --shadow-lg: 0 18px 50px rgba(0,0,0,.55), 0 4px 14px rgba(0,0,0,.4);
+    --shadow-pop: 0 12px 32px rgba(0,0,0,.5);
   }
 }
-body { font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; }
+
+body {
+  font-family: "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+h1, h2, h3 { letter-spacing: -.01em; }
+img, video { max-width: 100%; }
+.num { font-variant-numeric: tabular-nums; }
+
 @layer base {
   button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) { min-height: 2.25rem; }
 }
-.num { font-variant-numeric: tabular-nums; }
-.scrollthin::-webkit-scrollbar { width: 6px; height: 6px; }
-.scrollthin::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
 
-/* 手机端手感：横滑 chips 不露滚动条、点按无高亮、切换不闪白 */
+@layer components {
+  /* 统一组件面：新页面优先用这组类，存量页面逐步迁移（jz- 前缀防撞） */
+  .jz-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); box-shadow: var(--shadow-sm); }
+  .jz-panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-sm); }
+  .jz-nav-item { color: var(--nav-text); border-radius: var(--radius-sm); transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease; }
+  .jz-nav-item:hover { background: var(--nav-hover); color: #fff; }
+  .jz-nav-item[aria-current="true"] { background: var(--nav-selected); color: #fff; font-weight: 600; box-shadow: inset 3px 0 0 var(--accent); }
+  .jz-row { transition: background-color var(--motion-fast) ease; }
+  .jz-row:hover { background: var(--surface-hover); }
+  .jz-row[aria-selected="true"], .jz-row[data-selected="true"] { background: var(--surface-selected); }
+  .jz-page { width: 100%; max-width: var(--layout-content-max); margin-inline: auto; padding-inline: var(--layout-page-pad); }
+  .jz-table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .jz-table-wrap table { min-width: 560px; }
+}
+
+.scrollthin::-webkit-scrollbar { width: 6px; height: 6px; }
+.scrollthin::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 3px; }
+.scrollthin { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+
 .scrollx-hide { scrollbar-width: none; -webkit-overflow-scrolling: touch; }
 .scrollx-hide::-webkit-scrollbar { display: none; }
 @media (max-width: 767px) {
   body { -webkit-tap-highlight-color: transparent; }
   main { animation: view-in .16s ease-out; }
-  /* iOS 聚焦自动放大：手机端所有输入框统一 16px（知识库导入/设置/工单/话术/客户抽屉标签备注等），桌面端不变 */
+  /* iOS 聚焦自动放大：手机端所有输入框统一 16px，桌面端不变 */
   input:not([type="checkbox"]):not([type="radio"]):not([type="color"]), textarea, select { font-size: 16px !important; }
+  :root { --layout-page-pad: 12px; }
 }
 @keyframes view-in { from { opacity: .55; } to { opacity: 1; } }
-@media (prefers-reduced-motion: reduce) {
-  main { animation: none; }
-}
 
-/* v2.0.0 UI 精修：统一焦点环 / 骨架屏 / 按压反馈 / 选区色。
-   焦点环只在键盘导航时出现（:focus-visible），鼠标点击不打扰。 */
-:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
-  border-radius: 4px;
-}
+/* 统一焦点环：只在键盘导航时出现（:focus-visible），鼠标点击不打扰 */
+:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; border-radius: 4px; }
 input:focus-visible, textarea:focus-visible, select:focus-visible {
-  outline: none;
-  border-color: var(--accent);
+  outline: none; border-color: var(--accent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
 }
-button { transition: background-color .15s ease, color .15s ease, opacity .15s ease, transform .05s ease; }
+button { transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease, opacity var(--motion-fast) ease, transform .05s ease; }
 button:active:not(:disabled) { transform: scale(.985); }
 button:disabled { cursor: not-allowed; }
-/* 置灰一致性：禁用输入统一浅底+降透明（专业版置灰/停用字段/排班关闭
-   不再各浏览器各样）；复选框统一品牌色 */
 input:disabled, textarea:disabled, select:disabled {
-  background-color: var(--surface2);
-  color: var(--dim);
-  opacity: var(--disabled-opacity);
-  cursor: not-allowed;
+  background-color: var(--surface2); color: var(--dim);
+  opacity: var(--disabled-opacity); cursor: not-allowed;
 }
 input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
 ::selection { background: color-mix(in srgb, var(--accent) 25%, transparent); }
-/* 骨架屏微光（加载占位统一走 SkeletonRows） */
 .skeleton {
   background: linear-gradient(90deg, var(--surface2) 25%,
     color-mix(in srgb, var(--border) 65%, var(--surface2)) 50%, var(--surface2) 75%);
   background-size: 200% 100%;
   animation: skeleton-shimmer 1.4s ease-in-out infinite;
 }
-@keyframes skeleton-shimmer {
-  from { background-position: 200% 0; }
-  to { background-position: -200% 0; }
-}
+@keyframes skeleton-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 @media (prefers-reduced-motion: reduce) {
+  main { animation: none; }
   .skeleton { animation: none; }
   button { transition: none; }
   button:active:not(:disabled) { transform: none; }

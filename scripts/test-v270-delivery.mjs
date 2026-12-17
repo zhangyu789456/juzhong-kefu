@@ -58,7 +58,7 @@ const sha256 = (f) => createHash("sha256").update(readFileSync(f)).digest("hex")
 try {
   startServer(dataDir);
   const health = await waitHealth();
-  check("全新安装 health version=2.7.0", health?.version === "2.7.10", JSON.stringify(health?.version));
+  check("全新安装 health version=2.7.0", health?.version === "2.7.11", JSON.stringify(health?.version));
   check("health 明示主密钥不在备份内",
     health?.backup?.masterKey?.includedInBackup === false
     && health?.backup?.masterKey?.present === true, JSON.stringify(health?.backup?.masterKey));
@@ -120,7 +120,7 @@ try {
   const manifestPath = join(backupDir, bkBody.manifest || "");
   check("清单文件存在", Boolean(bkBody.manifest) && existsSync(manifestPath));
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-  check("清单版本/主密钥标记", manifest.version === "2.7.10" && manifest.masterKeyIncluded === false);
+  check("清单版本/主密钥标记", manifest.version === "2.7.11" && manifest.masterKeyIncluded === false);
   check("清单含数据库与 blobs 包", manifest.files?.length === 2
     && manifest.files.some((f) => f.name.endsWith(".db"))
     && manifest.files.some((f) => f.name.endsWith(".tar.gz")),
@@ -152,7 +152,7 @@ try {
 
   startServer(restoreDir);
   const health2 = await waitHealth();
-  check("恢复后 health 2.7.0", health2?.version === "2.7.10");
+  check("恢复后 health 2.7.0", health2?.version === "2.7.11");
   const login2 = await action("login", { account: "admin", password: "DeliveryPass123!" });
   const admin2 = login2.body.data?.sessionToken || "";
   check("恢复后新密码登录", Boolean(admin2), JSON.stringify(login2.body).slice(0, 200));

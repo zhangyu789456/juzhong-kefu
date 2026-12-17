@@ -11,7 +11,10 @@
  *   POST /actions     -> {action, args} / {data} | {error}
  *   GET  /blobs/<key>?exp&sig -> 上传的头像/图片（签名 URL，无签名/过期 404）
  *   GET  /health      -> {ok, version, ...}（含 DB/磁盘/备份细项，ok/version 兼容旧探活）
- *   GET  /events      -> SSE 变更通知（可选，SSE_ENABLED=true 才开启，默认关）
+ *   POST /events/ticket -> 用 x-session-token/x-visitor-token 请求头换
+ *                          60 秒一次性 SSE 订阅票（长期令牌不进 URL）
+ *   GET  /events?ticket= -> SSE 变更通知（可选，SSE_ENABLED=true 才开启，
+ *                          默认关；票一次性，断线须换新票重连）
  *   GET  /embed.js    -> 一行嵌入 SDK（客户站点 script 引入，悬浮按钮+iframe 聊天窗）
  *   GET  /?juzhong-embed=1 -> 嵌入访客窗（可被客户站点 iframe，其余页面仍禁止被嵌）
  *
@@ -481,6 +484,25 @@ const privilegedTransport = async (contract: PrivilegedContract, parsedArgs: unk
 
 // ---------- SSE 实时通知（可选开关，默认关；只发「有变更」信号不带业务数据） ----------
 const sseClients = new Set<ReadableStreamDefaultController<Uint8Array>>();
+/* v2.7.11：订阅票——EventSource 不能带请求头，此前客服/访客长期令牌
+   直接拼在 /events?token= 查询串里，会进反代访问日志与浏览器历史，
+   泄露即可冒充登录会话。现在先 POST /events/ticket 用请求头带长期
+   令牌换 60 秒一次性票（只存哈希、用过即废），/events 只认票。 */
+const SSE_TICKET_TTL_MS = 60_000;
+const sseTickets = new Map<string, number>(); // sha256(ticket) -> expiresAt
+function pruneSseTickets(now = Date.now()) {
+  for (const [k, exp] of sseTickets) if (exp <= now) sseTickets.delete(k);
+}
+function sseTokenOk(table: "sessions" | "visitor_tokens", value: string): boolean {
+  if (!value) return false;
+  try {
+    const id = createHash("sha256").update(value).digest("hex");
+    const row = sqlite.query(
+      `SELECT expires_at FROM ${table} WHERE id = ?`).get(id) as
+      { expires_at: number } | null;
+    return Boolean(row && row.expires_at > Date.now());
+  } catch { return false; }
+}
 let sseCoalesce: ReturnType<typeof setTimeout> | null = null;
 function broadcastInvalidate() {
   if (!SSE_ENABLED || sseClients.size === 0 || sseCoalesce) return;
@@ -1529,6 +1551,40 @@ const server = Bun.serve({
         { status: result.status, headers: SECURITY_HEADERS });
     }
 
+    if (path === "/events/ticket") {
+      // v2.7.11：长期令牌只走请求头换一次性订阅票，不再进 URL。
+      if (crossSiteRejected(req)) {
+        return Response.json({ error: "跨站请求已拒绝" },
+          { status: 403, headers: SECURITY_HEADERS });
+      }
+      if (req.method !== "POST") {
+        return Response.json({ error: "请用 POST 换取订阅票" },
+          { status: 405, headers: SECURITY_HEADERS });
+      }
+      if (!SSE_ENABLED) {
+        return Response.json({ error: "SSE 未开启（服务端 SSE_ENABLED=false），请使用轮询" },
+          { status: 404, headers: SECURITY_HEADERS });
+      }
+      const sessionToken = req.headers.get("x-session-token") ?? "";
+      const visitorToken = req.headers.get("x-visitor-token") ?? "";
+      if (!sseTokenOk("sessions", sessionToken)
+        && !sseTokenOk("visitor_tokens", visitorToken)) {
+        return Response.json({ error: "令牌无效或已过期" },
+          { status: 401, headers: SECURITY_HEADERS });
+      }
+      pruneSseTickets();
+      if (sseTickets.size >= 2000) {
+        return Response.json({ error: "SSE 订阅票过多，请稍后重试或使用轮询" },
+          { status: 503, headers: SECURITY_HEADERS });
+      }
+      const ticket = randomBytes(32).toString("base64url");
+      sseTickets.set(createHash("sha256").update(ticket).digest("hex"),
+        Date.now() + SSE_TICKET_TTL_MS);
+      return Response.json(
+        { ticket, expiresInSec: SSE_TICKET_TTL_MS / 1000 },
+        { headers: { ...SECURITY_HEADERS, "cache-control": "no-store" } });
+    }
+
     if (path === "/events") {
       if (!SSE_ENABLED) {
         return Response.json({ error: "SSE 未开启（服务端 SSE_ENABLED=false），请使用轮询" },
@@ -1537,22 +1593,17 @@ const server = Bun.serve({
       if (sseClients.size >= 500) {
         return Response.json({ error: "SSE 连接数已满，请使用轮询" }, { status: 503, headers: SECURITY_HEADERS });
       }
-      // 鉴权：客服会话令牌或访客令牌须真实有效（查库比对哈希+未过期）
-      // 才能订阅「有变更」信号；信号不带业务数据，但不再接受任意字符串。
-      const token = url.searchParams.get("token") ?? "";
-      const visitorToken = url.searchParams.get("visitorToken") ?? "";
-      const tokenOk = (table: string, value: string): boolean => {
-        if (!value) return false;
-        try {
-          const id = createHash("sha256").update(value).digest("hex");
-          const row = sqlite.query(
-            `SELECT expires_at FROM ${table} WHERE id = ?`).get(id) as
-            { expires_at: number } | null;
-          return Boolean(row && row.expires_at > Date.now());
-        } catch { return false; }
-      };
-      if (!tokenOk("sessions", token) && !tokenOk("visitor_tokens", visitorToken)) {
-        return Response.json({ error: "令牌无效或已过期" },
+      /* v2.7.11：只认一次性订阅票（?ticket=），长期令牌放查询串
+         （旧版 ?token=/?visitorToken=）一律拒绝——旧客户端收到 401
+         后自动回退轮询，升级前端后经 /events/ticket 恢复 SSE。
+         票校验即消费：重放同一票、过期票都拒绝。 */
+      const ticket = url.searchParams.get("ticket") ?? "";
+      const ticketHash = ticket
+        ? createHash("sha256").update(ticket).digest("hex") : "";
+      const ticketExp = ticketHash ? sseTickets.get(ticketHash) : undefined;
+      if (ticketHash) sseTickets.delete(ticketHash);
+      if (!ticketExp || ticketExp <= Date.now()) {
+        return Response.json({ error: "订阅票无效或已过期，请重新换票" },
           { status: 401, headers: SECURITY_HEADERS });
       }
       let controller: ReadableStreamDefaultController<Uint8Array>;

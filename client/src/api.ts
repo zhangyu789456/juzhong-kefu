@@ -213,18 +213,52 @@ export function isSseConnected(): boolean { return sseConnected; }
 export function connectSse(onInvalidate: () => void): () => void {
   const token = storedSessionToken();
   if (!token || typeof EventSource === "undefined") return () => {};
-  const es = new EventSource(`./events?token=${encodeURIComponent(token)}`);
-  let opened = false;
-  let errors = 0;
-  es.addEventListener("ready", () => { opened = true; sseConnected = true; });
-  es.addEventListener("invalidate", () => onInvalidate());
-  es.onerror = () => {
-    errors++;
-    // 从未连上（服务端未开启 SSE）或连续失败：关闭，不让 EventSource 无限重连
-    if (!opened || errors > 3) {
-      sseConnected = false;
-      es.close();
+  /* v2.7.11：长期会话令牌不再拼进 /events URL（会进反代日志/历史）。
+     先用请求头 POST /events/ticket 换 60 秒一次性订阅票，再带票订阅；
+     票用过即废，断线重连必须换新票（不能靠 EventSource 同 URL 自动
+     重连）。服务端未开 SSE 时换票 404，直接放弃走轮询不反复重试。 */
+  let closed = false;
+  let es: EventSource | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let failures = 0;
+  const connect = async () => {
+    if (closed) return;
+    let ticket = "";
+    try {
+      const r = await fetch("./events/ticket", {
+        method: "POST",
+        headers: { "x-session-token": token },
+      });
+      if (!r.ok) { sseConnected = false; return; } // 未开启/令牌失效：轮询兜底
+      const body = await r.json().catch(() => null) as { ticket?: unknown } | null;
+      ticket = typeof body?.ticket === "string" ? body.ticket : "";
+    } catch { /* 网络抖动走下方重试 */ }
+    if (closed) return;
+    if (!ticket) {
+      failures++;
+      if (failures <= 3) retryTimer = setTimeout(() => void connect(), 3000);
+      else sseConnected = false;
+      return;
     }
+    es = new EventSource(`./events?ticket=${encodeURIComponent(ticket)}`);
+    es.addEventListener("ready", () => { failures = 0; sseConnected = true; });
+    es.addEventListener("invalidate", () => onInvalidate());
+    es.onerror = () => {
+      sseConnected = false;
+      es?.close();
+      es = null;
+      if (closed) return;
+      failures++;
+      // 连续失败 3 次放弃（轮询照常）；成功连上过则 failures 已清零，
+      // 断线后换新票重连，不让 EventSource 拿废票无限重连
+      if (failures <= 3) retryTimer = setTimeout(() => void connect(), 3000);
+    };
   };
-  return () => { sseConnected = false; es.close(); };
+  void connect();
+  return () => {
+    closed = true;
+    sseConnected = false;
+    if (retryTimer) clearTimeout(retryTimer);
+    es?.close();
+  };
 }

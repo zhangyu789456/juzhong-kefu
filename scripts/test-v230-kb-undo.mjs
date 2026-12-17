@@ -76,7 +76,7 @@ async function expectFail(name, promise, includes) {
 try {
   spawnServer();
   const health = await waitHealth();
-  check("health 版本为 2.7.10", health.version === "2.7.10", JSON.stringify(health));
+  check("health 版本为 2.7.11", health.version === "2.7.11", JSON.stringify(health));
 
   const login = await action("login", { account: "admin", password: "admin123456" });
   await action("changeAccountPassword", {
@@ -221,7 +221,7 @@ try {
   await stopServer();
   spawnServer();
   const health2 = await waitHealth();
-  check("重启后版本仍为 2.7.10（迁移幂等）", health2.version === "2.7.10");
+  check("重启后版本仍为 2.7.11（迁移幂等）", health2.version === "2.7.11");
   const login2 = await action("login", { account: "admin", password: "admin-pass-230" });
   history = (await action("listKnowledgeImports", { sessionToken: login2.sessionToken })).items;
   check("重启后导入/撤销记录持久",
