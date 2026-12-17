@@ -1123,6 +1123,10 @@ async function addVisitorEvent(ctx: Ctx, visitorId: string, type: "page_view" | 
 async function expireStaleInvites(ctx: Ctx, now: number, visitorId?: string): Promise<void> {
   const db = ctx.db<typeof schema>();
   const cutoff = new Date(now - VISITOR_INVITE_TTL_MS);
+  /* v2.9.5：分批排空——此前单批 200 条，积压超 200 时靠后过期
+     邀请仍显示待回应、可被误接受。条件更新失败说明已被回应，
+     不会再出现在 pending 扫描里，循环必收敛（上限防异常死循环）。 */
+  for (let batch = 0; batch < 100; batch++) {
   const stale = await db.select().from(schema.visitorInvites)
     .where(and(eq(schema.visitorInvites.status, "pending"), lt(schema.visitorInvites.createdAt, cutoff),
       ...(visitorId ? [eq(schema.visitorInvites.visitorId, visitorId)] : [])))
@@ -1139,6 +1143,8 @@ async function expireStaleInvites(ctx: Ctx, now: number, visitorId?: string): Pr
       await addVisitorEvent(ctx, inv.visitorId, "invite_expired", inv.agentName);
     }
   }
+  if (stale.length < 200) break;
+  }
 }
 /* 超过 3 分钟无心跳的访客视为离开：记离开事件、其待回应邀请过期、删会话行。
    历史只留在 visitor_events，之后仍可凭 visitor_id 查历史访问记录。 */
@@ -1147,6 +1153,10 @@ async function pruneOfflineVisitors(ctx: Ctx, now: number): Promise<void> {
 }
 async function pruneOfflineVisitorsInner(ctx: Ctx, now: number): Promise<void> {
   const db = ctx.db<typeof schema>();
+  /* v2.9.5：分批排空——此前单批 200 且 3 秒节流，离线访客积压
+     超 200 时幽灵访客仍显示在线、可被邀约。条件删除失败说明
+     心跳已刷新、不再满足离线条件，循环必收敛。 */
+  for (let batch = 0; batch < 100; batch++) {
   const stale = await db.select().from(schema.visitorSessions)
     .where(lt(schema.visitorSessions.lastSeenAt, new Date(now - VISITOR_OFFLINE_AFTER_MS))).limit(200);
   for (const s of stale) {
@@ -1170,6 +1180,8 @@ async function pruneOfflineVisitorsInner(ctx: Ctx, now: number): Promise<void> {
         await addVisitorEvent(ctx, inv.visitorId, "invite_expired", inv.agentName);
       }
     }
+  }
+  if (stale.length < 200) break;
   }
 }
 /* 访客新建对话的公共创建逻辑（visitorStart 与邀请接受共用）：
@@ -1240,7 +1252,8 @@ async function createVisitorConversation(ctx: Ctx, args: {
     // 技能组单独存放，不污染客户备注 note
     // 渠道级分配技能组（v2.8.2）：访客未指定时按渠道配置进组，
     // 自动分配据此优先派给该组客服
-    routingGroup: args.routingGroup || channelCfg?.assignGroup || "",
+    /* v2.9.2 售卖：技能组为专业版功能，标准版/试用到期时渠道分配组与访客指定组一律不生效（存量组配置保留，升级后恢复） */
+    routingGroup: s.licence.proFeatures ? (args.routingGroup || channelCfg?.assignGroup || "") : "",
     memberId: args.memberId ?? "",
     locale,
     // 一进来就进人工队列的，先记转接原因；原问题等访客开口后补齐
@@ -1620,9 +1633,14 @@ s.verifyEmailToken? { Authorization: `Bearer ${s.verifyEmailToken}`}: {},
 /* 校验并消费验证码：过期/次数超限/已用过一律拒绝，错码计次。 */
 async function consumeVerificationCode(ctx: Ctx, target: string, purpose: "login" | "register" | "reset", code: string) {
 const db = ctx.db<typeof schema>();
+/* v2.9.3：用途/未消费过滤下推 SQL——此前取最近 20 条再过滤，
+   其他用途或已消费的码占满窗口时有效码被误判失效。 */
 const rows = await db.select().from(schema.verificationCodes)
-.where(eq(schema.verificationCodes.target, target)).orderBy(desc(schema.verificationCodes.id)).limit(20);
-const row = rows.find((r) => r.purpose === purpose &&!r.consumedAt);
+.where(and(eq(schema.verificationCodes.target, target),
+  eq(schema.verificationCodes.purpose, purpose),
+  isNull(schema.verificationCodes.consumedAt)))
+.orderBy(desc(schema.verificationCodes.id)).limit(1);
+const row = rows[0];
 /* v2.7.7 防枚举：无码/过期/超次/错码统一文案（内部计次与作废
    口径不变）。此前错码回「还可尝试 N 次」、无账号回「未找到」，
    组合起来可探手机号/邮箱是否注册。 */
@@ -2264,13 +2282,21 @@ async function listSystemNoticesFor(ctx: Ctx, authUser: AccountRow) {
   const s = await loadSettings(ctx);
   await ensureAccountDerivedNotices(ctx, s);
   const db = ctx.db<typeof schema>();
-  const rows = await db.select().from(schema.systemNotices)
-    .where(eq(schema.systemNotices.isActive, 1))
-    .orderBy(desc(schema.systemNotices.id)).limit(100);
   const now = Date.now();
-  const visible = rows.filter((r) =>
-    (!r.expiresAt || r.expiresAt.getTime() > now)
-    && (r.audience === "all" || authUser.role === "admin"));
+  /* v2.9.3：过期/受众过滤下推 SQL——此前取最近 100 条再过滤，
+     已过期或仅管理员通知占满窗口时普通客服的有效通知消失。 */
+  const visible = await db.select().from(schema.systemNotices)
+    .where(and(eq(schema.systemNotices.isActive, 1),
+      or(isNull(schema.systemNotices.expiresAt),
+        gt(schema.systemNotices.expiresAt, new Date(now))),
+      ...(authUser.role === "admin" ? []
+        : [eq(schema.systemNotices.audience, "all")])))
+    /* v2.9.8 未读优先窗口：此前纯按最新取 100，已读通知刷满后
+       更早未读（授权到期/AI 额度耗尽等）被挤出、角标有数却看不到。 */
+    .orderBy(sql`CASE WHEN EXISTS (SELECT 1 FROM system_notice_reads r
+        WHERE r.notice_id = system_notices.id
+          AND r.agent_name = ${authUser.agentName}) THEN 1 ELSE 0 END`,
+      desc(schema.systemNotices.id)).limit(100);
   const reads = visible.length ? await db.select().from(schema.systemNoticeReads)
     .where(and(eq(schema.systemNoticeReads.agentName, authUser.agentName),
       inArray(schema.systemNoticeReads.noticeId, visible.map((r) => r.id)))) : [];
@@ -2281,7 +2307,18 @@ async function listSystemNoticesFor(ctx: Ctx, authUser: AccountRow) {
     isRead: readIds.has(r.id), createdAt: r.createdAt.toISOString(),
     expiresAt: r.expiresAt ? r.expiresAt.toISOString() : null,
   }));
-  return { items, unreadCount: items.filter((x) => !x.isRead).length };
+  /* v2.9.5：未读数/总数 SQL 精确统计——此前只数最近 100 条窗口，
+     未读超 100 时角标少报、更早未读无声消失。 */
+  const audCond = authUser.role === "admin" ? sql`` : sql`AND audience = 'all'`;
+  const cnt = rawDb(ctx).all(sql`SELECT COUNT(*) AS total,
+      SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM system_notice_reads r
+        WHERE r.notice_id = system_notices.id AND r.agent_name = ${authUser.agentName})
+        THEN 1 ELSE 0 END) AS unread
+    FROM system_notices
+    WHERE is_active = 1 AND (expires_at IS NULL OR expires_at > ${now}) ${audCond}`)[0];
+  const total = Number(cnt?.total ?? items.length);
+  return { items, unreadCount: Number(cnt?.unread ?? 0),
+    total, truncated: total > items.length, limit: 100 };
 }
 /* 账号状态总览：授权+账号+坐席+AI 额度+未读通知合并成一条
    严重度与可执行提示，工作台横幅与「我的」共用同一口径。 */
@@ -2414,9 +2451,10 @@ function fieldDefOptions(row: CustomerFieldDefRow): string[] {
 }
 async function listFieldDefs(ctx: Ctx): Promise<CustomerFieldDefRow[]> {
   const db = ctx.db<typeof schema>();
+  /* v2.9.2 去 100 截断：字段定义超 100 后靠后字段在填写区/自动识别/
+     导出/设置列表里无声消失，存量值也无从维护。 */
   return db.select().from(schema.customerFieldDefs)
-    .orderBy(asc(schema.customerFieldDefs.sortOrder), asc(schema.customerFieldDefs.id))
-    .limit(100);
+    .orderBy(asc(schema.customerFieldDefs.sortOrder), asc(schema.customerFieldDefs.id));
 }
 /* 校验并规范化一个字段值；空串表示清空。数字存规范化数字串，
    单选必须命中选项，文本截断校验长度。 */
@@ -2437,8 +2475,9 @@ function normalizeFieldValue(def: CustomerFieldDefRow, raw: string): string {
   if (value.length > 500) throw new Error(`「${def.name}」最多 500 字`);
   return value;
 }
-/* 按客户标识聚合全部非演示会话（客户管理/画像共用）。会话量大时取最近
-   2000 条聚合，与客户时间线同一上限口径。演示会话在 SQL 层排除（旧实现
+/* 按客户标识聚合全部非演示会话（客户管理/画像共用）。v2.9.3 去
+   最近 2000 条截断：靠后客户此前在列表/搜索里消失、画像误报不存在，
+   会话数/未读/满意度也少计。演示会话在 SQL 层排除（旧实现
    先 limit 2000 再过滤，演示会话更新时间靠前时会把真实客户挤出聚合，
    客户列表直接变空）；只选聚合需要的列，不把 AI 摘要/转接摘要等大文本
    整行读进内存。 */
@@ -2457,7 +2496,7 @@ async function aggregateCustomers(ctx: Ctx) {
     createdAt: c.createdAt, updatedAt: c.updatedAt,
   }).from(c)
     .where(ne(c.isDemo, 1))
-    .orderBy(desc(c.updatedAt), desc(c.id)).limit(2000);
+    .orderBy(desc(c.updatedAt), desc(c.id));
   const byKey = new Map<string, CustomerConvRow[]>();
   for (const c of convs) {
     const key = customerKeyOf(c);
@@ -2751,11 +2790,14 @@ async function offHoursTicket(
   ctx: Ctx, conv: ConvRow, body: string, s: Settings,
 ): Promise<{ ticketId: number; created: boolean }> {
   const db = ctx.db<typeof schema>();
+  /* v2.9.3：未关闭过滤下推 SQL——此前取最近 5 张再找未关闭，
+     5 张新关单占满窗口时会重复新建留言工单。 */
   const existing = (await db.select().from(schema.tickets)
     .where(and(eq(schema.tickets.conversationId, conv.id),
-      eq(schema.tickets.source, "off_hours")))
-    .orderBy(desc(schema.tickets.id)).limit(5))
-    .find((t) => t.status !== "已关闭" && t.status !== "已解决");
+      eq(schema.tickets.source, "off_hours"),
+      ne(schema.tickets.status, "已关闭"),
+      ne(schema.tickets.status, "已解决")))
+    .orderBy(desc(schema.tickets.id)).limit(1))[0];
   if (existing) {
     const stamp = new Date().toLocaleString("zh-CN", { hour12: false });
     /* v2.8.3 跨锁条件更新：本路径在会话锁内，工单编辑/状态走全局
@@ -2912,8 +2954,11 @@ async function buildHandoff(ctx: Ctx, conversationId: number, trigger: string, r
   const s = await loadSettings(ctx);
   const openings = [s.welcome, s.offlineMessage,
     ...Object.values(s.welcomeByLocale), ...Object.values(s.offlineByLocale)];
-  const msgs = await db.select().from(schema.messages)
-    .where(eq(schema.messages.conversationId, conversationId)).orderBy(asc(schema.messages.id)).limit(500);
+  /* v2.9.3：取最近 500 条——此前正序取最早 500 条，长对话转人工
+     摘要里的原问题/AI 已给答案停留在旧消息。 */
+  const msgs = (await db.select().from(schema.messages)
+    .where(eq(schema.messages.conversationId, conversationId))
+    .orderBy(desc(schema.messages.id)).limit(500)).reverse();
   const visitorMsgs = msgs.filter((m) => m.sender === "visitor");
   const lastVisitor = visitorMsgs[visitorMsgs.length - 1];
   const priorVisitor = lastVisitor && lastVisitor.body === trigger ? visitorMsgs.slice(0, -1) : visitorMsgs;
@@ -3168,6 +3213,9 @@ export async function runRetentionCleanup(ctx: Ctx): Promise<{
   let attachmentsRemoved = 0, conversationsRemoved = 0, conversationsSkipped = 0;
   if (settings.attachmentRetentionDays > 0) {
     const cutoff = new Date(now - settings.attachmentRetentionDays * 86400000);
+    /* v2.9.5：分批排空——此前单轮 500/200，手动清理点一次只清
+       一批却报完成、积压靠每小时慢慢追。处理后不再满足条件。 */
+    for (let batch = 0; batch < 200; batch++) {
     const rows = await db.select({ id: schema.messages.id, imageUrl: schema.messages.imageUrl })
       .from(schema.messages)
       .where(and(eq(schema.messages.kind, "image"),
@@ -3183,22 +3231,28 @@ export async function runRetentionCleanup(ctx: Ctx): Promise<{
       }).where(eq(schema.messages.id, row.id));
       attachmentsRemoved++;
     }
+    if (rows.length < 500) break;
+    }
   }
   if (settings.conversationRetentionDays > 0) {
     const cutoff = new Date(now - settings.conversationRetentionDays * 86400000);
+    /* v2.9.4：保账跳过下推 SQL——此前取任意 200 条再逐条跳过，
+       含转账/通话的会话占满窗口时其余超期会话永远清不掉。
+       跳过数改 SQL 精确统计，可清的直接取 200 条推进。 */
+    const skippedRow = rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM conversations c
+      WHERE c.status = 'closed' AND c.updated_at < ${cutoff.getTime()}
+        AND (EXISTS (SELECT 1 FROM chat_transfers t WHERE t.conversation_id = c.id)
+          OR EXISTS (SELECT 1 FROM call_sessions cs WHERE cs.conversation_id = c.id))`)[0];
+    conversationsSkipped = Number(skippedRow?.c ?? 0);
+    for (let batch = 0; batch < 200; batch++) {
     const rows = await db.select({ id: schema.conversations.id })
       .from(schema.conversations)
       .where(and(eq(schema.conversations.status, "closed"),
-        lt(schema.conversations.updatedAt, cutoff)))
+        lt(schema.conversations.updatedAt, cutoff),
+        sql`NOT EXISTS (SELECT 1 FROM chat_transfers t WHERE t.conversation_id = ${schema.conversations.id})`,
+        sql`NOT EXISTS (SELECT 1 FROM call_sessions cs WHERE cs.conversation_id = ${schema.conversations.id})`))
       .limit(200);
     for (const { id } of rows) {
-      const [transfers, calls] = await Promise.all([
-        db.select({ id: schema.chatTransfers.id }).from(schema.chatTransfers)
-          .where(eq(schema.chatTransfers.conversationId, id)).limit(1),
-        db.select({ id: schema.callSessions.id }).from(schema.callSessions)
-          .where(eq(schema.callSessions.conversationId, id)).limit(1),
-      ]);
-      if (transfers.length || calls.length) { conversationsSkipped++; continue; }
       const imgs = await db.select({ imageUrl: schema.messages.imageUrl })
         .from(schema.messages)
         .where(and(eq(schema.messages.conversationId, id),
@@ -3225,6 +3279,8 @@ export async function runRetentionCleanup(ctx: Ctx): Promise<{
       await db.delete(schema.transferRecords).where(eq(schema.transferRecords.conversationId, id));
       await db.delete(schema.conversations).where(eq(schema.conversations.id, id));
       conversationsRemoved++;
+    }
+    if (rows.length < 200) break;
     }
   }
   if (attachmentsRemoved || conversationsRemoved) ctx.invalidateQueries();
@@ -3254,12 +3310,20 @@ async function runCloseAi(ctx: Ctx, conversationId: number): Promise<void> {
       .orderBy(desc(schema.messages.id)).limit(20);
     const msgs = recent.reverse().filter((m) => m.sender !== "system");
     const words = await loadSensitiveWords(ctx);
-    const sensitiveHits = findSensitiveHits(msgs.map((m) => m.body), words).join("、");
+    /* v2.9.6：敏感词命中扫全会话正文——此前只扫最近 20 条，
+       更早消息的敏感词在质检记录里漏报。摘要/质检模型仍用最近 20 条。 */
+    const allBodies = await db.select({ body: schema.messages.body })
+      .from(schema.messages)
+      .where(eq(schema.messages.conversationId, conversationId));
+    const sensitiveHits = findSensitiveHits(allBodies.map((m) => m.body), words).join("、");
     const transcript = msgs
       .map((m) => `${m.sender === "visitor" ? "访客" : m.sender === "ai" ? "AI" : "客服"}：${m.body.slice(0, 500)}`)
       .join("\n");
     let summary = "";
     let quality: z.infer<typeof aiQualitySchema> | null = null;
+    /* v2.9.2 售卖：AI 质检为专业版功能，标准版/试用到期关闭会话只生成基础摘要，
+       不再调用质检模型（不白耗 AI 额度）也不写入质检队列；存量质检记录保留。 */
+    const proQa = (await loadSettings(ctx)).licence.proFeatures;
     if (transcript.trim()) {
       const [summaryResult, qualityResult] = await Promise.allSettled([
         aiComplete(ctx, "conv_summary",
@@ -3269,13 +3333,13 @@ async function runCloseAi(ctx: Ctx, conversationId: number): Promise<void> {
           `- sentiment（情绪）：访客整体情绪，如平稳、满意、不满、激动\n\n对话：\n${transcript}`,
           { schema: aiSummarySchema },
         ),
-        aiComplete(ctx, "ai_quality",
+        proQa ? aiComplete(ctx, "ai_quality",
           `为下面这段已结束的客服对话做质检。只依据对话内容判断：\n` +
           `- resolved：访客问题是否已解决\n` +
           `- sentiment：访客情绪 positive（正面）/ neutral（中性）/ negative（负面）\n` +
           `- qualityScore：服务评分 1-5 分（5 分最好），看响应是否切题、礼貌、有无答非所问\n\n对话：\n${transcript}`,
           { schema: aiQualitySchema },
-        ),
+        ) : Promise.reject(new Error("标准版不含 AI 质检")),
       ]);
       if (summaryResult.status === "fulfilled") {
         const r = summaryResult.value;
@@ -3291,6 +3355,7 @@ async function runCloseAi(ctx: Ctx, conversationId: number): Promise<void> {
         .set({ aiSummary: summary.slice(0, 3000), aiSummaryUpdatedAt: new Date() })
         .where(eq(schema.conversations.id, conversationId));
     }
+    if (!proQa) return;
     const aiValues = {
       resolved: quality ? (quality.resolved ? 1 : 0) : null,
       sentiment: quality ? quality.sentiment : null,
@@ -4039,6 +4104,9 @@ async function reflowExpiredSnoozesInner(ctx: Ctx) {
   const now = Date.now();
   /* v2.7.12：只扫已到期行——此前取任意 500 条 snoozed，未到期
      会话占满窗口时已到期会话永远不回流。 */
+  /* v2.9.5：分批排空——此前单批 500 且节流，到期暂停会话积压
+     超 500 时靠后会话迟迟不回等待队列。 */
+  for (let batch = 0; batch < 100; batch++) {
   const rows = await db.select().from(schema.conversations)
     .where(and(eq(schema.conversations.status, "snoozed"),
       or(sql`${schema.conversations.snoozedUntil} IS NULL`,
@@ -4056,6 +4124,8 @@ async function reflowExpiredSnoozesInner(ctx: Ctx) {
             ? eq(schema.conversations.snoozedUntil, r.snoozedUntil)
             : sql`${schema.conversations.snoozedUntil} IS NULL`));
     }
+  }
+  if (rows.length < 500) break;
   }
 }
 
@@ -4165,12 +4235,33 @@ async function releaseStaleOccupancyInner(ctx: Ctx): Promise<number[]> {
   const db = ctx.db<typeof schema>();
   const s = await loadSettings(ctx);
   const activity = await agentActivityMap(ctx);
-  const rows = await db.select().from(schema.conversations)
-    .where(eq(schema.conversations.status, "active"))
-    .orderBy(asc(schema.conversations.updatedAt)).limit(500);
+  /* v2.9.4：只扫占用已失效坐席的会话——此前取最旧 500 条 active，
+     500 条正常接待占满窗口时靠后离线/超时会话永远不释放。 */
+  const now = Date.now();
+  const staleNames = [...new Set([
+    ...s.agents.filter((a) => a.presence === "offline").map((a) => a.name),
+    ...[...activity.entries()]
+      .filter(([, t]) => Math.floor((now - t) / 60000) > s.occupancyTimeoutMinutes)
+      .map(([name]) => name),
+  ])];
+  if (!staleNames.length) return [];
+  /* v2.9.5：分批排空——此前单批 500 且节流，失效占用积压超 500
+     时靠后会话不释放。复检未释放的本轮排除，避免堵住后续批次。 */
   const released: number[] = [];
-  for (const r of rows) {
-    if (await releaseStaleForConversation(ctx, r, s, activity)) released.push(r.id);
+  const attempted: number[] = [];
+  for (let batch = 0; batch < 100; batch++) {
+    const rows = await db.select().from(schema.conversations)
+      .where(and(eq(schema.conversations.status, "active"),
+        inArray(schema.conversations.assignee, staleNames),
+        ...(attempted.length
+          ? [sql`${schema.conversations.id} NOT IN (${sql.join(attempted.map((id) => sql`${id}`), sql`, `)})`]
+          : [])))
+      .orderBy(asc(schema.conversations.updatedAt)).limit(500);
+    for (const r of rows) {
+      attempted.push(r.id);
+      if (await releaseStaleForConversation(ctx, r, s, activity)) released.push(r.id);
+    }
+    if (rows.length < 500) break;
   }
   return released;
 }
@@ -4675,8 +4766,91 @@ function assertCanAccept(s: Settings) {
 }
 /* 系统内置版本清单（自有文案）：当前版本、更新时间与历史更新记录。
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
-const CURRENT_VERSION_DATE = "2026-12-17";
+const CURRENT_VERSION_DATE = "2026-12-18";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "3.0.2", date: "2026-12-18",
+    notes: [
+      "资金页订单搜索/状态筛选与售后状态筛选接通服务端，更早已退款订单、已完成售后单不再因 500 条窗口查不到",
+      "未匹配问题与 FAQ 候选加关键词搜索（服务端全量匹配），超 200 条后靠后问题/候选可定位处理审核",
+    ],
+  },
+  {
+    version: "3.0.1", date: "2026-12-18",
+    notes: [
+      "工单状态筛选与关键词搜索下推服务端，更早工单不再因 300 条窗口查不到；订单改已支付/部分退款优先显示，更早可退订单不再被已退款/已扣款记录挤出售后选单",
+      "资金账本状态/类型筛选下推服务端，不再只在 1000 条窗口内过滤误报暂无记录",
+    ],
+  },
+  {
+    version: "3.0.0", date: "2026-12-18",
+    notes: [
+      "售后单与资金账本改待处理/处理中优先显示，更早的待打款售后单与待处理账本不再被已完成记录挤出窗口无从处理",
+      "黑名单、知识库、快捷话术去列表截断全量返回，靠后条目可见可解除/编辑/停用；关联工单首次响应去 20 张截断，通话占用判定下推 SQL",
+    ],
+  },
+  {
+    version: "2.9.9", date: "2026-12-18",
+    notes: [
+      "客户画像未关闭工单、等待/接待中会话优先显示，不再被近期已关闭记录挤出 50 条窗口",
+      "宏、敏感词、抽检规则去列表截断，新增的靠后条目可见可管可执行",
+    ],
+  },
+  {
+    version: "2.9.8", date: "2026-12-18",
+    notes: [
+      "审计/UI：系统通知改未读优先窗口，「全部已读/清空」改全量生效——此前只处理最近 100/50 条窗口，未读超窗时角标清不掉、清空后更早通知复活；知识库导入记录改可撤销优先、未匹配问题与 FAQ 候选在全部状态下改待处理优先，不再被已撤销/已解决/已审核记录挤出窗口；坐席上下线记录回 total/truncated/limit 且界面明示。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变。",
+    ],
+  },
+  {
+    version: "2.9.7", date: "2026-12-18",
+    notes: [
+      "售卖闭环（技能组自动分配生效）：指定技能组此前只写进分配详情、候选人不按组过滤，指定售后组仍可能派给售前客服——现专业版只在组内分配，组内无人可用明示等待不派组外，降档后存量指定组不影响派单。",
+      "审计/UI：会话/工单/质检队列改待处理优先窗口（等待中/未关闭/待复核优先），不再被近期已关闭/已复核记录挤出；待接入/未读/未关闭工单角标与接待量改 SQL 精确计数；工单时间线按工单公平取最近 100 条；长会话消息截断明示。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变。",
+    ],
+  },
+  {
+    version: "2.9.6", date: "2026-12-18",
+    notes: [
+      "售卖闭环堵漏（降档执行补齐）：通话/红包转账/技能组/访客监控此前只拦发起与配置入口，降到标准版或试用到期后存量响铃仍可接听协商、待领取转账仍可领取生成待打款账本（打款却被档位拦截致资金悬空）、转技能组待接手仍可接手、待回应主动邀请仍可接受建会话——现执行入口同口径拦截，拒绝/挂断/退回/拒绝转接等清理路径不拦，存量数据保留、升级恢复。",
+      "审计/UI：待处理记录不再被历史记录挤出窗口——转接记录（待接手优先）、通话记录（响铃/通话中优先）、聊天转账（待付款/待领取/待打款优先）回 total/truncated/limit 且界面明示；质检敏感词命中改扫全会话正文（此前关闭质检只扫最近 20 条、抽检无序取 500 条漏报）；回复建议降级话术、今日在线时长去功能截断；FAQ 提炼扫描截断明示且改扫最近消息；客户画像历史会话/工单与客户时间线截断明示、时间线去 500 截断精确计数。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变。",
+    ],
+  },
+  {
+    version: "2.9.5", date: "2026-12-18",
+    notes: [
+      "审计修复（懒扫描排空）：过期邀请、离线访客清理、暂停回流、占用释放、保留清理此前单批封顶（200/500 条），积压超一批时幽灵访客仍显示在线、过期邀请仍可误接受、到期暂停与失效占用迟迟不回队列、手动保留清理只清一批却报完成，现全部分批排空。",
+      "审计/UI/售卖：系统通知与站内通知未读数、访客访问次数与首次到访改 SQL 精确统计，不再只数最近窗口少报；成员操作记录、知识库导入、AI 额度流水、敏感词日志、访客历史回 total/truncated/limit 且界面明示。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变。",
+    ],
+  },
+  {
+    version: "2.9.4", date: "2026-12-18",
+    notes: [
+      "审计修复（窗口占用）：对话保留清理此前被含转账/通话的保账会话占满 200 条窗口、其余超期会话永远清不掉，现保账排除下推 SQL 且跳过数精确统计；占用释放只扫离线/超时坐席的会话，正常接待占满 500 条窗口时靠后失效占用照常释放；等待超时触发改轮转分页，已触发/不匹配的长等待会话不再堵住靠后等待会话。",
+      "审计/UI/售卖：聊天转账/红包过期扫描与显示窗口分离，更早待领取/待付款记录被新记录挤出最近 100 条后照常过期退回；订单/售后/账本列表回 total/truncated/limit 且资金页界面明示截断（汇总仍全量口径）。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变。",
+    ],
+  },
+  {
+    version: "2.9.3", date: "2026-12-18",
+    notes: [
+      "审计修复（过滤后截断）：验证码用途/未消费、系统通知过期/受众、非工作时间留言未关闭工单、未匹配问题/FAQ 候选状态、触发器日志筛选全部下推 SQL，此前其他类记录占满窗口时有效码误判失效、通知消失、留言重复建单、靠后问题与日志查不到；计数改 SQL 精确统计。",
+      "审计/UI/售卖：客户聚合去 2000 条截断（靠后客户列表/搜索/画像恢复）、内部备注改取最新 200 条并明示截断、转人工摘要取最近消息、等待超时每会话取最后访客消息、在线访客/会话占用去截断、话术导入与演示工单查重去截断、售后额度与退款合计去 500 截断防超退。官网套餐对比与程序档位口径对齐（AI 摘要/回复建议与维护期内在线更新全档位、质检与客户字段为专业版）。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变。",
+    ],
+  },
+  {
+    version: "2.9.2", date: "2026-12-18",
+    notes: [
+      "售卖闭环堵漏：自动化触发器与 AI 质检此前只拦配置入口，降到标准版/试用到期后存量启用规则仍照常执行（自动回复/指派/转组/建工单）、关闭会话仍调用质检模型耗额度，现执行入口统一按档位拦截（数据保留，升级恢复）；技能组路由同口径，标准版渠道分配组/访客指定组不生效。",
+      "审计/UI：客户字段定义、AI 引导流程、技能组与成员、抽检规则执行去功能截断（靠后项此前永不命中/被误拒/无声消失）；抽检会话过滤下推 SQL；黑名单过期过滤下推 SQL，黑名单/敏感词/抽检规则列表回 total/truncated 并在界面明示。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变。",
+    ],
+  },
+  {
+    version: "2.9.1", date: "2026-12-17",
+    notes: [
+      "售卖闭环堵漏：直接回复/发图/表情/只带回复步的宏执行即自接入，此前绕过坐席校验（无坐席账号坐席已满时点接入被拒、直接回复却成接待人，停用/接待已满同理），现无人接待时与接入按钮同口径先校验再发送，续聊不重复校验。",
+      "审计/UI：知识库超 500 条后靠后启用条目 AI 检索不到、导入去重漏检，现功能路径去截断；触发器超 200 条靠后规则永不执行，现去截断；知识库/话术/宏列表上限回 total/truncated 并在界面明示。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变。",
+    ],
+  },
   {
     version: "2.9.0", date: "2026-12-17",
     notes: [
@@ -5162,7 +5336,7 @@ async function loadSkillGroupOut(ctx: Ctx, id: number): Promise<z.infer<typeof s
   const group = (await db.select().from(schema.skillGroups).where(eq(schema.skillGroups.id, id)))[0];
   if (!group) throw new Error("技能组不存在");
   const members = await db.select().from(schema.groupMembers)
-    .where(eq(schema.groupMembers.groupId, id)).orderBy(asc(schema.groupMembers.id)).limit(200);
+    .where(eq(schema.groupMembers.groupId, id)).orderBy(asc(schema.groupMembers.id)); /* v2.9.2 去 200 截断：靠后成员此前在名单里消失 */
   return skillGroupToOut(group, members.map((m) => m.agentName));
 }
 
@@ -5204,7 +5378,7 @@ async function assertCanHandleTransfer(ctx: Ctx, authUser: AccountRow, record: T
       .where(eq(schema.skillGroups.name, record.toGroup)))[0];
     if (!group) return;
     const members = await db.select().from(schema.groupMembers)
-      .where(eq(schema.groupMembers.groupId, group.id)).limit(200);
+      .where(eq(schema.groupMembers.groupId, group.id)); /* v2.9.2 去 200 截断：靠后组员此前被误拒接手转接 */
     if (members.length > 0 && !members.some((m) => m.agentName === authUser.agentName)) {
       throw new Error(`该转接面向「${record.toGroup}」，只有组内客服可以接手`);
     }
@@ -5686,8 +5860,9 @@ function refreshTransactionStatusTx(tx: AppTx, transactionId: number) {
   const row = tx.select().from(schema.transactions)
     .where(eq(schema.transactions.id, transactionId)).all()[0];
   if (!row) return;
+  /* v2.9.3 去 500 截断：售后单超 500 后退款合计少计、订单状态误判 */
   const rows = tx.select().from(schema.afterSales)
-    .where(eq(schema.afterSales.transactionId, transactionId)).limit(500).all();
+    .where(eq(schema.afterSales.transactionId, transactionId)).all();
   const refunded = rows.filter((r) => r.type === "refund" && r.status === "completed")
     .reduce((a, r) => a + r.amountCents, 0);
   const deducted = rows.some((r) => r.type === "deduction" && r.status === "completed");
@@ -6114,10 +6289,16 @@ const triggerRunningKeys = new Set<string>();
 
 async function runTriggerRules(ctx: Ctx, event: TriggerEvent, conv: ConvRow, tctx: TriggerContext = {},
 preloadedRules?: TriggerRuleRow[]): Promise<{ fired: boolean; didAutoReply: boolean; firedRules: string[]}> {
+/* v2.9.2 售卖：自动化触发器为专业版功能，此前只拦规则增改删，降档/试用到期后
+   存量启用规则仍在访客消息/建会话/转人工/等待超时时照常执行（自动回复/指派/
+   转组/建工单），等于标准版白用。现执行入口统一拦截，规则数据保留待升级恢复。 */
+if (!(await loadSettings(ctx)).licence.proFeatures) {
+  return { fired: false, didAutoReply: false, firedRules: [] };
+}
 const db = ctx.db<typeof schema>();
 const rules = preloadedRules?? await db.select().from(schema.triggerRules)
 .where(eq(schema.triggerRules.enabled, 1))
-.orderBy(asc(schema.triggerRules.sortOrder), asc(schema.triggerRules.id)).limit(200);
+.orderBy(asc(schema.triggerRules.sortOrder), asc(schema.triggerRules.id)) /* v2.9.1 去 200 截断：靠后规则此前永不执行/不可见 */;
 let fired = false;
 let didAutoReply = false;
 const firedRules: string[] = [];
@@ -6177,14 +6358,16 @@ return { fired, didAutoReply, firedRules};
 （自最后一条访客消息起，兜底用会话更新时间）达到规则阈值即触发
 wait_timeout 事件；同一轮等待只触发一次（dedupe_key 锚定等待起始时间）。
 与暂停回流同一机制、无定时任务：工作台 3 秒轮询即会带起扫描。 */
+let waitScanCursor = 0;
 async function checkWaitTimeouts(ctx: Ctx): Promise<void> {
 return throttledLazyScan("waitTimeouts", () => checkWaitTimeoutsInner(ctx), undefined);
 }
 async function checkWaitTimeoutsInner(ctx: Ctx): Promise<void> {
+if (!(await loadSettings(ctx)).licence.proFeatures) return; // v2.9.2 同 runTriggerRules 口径，不做无谓扫描
 const db = ctx.db<typeof schema>();
 const rules = await db.select().from(schema.triggerRules)
 .where(eq(schema.triggerRules.enabled, 1))
-.orderBy(asc(schema.triggerRules.sortOrder), asc(schema.triggerRules.id)).limit(200);
+.orderBy(asc(schema.triggerRules.sortOrder), asc(schema.triggerRules.id)) /* v2.9.1 去 200 截断：靠后规则此前永不执行/不可见 */;
 const hasWaitRule = rules.some((r) => {
 try {
 const events = z.array(triggerEventEnum).parse(JSON.parse(r.events));
@@ -6193,14 +6376,22 @@ return events.includes("wait_timeout") && conditions.some((c) => c.type === "wai
 } catch { return false;}
 });
 if (!hasWaitRule) return;
+/* v2.9.4：轮转分页——此前固定取最旧 200 条，已触发/条件不匹配的
+   长等待会话占满窗口时靠后等待会话永远轮不到检查。按 id 分页
+   轮转，每轮扫一页，扫完回绕，保证全部等待会话最终被检查。 */
 const waiting = await db.select().from(schema.conversations)
-.where(eq(schema.conversations.status, "waiting"))
-.orderBy(asc(schema.conversations.updatedAt)).limit(200);
+.where(and(eq(schema.conversations.status, "waiting"),
+  sql`${schema.conversations.id} > ${waitScanCursor}`))
+.orderBy(asc(schema.conversations.id)).limit(200);
+waitScanCursor = waiting.length < 200 ? 0 : (waiting[waiting.length - 1]?.id ?? 0);
 if (!waiting.length) return;
 const ids = waiting.map((c) => c.id);
+/* v2.9.3：每会话只取最后一条访客消息——此前全局取最近 2000 条，
+   单个话痨会话占满窗口时其他会话等待起点误用更新时间。 */
 const visitorMsgs = await db.select().from(schema.messages)
-.where(and(inArray(schema.messages.conversationId, ids), eq(schema.messages.sender, "visitor")))
-.orderBy(desc(schema.messages.id)).limit(2000);
+.where(and(inArray(schema.messages.conversationId, ids),
+  eq(schema.messages.sender, "visitor"),
+  sql`${schema.messages.id} IN (SELECT MAX(id) FROM messages WHERE sender = 'visitor' GROUP BY conversation_id)`));
 const lastVisitorAt = new Map<number, Date>();
 for (const m of visitorMsgs) {
 if (!lastVisitorAt.has(m.conversationId)) lastVisitorAt.set(m.conversationId, m.createdAt);
@@ -6235,7 +6426,7 @@ if (wantedAgents.length) {
   }
 }
 const groups = new Set((await db.select({ name: schema.skillGroups.name})
-.from(schema.skillGroups).limit(200)).map((g) => g.name));
+.from(schema.skillGroups)).map((g) => g.name)); /* v2.9.2 去 200 截断：靠后技能组此前保存触发器时被误报不存在 */
 for (const a of actions) {
 if (a.type === "assign_agent" &&!agentNames.has(a.agent)) {
 throw new Error(`指派目标客服「${a.agent}」不存在`);
@@ -7158,6 +7349,7 @@ export const Actions = {
     description: "成员操作记录（管理员）：添加/修改/切换角色/重置密码/停用启用/移除/强制下线，最新在前",
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
+      total: z.number(), truncated: z.boolean(), limit: z.number(),
       items: z.array(z.object({
         id: z.number(), actor: z.string(), target: z.string(),
         action: z.string(), detail: z.string(), createdAt: z.string(),
@@ -7166,9 +7358,10 @@ export const Actions = {
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
+      const total = Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM account_events`)[0]?.c ?? 0);
       const rows = await db.select().from(schema.accountEvents)
         .orderBy(desc(schema.accountEvents.id)).limit(100);
-      return { items: rows.map((r) => ({
+      return { total, truncated: total > rows.length, limit: 100, items: rows.map((r) => ({
         id: r.id, actor: r.actor, target: r.target, action: r.action,
         detail: r.detail, createdAt: r.createdAt.toISOString(),
       })) };
@@ -8072,6 +8265,14 @@ export const Actions = {
       conversations: z.array(convOut),
       removedIds: z.array(z.number()).optional(),
       sync: z.object({ serverTime: z.number(), full: z.boolean(), truncated: z.boolean() }).optional(),
+      /* v2.9.7：total 为当前筛选精确总数、limit 为窗口上限；
+         counts 为非演示全量精确计数（待接入/未读/各接待人接待量），
+         角标与转交候选不再只数 200 条窗口少报。 */
+      total: z.number().default(0), limit: z.number().default(200),
+      counts: z.object({
+        waiting: z.number(), unread: z.number(),
+        activeLoads: z.record(z.string(), z.number()),
+      }).default({ waiting: 0, unread: 0, activeLoads: {} }),
     }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken);
@@ -8139,7 +8340,13 @@ export const Actions = {
           .where(fullConds.length ? and(...fullConds) : undefined)
           .orderBy(...(args.sort === "waiting_longest"
             ? [desc(cv.pinned), sql`(${waitingSinceExpr}) IS NULL`, asc(waitingSinceExpr), desc(cv.updatedAt)]
-            : [desc(schema.conversations.updatedAt)])).limit(201);
+            /* v2.9.7 待处理优先窗口：此前纯按最近更新取 200，
+               近期已关闭/接待中刷满后更早的等待中会话整页消失、
+               待接入角标少报。置顶与等待中/接待中/AI接待/已暂停
+               优先入窗，已关闭靠后；窗内展示序仍由前端按最近更新排。 */
+            : [desc(cv.pinned),
+              sql`CASE ${cv.status} WHEN 'waiting' THEN 0 WHEN 'active' THEN 1 WHEN 'bot' THEN 2 WHEN 'snoozed' THEN 3 ELSE 4 END`,
+              desc(cv.updatedAt), desc(cv.id)])).limit(201);
       const truncated = changed.length > 200;
       // 增量模式靠 removedIds 通知移出筛选，待回复判定要对变更行现算
       const changedAwaiting = incremental && args.awaitingOnly
@@ -8225,10 +8432,31 @@ export const Actions = {
         }
         return b.updatedAt.getTime() - a.updatedAt.getTime();
       });
+      /* v2.9.7 精确计数：筛选总数与非演示待接入/未读/接待量
+         全部 SQL 统计，不受 200 条显示窗口影响。 */
+      const filteredTotal = Number(rawDb(ctx).all(sql`
+        SELECT COUNT(*) AS c FROM conversations
+        ${fullConds.length ? sql`WHERE ${sql.join(fullConds, sql` AND `)}` : sql``}`)[0]?.c ?? rows.length);
+      const countRow = rawDb(ctx).all(sql`
+        SELECT
+          SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END) AS waiting,
+          COALESCE(SUM(unread), 0) AS unread
+        FROM conversations WHERE is_demo = 0`)[0];
+      const activeLoads: Record<string, number> = {};
+      for (const r of rawDb(ctx).all(sql`
+        SELECT assignee, COUNT(*) AS c FROM conversations
+        WHERE is_demo = 0 AND status = 'active' AND assignee <> ''
+        GROUP BY assignee`)) activeLoads[String(r.assignee)] = Number(r.c ?? 0);
       return {
         conversations: sortedRows.map((r) => convToOut(r, last.get(r.id) ?? "", [s.welcome, s.offlineMessage, ...Object.values(s.welcomeByLocale), ...Object.values(s.offlineByLocale)], args.includeSearchText ? (searchParts.get(r.id) ?? []).join(" ") : "", lastSource.get(r.id) ?? "", occupancyOf(r, s, activity), awaitingMap.get(r.id), keyFieldsMap.get(customerKeyOf(r)) ?? EMPTY_KEY_FIELDS)),
         removedIds,
-        sync: { serverTime, full: !incremental, truncated },
+        sync: { serverTime, full: !incremental, truncated: incremental ? truncated : filteredTotal > 200 },
+        total: filteredTotal, limit: 200,
+        counts: {
+          waiting: Number(countRow?.waiting ?? 0),
+          unread: Number(countRow?.unread ?? 0),
+          activeLoads,
+        },
       };
     },
   }),
@@ -8245,7 +8473,12 @@ export const Actions = {
       conversation: convOut.nullable(), messages: z.array(msgOut),
       latestTransfer: transferOut.extend({ customerTags: z.string() }).nullable(),
       events: z.array(conversationEventOut),
-      sync: z.object({ lastMessageId: z.number(), lastEventId: z.number(), full: z.boolean() }).optional(),
+      sync: z.object({ lastMessageId: z.number(), lastEventId: z.number(), full: z.boolean(),
+        /* v2.9.7：全量只回最近 500 条消息/100 条事件，截断明示，
+           此前长会话更早消息无声消失、界面无任何提示。 */
+        messagesTotal: z.number().default(0), messagesTruncated: z.boolean().default(false),
+        eventsTotal: z.number().default(0), eventsTruncated: z.boolean().default(false),
+      }).optional(),
     }),
     async handler(ctx, args) {
       // 鉴权：带会话令牌走客服登录校验（含强制改密拦截，报错口径不变）；
@@ -8256,7 +8489,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.conversations).where(eq(schema.conversations.id, args.id));
       let row = rows[0];
-      if (!row) return { conversation: null, messages: [], latestTransfer: null, events: [], sync: { lastMessageId: 0, lastEventId: 0, full: args.sinceMessageId === 0 } };
+      if (!row) return { conversation: null, messages: [], latestTransfer: null, events: [], sync: { lastMessageId: 0, lastEventId: 0, full: args.sinceMessageId === 0, messagesTotal: 0, messagesTruncated: false, eventsTotal: 0, eventsTruncated: false } };
       // 打开会话时先做本会话的占用过期检查，过期占用释放后再读
       const s = await loadSettings(ctx);
       const activity = await agentActivityMap(ctx);
@@ -8350,7 +8583,13 @@ export const Actions = {
           ocrAt: visitorMode || !m.ocrAt ? null : m.ocrAt.toISOString(),
         }))),
         events,
-        sync: { lastMessageId, lastEventId, full: !incremental },
+        sync: { lastMessageId, lastEventId, full: !incremental,
+          messagesTotal: Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM messages WHERE conversation_id = ${args.id}`)[0]?.c ?? msgs.length),
+          messagesTruncated: !incremental && Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM messages WHERE conversation_id = ${args.id}`)[0]?.c ?? 0) > msgs.length,
+          eventsTotal: visitorMode ? 0 : Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM conversation_events WHERE conversation_id = ${args.id}`)[0]?.c ?? events.length),
+          eventsTruncated: !visitorMode && args.sinceEventId === 0
+            && Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM conversation_events WHERE conversation_id = ${args.id}`)[0]?.c ?? 0) > events.length,
+        },
       };
     },
   }),
@@ -8689,10 +8928,13 @@ export const Actions = {
       const now = Date.now();
       await pruneOfflineVisitors(ctx, now);
       await expireStaleInvites(ctx, now);
-      const rows = await db.select().from(schema.visitorSessions).orderBy(desc(schema.visitorSessions.firstSeenAt)).limit(200);
+      /* v2.9.3 去 200 截断：在线访客超 200 后靠后访客不可见/不可邀约，
+         onlineCount 也少报；邀请只取每人最新一条，不被历史邀请占满。 */
+      const rows = await db.select().from(schema.visitorSessions).orderBy(desc(schema.visitorSessions.firstSeenAt));
       const visitorIds = rows.map((r) => r.visitorId);
       const invites = visitorIds.length ? await db.select().from(schema.visitorInvites)
-        .where(inArray(schema.visitorInvites.visitorId, visitorIds)).orderBy(desc(schema.visitorInvites.id)).limit(500) : [];
+        .where(and(inArray(schema.visitorInvites.visitorId, visitorIds),
+          sql`${schema.visitorInvites.id} IN (SELECT MAX(id) FROM visitor_invites GROUP BY visitor_id)`)) : [];
       const lastByVisitor = new Map<string, (typeof invites)[number]>();
       for (const inv of invites) if (!lastByVisitor.has(inv.visitorId)) lastByVisitor.set(inv.visitorId, inv);
       const visitors = rows.map((r) => {
@@ -8789,6 +9031,9 @@ export const Actions = {
           eq(schema.visitorInvites.status, "pending")))
         .returning({ id: schema.visitorInvites.id })).length > 0;
       if (args.response === "accepted") {
+        /* v2.9.6：主动邀请为专业版（visitorMonitor）——降档后存量待回应
+           邀请此前仍可接受建会话白用；拒绝/忽略为清理路径不拦。 */
+        await requirePro(ctx, "visitorMonitor");
         if (session.conversationId != null) {
           // 访客自己先开了对话：直接复用，不重复建会话
           if (!await claimInvite("accepted", session.conversationId)) {
@@ -8842,6 +9087,7 @@ export const Actions = {
         lastSeenAt: z.string().nullable(), visitCount: z.number(), online: z.boolean(),
       }),
       events: z.array(z.object({ id: z.number(), type: z.string(), detail: z.string(), createdAt: z.string() })),
+      eventsTotal: z.number(), eventsTruncated: z.boolean(), eventsLimit: z.number(),
     }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
@@ -8852,17 +9098,26 @@ export const Actions = {
       const events = await db.select().from(schema.visitorEvents)
         .where(eq(schema.visitorEvents.visitorId, args.visitorId))
         .orderBy(desc(schema.visitorEvents.id)).limit(100);
-      const first = events.length ? events[events.length - 1] : null;
+      /* v2.9.5：访问次数/首次到访 SQL 精确统计——此前只数最近
+         100 条事件，老访客次数少报、首次到访被窗口截断误报。 */
+      const agg = rawDb(ctx).all(sql`SELECT COUNT(*) AS total,
+          SUM(CASE WHEN type = 'page_view' THEN 1 ELSE 0 END) AS visits,
+          MIN(created_at) AS first_at, MAX(created_at) AS last_at
+        FROM visitor_events WHERE visitor_id = ${args.visitorId}`)[0];
+      const eventsTotal = Number(agg?.total ?? events.length);
       return {
         visitor: {
           visitorId: args.visitorId,
           name: session?.visitorName ?? "",
-          firstSeenAt: session ? session.firstSeenAt.toISOString() : (first?.createdAt.toISOString() ?? null),
-          lastSeenAt: session ? session.lastSeenAt.toISOString() : (events[0]?.createdAt.toISOString() ?? null),
-          visitCount: events.filter((e) => e.type === "page_view").length,
+          firstSeenAt: session ? session.firstSeenAt.toISOString()
+            : (agg?.first_at != null ? new Date(Number(agg.first_at)).toISOString() : null),
+          lastSeenAt: session ? session.lastSeenAt.toISOString()
+            : (agg?.last_at != null ? new Date(Number(agg.last_at)).toISOString() : null),
+          visitCount: Number(agg?.visits ?? 0),
           online: session != null,
         },
         events: events.map((e) => ({ id: e.id, type: e.type, detail: e.detail, createdAt: e.createdAt.toISOString() })),
+        eventsTotal, eventsTruncated: eventsTotal > events.length, eventsLimit: 100,
       };
     },
   }),
@@ -8998,7 +9253,7 @@ export const Actions = {
       const s = await loadSettings(ctx);
       const channelAiMode = effectiveAiMode(s, conv.channel);
       const wantHuman = channelAiMode === "off" || /转人工|人工客服|找客服|真人/.test(bodyText);
-      const kb = await db.select().from(schema.knowledge).where(eq(schema.knowledge.enabled, 1)).limit(500);
+      const kb = await db.select().from(schema.knowledge).where(eq(schema.knowledge.enabled, 1)) /* v2.9.1 去 500 截断：条目超 500 后靠后的启用条目 AI 永远检索不到 */;
       let reply = "";
       // AI 依据来源：命中知识条目且实际作答时写「知识库：{条目标题}」，否则留空不编造
       let sourceRef = "";
@@ -9016,7 +9271,7 @@ export const Actions = {
       if (!wantHuman && !isComplaint && !triggerRun.didAutoReply) {
         const flows = await db.select().from(schema.aiFlows)
           .where(eq(schema.aiFlows.enabled, 1))
-          .orderBy(asc(schema.aiFlows.sortOrder), asc(schema.aiFlows.id)).limit(100);
+          .orderBy(asc(schema.aiFlows.sortOrder), asc(schema.aiFlows.id)) /* v2.9.2 去 100 截断：靠后引导流程此前永不命中/不可见 */;
         const lowerBody = queryText.toLowerCase();
         for (const f of flows) {
           const steps = parseFlowSteps(f.steps);
@@ -9252,6 +9507,11 @@ export const Actions = {
       // 防冲突：已被另一位客服占用时拒绝发送（占用过期会先自动释放，不挡正常操作）
       await assertNotOccupiedByOther(ctx, conv, agentName);
       if (conv.status !== "active") assertCanAccept(await loadSettings(ctx));
+      /* v2.9.1 售卖闭环：直接回复即自接入此前绕过坐席校验——无坐席行
+         账号在在线坐席已满时点「接入」被拒，改直接回复却照样成为
+         接待人（停用坐席/接待已满同理）。无人接待时与接入按钮同
+         口径先校验再发送；已是接待人续聊不重复校验。 */
+      if (!conv.assignee) await assertAssignable(ctx, agentName, conv.id, true);
       // 敏感词发送前提醒：命中且未确认时不发送，返回命中词由客服决定改后重发或确认坚持发送；
       // v2.8.8 打码模式不弹确认，命中词打码后直接发送并记日志
       const agentHits = matchSensitiveWords(await loadSensitiveWords(ctx), card ? `${bodyText}\n${cardContextText(card)}` : bodyText);
@@ -9294,8 +9554,11 @@ export const Actions = {
       // 回复即接入：第一次由无人接待变为有人接待时记一条接入事件（只记事件，不追加消息）
       if (freshAccept && acceptChanged.length) await addConversationEvent(ctx, conv.id, "accept", agentName, "", agentName, `客服 ${agentName} 接入会话`);
       // 关联工单的首次客服回复记 SLA 首次响应（只记第一次）
+      /* v3.0.0 去 20 截断：关联工单超 20 张时靠后工单永不记首次
+         响应、SLA 误报逾期；只查未记首次响应的，全量补记。 */
       const linked = await db.select({ id: schema.tickets.id }).from(schema.tickets)
-        .where(eq(schema.tickets.conversationId, conv.id)).limit(20);
+        .where(and(eq(schema.tickets.conversationId, conv.id),
+          isNull(schema.tickets.slaFirstResponseAt)));
       for (const t of linked) await markTicketFirstResponse(ctx, t.id);
       ctx.invalidateQueries();
       const failInfo = classifyFailure(failureReason, failureCategory);
@@ -9388,6 +9651,40 @@ export const Actions = {
       if (settings.queueEnabled) {
         candidates = candidates.filter((a) => loadOf(a.name) < a.capacity);
       }
+      /* v2.9.7 技能组路由真生效：此前 routingGroup 只写进分配
+         详情文案，候选人不按组过滤，渠道/访客指定售后组仍可能
+         派给售前客服，与「自动分配技能组按渠道生效」口径不符。
+         专业版且会话指定组时，候选限组内成员（技能组成员表与
+         坐席名单 group 同认）；组存在且有成员但无人可用时不派
+         组外、明示等待组内客服。组不存在/无成员的存量数据回退
+         全员（与转接接手口径一致）；降档后存量 routingGroup
+         不再影响派单。 */
+      let groupNote = "";
+      if (conv.routingGroup && settings.licence.proFeatures) {
+        const group = (await db.select({ id: schema.skillGroups.id })
+          .from(schema.skillGroups)
+          .where(eq(schema.skillGroups.name, conv.routingGroup)).limit(1))[0];
+        const memberNames = new Set<string>();
+        if (group) {
+          for (const m of await db.select({ agentName: schema.groupMembers.agentName })
+            .from(schema.groupMembers)
+            .where(eq(schema.groupMembers.groupId, group.id))) {
+            memberNames.add(m.agentName);
+          }
+        }
+        for (const a of settings.agents) {
+          if (a.group === conv.routingGroup) memberNames.add(a.name);
+        }
+        if (memberNames.size > 0) {
+          const inGroup = candidates.filter((a) => memberNames.has(a.name));
+          if (inGroup.length === 0) {
+            return { assigned: "", assignReason: "", assignDetail: "",
+              message: `会话指定技能组「${conv.routingGroup}」，组内暂无可分配客服（无人在线或已接满），客户等待组内客服接入` };
+          }
+          candidates = inGroup;
+          groupNote = `；已按技能组「${conv.routingGroup}」在组内分配`;
+        }
+      }
       if (candidates.length === 0) {
         return { assigned: "", assignReason: "", assignDetail: "",
           message: settings.queueEnabled
@@ -9428,9 +9725,9 @@ export const Actions = {
               : a.presence === "offline" ? "离线" : "接待已满"}`).join("、")}）`
         : "";
       const loadText = `当前接待 ${loadOf(chosen.name)}/${chosen.capacity}`;
-      const groupText = conv.routingGroup
+      const groupText = groupNote || (conv.routingGroup
         ? `；会话指定技能组「${conv.routingGroup}」，${chosen.name}${chosen.group === conv.routingGroup ? "属于该组" : `属「${chosen.group || "未分组"}」`}`
-        : chosen.group ? `；所属技能组「${chosen.group}」` : "";
+        : chosen.group ? `；所属技能组「${chosen.group}」` : "");
       const assignReason = returning ? "returning_customer"
         : settings.assignStrategy === "priority" ? "priority" : "round_robin";
       const assignDetail = returning
@@ -9707,6 +10004,7 @@ export const Actions = {
     description: "列出访客黑名单（防骚扰，仅管理员）：按会员标识/联系方式/访客名拦截的记录，含原因、操作人、到期时间；已过期的不返回",
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
+      total: z.number(), truncated: z.boolean(), limit: z.number(),
       items: z.array(z.object({
         id: z.number(), keyType: z.enum(["member", "contact", "name"]),
         blockKey: z.string(), displayName: z.string(), reason: z.string(),
@@ -9716,11 +10014,17 @@ export const Actions = {
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
+      /* v2.9.2 过期过滤下推 SQL；v3.0.0 去 500 截断全量返回——
+         此前有效拦截超 500 后靠后记录不可见、无法解除（拦截却
+         一直生效）。total/truncated/limit 保留旧口径兼容。 */
+      const now = new Date();
       const rows = await db.select().from(schema.visitorBlocklist)
-        .orderBy(desc(schema.visitorBlocklist.id)).limit(500);
-      const now = Date.now();
+        .where(or(sql`${schema.visitorBlocklist.expiresAt} IS NULL`,
+          gt(schema.visitorBlocklist.expiresAt, now)))
+        .orderBy(desc(schema.visitorBlocklist.id));
       return {
-        items: rows.filter((r) => !r.expiresAt || r.expiresAt.getTime() > now).map((r) => ({
+        total: rows.length, truncated: false, limit: 500,
+        items: rows.map((r) => ({
           id: r.id, keyType: r.keyType, blockKey: r.blockKey,
           displayName: r.displayName, reason: r.reason, createdBy: r.createdBy,
           expiresAt: r.expiresAt ? r.expiresAt.toISOString() : null,
@@ -9790,12 +10094,13 @@ export const Actions = {
   }),
 
   listInternalNotes: defineAction({
-    description: "列出某会话的内部备注（仅客服可见，访客端永不下发），按时间正序，最多 200 条",
+    description: "列出某会话的内部备注（仅客服可见，访客端永不下发），按时间正序回最新 200 条，超限回 total/truncated 明示",
     request: z.object({
       sessionToken: sessionTokenField,
       conversationId: z.number().int().positive(),
     }),
     response: z.object({
+      total: z.number(), truncated: z.boolean(), limit: z.number(),
       items: z.array(z.object({
         id: z.number(), author: z.string(), body: z.string(),
         mentions: z.array(z.string()), createdAt: z.string(),
@@ -9804,10 +10109,17 @@ export const Actions = {
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
-      const rows = await db.select().from(schema.internalNotes)
+      /* v2.9.3：取最新 200 条再正序——此前正序取最早 200 条，
+         备注超 200 后新备注永远不可见。 */
+      const LIMIT = 200;
+      const total = Number((await db.select({ n: sql<number>`count(*)` })
+        .from(schema.internalNotes)
+        .where(eq(schema.internalNotes.conversationId, args.conversationId)))[0]?.n ?? 0);
+      const rows = (await db.select().from(schema.internalNotes)
         .where(eq(schema.internalNotes.conversationId, args.conversationId))
-        .orderBy(asc(schema.internalNotes.id)).limit(200);
+        .orderBy(desc(schema.internalNotes.id)).limit(LIMIT)).reverse();
       return {
+        total, truncated: total > LIMIT, limit: LIMIT,
         items: rows.map((r) => ({
           id: r.id, author: r.author, body: r.body,
           mentions: r.mentions ? r.mentions.split(",").filter(Boolean) : [],
@@ -9939,7 +10251,7 @@ export const Actions = {
             .from(schema.customerFieldValues)
             .where(and(eq(schema.customerFieldValues.fieldId, args.id),
               ne(schema.customerFieldValues.value, "")))
-            .groupBy(schema.customerFieldValues.value).limit(100);
+            .groupBy(schema.customerFieldValues.value); /* v2.9.3 去 100 截断：靠后在用选项此前可被误删成孤儿值 */
           const orphan = used.find((u) => !options.includes(u.value));
           if (orphan) {
             throw new Error(`选项「${orphan.value}」已有客户填写，不能删除；可保留该选项或先改客户填写值`);
@@ -10157,6 +10469,8 @@ export const Actions = {
         createdAt: z.string(), updatedAt: z.string(),
       })),
       ticketCount: z.number(), openTicketCount: z.number(),
+      conversationsTruncated: z.boolean().default(false),
+      ticketsTruncated: z.boolean().default(false),
     }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
@@ -10164,7 +10478,8 @@ export const Actions = {
       const byKey = await aggregateCustomers(ctx);
       const list = byKey.get(args.customerKey);
       if (!list?.length) {
-        return { customer: null, conversations: [], tickets: [], ticketCount: 0, openTicketCount: 0 };
+        return { customer: null, conversations: [], tickets: [], ticketCount: 0, openTicketCount: 0,
+          conversationsTruncated: false, ticketsTruncated: false };
       }
       const db = ctx.db<typeof schema>();
       const summary = customerSummary(args.customerKey, list, s);
@@ -10180,7 +10495,10 @@ export const Actions = {
         priority: tk.priority, owner: tk.owner, source: tk.source,
         createdAt: tk.createdAt, updatedAt: tk.updatedAt,
       }).from(tk).where(ticketCond)
-        .orderBy(desc(tk.updatedAt), desc(tk.id)).limit(50);
+        /* v2.9.9 未关闭优先：此前纯按最近更新取 50，近期已解决/
+           已关闭刷满后更早未关闭工单在画像里消失（计数有、单不见）。 */
+        .orderBy(sql`CASE ${tk.status} WHEN '待处理' THEN 0 WHEN '处理中' THEN 1 WHEN '已解决' THEN 2 ELSE 3 END`,
+          desc(tk.updatedAt), desc(tk.id)).limit(50);
       const ticketCounts = await db.select({
         total: sql<number>`count(*)`,
         open: sql<number>`sum(case when ${tk.status} not in ('已关闭', '已解决') then 1 else 0 end)`,
@@ -10189,7 +10507,14 @@ export const Actions = {
         .get(args.customerKey) ?? {};
       return {
         customer: { ...summary, fieldValues: values },
-        conversations: list.slice(0, 50).map((c) => ({
+        /* v2.9.9 进行中优先：list 按最近更新倒序，近期已关闭刷满
+           50 条后更早等待/接待中会话在画像里消失、无从点开处理。 */
+        conversations: [...list].sort((a, b) => {
+          const rank = (st: string) => st === "waiting" ? 0 : st === "active" ? 1
+            : st === "bot" ? 2 : st === "snoozed" ? 3 : 4;
+          return rank(a.status) - rank(b.status)
+            || b.updatedAt.getTime() - a.updatedAt.getTime() || b.id - a.id;
+        }).slice(0, 50).map((c) => ({
           id: c.id, status: c.status, channel: c.channel,
           assignee: c.assignee, tags: c.tags,
           satisfaction: c.satisfaction,
@@ -10205,6 +10530,10 @@ export const Actions = {
         })),
         ticketCount: Number(ticketCounts[0]?.total ?? 0),
         openTicketCount: Number(ticketCounts[0]?.open ?? 0),
+        /* v2.9.6：历史会话/关联工单各只回最近 50 条，截断明示
+           （总数见 customer.conversationCount / ticketCount）。 */
+        conversationsTruncated: list.length > 50,
+        ticketsTruncated: Number(ticketCounts[0]?.total ?? 0) > tickets.length,
       };
     },
   }),
@@ -10227,6 +10556,7 @@ export const Actions = {
       limit: z.number().int().min(1).max(500).default(100),
     }),
     response: z.object({
+      total: z.number(), truncated: z.boolean(), limit: z.number(),
       items: z.array(z.object({
         id: z.number(), agentName: z.string(),
         presence: z.enum(["online", "busy", "offline"]),
@@ -10242,6 +10572,13 @@ export const Actions = {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
       const s = await loadSettings(ctx);
+      /* v2.9.8：回 total/truncated/limit——此前只回最近 limit 条，
+         界面无从知道更早上下线记录被截断。 */
+      const total = Number((await db.select({ n: sql<number>`count(*)` })
+        .from(schema.presenceEvents)
+        .where(args.agentName
+          ? eq(schema.presenceEvents.agentName, args.agentName)
+          : sql`1 = 1`))[0]?.n ?? 0);
       const rows = await db.select().from(schema.presenceEvents)
         .where(args.agentName
           ? eq(schema.presenceEvents.agentName, args.agentName)
@@ -10260,7 +10597,7 @@ export const Actions = {
       };
       const todayRows = await db.select(peCols).from(pe)
         .where(sql`${pe.createdAt} >= ${dayStart}`)
-        .orderBy(asc(pe.id)).limit(20000);
+        .orderBy(asc(pe.id)); /* v2.9.6 去 20000 截断：超限后靠后上下线事件被丢、今日在线时长少算 */
       const beforeRows = await Promise.all(s.agents.map(async (a) => {
         const last = (await db.select(peCols).from(pe)
           .where(and(eq(pe.agentName, a.name), sql`${pe.createdAt} < ${dayStart}`))
@@ -10296,6 +10633,7 @@ export const Actions = {
         };
       });
       return {
+        total, truncated: total > rows.length, limit: args.limit,
         items: rows.map((r) => ({
           id: r.id, agentName: r.agentName, presence: r.presence,
           source: r.source, createdAt: r.createdAt.toISOString(),
@@ -10414,10 +10752,12 @@ export const Actions = {
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
+      /* v2.9.2 去截断：技能组超 200 / 成员超 2000 后靠后组与成员在
+         设置/转接选择里无声消失。 */
       const groups = await db.select().from(schema.skillGroups)
-        .orderBy(asc(schema.skillGroups.id)).limit(200);
+        .orderBy(asc(schema.skillGroups.id));
       const members = await db.select().from(schema.groupMembers)
-        .orderBy(asc(schema.groupMembers.id)).limit(2000);
+        .orderBy(asc(schema.groupMembers.id));
       return {
         items: groups.map((g) => skillGroupToOut(g,
           members.filter((m) => m.groupId === g.id).map((m) => m.agentName))),
@@ -10638,6 +10978,9 @@ export const Actions = {
         .where(eq(schema.transferRecords.id, args.recordId)))[0];
       if (!record) throw new Error("转接记录不存在");
       if (record.status !== "pending") throw new Error("该转接已处理，不能重复接手");
+      /* v2.9.6：转到技能组的存量待接手记录，降档后接手等于继续用技能组
+         路由，须专业版；转给个人/公共池为基础转接不拦，拒绝不拦。 */
+      if (record.toGroup) await requirePro(ctx, "skillGroups");
       await assertCanHandleTransfer(ctx, authUser, record);
       const conv = (await db.select().from(schema.conversations)
         .where(eq(schema.conversations.id, record.conversationId)))[0];
@@ -10789,19 +11132,29 @@ export const Actions = {
   }),
 
   listTransfers: defineAction({
-    description: "列出某会话的全部转接记录，按时间倒序",
+    description: "列出某会话的转接记录：待接手优先、其余按时间倒序，最多 200 条，total/truncated 明示截断",
     request: z.object({
       sessionToken: sessionTokenField,
       conversationId: z.number().int().positive(),
     }),
-    response: z.object({ items: z.array(transferOut) }),
+    response: z.object({ items: z.array(transferOut),
+      total: z.number().default(0), truncated: z.boolean().default(false),
+      limit: z.number().default(200) }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
+      /* v2.9.6：待接手优先——此前纯倒序取 200，历史记录刷满后更早的
+         待接手转接被挤出窗口、无从接手/拒绝。 */
+      const LIMIT = 200;
+      const total = Number((await db.select({ n: sql<number>`count(*)` })
+        .from(schema.transferRecords)
+        .where(eq(schema.transferRecords.conversationId, args.conversationId)))[0]?.n ?? 0);
       const rows = await db.select().from(schema.transferRecords)
         .where(eq(schema.transferRecords.conversationId, args.conversationId))
-        .orderBy(desc(schema.transferRecords.id)).limit(200);
-      return { items: rows.map(transferToOut) };
+        .orderBy(sql`case when ${schema.transferRecords.status} = 'pending' then 0 else 1 end`,
+          desc(schema.transferRecords.id)).limit(LIMIT);
+      return { items: rows.map(transferToOut), total,
+        truncated: total > rows.length, limit: LIMIT };
     },
   }),
 
@@ -10926,14 +11279,18 @@ export const Actions = {
       sessionToken: sessionTokenField,
       conversationId: z.number().int().positive(),
     }),
-    response: z.object({ items: z.array(conversationEventOut) }),
+    response: z.object({ items: z.array(conversationEventOut),
+      total: z.number().default(0), truncated: z.boolean().default(false),
+      limit: z.number().default(100) }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.conversationEvents)
         .where(eq(schema.conversationEvents.conversationId, args.conversationId))
         .orderBy(desc(schema.conversationEvents.id)).limit(100);
-      return { items: rows.map(conversationEventToOut) };
+      const total = Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM conversation_events WHERE conversation_id = ${args.conversationId}`)[0]?.c ?? rows.length);
+      return { items: rows.map(conversationEventToOut),
+        total, truncated: total > rows.length, limit: 100 };
     },
   }),
 
@@ -10955,12 +11312,16 @@ export const Actions = {
       const s = await loadSettings(ctx);
       const activity = await agentActivityMap(ctx);
       await releaseStaleOccupancy(ctx);
+      /* v2.9.3：接待人过滤下推 SQL 且去 200 截断——此前取最近 200
+         条再过滤，无接待人的进行中会话占满窗口时占用一览漏报。 */
       const rows = await db.select().from(schema.conversations)
-        .where(eq(schema.conversations.status, "active")).orderBy(desc(schema.conversations.updatedAt)).limit(200);
+        .where(and(eq(schema.conversations.status, "active"),
+          ne(schema.conversations.assignee, "")))
+        .orderBy(desc(schema.conversations.updatedAt));
       const now = Date.now();
       return {
         timeoutMinutes: s.occupancyTimeoutMinutes,
-        items: rows.filter((r) => r.assignee).map((r) => {
+        items: rows.map((r) => {
           const agent = s.agents.find((a) => a.name === r.assignee);
           const lastActiveMs = activity.get(r.assignee);
           const since = r.handledAt ?? r.updatedAt;
@@ -10981,6 +11342,7 @@ export const Actions = {
     description: "列出当前客服的未读系统通知（抢接、占用释放），最新在前，最多 50 条；已读的不再返回",
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
+      total: z.number(), truncated: z.boolean(), limit: z.number(),
       items: z.array(z.object({
         id: z.number(), agentName: z.string(), conversationId: z.number().nullable(),
         type: z.enum(["takeover", "released", "mention", "system"]), title: z.string(), body: z.string(),
@@ -10994,7 +11356,11 @@ export const Actions = {
         .where(and(eq(schema.agentNotifications.agentName, authUser.agentName),
           eq(schema.agentNotifications.isRead, 0)))
         .orderBy(desc(schema.agentNotifications.id)).limit(50);
+      /* v2.9.5：未读总数精确统计——此前只回最近 50 条，角标少报。 */
+      const total = Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM agent_notifications
+        WHERE agent_name = ${authUser.agentName} AND is_read = 0`)[0]?.c ?? rows.length);
       return {
+        total, truncated: total > rows.length, limit: 50,
         items: rows.map((r) => ({
           id: r.id, agentName: r.agentName, conversationId: r.conversationId,
           type: r.type, title: r.title, body: r.body, isRead: r.isRead === 1,
@@ -11036,6 +11402,7 @@ export const Actions = {
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
       items: z.array(systemNoticeOut), unreadCount: z.number(),
+      total: z.number(), truncated: z.boolean(), limit: z.number(),
     }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken);
@@ -11078,16 +11445,27 @@ export const Actions = {
     response: z.object({ ok: z.boolean(), readCount: z.number() }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken);
-      const { items } = await listSystemNoticesFor(ctx, authUser);
-      const targets = items.filter((x) => !x.isRead
-        && (args.ids.length === 0 || args.ids.includes(x.id)));
-      const db = ctx.db<typeof schema>();
-      for (const t of targets) {
-        await db.insert(schema.systemNoticeReads).values({
-          noticeId: t.id, agentName: authUser.agentName,
-        }).onConflictDoNothing();
-      }
-      return { ok: true, readCount: targets.length };
+      /* v2.9.8：全部已读/指定已读走 SQL 全量可见范围——此前只标
+         listSystemNotices 最近 100 条窗口，未读超 100 时点「全部
+         已读」后角标仍残留、窗口外指定 id 也标不上。受众/过期/
+         生效口径与列表一致，普通客服标不到仅管理员通知。 */
+      const now = Date.now();
+      const audCond = authUser.role === "admin" ? sql`` : sql`AND audience = 'all'`;
+      const idCond = args.ids.length
+        ? sql`AND id IN (${sql.join(args.ids.map((id) => sql`${id}`), sql`, `)})`
+        : sql``;
+      const before = Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c
+        FROM system_notices WHERE is_active = 1
+          AND (expires_at IS NULL OR expires_at > ${now}) ${audCond} ${idCond}
+          AND NOT EXISTS (SELECT 1 FROM system_notice_reads r
+            WHERE r.notice_id = system_notices.id
+              AND r.agent_name = ${authUser.agentName})`)[0]?.c ?? 0);
+      rawDb(ctx).run(sql`INSERT OR IGNORE INTO system_notice_reads
+          (notice_id, agent_name, read_at)
+        SELECT id, ${authUser.agentName}, ${now} FROM system_notices
+        WHERE is_active = 1
+          AND (expires_at IS NULL OR expires_at > ${now}) ${audCond} ${idCond}`);
+      return { ok: true, readCount: before };
     },
   }),
 
@@ -11149,6 +11527,7 @@ export const Actions = {
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
       quota: aiQuotaOutSchema,
+      ledgerTotal: z.number(), ledgerTruncated: z.boolean(), ledgerLimit: z.number(),
       ledger: z.array(z.object({
         id: z.number(), delta: z.number(), balanceAfter: z.number(),
         kind: z.string(), feature: z.string(), packCode: z.string(),
@@ -11159,12 +11538,15 @@ export const Actions = {
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken);
       const quota = aiQuotaOut(await getAiQuotaAccount(ctx));
-      if (authUser.role !== "admin") return { quota, ledger: [] };
+      if (authUser.role !== "admin") {
+        return { quota, ledger: [], ledgerTotal: 0, ledgerTruncated: false, ledgerLimit: 50 };
+      }
       const db = ctx.db<typeof schema>();
+      const ledgerTotal = Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM ai_quota_ledger`)[0]?.c ?? 0);
       const rows = await db.select().from(schema.aiQuotaLedger)
         .orderBy(desc(schema.aiQuotaLedger.id)).limit(50);
       return {
-        quota,
+        quota, ledgerTotal, ledgerTruncated: ledgerTotal > rows.length, ledgerLimit: 50,
         ledger: rows.map((r) => ({
           id: r.id, delta: r.delta, balanceAfter: r.balanceAfter,
           kind: r.kind, feature: r.feature, packCode: r.packCode,
@@ -11270,7 +11652,10 @@ export const Actions = {
   listKnowledge: defineAction({
     description: "列出知识库问答",
     request: z.object({ sessionToken: sessionTokenField }),
-    response: z.object({ items: z.array(z.object({
+    response: z.object({
+      // v3.0.0 去截断全量返回（total/truncated/limit 保留兼容）
+      total: z.number(), truncated: z.boolean(), limit: z.number(),
+      items: z.array(z.object({
       id: z.number(), question: z.string(), answer: z.string(), category: z.string(),
       aliases: z.array(z.string()),
       // FAQ 图片附件（v2.8.1）：imageUrl 为无签名存储路径，
@@ -11281,7 +11666,10 @@ export const Actions = {
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
-      const rows = await db.select().from(schema.knowledge).orderBy(desc(schema.knowledge.updatedAt)).limit(500);
+      /* v3.0.0 去 500 截断：此前只回最近更新 500 条，更早条目
+         搜索/分类查不到、无法编辑停用删除，AI 却仍在检索作答。 */
+      const rows = await db.select().from(schema.knowledge).orderBy(desc(schema.knowledge.updatedAt));
+      const total = rows.length;
       const items = [];
       for (const r of rows) {
         let imagePreviewUrl = "";
@@ -11293,7 +11681,7 @@ export const Actions = {
         }
         items.push({ id: r.id, question: r.question, answer: r.answer, category: r.category, aliases: parseAliases(r.aliases), imageUrl: r.imageUrl, imagePreviewUrl, enabled: r.enabled === 1, hits: r.hits, isDemo: r.isDemo === 1 });
       }
-      return { items };
+      return { items, total, truncated: false, limit: 500 };
     },
   }),
 
@@ -11441,7 +11829,7 @@ export const Actions = {
         throw new Error(`未能从「${args.fileName}」解析出问答条目：文档里没有标题、问答或分段内容，请改用结构更清晰的文档或「粘贴文本」导入`);
       }
       const db = ctx.db<typeof schema>();
-      const kb = await db.select().from(schema.knowledge).limit(500);
+      const kb = await db.select().from(schema.knowledge) /* v2.9.1 去 500 截断：去重/查重漏检靠后条目会重复入库存量 */;
       const entries = parsed.map((e) => {
         const dup = findDuplicateEntry(e, kb);
         return { ...e, duplicateOf: dup ? { id: dup.id, question: dup.question } : null };
@@ -11526,7 +11914,9 @@ export const Actions = {
   listKnowledgeImports: defineAction({
     description: "查看知识库文档导入记录（文件名、条目数、新增/跳过/覆盖数、操作人、时间，及是否可整批撤销/撤销结果）",
     request: z.object({ sessionToken: sessionTokenField }),
-    response: z.object({ items: z.array(z.object({
+    response: z.object({
+      total: z.number(), truncated: z.boolean(), limit: z.number(),
+      items: z.array(z.object({
       id: z.number(), fileName: z.string(), totalEntries: z.number(),
       imported: z.number(), skipped: z.number(), overwritten: z.number(),
       operator: z.string(), createdAt: z.string(),
@@ -11537,9 +11927,15 @@ export const Actions = {
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
+      const total = Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM knowledge_imports`)[0]?.c ?? 0);
+      /* v2.9.8 可撤销优先窗口：此前纯按最新取 50，已撤销/旧版
+         无快照批次刷满后更早可撤销批次被挤出、界面无从撤销。 */
       const rows = await db.select().from(schema.knowledgeImports)
-        .orderBy(desc(schema.knowledgeImports.id)).limit(50);
+        .orderBy(sql`CASE WHEN detail_saved = 1 AND undone_at IS NULL
+            AND imported_count + overwritten_count > 0 THEN 0 ELSE 1 END`,
+          desc(schema.knowledgeImports.id)).limit(50);
       return {
+        total, truncated: total > rows.length, limit: 50,
         items: rows.map((r) => ({
           id: r.id, fileName: r.fileName, totalEntries: r.totalEntries,
           imported: r.importedCount, skipped: r.skippedCount, overwritten: r.overwrittenCount,
@@ -11647,29 +12043,51 @@ export const Actions = {
       counts: z.object({
         pending: z.number(), ignored: z.number(), resolved: z.number(),
       }),
+      total: z.number(), truncated: z.boolean(), limit: z.number(),
     }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
-      const all = await db.select().from(schema.unmatchedQuestions)
-        .orderBy(desc(schema.unmatchedQuestions.count), desc(schema.unmatchedQuestions.lastAt))
-        .limit(500);
+      /* v2.9.3：状态/搜索过滤与计数下推 SQL——此前取 500 条再过滤
+         计数，靠后状态的问题不可见、计数少报。列表仍回 200 条明示。 */
+      const LIMIT = 200;
+      const countRows = await db.select({
+        status: schema.unmatchedQuestions.status,
+        n: sql<number>`count(*)`,
+      }).from(schema.unmatchedQuestions)
+        .groupBy(schema.unmatchedQuestions.status);
+      const countOf = (st: string) =>
+        Number(countRows.find((r) => r.status === st)?.n ?? 0);
       const counts = {
-        pending: all.filter((r) => r.status === "pending").length,
-        ignored: all.filter((r) => r.status === "ignored").length,
-        resolved: all.filter((r) => r.status === "resolved").length,
+        pending: countOf("pending"), ignored: countOf("ignored"),
+        resolved: countOf("resolved"),
       };
-      const items = all
-        .filter((r) => args.status === "all" || r.status === args.status)
-        .filter((r) => !args.search || r.question.includes(args.search))
-        .slice(0, 200)
+      const conds = [
+        ...(args.status === "all" ? []
+          : [eq(schema.unmatchedQuestions.status, args.status)]),
+        ...(args.search
+          ? [sql`instr(${schema.unmatchedQuestions.question}, ${args.search}) > 0`]
+          : []),
+      ];
+      const total = Number((await db.select({ n: sql<number>`count(*)` })
+        .from(schema.unmatchedQuestions)
+        .where(conds.length ? and(...conds) : undefined))[0]?.n ?? 0);
+      /* v2.9.8：status=all 时待处理优先——此前纯按次数排序，
+         高频已解决/已忽略刷满 200 后待处理问题被挤出窗口。 */
+      const rows = await db.select().from(schema.unmatchedQuestions)
+        .where(conds.length ? and(...conds) : undefined)
+        .orderBy(sql`CASE WHEN status = 'pending' THEN 0 ELSE 1 END`,
+          desc(schema.unmatchedQuestions.count),
+          desc(schema.unmatchedQuestions.lastAt))
+        .limit(LIMIT);
+      const items = rows
         .map((r) => ({
           id: r.id, question: r.question, reason: r.reason, status: r.status,
           count: r.count, firstAt: r.firstAt.toISOString(), lastAt: r.lastAt.toISOString(),
           relatedConversationIds: parseIdList(r.relatedConversationIds),
           resolvedKnowledgeId: r.resolvedKnowledgeId,
         }));
-      return { items, counts };
+      return { items, counts, total, truncated: total > LIMIT, limit: LIMIT };
     },
   }),
 
@@ -11721,7 +12139,7 @@ export const Actions = {
         const question = (args.question || row.question).trim();
         if (!question) throw new Error("请填写 FAQ 问题");
         if (!args.answer) throw new Error("请填写 FAQ 答案后再新建");
-        const kb = await db.select().from(schema.knowledge).limit(500);
+        const kb = await db.select().from(schema.knowledge) /* v2.9.1 去 500 截断：去重/查重漏检靠后条目会重复入库存量 */;
         const dup = kb.find((k) => normalizeQuestion(k.question) === normalizeQuestion(question)
           || parseAliases(k.aliases).some((a) => normalizeQuestion(a) === normalizeQuestion(question)));
         if (dup) throw new Error(`知识库已有相同问法「${dup.question}」，请改用「加为问法」或换个问题说法`);
@@ -11774,23 +12192,34 @@ export const Actions = {
       notice: z.string(),
       scannedConversations: z.number(), scannedPairs: z.number(),
       created: z.number(), updated: z.number(), skipped: z.number(),
+      truncated: z.boolean().default(false),
     }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
       const since = new Date(Date.now() - args.days * 86400000);
+      const convCond = and(eq(schema.conversations.isDemo, 0),
+        gt(schema.conversations.updatedAt, since));
+      const convTotal = Number((await db.select({ n: sql<number>`count(*)` })
+        .from(schema.conversations).where(convCond))[0]?.n ?? 0);
       const convs = await db.select({ id: schema.conversations.id })
         .from(schema.conversations)
-        .where(and(eq(schema.conversations.isDemo, 0),
-          gt(schema.conversations.updatedAt, since)))
+        .where(convCond)
         .orderBy(desc(schema.conversations.updatedAt)).limit(200);
       const convIds = convs.map((c) => c.id);
+      let msgTruncated = false;
       type Pair = { question: string; answer: string; conversationId: number };
       const pairs: Pair[] = [];
       if (convIds.length) {
-        const msgs = await db.select().from(schema.messages)
+        const msgTotal = Number((await db.select({ n: sql<number>`count(*)` })
+          .from(schema.messages)
+          .where(inArray(schema.messages.conversationId, convIds)))[0]?.n ?? 0);
+        msgTruncated = msgTotal > 8000;
+        /* v2.9.6：取最近 8000 条再倒回时间序——此前正序取最早 8000 条，
+           靠前会话的消息占满窗口、最近对话的问答对反而提炼不到。 */
+        const msgs = (await db.select().from(schema.messages)
           .where(inArray(schema.messages.conversationId, convIds))
-          .orderBy(asc(schema.messages.id)).limit(8000);
+          .orderBy(desc(schema.messages.id)).limit(8000)).reverse();
         const pendingQ = new Map<number, string>();
         const uselessQ = /^(你好|您好|在吗|谢谢|感谢|好的|嗯|哦|转人工|人工客服|找客服)[。！!？?~～\s]*$/;
         const uselessA = /正在为您转接|已为您转接|暂无相关资料|请稍候|等待客服接入/;
@@ -11887,7 +12316,7 @@ export const Actions = {
       } else {
         notice = `近 ${args.days} 天没有可提炼的问答对（需要访客提问后有客服/AI 实质回答的真实对话）。`;
       }
-      const kb = await db.select().from(schema.knowledge).limit(500);
+      const kb = await db.select().from(schema.knowledge) /* v2.9.1 去 500 截断：去重/查重漏检靠后条目会重复入库存量 */;
       const kbKeys = new Set<string>();
       for (const k of kb) {
         kbKeys.add(normalizeQuestion(k.question));
@@ -11922,11 +12351,17 @@ export const Actions = {
         });
         created++;
       }
+      /* v2.9.6：扫描截断明示——此前超 200 会话/8000 消息静默截断，
+         scannedConversations 只报窗口内数量，误以为全量提炼。 */
+      const truncated = convTotal > convIds.length || msgTruncated;
+      if (truncated) {
+        notice = `${notice}（近 ${args.days} 天对话较多：共 ${convTotal} 个，本次只扫描最近 ${convIds.length} 个对话、最近 8000 条消息，更早对话未纳入提炼。）`;
+      }
       ctx.invalidateQueries();
       return {
         sourceType, notice,
         scannedConversations: convIds.length, scannedPairs: pairs.length,
-        created, updated, skipped,
+        created, updated, skipped, truncated,
       };
     },
   }),
@@ -11936,6 +12371,7 @@ export const Actions = {
     request: z.object({
       sessionToken: sessionTokenField,
       status: z.enum(["pending", "approved", "rejected", "all"]).default("pending"),
+      search: z.string().trim().max(100).default(""),
     }),
     response: z.object({
       items: z.array(z.object({
@@ -11949,22 +12385,43 @@ export const Actions = {
       counts: z.object({
         pending: z.number(), approved: z.number(), rejected: z.number(),
       }),
+      total: z.number(), truncated: z.boolean(), limit: z.number(),
     }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
-      const all = await db.select().from(schema.faqCandidates)
-        .orderBy(desc(schema.faqCandidates.occurrences), desc(schema.faqCandidates.updatedAt))
-        .limit(500);
+      /* v2.9.3：状态过滤与计数下推 SQL，同 listUnmatchedQuestions 口径 */
+      const LIMIT = 200;
+      const countRows = await db.select({
+        status: schema.faqCandidates.status, n: sql<number>`count(*)`,
+      }).from(schema.faqCandidates).groupBy(schema.faqCandidates.status);
+      const countOf = (st: string) =>
+        Number(countRows.find((r) => r.status === st)?.n ?? 0);
+      /* v3.0.2：关键词搜索下推 SQL（问题/答案/分类）——此前无搜索
+         入口，候选超 200 条后靠后待审核候选无从定位审核。 */
+      const conds = [
+        ...(args.status === "all" ? []
+          : [eq(schema.faqCandidates.status, args.status)]),
+        ...(args.search ? [sql`(instr(${schema.faqCandidates.question}, ${args.search}) > 0
+          OR instr(${schema.faqCandidates.answer}, ${args.search}) > 0
+          OR instr(${schema.faqCandidates.category}, ${args.search}) > 0)`] : []),
+      ];
+      const cond = conds.length ? and(...conds) : undefined;
+      const total = Number((await db.select({ n: sql<number>`count(*)` })
+        .from(schema.faqCandidates).where(cond))[0]?.n ?? 0);
+      /* v2.9.8：status=all 时待审核优先，同未匹配问题口径。 */
+      const rows = await db.select().from(schema.faqCandidates).where(cond)
+        .orderBy(sql`CASE WHEN status = 'pending' THEN 0 ELSE 1 END`,
+          desc(schema.faqCandidates.occurrences),
+          desc(schema.faqCandidates.updatedAt))
+        .limit(LIMIT);
       return {
         counts: {
-          pending: all.filter((r) => r.status === "pending").length,
-          approved: all.filter((r) => r.status === "approved").length,
-          rejected: all.filter((r) => r.status === "rejected").length,
+          pending: countOf("pending"), approved: countOf("approved"),
+          rejected: countOf("rejected"),
         },
-        items: all
-          .filter((r) => args.status === "all" || r.status === args.status)
-          .slice(0, 200)
+        total, truncated: total > LIMIT, limit: LIMIT,
+        items: rows
           .map((r) => ({
             id: r.id, question: r.question, answer: r.answer, category: r.category,
             sourceType: r.sourceType,
@@ -12016,7 +12473,7 @@ export const Actions = {
       const answer = (args.answer || row.answer).trim();
       const category = (args.category || row.category || "通用").trim();
       if (!question || !answer) throw new Error("问题和答案不能为空");
-      const kb = await db.select().from(schema.knowledge).limit(500);
+      const kb = await db.select().from(schema.knowledge) /* v2.9.1 去 500 截断：去重/查重漏检靠后条目会重复入库存量 */;
       const dup = kb.find((k) => normalizeQuestion(k.question) === normalizeQuestion(question)
         || parseAliases(k.aliases).some((a) => normalizeQuestion(a) === normalizeQuestion(question)));
       if (dup) throw new Error(`知识库已有相同问法「${dup.question}」，请改问题说法或驳回这条候选`);
@@ -12171,7 +12628,7 @@ export const Actions = {
         title: schema.phrases.title, body: schema.phrases.body,
       }).from(schema.phrases)
         .where(and(eq(schema.phrases.scope, args.scope),
-          eq(schema.phrases.owner, owner))).limit(2000);
+          eq(schema.phrases.owner, owner))); /* v2.9.3 去 2000 截断：靠后已有话术查重漏检会重复导入 */
       const seen = new Set(existing.map((r) => `${r.title}\u0000${r.body}`));
       let added = 0, skipped = 0;
       for (const item of args.items) {
@@ -12245,7 +12702,10 @@ export const Actions = {
   listPhrases: defineAction({
     description: "列出当前客服可见的快捷话术（团队话术全员可见，个人话术仅本人可见）",
     request: z.object({ sessionToken: sessionTokenField }),
-    response: z.object({ items: z.array(z.object({
+    response: z.object({
+      // v3.0.0 去截断全量返回（total/truncated 保留兼容）
+      total: z.number(), truncated: z.boolean(),
+      items: z.array(z.object({
       id: z.number(), title: z.string(), body: z.string(), category: z.string(),
       scope: z.enum(["team", "personal"]), owner: z.string(), isDemo: z.boolean(),
     })) }),
@@ -12253,18 +12713,19 @@ export const Actions = {
       const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       const me = authUser.agentName;
-      /* v2.7.12：团队/个人分开取数——此前取最新 300 条再过滤，
-         团队话术刷满窗口后较旧的个人话术消失；合并后按 id 倒序。 */
+      /* v3.0.0 去团队/个人各 300 截断全量返回——此前更早话术
+         搜索查不到、无法编辑删除；合并后按 id 倒序。 */
       const teamRows = await db.select().from(schema.phrases)
         .where(eq(schema.phrases.scope, "team"))
-        .orderBy(desc(schema.phrases.id)).limit(300);
+        .orderBy(desc(schema.phrases.id));
       const personalRows = await db.select().from(schema.phrases)
         .where(and(eq(schema.phrases.scope, "personal"),
           eq(schema.phrases.owner, me)))
-        .orderBy(desc(schema.phrases.id)).limit(300);
+        .orderBy(desc(schema.phrases.id));
       const rows = [...teamRows, ...personalRows]
         .sort((a, b) => b.id - a.id);
       return {
+        total: rows.length, truncated: false,
         items: rows
           .map((r) => ({ id: r.id, title: r.title, body: r.body, category: r.category, scope: r.scope, owner: r.owner, isDemo: r.isDemo === 1 })),
       };
@@ -12337,11 +12798,18 @@ export const Actions = {
   }),
 
   listTickets: defineAction({
-    description: "列出工单（按最近更新倒序，最多 300 张；total 为工单总数、truncated 明示是否被 300 上限截断，含负责人、处理记录时间线与演示标记，前端默认隐藏演示工单）",
-    request: z.object({ sessionToken: sessionTokenField }),
+    description: "列出工单（未关闭优先、按最近更新倒序，最多 300 张；可按 status/search/includeDemo 筛选，total 为当前筛选口径总数、truncated 明示是否被 300 上限截断，含负责人、处理记录时间线与演示标记）",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      status: ticketStatusEnum.optional(),
+      search: z.string().trim().max(80).default(""),
+      includeDemo: z.boolean().default(true),
+    }),
     response: z.object({
       total: z.number(), truncated: z.boolean(), limit: z.number(),
       eventsTruncated: z.boolean(),
+      /* v2.9.7：未关闭/演示精确计数，角标与演示开关不再只数窗口 */
+      openTotal: z.number().default(0), demoTotal: z.number().default(0),
       items: z.array(z.object({
       id: z.number(), title: z.string(), description: z.string(), contact: z.string(),
       priority: z.enum(["低", "普通", "高", "紧急"]),
@@ -12363,17 +12831,54 @@ export const Actions = {
       /* v2.7.13 截断明示：此前只回最近 300 张且不说明，工单超
          300 后旧工单在列表/搜索/计数里无声消失。现回 total 总数
          与 truncated 标记，前端明示「共 N 张，仅显示最近 300 张」。 */
-      const totalRow = rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM tickets`)[0];
-      const total = Number(totalRow?.c ?? 0);
-      const rows = await db.select().from(schema.tickets).orderBy(desc(schema.tickets.updatedAt)).limit(300);
+      const totalRow = rawDb(ctx).all(sql`SELECT COUNT(*) AS c,
+        SUM(CASE WHEN is_demo = 0 AND status IN ('待处理', '处理中') THEN 1 ELSE 0 END) AS open_c,
+        SUM(CASE WHEN is_demo = 1 THEN 1 ELSE 0 END) AS demo_c FROM tickets`)[0];
+      /* v3.0.1 筛选/搜索下推 SQL：此前前端只在 300 窗口内过滤，
+         更早工单按状态筛选/关键词搜索查不到，误以为工单不存在。
+         不带参保持旧全量口径；total 改当前筛选口径，open/demo
+         仍为全局精确计数供角标与演示开关。 */
+      const kw = args.search.toLowerCase().replace(/[\\%_]/g, (c) => `\\${c}`);
+      const conds = [
+        ...(args.status ? [eq(schema.tickets.status, args.status)] : []),
+        ...(args.includeDemo ? [] : [eq(schema.tickets.isDemo, 0)]),
+        ...(kw ? [sql`(lower(${schema.tickets.title}) LIKE ${`%${kw}%`} ESCAPE '\\'
+          OR lower(${schema.tickets.description}) LIKE ${`%${kw}%`} ESCAPE '\\'
+          OR lower(${schema.tickets.contact}) LIKE ${`%${kw}%`} ESCAPE '\\'
+          OR lower(${schema.tickets.owner}) LIKE ${`%${kw}%`} ESCAPE '\\')`] : []),
+      ];
+      const total = Number((await db.select({ n: sql<number>`COUNT(*)` })
+        .from(schema.tickets)
+        .where(conds.length ? and(...conds) : undefined))[0]?.n ?? 0);
+      const openTotal = Number(totalRow?.open_c ?? 0);
+      const demoTotal = Number(totalRow?.demo_c ?? 0);
+      /* v2.9.7 未关闭优先窗口：此前纯按最近更新取 300，近期
+         已解决/已关闭刷满后更早未关闭工单整页消失、角标少报，
+         只能靠处理近期工单腾窗。待处理/处理中优先入窗。 */
+      const rows = await db.select().from(schema.tickets)
+        .where(conds.length ? and(...conds) : undefined)
+        .orderBy(sql`CASE ${schema.tickets.status} WHEN '待处理' THEN 0 WHEN '处理中' THEN 1 WHEN '已解决' THEN 2 ELSE 3 END`,
+          desc(schema.tickets.updatedAt), desc(schema.tickets.id)).limit(300);
       /* v2.7.10：此前取全表最旧 3000 条事件，事件总量超 3000 后
          新工单的时间线永远空白。只查本页工单、取最近 3000 条再
          正序分组，近期工单记录完整。 */
       const ticketIds = rows.map((r) => r.id);
+      /* v2.9.7 事件按工单公平取最近 100 条（窗口函数）：此前
+         本页全局最近 3000 条，一张高频备注工单即可挤掉其余
+         工单全部时间线。 */
       const events = ticketIds.length
-        ? (await db.select().from(schema.ticketEvents)
-          .where(inArray(schema.ticketEvents.ticketId, ticketIds))
-          .orderBy(desc(schema.ticketEvents.id)).limit(3000)).reverse()
+        ? rawDb(ctx).all(sql`
+            SELECT id, ticket_id AS ticketId, type, operator, detail, created_at AS createdAt
+            FROM (SELECT *, ROW_NUMBER() OVER (
+              PARTITION BY ticket_id ORDER BY id DESC) AS rn
+              FROM ticket_events
+              WHERE ticket_id IN (${sql.join(ticketIds.map((id) => sql`${id}`), sql`, `)}))
+            WHERE rn <= 100 ORDER BY id ASC`).map((r) => ({
+            id: Number(r.id), ticketId: Number(r.ticketId),
+            type: String(r.type) as "create" | "claim" | "transfer" | "status" | "note",
+            operator: String(r.operator), detail: String(r.detail),
+            createdAt: new Date(Number(r.createdAt)),
+          }))
         : [];
       const eventsTotal = ticketIds.length
         ? Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM ticket_events
@@ -12386,6 +12891,7 @@ export const Actions = {
         byTicket.set(e.ticketId, arr);
       }
       return { total, truncated: total > rows.length, limit: 300,
+        openTotal, demoTotal,
         eventsTruncated: eventsTotal > events.length,
         items: rows.map((r) => ({
         id: r.id, title: r.title, description: r.description, contact: r.contact,
@@ -12654,15 +13160,20 @@ export const Actions = {
   listMacros: defineAction({
     description: "列出全部宏（一键多步操作：回复内容、追加标签、指派给、改为状态）",
     request: z.object({ sessionToken: sessionTokenField }),
-    response: z.object({ items: z.array(z.object({
+    response: z.object({
+      // v2.9.9 去截断：宏全量返回（limit 保留旧口径兼容），不再超限不可见
+      total: z.number(), truncated: z.boolean(), limit: z.number(),
+      items: z.array(z.object({
       id: z.number(), name: z.string(), replyBody: z.string(), addTags: z.string(),
       assignee: z.string(), setStatus: z.string(), createdAt: z.string(),
     })) }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
-      const rows = await db.select().from(schema.macros).orderBy(asc(schema.macros.id)).limit(200);
-      return { items: rows.map((r) => ({
+      /* v2.9.9 去 200 截断：此前按 id 升序只回前 200 个，新建的
+         第 201 个宏保存成功却在设置/工作台不可见、不能执行/删除。 */
+      const rows = await db.select().from(schema.macros).orderBy(asc(schema.macros.id));
+      return { total: rows.length, truncated: false, limit: 200, items: rows.map((r) => ({
         id: r.id, name: r.name, replyBody: r.replyBody, addTags: r.addTags,
         assignee: r.assignee, setStatus: r.setStatus, createdAt: r.createdAt.toISOString(),
       })) };
@@ -12759,6 +13270,11 @@ export const Actions = {
         await assertAssignable(ctx, macro.assignee, conv.id,
           macro.assignee === authUser.agentName);
       }
+      /* v2.9.1：宏只有回复步、无指派/状态时执行即自接入，与直接
+         回复同口径校验坐席（此前无坐席/已满账号靠宏绕过）。 */
+      if (macro.replyBody.trim() && !macro.assignee && !macro.setStatus && !conv.assignee) {
+        await assertAssignable(ctx, authUser.agentName, conv.id, true);
+      }
       if (macro.setStatus === "active" && !macro.assignee && !conv.assignee) {
         throw new Error("宏要把会话改为接待中，但宏未指派客服且会话无人接待，请先在宏里指派客服");
       }
@@ -12785,8 +13301,10 @@ export const Actions = {
         if (macroHits.length) await logSensitiveHits(ctx, conv.id, macroMsgId,
           "agent", macroHits, "masked", authUser.agentName);
         // 宏回复也是客服人工回复消息：关联工单记 SLA 首次响应（只记第一次）
+        /* v3.0.0 去 20 截断：同 agentSend，只查未记首次响应的全量补记。 */
         const linked = await db.select({ id: schema.tickets.id }).from(schema.tickets)
-          .where(eq(schema.tickets.conversationId, conv.id)).limit(20);
+          .where(and(eq(schema.tickets.conversationId, conv.id),
+            isNull(schema.tickets.slaFirstResponseAt)));
         for (const t of linked) await markTicketFirstResponse(ctx, t.id);
         applied.push("已发送回复");
         if (!macro.assignee && !macro.setStatus) {
@@ -12860,7 +13378,7 @@ export const Actions = {
       await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.triggerRules)
-        .orderBy(asc(schema.triggerRules.sortOrder), asc(schema.triggerRules.id)).limit(200);
+        .orderBy(asc(schema.triggerRules.sortOrder), asc(schema.triggerRules.id)) /* v2.9.1 去 200 截断：靠后规则此前永不执行/不可见 */;
       return { items: rows.map(triggerRuleToOut) };
     },
   }),
@@ -12939,7 +13457,7 @@ export const Actions = {
       await requirePro(ctx, "triggers");
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.triggerRules)
-        .orderBy(asc(schema.triggerRules.sortOrder), asc(schema.triggerRules.id)).limit(200);
+        .orderBy(asc(schema.triggerRules.sortOrder), asc(schema.triggerRules.id)) /* v2.9.1 去 200 截断：靠后规则此前永不执行/不可见 */;
       const idx = rows.findIndex((r) => r.id === args.id);
       if (idx < 0) throw new Error("触发器规则不存在");
       const other = args.direction === "up" ? rows[idx - 1] : rows[idx + 1];
@@ -12963,16 +13481,31 @@ export const Actions = {
       status: z.enum(["success", "partial", "failed"]).optional(),
       limit: z.number().int().min(1).max(500).default(100),
     }),
-    response: z.object({ items: z.array(triggerLogOut) }),
+    response: z.object({
+      items: z.array(triggerLogOut),
+      total: z.number(), truncated: z.boolean(), limit: z.number(),
+    }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
-      let rows = await db.select().from(schema.triggerLogs)
-        .orderBy(desc(schema.triggerLogs.id)).limit(500);
-      if (args.ruleId) rows = rows.filter((r) => r.ruleId === args.ruleId);
-      if (args.conversationId) rows = rows.filter((r) => r.conversationId === args.conversationId);
-      if (args.status) rows = rows.filter((r) => r.status === args.status);
-      return { items: rows.slice(0, args.limit).map(triggerLogToOut) };
+      /* v2.9.3：筛选下推 SQL——此前取最近 500 条再过滤，其他规则/
+         会话日志占满窗口时按规则查日志为空。 */
+      const conds = [
+        ...(args.ruleId ? [eq(schema.triggerLogs.ruleId, args.ruleId)] : []),
+        ...(args.conversationId
+          ? [eq(schema.triggerLogs.conversationId, args.conversationId)] : []),
+        ...(args.status ? [eq(schema.triggerLogs.status, args.status)] : []),
+      ];
+      const total = Number((await db.select({ n: sql<number>`count(*)` })
+        .from(schema.triggerLogs)
+        .where(conds.length ? and(...conds) : undefined))[0]?.n ?? 0);
+      const rows = await db.select().from(schema.triggerLogs)
+        .where(conds.length ? and(...conds) : undefined)
+        .orderBy(desc(schema.triggerLogs.id)).limit(args.limit);
+      return {
+        items: rows.map(triggerLogToOut),
+        total, truncated: total > args.limit, limit: args.limit,
+      };
     },
   }),
 
@@ -12987,21 +13520,23 @@ export const Actions = {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       await requirePro(ctx, "triggers");
       const db = ctx.db<typeof schema>();
-      const rows = await db.select({ id: schema.triggerLogs.id, ruleId: schema.triggerLogs.ruleId })
-        .from(schema.triggerLogs).limit(10000);
-      const doomed = rows.filter((r) => !args.ruleId || r.ruleId === args.ruleId);
+      /* v2.9.3：删除计数改 SQL 精确统计（此前上限 10000 少报） */
+      const deleted = Number((await db.select({ n: sql<number>`count(*)` })
+        .from(schema.triggerLogs)
+        .where(args.ruleId
+          ? eq(schema.triggerLogs.ruleId, args.ruleId) : undefined))[0]?.n ?? 0);
       if (args.ruleId) {
         await db.delete(schema.triggerLogs).where(eq(schema.triggerLogs.ruleId, args.ruleId));
       } else {
         await db.delete(schema.triggerLogs);
       }
       ctx.invalidateQueries();
-      return { deleted: doomed.length };
+      return { deleted };
     },
   }),
 
   getCustomerTimeline: defineAction({
-    description: "客户时间线：按客户标识（手机号/联系方式或会员 ID）汇总其全部会话与工单事件（会话创建/关闭/评价、工单创建/状态变更），按时间倒序返回",
+    description: "客户时间线：按客户标识（手机号/联系方式或会员 ID）汇总会话与工单事件（创建/关闭/评价/工单状态），按时间倒序返回最近 200 条，total/truncated 明示",
     request: z.object({
       sessionToken: sessionTokenField,
       customerKey: z.string().trim().min(1).max(120),
@@ -13009,25 +13544,35 @@ export const Actions = {
     response: z.object({ events: z.array(z.object({
       at: z.string(), type: z.string(), summary: z.string(),
       conversationId: z.number().nullable(), ticketId: z.number().nullable(),
-    })) }),
+    })), total: z.number().default(0), truncated: z.boolean().default(false),
+    limit: z.number().default(200) }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       const key = args.customerKey;
       /* v2.7.12：按客户标识定向查——此前全表取前 2000/1000/3000
          条再内存过滤，量大后较旧客户时间线整段消失。 */
+      /* v2.9.6：去会话/工单 500 截断（此前靠后会话的工单整段漏查），
+         total 精确统计、只回最近 200 条并明示截断。工单事件仍取最近
+         3000 条参与排序，不影响最近 200 条的正确性。 */
       const convs = await db.select().from(schema.conversations)
         .where(or(eq(schema.conversations.contact, key),
           eq(schema.conversations.memberId, key)))
-        .orderBy(desc(schema.conversations.id)).limit(500);
+        .orderBy(desc(schema.conversations.id));
       const convIds = new Set(convs.map((c) => c.id));
       const tickets = await db.select().from(schema.tickets)
         .where(convIds.size
           ? or(eq(schema.tickets.contact, key),
             inArray(schema.tickets.conversationId, [...convIds]))
           : eq(schema.tickets.contact, key))
-        .orderBy(desc(schema.tickets.id)).limit(500);
+        .orderBy(desc(schema.tickets.id));
       const ticketIds = new Set(tickets.map((t) => t.id));
+      const ticketEventTotal = ticketIds.size
+        ? Number((await db.select({ n: sql<number>`count(*)` })
+          .from(schema.ticketEvents)
+          .where(and(inArray(schema.ticketEvents.ticketId, [...ticketIds]),
+            ne(schema.ticketEvents.type, "create"))))[0]?.n ?? 0)
+        : 0;
       const ticketEvents = ticketIds.size
         ? await db.select().from(schema.ticketEvents)
           .where(inArray(schema.ticketEvents.ticketId, [...ticketIds]))
@@ -13070,7 +13615,13 @@ export const Actions = {
         });
       }
       events.sort((a, b) => b.at.localeCompare(a.at));
-      return { events: events.slice(0, 200) };
+      const LIMIT = 200;
+      const total = convs.length
+        + convs.filter((c) => c.status === "closed").length
+        + convs.filter((c) => c.satisfaction != null).length
+        + tickets.length + ticketEventTotal;
+      return { events: events.slice(0, LIMIT), total,
+        truncated: total > LIMIT, limit: LIMIT };
     },
   }),
 
@@ -13125,7 +13676,7 @@ export const Actions = {
       const lastVisitor = [...msgs].reverse().find((m) => m.sender === "visitor")?.body ?? "";
       const query = [lastVisitor, args.draft].filter(Boolean).join(" ");
       const kb = await db.select().from(schema.knowledge)
-        .where(eq(schema.knowledge.enabled, 1)).limit(500);
+        .where(eq(schema.knowledge.enabled, 1)) /* v2.9.1 去 500 截断，同访客 AI 检索口径 */;
       const relevant = query ? rankKnowledge(kb, query, 5) : [];
       try {
         const transcript = msgs
@@ -13153,11 +13704,14 @@ export const Actions = {
       } catch {
         // 退化：返回真实匹配的话术（团队+本人个人）与知识答案，不编造
         /* v2.7.12：可见话术下推 SQL，不被他人个人话术占满窗口 */
-        const visiblePhrases = await db.select().from(schema.phrases)
+        /* v2.9.6：去 300 截断——话术超 300 后更早的话术在降级建议里
+           永远匹配不到（列表显示上限与此无关）。 */
+        const visiblePhrases = await db.select({
+          title: schema.phrases.title, body: schema.phrases.body,
+        }).from(schema.phrases)
           .where(or(eq(schema.phrases.scope, "team"),
             and(eq(schema.phrases.scope, "personal"),
-              eq(schema.phrases.owner, authUser.agentName))))
-          .orderBy(desc(schema.phrases.id)).limit(300);
+              eq(schema.phrases.owner, authUser.agentName))));
         const queryTokens = textTokens(query);
         const phraseHits = queryTokens.size
           ? visiblePhrases
@@ -13334,6 +13888,7 @@ export const Actions = {
     description: "管理员读取敏感词库（词、分类、启用状态），按 id 升序",
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
+      total: z.number(), truncated: z.boolean(), limit: z.number(),
       words: z.array(z.object({
         id: z.number(), word: z.string(), category: z.string(), enabled: z.boolean(),
         createdBy: z.string(), createdAt: z.string(),
@@ -13342,9 +13897,12 @@ export const Actions = {
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
+      /* v2.9.9 去 1000 截断：此前按 id 升序只回前 1000 个，靠后
+         新增敏感词在词库里不可见、无法停用/删除（检测却已生效）。 */
       const rows = await db.select().from(schema.sensitiveWords)
-        .orderBy(asc(schema.sensitiveWords.id)).limit(1000);
+        .orderBy(asc(schema.sensitiveWords.id));
       return {
+        total: rows.length, truncated: false, limit: 1000,
         words: rows.map((r) => ({
           id: r.id, word: r.word, category: r.category, enabled: r.enabled === 1,
           createdBy: r.createdBy, createdAt: r.createdAt.toISOString(),
@@ -13428,6 +13986,7 @@ export const Actions = {
       from: z.string().max(40).default(""), to: z.string().max(40).default(""),
     }),
     response: z.object({
+      total: z.number(), truncated: z.boolean(), limit: z.number(),
       logs: z.array(z.object({
         id: z.number(), conversationId: z.number(), messageId: z.number(),
         sender: z.enum(["visitor", "agent"]), word: z.string(),
@@ -13448,10 +14007,14 @@ export const Actions = {
         ...(toMs != null
           ? [sql`${schema.sensitiveLogs.createdAt} <= ${toMs}`] : []),
       ];
+      const totalRow = await db.select({ c: sql<number>`count(*)` }).from(schema.sensitiveLogs)
+        .where(conds.length ? and(...conds) : undefined);
+      const total = Number(totalRow[0]?.c ?? 0);
       const items = await db.select().from(schema.sensitiveLogs)
         .where(conds.length ? and(...conds) : undefined)
         .orderBy(desc(schema.sensitiveLogs.id)).limit(500);
       return {
+        total, truncated: total > items.length, limit: 500,
         logs: items.map((r) => ({
           id: r.id, conversationId: r.conversationId, messageId: r.messageId,
           sender: r.sender, word: r.word, action: r.action, operator: r.operator,
@@ -13465,6 +14028,7 @@ export const Actions = {
     description: "管理员读取抽检规则（随机比例 / 指定客服 / 指定标签）",
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
+      total: z.number(), truncated: z.boolean(), limit: z.number(),
       rules: z.array(z.object({
         id: z.number(), name: z.string(), type: z.enum(["random", "agent", "tag"]),
         ratio: z.number(), agentName: z.string(), tag: z.string(), enabled: z.boolean(),
@@ -13474,9 +14038,12 @@ export const Actions = {
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
+      /* v2.9.9 去 200 截断：此前按 id 升序只回前 200 条，靠后
+         新增抽检规则不可见、无法停用/删除（执行抽检却已生效）。 */
       const rows = await db.select().from(schema.qaSampleRules)
-        .orderBy(asc(schema.qaSampleRules.id)).limit(200);
+        .orderBy(asc(schema.qaSampleRules.id));
       return {
+        total: rows.length, truncated: false, limit: 200,
         rules: rows.map((r) => ({
           id: r.id, name: r.name, type: r.type, ratio: r.ratio,
           agentName: r.agentName, tag: r.tag, enabled: r.enabled === 1,
@@ -13555,7 +14122,7 @@ export const Actions = {
       await requirePro(ctx, "aiQa"); // 授权档位拦截（标准版置灰的服务端对应）
       const db = ctx.db<typeof schema>();
       let rules = await db.select().from(schema.qaSampleRules)
-        .where(eq(schema.qaSampleRules.enabled, 1)).orderBy(asc(schema.qaSampleRules.id)).limit(100);
+        .where(eq(schema.qaSampleRules.enabled, 1)).orderBy(asc(schema.qaSampleRules.id)); /* v2.9.2 去 100 截断：靠后启用规则此前永不执行、指定执行被误报不存在 */
       if (args.ruleId) {
         const one = rules.find((r) => r.id === args.ruleId);
         if (!one) throw new Error("抽检规则不存在或未启用");
@@ -13563,12 +14130,20 @@ export const Actions = {
       }
       if (!rules.length) throw new Error("没有启用的抽检规则，请先创建规则");
       // 进行中 = 未关闭；演示会话不进质检
-      const convs = (await db.select().from(schema.conversations)
-        .orderBy(desc(schema.conversations.updatedAt)).limit(200))
-        .filter((c) => c.isDemo !== 1 && c.status !== "closed");
+      /* v2.9.2：过滤下推 SQL 且去 200 截断——此前最近 200 条被已关闭/
+         演示会话占满时，进行中会话永远抽不到。 */
+      const convs = await db.select().from(schema.conversations)
+        .where(and(ne(schema.conversations.isDemo, 1), ne(schema.conversations.status, "closed")))
+        .orderBy(desc(schema.conversations.updatedAt));
       const words = await loadSensitiveWords(ctx);
       const existing = new Map<number, QualityRow>();
-      for (const q of await db.select().from(schema.aiQuality).limit(2000)) existing.set(q.conversationId, q);
+      /* v2.9.2：已入队判定只查本批会话，去 2000 截断防重复抽检入队 */
+      if (convs.length) {
+        for (const q of await db.select().from(schema.aiQuality)
+          .where(inArray(schema.aiQuality.conversationId, convs.map((c) => c.id)))) {
+          existing.set(q.conversationId, q);
+        }
+      }
       const sampled: number[] = [];
       let matched = 0;
       let skipped = 0;
@@ -13583,8 +14158,11 @@ export const Actions = {
           if (!hit) continue;
           matched++;
           if (existing.has(c.id)) { skipped++; continue; }
-          const msgs = await db.select().from(schema.messages)
-            .where(eq(schema.messages.conversationId, c.id)).limit(500);
+          /* v2.9.6：敏感词扫全会话正文——此前无序取 500 条，
+             靠后消息的敏感词漏报。 */
+          const msgs = await db.select({ body: schema.messages.body })
+            .from(schema.messages)
+            .where(eq(schema.messages.conversationId, c.id));
           const hits = findSensitiveHits(msgs.map((m) => m.body), words).join("、");
           await db.insert(schema.aiQuality).values({
             conversationId: c.id, resolved: null, sentiment: null, qualityScore: null,
@@ -13624,8 +14202,9 @@ export const Actions = {
         .where(eq(schema.aiQuality.conversationId, args.conversationId)))[0];
       if (existing) return { already: true, conversationId: args.conversationId };
       const words = await loadSensitiveWords(ctx);
-      const msgs = await db.select().from(schema.messages)
-        .where(eq(schema.messages.conversationId, args.conversationId)).limit(500);
+      const msgs = await db.select({ body: schema.messages.body })
+        .from(schema.messages)
+        .where(eq(schema.messages.conversationId, args.conversationId));
       const hits = findSensitiveHits(msgs.map((m) => m.body), words).join("、");
       await db.insert(schema.aiQuality).values({
         conversationId: args.conversationId, resolved: null, sentiment: null, qualityScore: null,
@@ -13652,6 +14231,10 @@ export const Actions = {
     }),
     response: z.object({
       counts: z.object({ pending: z.number(), reviewed: z.number(), total: z.number() }),
+      /* v2.9.7：筛选后精确总数/截断明示 + 客服下拉全量名单，
+         此前只回最近 500 条无提示、下拉只含窗口内客服。 */
+      total: z.number().default(0), truncated: z.boolean().default(false),
+      limit: z.number().default(500), agents: z.array(z.string()).default([]),
       items: z.array(z.object({
         conversationId: z.number(), visitorName: z.string(), assignee: z.string(),
         routingGroup: z.string(), tags: z.string(), convStatus: statusEnum,
@@ -13693,9 +14276,27 @@ export const Actions = {
           ${args.group ? sql`AND c.routing_group = ${args.group}` : sql``}
           ${fromMs != null ? sql`AND q.created_at >= ${fromMs}` : sql``}
           ${toMs != null ? sql`AND q.created_at <= ${toMs}` : sql``}
-        ORDER BY q.created_at DESC, q.id DESC LIMIT 500`);
+        /* v2.9.7 待复核优先：status=all 时已复核刷满 500 后
+           更早待复核整页消失且无截断提示。 */
+        ORDER BY CASE q.review_status WHEN 'pending_review' THEN 0 ELSE 1 END,
+          q.created_at DESC, q.id DESC LIMIT 500`);
+      const filteredTotal = Number(db.all(sql`
+        SELECT COUNT(*) AS c
+        FROM ai_quality q JOIN conversations c ON c.id = q.conversation_id
+        WHERE c.is_demo = 0
+          ${args.status !== "all" ? sql`AND q.review_status = ${args.status}` : sql``}
+          ${args.agent ? sql`AND c.assignee = ${args.agent}` : sql``}
+          ${args.group ? sql`AND c.routing_group = ${args.group}` : sql``}
+          ${fromMs != null ? sql`AND q.created_at >= ${fromMs}` : sql``}
+          ${toMs != null ? sql`AND q.created_at <= ${toMs}` : sql``}`)[0]?.c ?? rows.length);
+      const agents = db.all(sql`
+        SELECT DISTINCT c.assignee AS a FROM ai_quality q
+        JOIN conversations c ON c.id = q.conversation_id
+        WHERE c.is_demo = 0 AND c.assignee <> '' ORDER BY c.assignee`)
+        .map((r) => String(r.a));
       return {
-        counts,
+        counts, total: filteredTotal, truncated: filteredTotal > rows.length,
+        limit: 500, agents,
         items: rows.map((r) => ({
           conversationId: Number(r.conversation_id),
           visitorName: String(r.visitor_name), assignee: String(r.assignee),
@@ -14393,7 +14994,7 @@ export const Actions = {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.aiFlows)
-        .orderBy(asc(schema.aiFlows.sortOrder), asc(schema.aiFlows.id)).limit(100);
+        .orderBy(asc(schema.aiFlows.sortOrder), asc(schema.aiFlows.id)) /* v2.9.2 去 100 截断：靠后引导流程此前永不命中/不可见 */;
       return { items: rows.map((r) => ({
         id: r.id, name: r.name, triggerKeywords: parseFlowKeywords(r.triggerKeywords),
         steps: parseFlowSteps(r.steps), enabled: r.enabled === 1,
@@ -14546,8 +15147,8 @@ export const Actions = {
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
-      const existingKb = await db.select().from(schema.knowledge).limit(500);
-      const existingPh = await db.select().from(schema.phrases).limit(500);
+      const existingKb = await db.select().from(schema.knowledge) /* v2.9.1 去 500 截断：去重/查重漏检靠后条目会重复入库存量 */;
+      const existingPh = await db.select({ title: schema.phrases.title, scope: schema.phrases.scope }).from(schema.phrases) /* v2.9.1 去 500 截断防重复载入模板 */;
       let knowledgeAdded = 0, phrasesAdded = 0;
       for (const [question, answer, category] of STARTER_KB) {
         if (existingKb.some((k) => k.question === question)) continue;
@@ -14572,19 +15173,19 @@ export const Actions = {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
       const now = Date.now();
-      const existingKb = await db.select().from(schema.knowledge).limit(500);
+      const existingKb = await db.select().from(schema.knowledge) /* v2.9.1 去 500 截断：去重/查重漏检靠后条目会重复入库存量 */;
       for (const [question, answer, category] of STARTER_KB.slice(0, 5)) {
         if (!existingKb.some((k) => k.question === question)) {
           await db.insert(schema.knowledge).values({ question, answer, category, enabled: 1, isDemo: 1 });
         }
       }
-      const existingPh = await db.select().from(schema.phrases).limit(500);
+      const existingPh = await db.select({ title: schema.phrases.title, scope: schema.phrases.scope }).from(schema.phrases) /* v2.9.1 去 500 截断防重复载入模板 */;
       for (const [title, body, category] of STARTER_PHRASES.slice(0, 4)) {
         if (!existingPh.some((x) => x.title === title && x.scope === "team")) {
           await db.insert(schema.phrases).values({ title, body, category, scope: "team", owner: "", isDemo: 1 });
         }
       }
-      const existingConvs = await db.select().from(schema.conversations).limit(500);
+      const existingConvs = await db.select({ visitorName: schema.conversations.visitorName, isDemo: schema.conversations.isDemo, sourcePage: schema.conversations.sourcePage }).from(schema.conversations).where(or(eq(schema.conversations.isDemo, 1), eq(schema.conversations.sourcePage, "演示数据"))); /* v2.9.1 定向查演示会话，去 500 截断防重复载入 */
       const demos: { name: string; channel: string; status: "bot" | "waiting" | "active" | "closed"; assignee: string; tags: string; sat: number | null; hoursAgo: number; msgs: [string, string][]; routingGroup?: string; handoffQuestion?: string; handoffAiAnswer?: string; handoffReason?: string }[] = [
         { name: "张小明", channel: "网站", status: "waiting", assignee: "", tags: "退款", sat: null, hoursAgo: 1, routingGroup: "售后组", handoffQuestion: "我昨天买的东西想退掉，怎么操作？\n访客随后说：我找不到入口，转人工客服", handoffAiAnswer: "下单后 7 天内可在订单详情页申请退款。", handoffReason: "访客要求转人工", msgs: [["visitor", "我昨天买的东西想退掉，怎么操作？"], ["ai", "下单后 7 天内可在订单详情页申请退款。"], ["visitor", "我找不到入口，转人工客服"], ["system", "已转人工，等待客服接入"]] },
         { name: "李娜", channel: "公众号", status: "active", assignee: "我", tags: "物流,VIP", sat: null, hoursAgo: 3, msgs: [["visitor", "我的包裹到哪了？订单号：JZ20261210001"], ["agent", "您好，我帮您查一下，请稍等。"]] },
@@ -14611,7 +15212,12 @@ export const Actions = {
           });
         }
       }
-      const existingTickets = await db.select().from(schema.tickets).limit(500);
+      /* v2.9.3：按演示标题定向查——此前取任意 500 张工单查重，
+         工单量大时演示工单重复载入。 */
+      const existingTickets = await db.select({ title: schema.tickets.title })
+        .from(schema.tickets)
+        .where(inArray(schema.tickets.title,
+          ["演示：客户反馈发货延迟", "演示：发票抬头修改"]));
       for (const t of [
         { title: "演示：客户反馈发货延迟", description: "演示工单，可删除。", contact: "13800000000", priority: "高" as const, status: "待处理" as const },
         { title: "演示：发票抬头修改", description: "演示工单，可删除。", contact: "demo@example.com", priority: "普通" as const, status: "处理中" as const },
@@ -14729,6 +15335,11 @@ sendImageMessage: defineAction({
         throw new Error("对话已结束，不能直接发送；访客再发消息会自动重新开启，或先把会话状态改回等待中");
       }
       await assertNotOccupiedByOther(ctx, conv, authUser?.agentName ?? "客服");
+      /* v2.9.1：发图/表情即自接入同口径校验坐席，放上传之前，
+         被拒不产生孤儿图片（此前换发图入口可绕坐席上限接待）。 */
+      if (!conv.assignee) {
+        await assertAssignable(ctx, authUser?.agentName ?? "客服", conv.id, true);
+      }
     }
     let imageUrl = "";
     let storedImageUrl = "";
@@ -14830,10 +15441,12 @@ await requireVisitorToken(ctx, args.conversationId, args.visitorToken);
 && conv.status !== "waiting" && conv.status !== "bot") {
 throw new Error("该会话不属于你接待的会话");
 }
+/* v3.0.0 状态下推 SQL：此前取最近 20 条再内存找响铃/进行中，
+   窗口外未结束通话会被漏判、同一会话可再建一通。 */
 const ongoing = (await db.select().from(schema.callSessions)
-.where(eq(schema.callSessions.conversationId, args.conversationId))
-.orderBy(desc(schema.callSessions.id)).limit(20))
-.find((c) => c.status === "ringing" || c.status === "accepted");
+.where(and(eq(schema.callSessions.conversationId, args.conversationId),
+inArray(schema.callSessions.status, ["ringing", "accepted"])))
+.orderBy(desc(schema.callSessions.id)).limit(1))[0];
 if (ongoing) {
 throw new Error(ongoing.status === "ringing"
 ? "已有通话响铃中，请先处理后再发起": "已有通话进行中，请先结束后再发起");
@@ -14906,6 +15519,8 @@ async handler(ctx, args) {
 const call = await getCallRow(ctx, args.sessionId);
 const party = await authorizeCallAccess(ctx, call, args.sessionToken, args.visitorToken);
 if (party !== args.sender) throw new Error("信令发送方身份与鉴权身份不一致");
+/* v2.9.6：降档后 offer/answer/ice 协商信令拦截（bye 挂断信令放行清理） */
+if (args.kind !== "bye") await requirePro(ctx, "calls");
 if (call.status!== "ringing" && call.status!== "accepted" && args.kind!== "bye") {
 throw new Error("通话已结束，无法发送信令");
 }
@@ -14978,6 +15593,9 @@ async handler(ctx, args) {
 const call = await getCallRow(ctx, args.sessionId);
 const party = await authorizeCallAccess(ctx, call, args.sessionToken, args.visitorToken);
 if (call.status === "accepted") return { call: callToOut(call)};
+/* v2.9.6：通话为专业版——降档后存量响铃此前仍可接听并协商通话；
+   拒绝/挂断为清理路径不拦。 */
+await requirePro(ctx, "calls");
 if (call.status!== "ringing") throw new Error("通话状态已变化，无法接听");
 /* v2.9.0：只有被叫方能接听——旧实现发起方也能接听自己的通话，
    响铃即变进行中、时长与记录全失真。 */
@@ -15062,13 +15680,15 @@ return { call: callToOut(updated[0])};
 }),
 
 listCallHistory: defineAction({
-description: "按会话返回通话记录（倒序，含响铃中的通话，供被叫方轮询来电）；访客凭本对话令牌、客服凭登录会话",
+description: "按会话返回通话记录（响铃/通话中优先、其余倒序，最多 100 条，total/truncated 明示；供被叫方轮询来电）；访客凭本对话令牌、客服凭登录会话",
 request: z.object({
 sessionToken: sessionTokenField,
 visitorToken: visitorTokenField,
 conversationId: z.number().int().positive(),
 }),
-response: z.object({ items: z.array(callOut)}),
+response: z.object({ items: z.array(callOut),
+total: z.number().default(0), truncated: z.boolean().default(false),
+limit: z.number().default(100)}),
 async handler(ctx, args) {
 const db = ctx.db<typeof schema>();
 const conv = (await db.select({ id: schema.conversations.id }).from(schema.conversations)
@@ -15079,10 +15699,17 @@ await requireVisitorToken(ctx, args.conversationId, args.visitorToken);
 } else {
 await requireAuth(ctx, args.sessionToken);
 }
+/* v2.9.6：响铃/通话中优先——此前纯倒序 100 条，历史通话刷满后
+   更早的响铃通话被挤出窗口，被叫方轮询不到来电。 */
+const LIMIT = 100;
+const total = Number((await db.select({ n: sql<number>`count(*)` })
+.from(schema.callSessions)
+.where(eq(schema.callSessions.conversationId, args.conversationId)))[0]?.n ?? 0);
 const rows = await db.select().from(schema.callSessions)
 .where(eq(schema.callSessions.conversationId, args.conversationId))
-.orderBy(desc(schema.callSessions.id)).limit(100);
-return { items: rows.map(callToOut)};
+.orderBy(sql`case when ${schema.callSessions.status} in ('ringing', 'accepted') then 0 else 1 end`,
+desc(schema.callSessions.id)).limit(LIMIT);
+return { items: rows.map(callToOut), total, truncated: total > rows.length, limit: LIMIT};
 },
 }),
 
@@ -15156,13 +15783,15 @@ return { transfer: chatTransferToOut(row) };
 }),
 
 listChatTransfers: defineAction({
-description: "按会话返回转账/红包记录（倒序）；读取时把超过 24 小时未领取的置为已过期并追加退回系统消息",
+description: "按会话返回转账/红包记录（待付款/待领取/待打款优先、其余倒序，最多 100 条，total/truncated 明示）；读取时把超过 24 小时未领取的置为已过期并追加退回系统消息",
 request: z.object({
 sessionToken: sessionTokenField,
 visitorToken: visitorTokenField,
 conversationId: z.number().int().positive(),
 }),
-response: z.object({ items: z.array(chatTransferOut)}),
+response: z.object({ items: z.array(chatTransferOut),
+total: z.number().default(0), truncated: z.boolean().default(false),
+limit: z.number().default(100)}),
 async handler(ctx, args) {
 // 转账记录含金额与双方姓名：客服凭登录会话、访客凭本对话令牌，
 // 不再凭 conversationId 裸读。
@@ -15172,20 +15801,33 @@ await requireVisitorToken(ctx, args.conversationId, args.visitorToken);
 await requireAuth(ctx, args.sessionToken);
 }
 const db = ctx.db<typeof schema>();
-let rows = await db.select().from(schema.chatTransfers)
-.where(eq(schema.chatTransfers.conversationId, args.conversationId))
-.orderBy(desc(schema.chatTransfers.id)).limit(100);
+/* v2.9.4：过期扫描与显示窗口分离——此前只过期最近 100 条，
+   更早的待领取/待付款转账被新记录挤出窗口后永不过期退回。 */
+const expirable = await db.select().from(schema.chatTransfers)
+.where(and(eq(schema.chatTransfers.conversationId, args.conversationId),
+  inArray(schema.chatTransfers.status, ["pending", "awaiting_payment"]),
+  lt(schema.chatTransfers.createdAt, new Date(Date.now() - TRANSFER_EXPIRE_MS))));
 let changed = false;
-for (const row of rows) {
+for (const row of expirable) {
 if (await expireChatTransferIfNeeded(ctx, row)) changed = true;
 }
-if (changed) {
-rows = await db.select().from(schema.chatTransfers)
+/* v2.9.6：未完结（待付款/待领取/待打款）优先——此前纯倒序 100 条，
+   历史记录刷满后更早待领取/待确认收款/待打款被挤出窗口无从处理。 */
+const LIMIT = 100;
+const fetchRows = () => db.select().from(schema.chatTransfers)
 .where(eq(schema.chatTransfers.conversationId, args.conversationId))
-.orderBy(desc(schema.chatTransfers.id)).limit(100);
+.orderBy(sql`case when ${schema.chatTransfers.status} in ('awaiting_payment', 'pending', 'claimed') then 0 else 1 end`,
+desc(schema.chatTransfers.id)).limit(LIMIT);
+let rows = await fetchRows();
+if (changed) {
+rows = await fetchRows();
 ctx.invalidateQueries();
 }
-return { items: rows.map(chatTransferToOut)};
+const total = Number((await db.select({ n: sql<number>`count(*)` })
+.from(schema.chatTransfers)
+.where(eq(schema.chatTransfers.conversationId, args.conversationId)))[0]?.n ?? rows.length);
+return { items: rows.map(chatTransferToOut), total,
+truncated: total > rows.length, limit: LIMIT};
 },
 }),
 
@@ -15199,6 +15841,10 @@ claimerRole: z.enum(["visitor", "agent"]).optional(),
 }),
 response: z.object({ transfer: chatTransferOut}),
 async handler(ctx, args) {
+/* v2.9.6：红包转账为专业版（funds）——降档后存量待领取此前仍可领取
+   并生成待打款账本，而打款被档位拦截致资金悬空；现领取同口径拦截，
+   未领取到期自动退回、发起人退回（returnChatTransfer）不拦。 */
+await requirePro(ctx, "funds");
 const db = ctx.db<typeof schema>();
 const row = (await db.select().from(schema.chatTransfers)
 .where(eq(schema.chatTransfers.id, args.transferId)))[0];
@@ -15440,7 +16086,7 @@ sessionToken: sessionTokenField,
 status: z.enum(["paid", "refunded", "partially_refunded", "deducted"]).optional(),
 search: z.string().trim().max(80).default(""),
 }),
-response: z.object({ items: z.array(transactionOut)}),
+response: z.object({ items: z.array(transactionOut), total: z.number().default(0), truncated: z.boolean().default(false), limit: z.number().default(500)}),
 async handler(ctx, args) {
 await requireAuth(ctx, args.sessionToken);
 const db = ctx.db<typeof schema>();
@@ -15456,8 +16102,13 @@ OR lower(${schema.transactions.productName}) LIKE ${`%${kw}%`} ESCAPE '\\')`] : 
 ];
 const items = await db.select().from(schema.transactions)
 .where(conds.length ? and(...conds) : undefined)
-.orderBy(desc(schema.transactions.id)).limit(500);
-return { items: items.map(transactionToOut)};
+/* v3.0.1 可退优先：此前纯倒序 500 笔，近期已退款/已扣款刷满后
+   更早已支付/部分退款订单被挤出窗口，售后下拉无从选单建单。 */
+.orderBy(sql`case when ${schema.transactions.status} in ('paid', 'partially_refunded') then 0 else 1 end`,
+desc(schema.transactions.id)).limit(500);
+const total = Number((await db.select({ n: sql<number>`COUNT(*)` }).from(schema.transactions)
+.where(conds.length ? and(...conds) : undefined))[0]?.n ?? 0);
+return { items: items.map(transactionToOut), total, truncated: total > items.length, limit: 500};
 },
 }),
 
@@ -15520,8 +16171,9 @@ const outcome = withSyncTransaction(ctx, (tx) => {
   const order = tx.select().from(schema.transactions)
     .where(eq(schema.transactions.id, args.transactionId)).all()[0];
   if (!order) throw new Error("订单不存在");
+  /* v2.9.3 去 500 截断：靠后售后单不计入已用额度会超退/超扣 */
   const existing = tx.select().from(schema.afterSales)
-    .where(eq(schema.afterSales.transactionId, args.transactionId)).limit(500).all();
+    .where(eq(schema.afterSales.transactionId, args.transactionId)).all();
   const used = existing
     .filter((r) => r.status !== "failed")
     .reduce((a, r) => a + r.amountCents, 0);
@@ -15672,7 +16324,7 @@ transactionId: z.number().int().positive().optional(),
 from: z.string().max(40).default(""),
 to: z.string().max(40).default(""),
 }),
-response: z.object({ items: z.array(afterSaleOut)}),
+response: z.object({ items: z.array(afterSaleOut), total: z.number().default(0), truncated: z.boolean().default(false), limit: z.number().default(500)}),
 async handler(ctx, args) {
 await requireAuth(ctx, args.sessionToken);
 const fromMs = parseTimeFilter(args.from, "开始");
@@ -15685,10 +16337,15 @@ const conds = [
 ...(fromMs != null ? [sql`${schema.afterSales.createdAt} >= ${fromMs}`] : []),
 ...(toMs != null ? [sql`${schema.afterSales.createdAt} <= ${toMs}`] : []),
 ];
+/* v3.0.0 待处理/处理中优先：此前纯倒序 500 张，近期已完成
+   刷满后更早待打款售后单被挤出窗口、无从打款/凭证确认。 */
 const items = await db.select().from(schema.afterSales)
 .where(conds.length ? and(...conds) : undefined)
-.orderBy(desc(schema.afterSales.id)).limit(500);
-return { items: items.map(afterSaleToOut)};
+.orderBy(sql`case when ${schema.afterSales.status} in ('pending', 'processing') then 0 else 1 end`,
+desc(schema.afterSales.id)).limit(500);
+const total = Number((await db.select({ n: sql<number>`COUNT(*)` }).from(schema.afterSales)
+.where(conds.length ? and(...conds) : undefined))[0]?.n ?? 0);
+return { items: items.map(afterSaleToOut), total, truncated: total > items.length, limit: 500};
 },
 }),
 
@@ -15701,7 +16358,7 @@ refType: z.enum(["transfer", "redpacket", "refund", "deduction"]).optional(),
 from: z.string().max(40).default(""),
 to: z.string().max(40).default(""),
 }),
-response: z.object({ items: z.array(ledgerOut)}),
+response: z.object({ items: z.array(ledgerOut), total: z.number().default(0), truncated: z.boolean().default(false), limit: z.number().default(1000)}),
 async handler(ctx, args) {
 await requireAuth(ctx, args.sessionToken);
 const fromMs = parseTimeFilter(args.from, "开始");
@@ -15713,10 +16370,15 @@ const conds = [
 ...(fromMs != null ? [sql`${schema.ledger.createdAt} >= ${fromMs}`] : []),
 ...(toMs != null ? [sql`${schema.ledger.createdAt} <= ${toMs}`] : []),
 ];
+/* v3.0.0 待处理/处理中优先：此前纯倒序 1000 条，近期已完成
+   刷满后更早待处理/处理中账本被挤出窗口、核对无从下手。 */
 const items = await db.select().from(schema.ledger)
 .where(conds.length ? and(...conds) : undefined)
-.orderBy(desc(schema.ledger.id)).limit(1000);
-return { items: items.map(ledgerToOut)};
+.orderBy(sql`case when ${schema.ledger.status} in ('pending', 'processing') then 0 else 1 end`,
+desc(schema.ledger.id)).limit(1000);
+const total = Number((await db.select({ n: sql<number>`COUNT(*)` }).from(schema.ledger)
+.where(conds.length ? and(...conds) : undefined))[0]?.n ?? 0);
+return { items: items.map(ledgerToOut), total, truncated: total > items.length, limit: 1000};
 },
 }),
 

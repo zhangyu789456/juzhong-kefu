@@ -21,7 +21,7 @@ const pkg = JSON.parse(read("package.json"));
 const CUR = pkg.version; // v2.8.7 起当前版本以 package.json 为准
 
 /* ---- 版本一致 ---- */
-check("package.json 版本为当前版本", /^2\.\d+\.\d+$/.test(pkg.version), pkg.version);
+check("package.json 版本为当前版本", /^\d+\.\d+\.\d+$/.test(pkg.version), pkg.version);
 check("update-core 版本与 package.json 一致",
   read("server/src/update-core.ts").includes(`CURRENT_VERSION = "${CUR}"`));
 check("官网无陈旧版本号", !site.includes("v2.8.5") && !site.includes("v2.8.6") && !site.includes("v2.8<em>.1"));

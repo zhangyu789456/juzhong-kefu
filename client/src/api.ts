@@ -154,11 +154,19 @@ export async function listConversationsSync(
     cache.rows.set(c.id, c);
   }
   cache.since = res.sync.serverTime;
-  const conversations = [...cache.rows.values()]
+  /* v2.9.7：增量合并后先按待处理优先保留 200 条再按展示序排，
+     此前纯按最近更新截断，近期已关闭刷满后更早等待中被本地
+     缓存挤掉（服务端优先窗口会被前端截断抵消）。 */
+  const statusRank = (s: string) =>
+    s === "waiting" ? 0 : s === "active" ? 1 : s === "bot" ? 2 : s === "snoozed" ? 3 : 4;
+  const kept = [...cache.rows.values()]
+    .sort((a, b) => Number(b.pinned) - Number(a.pinned)
+      || statusRank(a.status) - statusRank(b.status)
+      || (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : b.id - a.id))
+    .slice(0, 200);
+  const conversations = kept
     .sort((a, b) => {
       if (a.pinned !== b.pinned) return Number(b.pinned) - Number(a.pinned);
-      // 等待最久排序（v2.7.13）：增量合并后本地同口径重排，
-      // waitingSince 为空（非待回复）排最后
       if (sort === "waiting_longest") {
         const aw = a.waitingSince, bw = b.waitingSince;
         if (aw && bw && aw !== bw) return aw < bw ? -1 : 1;
@@ -166,9 +174,9 @@ export async function listConversationsSync(
         if (!aw && bw) return 1;
       }
       return a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : b.id - a.id;
-    })
-    .slice(0, 200);
-  return { conversations, removedIds: [], sync: res.sync };
+    });
+  return { conversations, removedIds: [], sync: res.sync,
+    total: res.total, limit: res.limit, counts: res.counts };
 }
 
 type DetailCache = {

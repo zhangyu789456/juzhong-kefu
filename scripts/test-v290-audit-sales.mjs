@@ -16,7 +16,7 @@ const check = (name, cond, extra = "") => {
   if (cond) { pass++; console.log("  ✓", name); }
   else { fail++; console.log("  ✗", name, String(extra).slice(0, 300)); }
 };
-check("版本 2.9.0 三处一致", CUR === "2.9.0"
+check("版本三处一致", CUR >= "2.9.0"
   && read("server/src/update-core.ts").includes(`CURRENT_VERSION = "${CUR}"`)
   && read("website/index.html").includes(`v${CUR}`)
   && read("README.md").includes(`## v${CUR} 发布说明`));
