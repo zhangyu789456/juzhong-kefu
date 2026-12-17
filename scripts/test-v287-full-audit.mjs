@@ -18,12 +18,12 @@ const check = (name, cond, extra = "") => {
 };
 
 /* ---- 版本一致（静态） ---- */
-check("当前版本为 2.8.7", CUR === "2.8.7", CUR);
+check("当前版本不低于 2.8.7", CUR >= "2.8.7", CUR);
 check("update-core 与 package.json 一致",
   read("server/src/update-core.ts").includes(`CURRENT_VERSION = "${CUR}"`));
 check("官网当前版本多处一致且无上一版残留",
   (read("website/index.html").match(new RegExp("v" + CUR.replace(/\./g, "\\."), "g")) || []).length >= 4
-  && !read("website/index.html").includes("v2.8.6"));
+  && !read("website/index.html").includes("v2.8.7"));
 check("README 当前版本与发布说明",
   read("README.md").includes(`当前版本：**v${CUR}**`)
   && read("README.md").includes(`## v${CUR} 发布说明`));

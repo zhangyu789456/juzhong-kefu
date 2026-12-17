@@ -53,7 +53,7 @@ import {
 } from "node:fs";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { createGzip, createGunzip } from "node:zlib";
-import { Actions, drainSearchIndexDb } from "./actions";
+import { Actions, drainSearchIndexDb, runRetentionCleanup } from "./actions";
 import { updateHandlers } from "./privileged";
 import { createPrivilegedExecutor, type Ctx, type PrivilegedContract } from "./sdk";
 import { CURRENT_VERSION } from "./update-core";
@@ -773,6 +773,14 @@ function pruneExpiredAuthRows() {
 }
 setTimeout(pruneExpiredAuthRows, 1000).unref?.();
 setInterval(pruneExpiredAuthRows, 3600000).unref?.();
+/* v2.8.8 数据保留：按设置 conversationRetentionDays /
+   attachmentRetentionDays 每小时清理（0=永久保留默认不删）；
+   与过期行清理同节奏，失败下轮再试不影响服务。 */
+function pruneRetention() {
+  void runRetentionCleanup(makeCtx(undefined)).catch(() => { /* 下轮再试 */ });
+}
+setTimeout(pruneRetention, 5000).unref?.();
+setInterval(pruneRetention, 3600000).unref?.();
 
 function clientIp(req: Request, server: any): string {
   const peer: string = server?.requestIP?.(req)?.address ?? "";

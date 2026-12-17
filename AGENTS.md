@@ -91,3 +91,5 @@
 - 官网密度/帮助 FAQ（v2.8.6）：官网首页顺序固定为定位→渠道→AI→工作台→多端→数据→功能矩阵→上手→FAQ→CTA（案例区在上手前），功能文案只写已实现能力、未接通如实标注（微信客服接口先行、macOS 打包中、iOS 待上架、在线支付未开通）；帮助分类含「授权与售后」8 篇覆盖授权域名/坐席满/试用到期/续费/备份主密钥/AI 额度 6 类，改售卖口径同步 `docs/售后支持与常见问题.md` 与官网 HELP/FAQS。改口径跑 `scripts/test-v286-website-help.mjs`。管理端登录页未动；微信/QQ 登录与在线支付未配置状态不变。
 
 - 全量验收审计（v2.8.7）：`scripts/` 全部回归脚本逐个实跑（36 个，含新增 `test-v287-full-audit.mjs` 本地接口全流程：鉴权/访客/转人工/接待/关闭评分重开/工单认领/知识库/统计搜索/设置话术/通知发布下线/IDOR/畸形请求/重启持久化）；过期版本断言统一改为读 `package.json` 当前版本（CUR），升版只改 package.json+update-core+官网+README+版本清单首条，不再逐脚本改版本号。真缺陷修复：系统通知前端下线入口（AccountStatusCard 发布面板列人工通知+下线，派生通知不下线）。管理端登录页未动；微信/QQ 登录与在线支付未配置状态不变。
+
+- 保留策略/打码（v2.8.8）：settings.sensitiveMode=confirm|mask（默认 confirm 原口径；mask 时访客/客服/宏回复命中词落库前替换 ***、不弹确认、日志 action=masked）；settings.conversationRetentionDays/attachmentRetentionDays（0=永久默认）经 runRetentionCleanup 每小时清理（runner 定时+管理员 cleanupExpiredData 手动），只清已结束超期对话（含 chat_transfers/call_sessions 跳过保账、工单解除关联、visitor_tokens 保留防枚举）与聊天图片附件（/blobs/chat-images/ 删文件留占位，头像/知识库图不在范围），单轮限量 200/500。改名同步含 trigger_rules.actions 里 assign_agent.agent。旧客户端保存不带三字段保留原值。改口径跑 `scripts/test-v288-retention-mask.mjs`。管理端登录页未动；微信/QQ 登录与在线支付未配置状态不变。

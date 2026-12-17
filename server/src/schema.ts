@@ -340,7 +340,7 @@ export const sensitiveLogs = sqliteTable("sensitive_logs", {
   messageId: integer("message_id").notNull().default(0),
   sender: text("sender", { enum: ["visitor", "agent"] }).notNull().default("visitor"),
   word: text("word").notNull(),
-  action: text("action", { enum: ["flagged", "warned", "confirmed_send"] }).notNull().default("flagged"),
+  action: text("action", { enum: ["flagged", "warned", "confirmed_send", "masked"] }).notNull().default("flagged"),
   operator: text("operator").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });

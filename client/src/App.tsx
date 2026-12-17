@@ -13257,6 +13257,9 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         translationWebhookUrl: s.translationWebhookUrl,
         translationWebhookToken: isForm && s.translationWebhookToken ? "•" : "",
         intentAutoTag: s.intentAutoTag,
+        sensitiveMode: s.sensitiveMode,
+        conversationRetentionDays: s.conversationRetentionDays,
+        attachmentRetentionDays: s.attachmentRetentionDays,
         accountStatus: s.accountStatus, notifyVisit: s.notifyVisit, notifyMessage: s.notifyMessage,
         soundReminder: s.soundReminder,
         quickButtons: isForm ? parsedQuick(quick) : s.quickButtons,
@@ -13307,6 +13310,9 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         next.translationConfigured = settings.translationConfigured;
         next.translationWebhookToken = "";
         next.aiMode = settings.aiMode; next.intentAutoTag = settings.intentAutoTag;
+        next.sensitiveMode = settings.sensitiveMode;
+        next.conversationRetentionDays = settings.conversationRetentionDays;
+        next.attachmentRetentionDays = settings.attachmentRetentionDays;
         next.accountStatus = settings.accountStatus;
         next.notifyVisit = settings.notifyVisit; next.notifyMessage = settings.notifyMessage;
         next.soundReminder = settings.soundReminder;
@@ -13435,6 +13441,9 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         payload.translationWebhookUrl = form.translationWebhookUrl;
         payload.translationWebhookToken = form.translationWebhookToken;
         payload.aiMode = form.aiMode; payload.intentAutoTag = form.intentAutoTag;
+        payload.sensitiveMode = form.sensitiveMode;
+        payload.conversationRetentionDays = form.conversationRetentionDays;
+        payload.attachmentRetentionDays = form.attachmentRetentionDays;
         payload.quickButtons = parsedQuick(quickText);
         payload.accountStatus = form.accountStatus;
         payload.notifyVisit = form.notifyVisit; payload.notifyMessage = form.notifyMessage;
@@ -13517,6 +13526,10 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
     if (group === "basic") {
       if (!form.brandName.trim()) { toast("客服名称不能为空"); return; }
       if (!form.aiName.trim()) { toast("AI 客服名字不能为空"); return; }
+      if (![form.conversationRetentionDays, form.attachmentRetentionDays]
+        .every((d) => Number.isInteger(d) && d >= 0 && d <= 3650)) {
+        toast("保留天数需为 0–3650 的整数（0=永久保留）"); return;
+      }
       if (form.translationWebhookUrl.trim()
         && !form.translationWebhookUrl.trim().startsWith("https://")) {
         toast("翻译 Webhook 请填写公网 https 地址（或留空表示未配置，消息按原文显示）"); return;
@@ -13744,6 +13757,41 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
             onChange={(e) => setForm({ ...form, intentAutoTag: e.target.checked })} />
           访客意图自动打标（访客消息命中退款/物流/发票等关键词时，会话自动加「意图:退款」等标签，可在列表按标签筛选）
         </label>
+        <Field label="敏感词处理模式">
+          <select aria-label="敏感词处理模式" className={inputCls} value={form.sensitiveMode}
+            onChange={(e) => setForm({ ...form, sensitiveMode: e.target.value as Settings["sensitiveMode"] })}>
+            <option value="confirm">提醒确认（访客命中标红、客服命中弹确认可坚持发送）</option>
+            <option value="mask">打码发送（命中词替换为 *** 后发送，不再弹确认，命中仍记日志）</option>
+          </select>
+        </Field>
+        <div className="flex flex-wrap items-end gap-3">
+          <div className="w-44">
+            <Field label="对话保持期（天）">
+              <input aria-label="对话保持期天数" type="number" min={0} max={3650} className={inputCls}
+                value={form.conversationRetentionDays}
+                onChange={(e) => setForm({ ...form, conversationRetentionDays: Math.max(0, Math.min(3650, Math.floor(Number(e.target.value) || 0))) })} />
+            </Field>
+          </div>
+          <div className="w-44">
+            <Field label="附件保留期（天）">
+              <input aria-label="附件保留期天数" type="number" min={0} max={3650} className={inputCls}
+                value={form.attachmentRetentionDays}
+                onChange={(e) => setForm({ ...form, attachmentRetentionDays: Math.max(0, Math.min(3650, Math.floor(Number(e.target.value) || 0))) })} />
+            </Field>
+          </div>
+          <button type="button" className={ghostCls}
+            onClick={() => {
+              void api.cleanupExpiredData({})
+                .then((r) => toast(`清理完成：附件 ${r.attachmentsRemoved} 个、对话 ${r.conversationsRemoved} 条${r.conversationsSkipped ? `，含转账/通话跳过 ${r.conversationsSkipped} 条` : ""}`))
+                .catch((e) => toast(e instanceof Error && e.message ? e.message : "清理失败"));
+            }}>
+            立即按保留策略清理
+          </button>
+        </div>
+        <p className="text-xs leading-relaxed text-[var(--dim)]">
+          0=永久保留（默认）。对话保持期只清理已结束且超期未更新的对话（含聊天转账或通话记录的跳过保账，关联工单保留）；
+          附件保留期只清理聊天图片文件，消息留占位，头像与知识库图片不受影响。保存后每小时自动清理，也可点上方按钮立即执行（按已保存的设置）。
+        </p>
         <Field label="账号状态（工作台顶部状态条）">
           <select aria-label="账号状态" className={inputCls} value={form.accountStatus}
             onChange={(e) => setForm({ ...form, accountStatus: e.target.value as Settings["accountStatus"] })}>

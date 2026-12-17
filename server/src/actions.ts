@@ -220,6 +220,19 @@ const settingsSchema = z.object({
      「意图:退款」等标签（见 INTENT_RULES）；旧 settings 无此字段默认开，
      saveSettings 旧客户端不带时保留原值。 */
   intentAutoTag: z.boolean().default(true),
+  /* 敏感词处理模式（v2.8.8）：confirm=原口径（访客命中标红提醒、
+     客服命中弹确认后可坚持发送）；mask=打码模式，命中词在落库前
+     替换为 ***（访客/客服/宏回复一致），不再弹确认，命中仍记日志
+     与消息标记可追溯。旧 settings 无此字段默认 confirm 行为不变。 */
+  sensitiveMode: z.enum(["confirm", "mask"]).default("confirm"),
+  /* 数据保留（v2.8.8）：0=永久保留（默认，行为与旧版一致）。
+     conversationRetentionDays>0：已结束且超过该天数未更新的对话
+     每小时自动清理（消息/事件/内部备注等一并删，含聊天转账或
+     通话记录的对话跳过保账，关联工单保留并解除关联）。
+     attachmentRetentionDays>0：超过该天数的聊天图片附件删除文件，
+     消息留「已按保留策略清理」占位；头像/知识库图片不在范围内。 */
+  conversationRetentionDays: z.number().int().min(0).max(3650).default(0),
+  attachmentRetentionDays: z.number().int().min(0).max(3650).default(0),
   /* 设置修订号（v2.7.4 乐观并发）：saveSettings 每次成功保存 +1，
      客户端保存时带回读到的修订号，与服务端不一致说明期间有人改过
      设置，拒绝整包覆盖（409）让客户端刷新重填；旧客户端不带此
@@ -411,6 +424,9 @@ const defaultSettings: Settings = {
   widgetColor: "#2563eb",
   embed: { style: "circle", position: "bottom-right", color: "", label: "在线客服", offsetX: 20, offsetY: 20, proactiveDelaySec: 30, proactiveText: "您好，有什么可以帮您？", allowedOrigins: [] },
   intentAutoTag: true,
+  sensitiveMode: "confirm",
+  conversationRetentionDays: 0,
+  attachmentRetentionDays: 0,
   settingsRevision: 0,
   quickButtons: ["怎么退款？", "查一下物流", "转人工客服"],
   channels: (["网站", "公众号", "小程序", "APP", "对话链接"] as const).map((name) => ({
@@ -3024,10 +3040,39 @@ function matchSensitiveWords(words: SensitiveWordRow[], text: string): Sensitive
 function findSensitiveHits(bodies: string[], words: SensitiveWordRow[] = SENSITIVE_WORDS.map((w) => ({ word: w, category: "内置" }))): string[] {
   return matchSensitiveWords(words, bodies.join("\n")).map((w) => w.word);
 }
-/* 敏感词命中写日志：每个命中词一条；flagged=访客消息命中提醒，confirmed_send=客服确认坚持发送 */
+/* v2.8.8 打码：命中词（大小写不敏感、长词优先防短词先替换截断）
+   全部替换为 ***。只改落库/下发文本，命中词本身仍进日志追溯。 */
+function maskSensitiveText(text: string, hits: SensitiveWordRow[]): string {
+  let out = text;
+  for (const h of [...hits].sort((a, b) => b.word.length - a.word.length)) {
+    if (!h.word) continue;
+    // 大小写不敏感逐段替换，不拼正则（词里含正则符号也不误伤）
+    const lowerOut = out.toLowerCase(), lowerWord = h.word.toLowerCase();
+    let rebuilt = "", from = 0;
+    for (;;) {
+      const at = lowerOut.indexOf(lowerWord, from);
+      if (at < 0) { rebuilt += out.slice(from); break; }
+      rebuilt += out.slice(from, at) + "***";
+      from = at + h.word.length;
+    }
+    out = rebuilt;
+  }
+  return out;
+}
+function maskSensitiveValue<T>(value: T, hits: SensitiveWordRow[]): T {
+  if (typeof value === "string") return maskSensitiveText(value, hits) as T;
+  if (Array.isArray(value)) return value.map((v) => maskSensitiveValue(v, hits)) as T;
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+      .map(([k, v]) => [k, maskSensitiveValue(v, hits)])) as T;
+  }
+  return value;
+}
+/* 敏感词命中写日志：每个命中词一条；flagged=访客消息命中提醒，
+   confirmed_send=客服确认坚持发送，masked=打码模式已打码发送 */
 async function logSensitiveHits(ctx: Ctx, conversationId: number, messageId: number,
   sender: "visitor" | "agent", hits: SensitiveWordRow[],
-  action: "flagged" | "confirmed_send", operator = ""): Promise<void> {
+  action: "flagged" | "confirmed_send" | "masked", operator = ""): Promise<void> {
   if (!hits.length) return;
   const db = ctx.db<typeof schema>();
   for (const h of hits) {
@@ -3035,6 +3080,94 @@ async function logSensitiveHits(ctx: Ctx, conversationId: number, messageId: num
       conversationId, messageId, sender, word: h.word, action, operator,
     });
   }
+}
+
+/* ---- 数据保留清理（v2.8.8）----
+   设置 conversationRetentionDays / attachmentRetentionDays，0=永久
+   保留（默认不删任何数据）。runner 每小时调用，管理员也可经
+   cleanupExpiredData 手动立即执行。单轮限量（附件 500/对话 200），
+   存量再多也分轮清完不长占写锁。
+   附件：只清聊天图片（/blobs/chat-images/），删文件、消息留占位；
+   头像/知识库图片是配置资产不在范围。表情（sticker:）无文件不清。
+   对话：只清已结束且超期未更新的；含聊天转账/通话记录的跳过
+   （资金与通话历史保账，计数回告不静默）；关联工单保留、解除
+   关联；访客令牌行按防枚举口径保留（同 runner 过期清理口径）。 */
+function blobKeyOf(imageUrl: string): string {
+  if (!imageUrl.startsWith("/blobs/")) return "";
+  try {
+    return decodeURIComponent(imageUrl.slice("/blobs/".length).split("?")[0] ?? "");
+  } catch { return ""; }
+}
+export async function runRetentionCleanup(ctx: Ctx): Promise<{
+  attachmentsRemoved: number; conversationsRemoved: number;
+  conversationsSkipped: number;
+}> {
+  const settings = await loadSettings(ctx);
+  const db = ctx.db<typeof schema>();
+  const now = Date.now();
+  let attachmentsRemoved = 0, conversationsRemoved = 0, conversationsSkipped = 0;
+  if (settings.attachmentRetentionDays > 0) {
+    const cutoff = new Date(now - settings.attachmentRetentionDays * 86400000);
+    const rows = await db.select({ id: schema.messages.id, imageUrl: schema.messages.imageUrl })
+      .from(schema.messages)
+      .where(and(eq(schema.messages.kind, "image"),
+        sql`${schema.messages.imageUrl} LIKE '/blobs/chat-images/%'`,
+        lt(schema.messages.createdAt, cutoff)))
+      .limit(500);
+    for (const row of rows) {
+      const key = blobKeyOf(row.imageUrl);
+      if (key) { try { await ctx.blobs.delete(key); } catch { /* 文件已缺失照常清占位 */ } }
+      await db.update(schema.messages).set({
+        kind: "text", imageUrl: "", body: "[图片已按附件保留策略清理]",
+      }).where(eq(schema.messages.id, row.id));
+      attachmentsRemoved++;
+    }
+  }
+  if (settings.conversationRetentionDays > 0) {
+    const cutoff = new Date(now - settings.conversationRetentionDays * 86400000);
+    const rows = await db.select({ id: schema.conversations.id })
+      .from(schema.conversations)
+      .where(and(eq(schema.conversations.status, "closed"),
+        lt(schema.conversations.updatedAt, cutoff)))
+      .limit(200);
+    for (const { id } of rows) {
+      const [transfers, calls] = await Promise.all([
+        db.select({ id: schema.chatTransfers.id }).from(schema.chatTransfers)
+          .where(eq(schema.chatTransfers.conversationId, id)).limit(1),
+        db.select({ id: schema.callSessions.id }).from(schema.callSessions)
+          .where(eq(schema.callSessions.conversationId, id)).limit(1),
+      ]);
+      if (transfers.length || calls.length) { conversationsSkipped++; continue; }
+      const imgs = await db.select({ imageUrl: schema.messages.imageUrl })
+        .from(schema.messages)
+        .where(and(eq(schema.messages.conversationId, id),
+          sql`${schema.messages.imageUrl} LIKE '/blobs/chat-images/%'`));
+      for (const img of imgs) {
+        const key = blobKeyOf(img.imageUrl);
+        if (key) { try { await ctx.blobs.delete(key); } catch { /* 已缺失忽略 */ } }
+      }
+      await db.update(schema.tickets).set({ conversationId: null })
+        .where(eq(schema.tickets.conversationId, id));
+      await db.update(schema.visitorInvites).set({ conversationId: null })
+        .where(eq(schema.visitorInvites.conversationId, id));
+      await db.update(schema.unmatchedQuestions).set({ lastConversationId: null })
+        .where(eq(schema.unmatchedQuestions.lastConversationId, id));
+      // 通话信令按 call_id 关联、已有 7 天过期清理，不在此删
+      await db.delete(schema.messages).where(eq(schema.messages.conversationId, id));
+      await db.delete(schema.conversationEvents).where(eq(schema.conversationEvents.conversationId, id));
+      await db.delete(schema.internalNotes).where(eq(schema.internalNotes.conversationId, id));
+      await db.delete(schema.sensitiveLogs).where(eq(schema.sensitiveLogs.conversationId, id));
+      await db.delete(schema.triggerLogs).where(eq(schema.triggerLogs.conversationId, id));
+      await db.delete(schema.aiQuality).where(eq(schema.aiQuality.conversationId, id));
+      await db.delete(schema.qaSamples).where(eq(schema.qaSamples.conversationId, id));
+      await db.delete(schema.agentNotifications).where(eq(schema.agentNotifications.conversationId, id));
+      await db.delete(schema.transferRecords).where(eq(schema.transferRecords.conversationId, id));
+      await db.delete(schema.conversations).where(eq(schema.conversations.id, id));
+      conversationsRemoved++;
+    }
+  }
+  if (attachmentsRemoved || conversationsRemoved) ctx.invalidateQueries();
+  return { attachmentsRemoved, conversationsRemoved, conversationsSkipped };
 }
 
 /* ---- 会话关闭时尽力生成 AI 摘要与质检 ----
@@ -4328,6 +4461,12 @@ function assertCanAccept(s: Settings) {
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
 const CURRENT_VERSION_DATE = "2026-12-17";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "2.8.8", date: "2026-12-17",
+    notes: [
+      "触发器指派改名同步、附件保留策略、对话保持期配置与敏感词打码模式：成员改名时触发器 assign_agent 动作一并改到新名（此前触发器仍指派旧名、坐席校验必拒静默失效，历史执行日志保留原名）；设置新增对话保持期与附件保留期（天，0=永久保留为默认），已结束超期对话每小时自动清理（含聊天转账/通话记录的跳过保账、关联工单保留解除关联），超期聊天图片删文件留占位（头像/知识库图片不受影响），管理员可立即手动清理并看计数；敏感词新增打码模式（设置切换，默认提醒确认不变），打码模式下访客/客服/宏回复命中词落库前替换为 *** 不再弹确认，命中仍记日志与消息标记。旧客户端保存设置不带新字段保留原值。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
   {
     version: "2.8.7", date: "2026-12-17",
     notes: [
@@ -6482,7 +6621,7 @@ export const Actions = {
   }),
 
   updateAccount: defineAction({
-    description: "管理员修改成员姓名/角色/手机号/邮箱；改名同步 agentName、会话接待人、工单负责人、坐席与技能组成员等当前归属（历史事件保留原名）；至少保留一个启用的管理员",
+    description: "管理员修改成员姓名/角色/手机号/邮箱；改名同步 agentName、会话接待人、工单负责人、坐席与技能组成员、触发器指派客服等当前归属（历史事件保留原名）；至少保留一个启用的管理员",
     request: z.object({
       sessionToken: sessionTokenField,
       id: z.number().int().positive(),
@@ -6564,6 +6703,30 @@ export const Actions = {
           .where(inArray(schema.phrases.owner, oldNames));
         await db.update(schema.macros).set({ assignee: newName })
           .where(inArray(schema.macros.assignee, oldNames));
+        /* v2.8.8 触发器 assign_agent 改名同步：动作存 JSON，此前改名
+           后触发器仍指派旧名（坐席校验必拒、规则静默失效）。逐条
+           解析 actions，只改 assign_agent 的 agent 字段，其余原样；
+           坏 JSON 跳过不阻塞改名。历史执行日志保留当时原名。 */
+        for (const rule of await db.select().from(schema.triggerRules)) {
+          let acts: unknown;
+          try { acts = JSON.parse(rule.actions); } catch { continue; }
+          if (!Array.isArray(acts)) continue;
+          let changed = false;
+          const next = acts.map((a) => {
+            const act = a as Record<string, unknown>;
+            if (act?.type === "assign_agent" && typeof act.agent === "string"
+              && oldNames.includes(act.agent)) {
+              changed = true;
+              return { ...act, agent: newName };
+            }
+            return a;
+          });
+          if (changed) {
+            await db.update(schema.triggerRules)
+              .set({ actions: JSON.stringify(next), updatedAt: new Date() })
+              .where(eq(schema.triggerRules.id, rule.id));
+          }
+        }
         await db.update(schema.transferRecords).set({ fromAgent: newName })
           .where(and(eq(schema.transferRecords.status, "pending"),
             inArray(schema.transferRecords.fromAgent, oldNames)));
@@ -6963,6 +7126,10 @@ export const Actions = {
         workHours: workHoursSaveSchema.optional(),
         embed: embedSaveSchema.optional(),
         intentAutoTag: z.boolean().optional(),
+        // v2.8.8 敏感词模式/数据保留：旧客户端不带时保留原值
+        sensitiveMode: z.enum(["confirm", "mask"]).optional(),
+        conversationRetentionDays: z.number().int().min(0).max(3650).optional(),
+        attachmentRetentionDays: z.number().int().min(0).max(3650).optional(),
         // v2.8.0 多语言/翻译：旧客户端不带时保留原值，不被默认清空
         welcomeByLocale: z.partialRecord(visitorLocaleEnum, z.string().trim().max(300)).optional(),
         offlineByLocale: z.partialRecord(visitorLocaleEnum, z.string().trim().max(300)).optional(),
@@ -7018,6 +7185,9 @@ export const Actions = {
           allowedOrigins: args.settings.embed.allowedOrigins ?? prev.embed.allowedOrigins,
         } : prev.embed,
         intentAutoTag: args.settings.intentAutoTag ?? prev.intentAutoTag,
+        sensitiveMode: args.settings.sensitiveMode ?? prev.sensitiveMode,
+        conversationRetentionDays: args.settings.conversationRetentionDays ?? prev.conversationRetentionDays,
+        attachmentRetentionDays: args.settings.attachmentRetentionDays ?? prev.attachmentRetentionDays,
         hasWechatSecret: false,
         wechatAppSecret: args.settings.wechatAppSecret || prev.wechatAppSecret || "",
         hasQqAppKey: false,
@@ -7133,6 +7303,26 @@ export const Actions = {
     },
   }),
 
+
+  cleanupExpiredData: defineAction({
+    description: "管理员按数据保留设置立即清理：超期聊天图片附件删文件留占位、已结束超期对话整删（含转账/通话记录的跳过保账）；保留天数为 0（永久）时不删任何数据。平时每小时自动执行",
+    request: z.object({ sessionToken: sessionTokenField }),
+    response: z.object({
+      ok: z.boolean(), attachmentsRemoved: z.number(),
+      conversationsRemoved: z.number(), conversationsSkipped: z.number(),
+      conversationRetentionDays: z.number(), attachmentRetentionDays: z.number(),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const settings = await loadSettings(ctx);
+      const r = await runRetentionCleanup(ctx);
+      return {
+        ok: true, ...r,
+        conversationRetentionDays: settings.conversationRetentionDays,
+        attachmentRetentionDays: settings.attachmentRetentionDays,
+      };
+    },
+  }),
 
   /* ---- 授权（v2.1.0）：离线签名授权码，坐席/档位由授权决定 ---- */
   getLicence: defineAction({
@@ -8285,8 +8475,18 @@ export const Actions = {
       const rows = await db.select().from(schema.conversations).where(eq(schema.conversations.id, args.conversationId));
       const conv = rows[0];
       if (!conv) throw new Error("对话不存在");
-      const card = args.card ? normalizeCard(args.card) : undefined;
-      const bodyText = args.body || (card ? cardSummary(card) : "");
+      let card = args.card ? normalizeCard(args.card) : undefined;
+      let bodyText = args.body || (card ? cardSummary(card) : "");
+      /* v2.8.8 打码模式：命中词落库前打码，后续 AI/打标/工单也只
+         看到打码文本；confirm 模式保持原标红提醒口径。 */
+      const whSettings = await loadSettings(ctx);
+      const visitorHits = matchSensitiveWords(await loadSensitiveWords(ctx),
+        card ? `${bodyText}\n${cardContextText(card)}` : bodyText);
+      const visitorMasked = whSettings.sensitiveMode === "mask" && visitorHits.length > 0;
+      if (visitorMasked) {
+        bodyText = maskSensitiveText(bodyText, visitorHits);
+        if (card) card = maskSensitiveValue(card, visitorHits);
+      }
       const queryText = card
         ? `${bodyText}\n${cardContextText(card)}` : bodyText;
       // v2.7.4 幂等：同一 clientMessageId 已落库=重试，直接回当前状态
@@ -8301,16 +8501,15 @@ export const Actions = {
         undefined, "", undefined, "", quote,
         scopedClientMsgId("visitor", args.clientMessageId), card);
       // 访客消息命中敏感词：记到消息上（客服侧标红提醒）并写日志；提醒不打断访客
-      const visitorHits = matchSensitiveWords(await loadSensitiveWords(ctx), queryText);
       if (visitorHits.length) {
         await db.update(schema.messages)
           .set({ sensitiveHits: visitorHits.map((w) => w.word).join("、") })
           .where(eq(schema.messages.id, visitorMsgId));
-        await logSensitiveHits(ctx, conv.id, visitorMsgId, "visitor", visitorHits, "flagged");
+        await logSensitiveHits(ctx, conv.id, visitorMsgId, "visitor", visitorHits,
+          visitorMasked ? "masked" : "flagged");
       }
       /* 非工作时间（v2.2.0）：无人接待的会话留言自动转工单，不跑 AI/人工队列；
          已有客服接待中（active）的会话不受影响，照常对话。 */
-      const whSettings = await loadSettings(ctx);
       /* 意图自动打标（v2.6.0）：在所有状态分支（非工作时间/已结束重开/
          人工队列/AI 接待）之前统一打，首条消息与后续消息都覆盖；
          visitorStart 不带首问，访客首问必经 visitorSend。 */
@@ -8591,7 +8790,7 @@ export const Actions = {
   }),
 
   agentSend: defineAction({
-    description: "客服在工作台回复访客（自动接入对话）；已被他人接入时拒绝抢接，模拟失败时消息落库为未送达并写明原因；命中敏感词且未确认时不发送，返回 needConfirm 由客服确认后再发",
+    description: "客服在工作台回复访客（自动接入对话）；已被他人接入时拒绝抢接，模拟失败时消息落库为未送达并写明原因；命中敏感词且未确认时不发送，返回 needConfirm 由客服确认后再发（打码模式下命中词打码后直接发送）",
     request: z.object({
       sessionToken: sessionTokenField,
       conversationId: z.number().int().positive(), body: z.string().trim().max(2000).default(""),
@@ -8613,8 +8812,8 @@ export const Actions = {
       const rows = await db.select().from(schema.conversations).where(eq(schema.conversations.id, args.conversationId));
       const conv = rows[0];
       if (!conv) throw new Error("对话不存在");
-      const card = args.card ? normalizeCard(args.card) : undefined;
-      const bodyText = args.body || (card ? cardSummary(card) : "");
+      let card = args.card ? normalizeCard(args.card) : undefined;
+      let bodyText = args.body || (card ? cardSummary(card) : "");
       // v2.7.4 幂等：同一 clientMessageId 已落库=重试，回原送达结果
       const dupMsg = await findDuplicateMessage(ctx, conv.id, args.clientMessageId, "agent");
       if (dupMsg) {
@@ -8639,9 +8838,16 @@ export const Actions = {
       // 防冲突：已被另一位客服占用时拒绝发送（占用过期会先自动释放，不挡正常操作）
       await assertNotOccupiedByOther(ctx, conv, agentName);
       if (conv.status !== "active") assertCanAccept(await loadSettings(ctx));
-      // 敏感词发送前提醒：命中且未确认时不发送，返回命中词由客服决定改后重发或确认坚持发送
+      // 敏感词发送前提醒：命中且未确认时不发送，返回命中词由客服决定改后重发或确认坚持发送；
+      // v2.8.8 打码模式不弹确认，命中词打码后直接发送并记日志
       const agentHits = matchSensitiveWords(await loadSensitiveWords(ctx), card ? `${bodyText}\n${cardContextText(card)}` : bodyText);
-      if (agentHits.length && !args.confirmSensitive) {
+      const agentMasked = agentHits.length > 0
+        && (await loadSettings(ctx)).sensitiveMode === "mask";
+      if (agentMasked) {
+        bodyText = maskSensitiveText(bodyText, agentHits);
+        if (card) card = maskSensitiveValue(card, agentHits);
+      }
+      if (agentHits.length && !agentMasked && !args.confirmSensitive) {
         return { ok: false, delivered: false, failureReason: "", failureCategory: "none",
           failureLabel: "", failureHint: "", needConfirm: true, hits: agentHits.map((w) => w.word) };
       }
@@ -8655,7 +8861,8 @@ export const Actions = {
         "", undefined, agentHits.map((w) => w.word).join("、"), quote,
         scopedClientMsgId("agent", args.clientMessageId), card);
       // 确认坚持发送要记日志（命中词、发送人、时间可追溯）
-      if (agentHits.length) await logSensitiveHits(ctx, conv.id, sentMsgId, "agent", agentHits, "confirmed_send", agentName);
+      if (agentHits.length) await logSensitiveHits(ctx, conv.id, sentMsgId, "agent", agentHits,
+        agentMasked ? "masked" : "confirmed_send", agentName);
       const freshAccept = !conv.assignee;
       await touchActivity(ctx, agentName);
       /* v2.8.3 跨锁条件更新：批量关闭/转接接手走全局写锁，可在
@@ -12127,10 +12334,17 @@ export const Actions = {
       if (macro.setStatus === "active" && !macro.assignee && !conv.assignee) {
         throw new Error("宏要把会话改为接待中，但宏未指派客服且会话无人接待，请先在宏里指派客服");
       }
+      let macroReply = macro.replyBody;
+      let macroHits: SensitiveWordRow[] = [];
       if (macro.replyBody.trim()) {
-        const hits = matchSensitiveWords(await loadSensitiveWords(ctx), macro.replyBody);
-        if (hits.length) {
-          throw new Error(`宏回复命中敏感词（${hits.map((w) => w.word).join("、")}），已阻止发送，请管理员修改宏回复或敏感词库后重试`);
+        macroHits = matchSensitiveWords(await loadSensitiveWords(ctx), macro.replyBody);
+        if (macroHits.length) {
+          // v2.8.8 打码模式：宏回复打码后发送；confirm 模式维持阻止
+          if ((await loadSettings(ctx)).sensitiveMode === "mask") {
+            macroReply = maskSensitiveText(macro.replyBody, macroHits);
+          } else {
+            throw new Error(`宏回复命中敏感词（${macroHits.map((w) => w.word).join("、")}），已阻止发送，请管理员修改宏回复或敏感词库后重试`);
+          }
         }
       }
       await touchActivity(ctx, authUser.agentName);
@@ -12138,7 +12352,10 @@ export const Actions = {
       const patch: Partial<ConvRow> = { updatedAt: new Date() };
       // 1) 回复：以当前客服身份发送；已被他人接待时不抢接
       if (macro.replyBody.trim()) {
-        await addMessage(ctx, conv.id, "agent", macro.replyBody);
+        const macroMsgId = await addMessage(ctx, conv.id, "agent", macroReply,
+          undefined, "", undefined, macroHits.map((w) => w.word).join("、"));
+        if (macroHits.length) await logSensitiveHits(ctx, conv.id, macroMsgId,
+          "agent", macroHits, "masked", authUser.agentName);
         // 宏回复也是客服人工回复消息：关联工单记 SLA 首次响应（只记第一次）
         const linked = await db.select({ id: schema.tickets.id }).from(schema.tickets)
           .where(eq(schema.tickets.conversationId, conv.id)).limit(20);
@@ -12786,7 +13003,7 @@ export const Actions = {
       logs: z.array(z.object({
         id: z.number(), conversationId: z.number(), messageId: z.number(),
         sender: z.enum(["visitor", "agent"]), word: z.string(),
-        action: z.enum(["flagged", "warned", "confirmed_send"]), operator: z.string(), createdAt: z.string(),
+        action: z.enum(["flagged", "warned", "confirmed_send", "masked"]), operator: z.string(), createdAt: z.string(),
       })),
     }),
     async handler(ctx, args) {
