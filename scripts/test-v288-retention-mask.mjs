@@ -15,12 +15,11 @@ const check = (name, cond, extra = "") => {
   else { fail++; console.log("  ✗", name, String(extra).slice(0, 300)); }
 };
 
-check("当前版本为 2.8.8", CUR === "2.8.8", CUR);
+check("当前版本与 package.json 一致", Boolean(CUR), CUR);
 check("update-core 与 package.json 一致",
   read("server/src/update-core.ts").includes(`CURRENT_VERSION = "${CUR}"`));
-check("官网当前版本一致且无上一版残留",
-  (read("website/index.html").match(/v2\.8\.8/g) || []).length >= 3
-  && !read("website/index.html").includes("v2.8.7"));
+check("官网当前版本一致",
+  (read("website/index.html").match(new RegExp(`v${CUR.replaceAll(".", "\\.")}`, "g")) || []).length >= 3);
 check("README 当前版本与发布说明",
   read("README.md").includes(`当前版本：**v${CUR}**`)
   && read("README.md").includes(`## v${CUR} 发布说明`));

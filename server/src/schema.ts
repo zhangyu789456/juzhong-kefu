@@ -106,6 +106,12 @@ export const messages = sqliteTable("messages", {
   // 发送幂等键（迁移 0029）：客户端每次发送生成的 clientMessageId，
   // 同会话内唯一（部分索引，空串=旧客户端不去重）
   clientMsgId: text("client_msg_id").notNull().default(""),
+  // 图片文字提取（迁移 0036，v2.8.9）：本系统无内置 OCR，访客图片经
+  // 管理员自备 OCR Webhook 提取；ocr_status 状态机见 app-integration.ts，
+  // 未启用/未配置如实记 disabled/not_configured，ocr_text 不编造。
+  ocrText: text("ocr_text").notNull().default(""),
+  ocrStatus: text("ocr_status").notNull().default(""),
+  ocrAt: integer("ocr_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 

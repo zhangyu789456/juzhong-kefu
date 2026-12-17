@@ -341,6 +341,10 @@ const blobs: Ctx["blobs"] = {
   async getUrl(key) {
     return signBlobUrl(key, BLOB_SIGNED_URL_TTL_SEC);
   },
+  async get(key) {
+    try { return new Uint8Array(readFileSync(safeBlobPath(key))); }
+    catch { return null; }
+  },
   async delete(key) {
     rmSync(safeBlobPath(key), { force: true });
     rmSync(safeBlobPath(key) + ".meta.json", { force: true });
@@ -611,6 +615,7 @@ const READ_ONLY = new Set([
   // v2.8.4：条件导出/话术导出/链接预览只读（话术导入走全局写锁）
   "exportConversationsCsv", "exportPhrases", "getLinkPreview",
   "getAiQuota", // v2.8.5 AI 额度余额只读（发放/调整走全局写锁）
+  "getAppIntegrationStatus", // v2.8.9 APP 推送/OCR 状态只读（测试回调/提取走写锁）
 ]);
 const locks = new Map<string, Promise<unknown>>();
 const lockDepths = new Map<string, number>();

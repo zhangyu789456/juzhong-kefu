@@ -42,6 +42,7 @@ const LONG_ACTIONS = new Set([
   "exportLedgerCsv", "exportQualityReportCsv", "reconcileFunds",
   "executeAfterSalePayout", "executeTransferPayout",
   "sendVerificationCode", "sendImageMessage", "loadDemo",
+  "extractImageText", "testPushCallback", // v2.8.9 外部 Webhook 调用
 ]);
 
 export function createActionClient<T extends Record<string, ActionDef<any, any>>>(): ClientOf<T> {

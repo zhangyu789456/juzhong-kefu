@@ -18,6 +18,8 @@ export { z };
 export interface BlobStore {
   put(key: string, data: Uint8Array | ArrayBuffer | string, options?: { contentType?: string }): Promise<void>;
   getUrl(key: string): Promise<string>;
+  /* 读回原文件字节（v2.8.9 图片文字提取重试用）；不存在回 null */
+  get(key: string): Promise<Uint8Array | null>;
   delete(key: string): Promise<void>;
 }
 

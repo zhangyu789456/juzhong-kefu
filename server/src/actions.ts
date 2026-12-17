@@ -17,6 +17,11 @@ import {
   wechatKfAccessToken, wechatKfStatus, type WechatKfConfig,
 } from "./wechat-kf";
 import { decryptSecret, encryptSecret, isEncryptedSecret } from "./secret-core";
+import {
+  buildPushPayload, buildPushTestPayload, cleanOcrText, integrationStatus,
+  isHttpsWebhookUrl, ocrInitialStatus, signPushPayload,
+  type OcrStatus, type PushCallbackPayload,
+} from "./app-integration";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 
 /* v2.7.5 数据一致性：同步事务。bun:sqlite 单连接，事务回调内禁止
@@ -212,6 +217,25 @@ const settingsSchema = z.object({
   translationWebhookToken: z.string().max(500).default(""),
   hasTranslationWebhookToken: z.boolean().default(false),
   translationConfigured: z.boolean().default(false),
+  /* APP 离线推送回调（v2.8.9 接口先行）：本系统不直连 APNs/FCM/厂商
+     推送，也不发布原生 SDK 包；客服/AI 新消息时向管理员自备的推送
+     服务发签名回调（HMAC-SHA256，见 app-integration.ts），由其转发
+     到各推送通道。未启用/未配地址不发请求、状态如实标注。token
+     加密落库、回读只给 has 标记，pushCallbackConfigured 回读推导。 */
+  pushCallbackEnabled: z.boolean().default(false),
+  pushCallbackUrl: z.string().trim().max(500).default(""),
+  pushCallbackToken: z.string().max(500).default(""),
+  hasPushCallbackToken: z.boolean().default(false),
+  pushCallbackConfigured: z.boolean().default(false),
+  /* 图片文字提取（v2.8.9 规则先行）：本系统无内置 OCR 引擎，访客
+     图片经管理员自备 OCR Webhook 提取（POST {imageBase64, mimeType,
+     conversationId, messageId}，回 {text}）。未启用/未配置时图片照常
+     收发、提取状态如实记 disabled/not_configured，不编造文字。 */
+  ocrEnabled: z.boolean().default(false),
+  ocrWebhookUrl: z.string().trim().max(500).default(""),
+  ocrWebhookToken: z.string().max(500).default(""),
+  hasOcrWebhookToken: z.boolean().default(false),
+  ocrConfigured: z.boolean().default(false),
   aiMode: z.enum(["always", "offline", "off"]),
   aiName: z.string().trim().min(1).max(30),
   widgetColor: z.string().max(20),
@@ -419,6 +443,16 @@ const defaultSettings: Settings = {
   translationWebhookToken: "",
   hasTranslationWebhookToken: false,
   translationConfigured: false,
+  pushCallbackEnabled: false,
+  pushCallbackUrl: "",
+  pushCallbackToken: "",
+  hasPushCallbackToken: false,
+  pushCallbackConfigured: false,
+  ocrEnabled: false,
+  ocrWebhookUrl: "",
+  ocrWebhookToken: "",
+  hasOcrWebhookToken: false,
+  ocrConfigured: false,
   aiMode: "always",
   aiName: "AI 客服",
   widgetColor: "#2563eb",
@@ -549,6 +583,7 @@ async function loadSettingsRaw(ctx: Ctx): Promise<Settings> {
        不能直接校验）；旧明文识别后在下方迁移重写为密文。 */
     const secretFields = ["wechatAppSecret", "qqAppKey", "verifySmsToken",
       "verifyEmailToken", "licenceCode", "translationWebhookToken",
+      "pushCallbackToken", "ocrWebhookToken",
       "wechatKfSecret", "wechatKfToken", "wechatKfEncodingAesKey"] as const;
     let legacyPlaintextSecret = false;
     for (const f of secretFields) {
@@ -619,6 +654,11 @@ async function loadSettings(ctx: Ctx): Promise<Settings> {
   s.hasLicenceCode = Boolean(s.licenceCode);
   s.hasTranslationWebhookToken = Boolean(s.translationWebhookToken);
   s.translationConfigured = Boolean(s.translationWebhookUrl.trim());
+  s.hasPushCallbackToken = Boolean(s.pushCallbackToken);
+  s.pushCallbackConfigured = integrationStatus(
+    s.pushCallbackEnabled, s.pushCallbackUrl) === "configured";
+  s.hasOcrWebhookToken = Boolean(s.ocrWebhookToken);
+  s.ocrConfigured = integrationStatus(s.ocrEnabled, s.ocrWebhookUrl) === "configured";
   return s;
 }
 function licenceOf(s: Settings): LicenceState { return s.licence; }
@@ -733,13 +773,17 @@ async function writeSettingsNow(ctx: Ctx, s: Settings, bumpRevision: boolean) {
   const settingsRevision = bumpRevision ? storedRevision + 1 : storedRevision;
   /* v2.5.1：密钥字段落库前 AES-GCM 加密（secret-core），内存/接口
      仍是明文口径；所有 settings 写路径必须走这里，禁止直写 JSON。 */
-  const data = JSON.stringify({ ...s, settingsRevision, hasWechatSecret: false, hasQqAppKey: false, hasAccountPassword: false, hasVerifySmsToken: false, hasVerifyEmailToken: false, hasTranslationWebhookToken: false, translationConfigured: false, payApiKey: "", hasPayApiKey: false, hasLicenceCode: false,
+  const data = JSON.stringify({ ...s, settingsRevision, hasWechatSecret: false, hasQqAppKey: false, hasAccountPassword: false, hasVerifySmsToken: false, hasVerifyEmailToken: false, hasTranslationWebhookToken: false, translationConfigured: false,
+    hasPushCallbackToken: false, pushCallbackConfigured: false,
+    hasOcrWebhookToken: false, ocrConfigured: false, payApiKey: "", hasPayApiKey: false, hasLicenceCode: false,
     wechatAppSecret: encryptSecret(s.wechatAppSecret),
     qqAppKey: encryptSecret(s.qqAppKey),
     verifySmsToken: encryptSecret(s.verifySmsToken),
     verifyEmailToken: encryptSecret(s.verifyEmailToken),
     licenceCode: encryptSecret(s.licenceCode),
     translationWebhookToken: encryptSecret(s.translationWebhookToken),
+    pushCallbackToken: encryptSecret(s.pushCallbackToken),
+    ocrWebhookToken: encryptSecret(s.ocrWebhookToken),
     wechatKfSecret: encryptSecret(s.wechatKfSecret),
     wechatKfToken: encryptSecret(s.wechatKfToken),
     wechatKfEncodingAesKey: encryptSecret(s.wechatKfEncodingAesKey),
@@ -1859,6 +1903,10 @@ const msgOut = z.object({
   sourceRef: z.string(), sensitiveHits: z.string(), createdAt: z.string(),
   quotedMessageId: z.number().nullable(), quotedBody: z.string(), quotedSender: z.string(),
   recalledAt: z.string().nullable(),
+  // 图片文字提取（v2.8.9）：状态机见 app-integration.ts；访客模式不下发
+  ocrText: z.string(),
+  ocrStatus: z.enum(["", "skipped", "disabled", "not_configured", "pending", "done", "failed"]),
+  ocrAt: z.string().nullable(),
 });
 
 /* 实时访客监控（v1.7.0 Track 4）：在线访客行输出。
@@ -1959,8 +2007,17 @@ async function addMessage(ctx: Ctx, conversationId: number, sender: "visitor" | 
   quote?: { quotedMessageId: number; quotedBody: string; quotedSender: string },
   clientMsgId = "", card?: MessageCard) {
   // v2.7.5：消息落库与会话 updatedAt 同事务，不再出现消息在、列表不刷新的半截状态
-  return withSyncTransaction(ctx, (tx) =>
+  const messageId = withSyncTransaction(ctx, (tx) =>
     addMessageTx(tx, conversationId, sender, body, delivery, sourceRef, image, sensitiveHits, quote, clientMsgId, card));
+  /* v2.8.9 离线推送回调：客服消息与带来源的 AI 回答（知识库/触发器，
+     欢迎语 sourceRef 为空不推）已送达后异步通知管理员自备推送服务；
+     未启用/未配置在 schedule 内直接返回，失败不影响消息本身。 */
+  if ((sender === "agent" || (sender === "ai" && sourceRef))
+    && delivery?.deliveryStatus !== "failed") {
+    schedulePushCallback(ctx, conversationId, messageId, sender,
+      card ? cardKind(card) : image ? "image" : "text", body);
+  }
+  return messageId;
 }
 
 
@@ -3119,6 +3176,7 @@ export async function runRetentionCleanup(ctx: Ctx): Promise<{
       if (key) { try { await ctx.blobs.delete(key); } catch { /* 文件已缺失照常清占位 */ } }
       await db.update(schema.messages).set({
         kind: "text", imageUrl: "", body: "[图片已按附件保留策略清理]",
+        ocrText: "", ocrStatus: "", ocrAt: null,
       }).where(eq(schema.messages.id, row.id));
       attachmentsRemoved++;
     }
@@ -3371,6 +3429,161 @@ async function readBodyCapped(res: Response, maxBytes: number): Promise<Uint8Arr
   let off = 0;
   for (const c of chunks) { out.set(c, off); off += c.byteLength; }
   return out;
+}
+
+/* ---- APP 离线推送回调 / 图片文字提取（v2.8.9 接口先行）----
+   两者都经管理员自备的公网 https Webhook（SSRF 口径同翻译：https、
+   无账号密码、assertPublicHost、不跟随重定向、响应限读）。本系统
+   不直连 APNs/FCM/厂商推送、不内置 OCR 引擎；未启用/未配置时不发
+   请求并如实回 disabled/not_configured，绝不假装已推送/已提取。 */
+async function postIntegrationWebhook(
+  url: string, headers: Record<string, string>, body: string, timeoutMs: number,
+): Promise<{ ok: boolean; status: number; text: string; message: string }> {
+  let parsed: URL;
+  try { parsed = new URL(url); } catch {
+    return { ok: false, status: 0, text: "", message: "Webhook 地址不合法" };
+  }
+  if (!isHttpsWebhookUrl(url) || isPrivateHostLiteral(parsed.hostname)) {
+    return { ok: false, status: 0, text: "", message: "Webhook 必须是公网 https 地址" };
+  }
+  try { await assertPublicHost(parsed); } catch {
+    return { ok: false, status: 0, text: "", message: "Webhook 域名解析到内网或无法解析" };
+  }
+  try {
+    const res = await fetch(parsed.toString(), {
+      method: "POST", redirect: "manual",
+      headers: { "Content-Type": "application/json", ...headers },
+      body, signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.status >= 300 && res.status < 400) {
+      return { ok: false, status: res.status, text: "", message: "Webhook 返回重定向，已拒绝跟随" };
+    }
+    const buf = await readBodyCapped(res, 64 * 1024);
+    if (!buf) return { ok: false, status: res.status, text: "", message: "Webhook 响应过大" };
+    return {
+      ok: res.ok, status: res.status,
+      text: new TextDecoder().decode(buf),
+      message: res.ok ? "" : `Webhook 返回 HTTP ${res.status}`,
+    };
+  } catch (e) {
+    return { ok: false, status: 0, text: "",
+      message: e instanceof Error && e.name === "TimeoutError"
+        ? `Webhook 超过 ${Math.round(timeoutMs / 1000)} 秒超时` : "Webhook 调用失败" };
+  }
+}
+
+/* 推送回调投递：单次尝试、5 秒超时、无重试队列（接收方按 eventId
+   去重，漏推靠 APP 打开时增量拉取兜底，口径写进接入文档）。带
+   token 时附 HMAC 签名头，接收方验签防伪造回调。 */
+async function deliverPushCallback(
+  s: Settings, payload: PushCallbackPayload,
+): Promise<{ ok: boolean; status: number; message: string }> {
+  const body = JSON.stringify(payload);
+  const timestamp = Math.floor(Date.now() / 1000);
+  const r = await postIntegrationWebhook(s.pushCallbackUrl, {
+    "X-Juzhong-Event": payload.event,
+    "X-Juzhong-Timestamp": String(timestamp),
+    ...(s.pushCallbackToken
+      ? { "X-Juzhong-Signature": `sha256=${signPushPayload(s.pushCallbackToken, timestamp, body)}` }
+      : {}),
+  }, body, 5000);
+  return { ok: r.ok, status: r.status, message: r.message };
+}
+
+/* addMessage 落库后异步触发：未配置直接返回不发请求；演示会话不推；
+   任何失败静默（消息已落库，推送失败不回滚、不报错给客服）。 */
+function schedulePushCallback(
+  ctx: Ctx, conversationId: number, messageId: number,
+  sender: "agent" | "ai", kind: string, body: string,
+): void {
+  void (async () => {
+    try {
+      const s = await loadSettings(ctx);
+      if (integrationStatus(s.pushCallbackEnabled, s.pushCallbackUrl) !== "configured") return;
+      const db = ctx.db<typeof schema>();
+      const conv = (await db.select().from(schema.conversations)
+        .where(eq(schema.conversations.id, conversationId)))[0];
+      if (!conv || conv.isDemo) return;
+      await deliverPushCallback(s, buildPushPayload({
+        conversationId, messageId, sender, kind, body,
+        channel: conv.channel, memberId: conv.memberId,
+        visitorName: conv.visitorName, createdAt: new Date(),
+      }));
+    } catch { /* 推送回调失败不影响消息与会话 */ }
+  })();
+}
+
+/* OCR Webhook 调用：图片以 base64 随请求发往管理员自备服务（隐私
+   口径写进文档）；回 {text}，空文本=图中无文字属正常 done。 */
+async function runOcrWebhook(
+  s: Settings, input: { imageBase64: string; mimeType: string;
+    conversationId: number; messageId: number },
+): Promise<{ ok: boolean; text: string; message: string }> {
+  const r = await postIntegrationWebhook(s.ocrWebhookUrl, {
+    ...(s.ocrWebhookToken
+      ? { Authorization: `Bearer ${s.ocrWebhookToken}` } : {}),
+  }, JSON.stringify(input), 15000);
+  if (!r.ok) return { ok: false, text: "", message: r.message || "OCR 服务调用失败" };
+  let data: Record<string, unknown>;
+  try { data = JSON.parse(r.text) as Record<string, unknown>; }
+  catch { return { ok: false, text: "", message: "OCR 服务未返回 JSON（需 {text}）" }; }
+  const text = cleanOcrText(data.text);
+  if (text === null) return { ok: false, text: "", message: "OCR 服务未返回有效 text 字段" };
+  return { ok: true, text, message: "" };
+}
+
+/* 提取结果落库：条件更新防撤回后回写（撤回已清 ocr 字段）；提取到
+   文字后跑客户字段自动识别（手机号/邮箱/订单号，专业版口径同
+   文本消息，只填空字段）。 */
+async function finishOcr(
+  ctx: Ctx, conversationId: number, messageId: number,
+  result: { ok: boolean; text: string },
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const changed = await db.update(schema.messages).set({
+    ocrStatus: result.ok ? "done" : "failed",
+    ocrText: result.ok ? result.text : "",
+    ocrAt: new Date(),
+  }).where(and(eq(schema.messages.id, messageId), isNull(schema.messages.recalledAt)))
+    .returning({ id: schema.messages.id });
+  if (!changed.length || !result.ok || !result.text) return;
+  const conv = (await db.select().from(schema.conversations)
+    .where(eq(schema.conversations.id, conversationId)))[0];
+  if (conv) {
+    await applyDetectedCustomerFields(ctx, conv, result.text, await loadSettings(ctx));
+  }
+  ctx.invalidateQueries();
+}
+
+/* 访客发图后登记提取状态并异步提取：状态先落库（客服立刻能看到
+   未配置/提取中），不阻塞发图响应。 */
+async function initImageOcr(
+  ctx: Ctx, conversationId: number, messageId: number,
+  sender: "visitor" | "agent", isSticker: boolean,
+  imageBase64: string, mimeType: string,
+): Promise<Exclude<OcrStatus, "" | "done" | "failed">> {
+  const s = await loadSettings(ctx);
+  const status = ocrInitialStatus({
+    sender, isSticker, enabled: s.ocrEnabled, url: s.ocrWebhookUrl,
+  });
+  const db = ctx.db<typeof schema>();
+  await db.update(schema.messages)
+    .set({ ocrStatus: status, ocrAt: status === "pending" ? null : new Date() })
+    .where(eq(schema.messages.id, messageId));
+  if (status === "pending") {
+    void (async () => {
+      try {
+        const r = await runOcrWebhook(s, {
+          imageBase64, mimeType, conversationId, messageId,
+        });
+        await finishOcr(ctx, conversationId, messageId, r);
+      } catch {
+        await finishOcr(ctx, conversationId, messageId, { ok: false, text: "" })
+          .catch(() => { /* 落库失败下轮手动重试 */ });
+      }
+    })();
+  }
+  return status;
 }
 
 /* ---- 链接预览（v2.8.4）----
@@ -4461,6 +4674,13 @@ function assertCanAccept(s: Settings) {
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
 const CURRENT_VERSION_DATE = "2026-12-17";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "2.8.9", date: "2026-12-17",
+    notes: [
+      "APP SDK 文档与离线推送回调接口先行：接入文档（docs/APP-SDK与离线推送.md）写明原生 SDK 包未发布、本系统不直连 APNs/FCM，APP 用现有访客接口接入（channel=APP、memberId 绑定），客服/AI 新消息向管理员自备推送服务发 HMAC 签名回调由其转发；未启用/未配置如实标注不发请求，设置「渠道」可配置并真实测试回调。",
+      "图片文字提取规则先行：本系统无内置 OCR，访客真实图片经管理员自备 OCR Webhook 提取（状态机 skipped/disabled/not_configured/pending/done/failed），提取文字进工作台展示、全文搜索与客户字段自动识别，撤回/附件清理同步清文字；未配置如实标注不编造。迁移 0036，管理端登录页未动。",
+    ],
+  },
   {
     version: "2.8.8", date: "2026-12-17",
     notes: [
@@ -6088,11 +6308,11 @@ export function drainSearchIndexDb(
       };
       if (kind === "message") {
         insertRows(db.all(sql`
-          SELECT id, conversation_id, body FROM messages WHERE id IN (${idList(ids)})`)
+          SELECT id, conversation_id, body, ocr_text FROM messages WHERE id IN (${idList(ids)})`)
           .map((r) => ({
             rowid: Number(r.id) * 4 + code, refId: Number(r.id),
             convId: Number(r.conversation_id), title: "",
-            body: tokenizeForSearch(String(r.body)),
+            body: tokenizeForSearch(`${r.body} ${r.ocr_text ?? ""}`),
           })));
       } else if (kind === "ticket") {
         insertRows(db.all(sql`
@@ -7097,6 +7317,10 @@ export const Actions = {
         // 翻译 Webhook token 只存服务端；地址仅管理员可见，普通客服只知是否已配置
         translationWebhookToken: "", hasTranslationWebhookToken: Boolean(s.translationWebhookToken),
         ...(isAdmin ? {} : { translationWebhookUrl: "" }),
+        // 推送回调/OCR Webhook token 只存服务端；地址仅管理员可见
+        pushCallbackToken: "", hasPushCallbackToken: Boolean(s.pushCallbackToken),
+        ocrWebhookToken: "", hasOcrWebhookToken: Boolean(s.ocrWebhookToken),
+        ...(isAdmin ? {} : { pushCallbackUrl: "", ocrWebhookUrl: "" }),
         verifyEmailToken: "", hasVerifyEmailToken: Boolean(s.verifyEmailToken),
         // 账号安全区展示当前登录账号绑定的手机号/邮箱；密码哈希绝不下发
         accountPhone: authUser.phone, accountEmail: authUser.email,
@@ -7136,6 +7360,13 @@ export const Actions = {
         translationEnabled: z.boolean().optional(),
         translationWebhookUrl: z.string().trim().max(500).optional(),
         translationWebhookToken: z.string().max(500).optional(),
+        // v2.8.9 APP 推送回调/图片文字提取：旧客户端不带时保留原值
+        pushCallbackEnabled: z.boolean().optional(),
+        pushCallbackUrl: z.string().trim().max(500).optional(),
+        pushCallbackToken: z.string().max(500).optional(),
+        ocrEnabled: z.boolean().optional(),
+        ocrWebhookUrl: z.string().trim().max(500).optional(),
+        ocrWebhookToken: z.string().max(500).optional(),
         // v2.8.1 MCP：旧客户端不带时保留原配置，不被默认清空
         mcpServers: z.array(mcpServer).max(10).optional(),
         // v2.8.2 渠道级独立配置/微信客服：旧客户端不带时保留原值
@@ -7171,6 +7402,14 @@ export const Actions = {
         translationWebhookUrl: args.settings.translationWebhookUrl ?? prev.translationWebhookUrl,
         translationWebhookToken: args.settings.translationWebhookToken || prev.translationWebhookToken || "",
         hasTranslationWebhookToken: false, translationConfigured: false,
+        pushCallbackEnabled: args.settings.pushCallbackEnabled ?? prev.pushCallbackEnabled,
+        pushCallbackUrl: args.settings.pushCallbackUrl ?? prev.pushCallbackUrl,
+        pushCallbackToken: args.settings.pushCallbackToken || prev.pushCallbackToken || "",
+        hasPushCallbackToken: false, pushCallbackConfigured: false,
+        ocrEnabled: args.settings.ocrEnabled ?? prev.ocrEnabled,
+        ocrWebhookUrl: args.settings.ocrWebhookUrl ?? prev.ocrWebhookUrl,
+        ocrWebhookToken: args.settings.ocrWebhookToken || prev.ocrWebhookToken || "",
+        hasOcrWebhookToken: false, ocrConfigured: false,
         workHours: args.settings.workHours ? {
           ...args.settings.workHours,
           offHoursMessageByLocale: cleanLocalizedText(
@@ -7256,13 +7495,14 @@ export const Actions = {
       if (onlineSeats > merged.seatLimit) {
         throw new Error(`坐席已满：当前在线 ${onlineSeats} 人，已超过坐席上限 ${merged.seatLimit} 个，请先将不在岗的客服强制离线再上线`);
       }
-      if (merged.translationWebhookUrl) {
-        let okUrl = false;
-        try {
-          const u = new URL(merged.translationWebhookUrl);
-          okUrl = u.protocol === "https:" && !u.username && !u.password;
-        } catch { okUrl = false; }
-        if (!okUrl) throw new Error("翻译 Webhook 请填写公网 https 地址（或留空表示未配置，消息按原文显示）");
+      if (merged.translationWebhookUrl && !isHttpsWebhookUrl(merged.translationWebhookUrl)) {
+        throw new Error("翻译 Webhook 请填写公网 https 地址（或留空表示未配置，消息按原文显示）");
+      }
+      if (merged.pushCallbackUrl && !isHttpsWebhookUrl(merged.pushCallbackUrl)) {
+        throw new Error("离线推送回调请填写公网 https 地址（或留空表示未配置，不发送推送回调）");
+      }
+      if (merged.ocrWebhookUrl && !isHttpsWebhookUrl(merged.ocrWebhookUrl)) {
+        throw new Error("图片文字提取 Webhook 请填写公网 https 地址（或留空表示未配置，不提取图片文字）");
       }
       for (const srv of merged.mcpServers) {
         if (srv.enabled && !srv.url.startsWith("https://")) {
@@ -8062,6 +8302,10 @@ export const Actions = {
           quotedMessageId: m.quotedMessageId, quotedBody: m.quotedBody,
           quotedSender: m.quotedSender,
           recalledAt: m.recalledAt ? m.recalledAt.toISOString() : null,
+          ocrText: visitorMode || m.recalledAt ? "" : m.ocrText,
+          ocrStatus: visitorMode ? "" as const
+            : (m.ocrStatus as "" | "skipped" | "disabled" | "not_configured" | "pending" | "done" | "failed"),
+          ocrAt: visitorMode || !m.ocrAt ? null : m.ocrAt.toISOString(),
         }))),
         events,
         sync: { lastMessageId, lastEventId, full: !incremental },
@@ -8113,6 +8357,134 @@ export const Actions = {
           message: `连接测试失败：${e instanceof Error ? e.message : "企业微信接口无响应"}`,
         };
       }
+    },
+  }),
+
+  /* APP 接入状态（v2.8.9 接口先行）：离线推送回调与图片文字提取
+     各自 disabled/not_configured/configured 如实标注；本系统不直连
+     APNs/FCM/厂商推送、不内置 OCR，configured 只表示地址已填、
+     是否连通以测试回调/实际提取结果为准，不下发任何 token。 */
+  getAppIntegrationStatus: defineAction({
+    description: "APP 接入状态：离线推送回调与图片文字提取各自未启用/未配置/已配置（地址已填未验证连通）；本系统不直连 APNs/FCM、不内置 OCR，未配置时不发送回调、不提取文字，不下发 token",
+    request: z.object({ sessionToken: sessionTokenField }),
+    response: z.object({
+      push: z.object({
+        status: z.enum(["disabled", "not_configured", "configured"]),
+        configured: z.boolean(), message: z.string(),
+      }),
+      ocr: z.object({
+        status: z.enum(["disabled", "not_configured", "configured"]),
+        configured: z.boolean(), message: z.string(),
+      }),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const s = await loadSettings(ctx);
+      const pushStatus = integrationStatus(s.pushCallbackEnabled, s.pushCallbackUrl);
+      const ocrStatus = integrationStatus(s.ocrEnabled, s.ocrWebhookUrl);
+      return {
+        push: {
+          status: pushStatus, configured: pushStatus === "configured",
+          message: pushStatus === "disabled"
+            ? "离线推送回调未启用：客服/AI 回复不会触发推送回调（本系统不直连 APNs/FCM，启用后回调到管理员自备的推送服务转发）"
+            : pushStatus === "not_configured"
+              ? "离线推送回调已启用但未填写回调地址，不会发送推送回调"
+              : "离线推送回调地址已填写（连通性以「测试回调」结果为准）",
+        },
+        ocr: {
+          status: ocrStatus, configured: ocrStatus === "configured",
+          message: ocrStatus === "disabled"
+            ? "图片文字提取未启用：访客图片不提取文字（本系统无内置 OCR，启用后经管理员自备 OCR Webhook 提取）"
+            : ocrStatus === "not_configured"
+              ? "图片文字提取已启用但未填写 OCR Webhook 地址，访客图片不提取文字"
+              : "图片文字提取 Webhook 已填写（连通性以实际提取结果为准）",
+        },
+      };
+    },
+  }),
+
+  testPushCallback: defineAction({
+    description: "测试离线推送回调（管理员）：未启用/未配置直接如实回报不发请求；已配置真实向回调地址发一条 push_test 签名回调，成功/失败如实回报",
+    request: z.object({ sessionToken: sessionTokenField }),
+    response: z.object({
+      ok: z.boolean(),
+      status: z.enum(["disabled", "not_configured", "configured"]),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const s = await loadSettings(ctx);
+      const status = integrationStatus(s.pushCallbackEnabled, s.pushCallbackUrl);
+      if (status !== "configured") {
+        return { ok: false, status, message: status === "disabled"
+          ? "离线推送回调未启用，未发送测试回调（先在设置「渠道」启用并填写回调地址）"
+          : "离线推送回调未填写回调地址，未发送测试回调" };
+      }
+      const r = await deliverPushCallback(s, buildPushTestPayload());
+      return { ok: r.ok, status, message: r.ok
+        ? "测试回调已真实送达回调地址（HTTP 2xx）；正式推送由你的推送服务转发到 APNs/FCM/厂商通道"
+        : `测试回调失败：${r.message}` };
+    },
+  }),
+
+  /* 手动重新提取（客服）：只认访客真实图片；未启用/未配置如实回
+     状态不发请求；已配置读回原图真实调用 OCR Webhook，结果落库
+     并跑客户字段识别。原图已被保留策略清理时回 failed 明示。 */
+  extractImageText: defineAction({
+    description: "重新提取访客图片文字（客服）：OCR 未启用/未配置如实回 disabled/not_configured 不发请求；已配置读回原图调用管理员自备 OCR Webhook，提取文字落库并识别手机号/邮箱/订单号，失败回 failed 不编造",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      conversationId: z.number().int().positive(),
+      messageId: z.number().int().positive(),
+    }),
+    response: z.object({
+      status: z.enum(["disabled", "not_configured", "done", "failed"]),
+      ocrText: z.string(), message: z.string(),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const msg = (await db.select().from(schema.messages)
+        .where(and(eq(schema.messages.id, args.messageId),
+          eq(schema.messages.conversationId, args.conversationId))))[0];
+      if (!msg || msg.sender !== "visitor" || msg.kind !== "image"
+        || msg.recalledAt || !msg.imageUrl.startsWith("/blobs/")) {
+        throw new Error("这条消息不是可提取的访客图片");
+      }
+      const s = await loadSettings(ctx);
+      const status = integrationStatus(s.ocrEnabled, s.ocrWebhookUrl);
+      if (status !== "configured") {
+        await db.update(schema.messages)
+          .set({ ocrStatus: status, ocrText: "", ocrAt: new Date() })
+          .where(eq(schema.messages.id, msg.id));
+        return { status, ocrText: "", message: status === "disabled"
+          ? "图片文字提取未启用，未提取（设置「渠道」启用并配置 OCR Webhook 后可提取）"
+          : "图片文字提取未配置 OCR Webhook 地址，未提取" };
+      }
+      const key = blobKeyOf(msg.imageUrl);
+      const bytes = key ? await ctx.blobs.get(key) : null;
+      if (!bytes?.length) {
+        await finishOcr(ctx, args.conversationId, msg.id, { ok: false, text: "" });
+        return { status: "failed" as const, ocrText: "",
+          message: "原图已不可读（可能已被附件保留策略清理），无法提取" };
+      }
+      const ext = key.split(".").pop()?.toLowerCase() ?? "";
+      const mimeType = ext === "png" ? "image/png" : ext === "webp" ? "image/webp"
+        : ext === "gif" ? "image/gif" : "image/jpeg";
+      let binary = "";
+      const CHUNK = 0x8000;
+      for (let i = 0; i < bytes.length; i += CHUNK) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+      }
+      const r = await runOcrWebhook(s, {
+        imageBase64: btoa(binary), mimeType,
+        conversationId: args.conversationId, messageId: msg.id,
+      });
+      await finishOcr(ctx, args.conversationId, msg.id, r);
+      return r.ok
+        ? { status: "done" as const, ocrText: r.text,
+            message: r.text ? "图片文字已提取" : "提取完成，图中未识别到文字" }
+        : { status: "failed" as const, ocrText: "", message: `提取失败：${r.message}` };
     },
   }),
 
@@ -9263,7 +9635,8 @@ export const Actions = {
         if (msg.sender !== "visitor") throw new Error("只能撤回自己发送的消息");
       }
       await db.update(schema.messages)
-        .set({ recalledAt: new Date(), body: "", imageUrl: "", kind: "text", cardJson: "" })
+        .set({ recalledAt: new Date(), body: "", imageUrl: "", kind: "text", cardJson: "",
+          ocrText: "", ocrStatus: "", ocrAt: null })
         .where(eq(schema.messages.id, msg.id));
       // 引用过它的消息快照同步清空，不留已撤回内容
       await db.update(schema.messages).set({ quotedBody: "[已撤回]" })
@@ -13835,7 +14208,7 @@ export const Actions = {
       const msgIds = idsOf("message");
       if (msgIds.length) {
         for (const r of db.all(sql`
-          SELECT m.id, m.conversation_id, m.sender, m.body, m.created_at,
+          SELECT m.id, m.conversation_id, m.sender, m.body, m.ocr_text, m.created_at,
             c.visitor_name, c.is_demo
           FROM messages m JOIN conversations c ON c.id = m.conversation_id
           WHERE m.id IN (${idList(msgIds)})`)) {
@@ -13885,7 +14258,8 @@ export const Actions = {
         if (!row) continue; // 原文已删/所属会话已删，索引残留不下发
         const title = kind === "message" ? String(row.visitor_name)
           : kind === "ticket" ? String(row.title) : String(row.question);
-        const body = kind === "message" ? String(row.body)
+        const body = kind === "message"
+          ? `${row.body}${row.ocr_text ? ` ${row.ocr_text}` : ""}`
           : kind === "ticket"
             ? `${row.description} ${row.contact} ${row.owner}`
             : `${row.answer} ${row.category}`;
@@ -14273,7 +14647,10 @@ sendImageMessage: defineAction({
     dataBase64: z.string().max(7200000).default(""),
     mimeType: z.enum(["image/jpeg", "image/png", "image/webp", "image/gif"]).default("image/png"),
   }),
-  response: z.object({ ok: z.boolean(), messageId: z.number(), imageUrl: z.string() }),
+  response: z.object({ ok: z.boolean(), messageId: z.number(), imageUrl: z.string(),
+    // 图片文字提取状态（v2.8.9）：访客真实图片按 OCR 配置登记，
+    // 客服图/表情 skipped，未启用/未配置如实标注
+    ocrStatus: z.enum(["skipped", "disabled", "not_configured", "pending"]) }),
   async handler(ctx, args) {
     const db = ctx.db<typeof schema>();
     const conv = (await db.select().from(schema.conversations)
@@ -14335,8 +14712,10 @@ sendImageMessage: defineAction({
         ...(freshAccept ? assignPatch("self_accept", `${agentName} 发送图片/表情并接入该会话`) : {}),
       }).where(eq(schema.conversations.id, conv.id));
       if (freshAccept) await addConversationEvent(ctx, conv.id, "accept", agentName, "", agentName, `客服 ${agentName} 接入会话`);
+      const ocrStatus = await initImageOcr(ctx, conv.id, messageId, "agent",
+        Boolean(args.sticker), "", args.mimeType);
       ctx.invalidateQueries();
-      return { ok: true, messageId, imageUrl };
+      return { ok: true, messageId, imageUrl, ocrStatus };
     }
     const messageId = await addMessage(ctx, conv.id, "visitor", body, undefined, "", { kind: "image", imageUrl: storedImageUrl });
     if (conv.status === "closed") {
@@ -14349,8 +14728,10 @@ sendImageMessage: defineAction({
       await db.update(schema.conversations).set({ unread: sql`${schema.conversations.unread} + 1`, updatedAt: new Date(), ...wake })
         .where(eq(schema.conversations.id, conv.id));
     }
+    const ocrStatus = await initImageOcr(ctx, conv.id, messageId, "visitor",
+      Boolean(args.sticker), args.sticker ? "" : args.dataBase64, args.mimeType);
     ctx.invalidateQueries();
-    return { ok: true, messageId, imageUrl };
+    return { ok: true, messageId, imageUrl, ocrStatus };
   },
 }),
 

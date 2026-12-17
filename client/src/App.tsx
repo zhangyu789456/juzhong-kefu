@@ -2962,6 +2962,25 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
   const [visibleCount, setVisibleCount] = useState(THREAD_PAGE);
   const [translations, setTranslations] = useState<Record<number, string>>({});
   const [translatingId, setTranslatingId] = useState<number | null>(null);
+  /* 图片文字提取（v2.8.9）：手动重新提取的结果先本地覆盖展示，
+     轮询刷新后以服务端落库状态为准；未配置如实 toast 不编造。 */
+  const [ocrOverrides, setOcrOverrides] = useState<
+    Record<number, { status: string; text: string }>>({});
+  const [ocrBusyId, setOcrBusyId] = useState<number | null>(null);
+  const retryOcr = async (m: Msg) => {
+    if (ocrBusyId === m.id) return;
+    setOcrBusyId(m.id);
+    try {
+      const r = await api.extractImageText({
+        conversationId: m.conversationId, messageId: m.id,
+      });
+      setOcrOverrides((prev) => ({ ...prev,
+        [m.id]: { status: r.status, text: r.ocrText } }));
+      toast?.(r.message);
+    } catch (e) {
+      toast?.(e instanceof Error && e.message ? e.message : "提取失败，请稍后重试");
+    } finally { setOcrBusyId(null); }
+  };
   const toggleTranslate = async (m: Msg) => {
     if (!onTranslate || !translateLabels) return;
     if (translations[m.id]) {
@@ -3164,6 +3183,34 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                   </p>
                 )}
                 {/* 访客消息命中敏感词：仅客服侧实时标红提醒，不打断访客 */}
+                {/* 图片文字提取（v2.8.9，仅客服侧）：无内置 OCR，未启用/
+                    未配置如实标注；提取文字供复制核对订单号等信息 */}
+                {perspective !== "visitor" && m.sender === "visitor"
+                  && m.kind === "image" && !m.recalledAt && (() => {
+                    const ocr = ocrOverrides[m.id]
+                      ?? { status: m.ocrStatus, text: m.ocrText };
+                    if (!ocr.status || ocr.status === "skipped") return null;
+                    const label = ocr.status === "done"
+                      ? (ocr.text ? `图片文字：${ocr.text}` : "图片文字：未识别到文字")
+                      : ocr.status === "pending" ? "图片文字提取中…"
+                      : ocr.status === "failed" ? "图片文字提取失败"
+                      : ocr.status === "disabled"
+                        ? "图片文字未提取（提取未启用）"
+                        : "图片文字未提取（OCR 未配置）";
+                    return (
+                      <p className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-[var(--dim)]">
+                        <span className="whitespace-pre-wrap break-words">{label}</span>
+                        {ocr.status !== "pending" && ocr.status !== "done" && (
+                          <button className="rounded-full bg-[var(--surface2)] px-2 py-0.5 font-medium text-[var(--accent)]"
+                            disabled={ocrBusyId === m.id}
+                            aria-label="重新提取这张图片的文字"
+                            onClick={() => void retryOcr(m)}>
+                            {ocrBusyId === m.id ? "提取中…" : "重新提取"}
+                          </button>
+                        )}
+                      </p>
+                    );
+                  })()}
                 {m.sender === "visitor" && m.sensitiveHits && perspective !== "visitor" && (
                   <p className="mt-1 flex items-center gap-1.5 text-xs font-medium text-red-600" role="alert">
                     <span>含敏感词：{m.sensitiveHits}</span>
@@ -13272,6 +13319,11 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         wechatKfSecret: isForm && s.wechatKfSecret ? "•" : "",
         wechatKfToken: isForm && s.wechatKfToken ? "•" : "",
         wechatKfEncodingAesKey: isForm && s.wechatKfEncodingAesKey ? "•" : "",
+        pushCallbackEnabled: s.pushCallbackEnabled,
+        pushCallbackUrl: s.pushCallbackUrl,
+        pushCallbackToken: isForm && s.pushCallbackToken ? "•" : "",
+        ocrEnabled: s.ocrEnabled, ocrWebhookUrl: s.ocrWebhookUrl,
+        ocrWebhookToken: isForm && s.ocrWebhookToken ? "•" : "",
       });
       case "team": return JSON.stringify({
         agents: s.agents, seatLimit: s.seatLimit, assignStrategy: s.assignStrategy,
@@ -13335,6 +13387,16 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         next.hasWechatKfToken = settings.hasWechatKfToken; next.wechatKfToken = "";
         next.hasWechatKfEncodingAesKey = settings.hasWechatKfEncodingAesKey;
         next.wechatKfEncodingAesKey = "";
+        next.pushCallbackEnabled = settings.pushCallbackEnabled;
+        next.pushCallbackUrl = settings.pushCallbackUrl;
+        next.hasPushCallbackToken = settings.hasPushCallbackToken;
+        next.pushCallbackConfigured = settings.pushCallbackConfigured;
+        next.pushCallbackToken = "";
+        next.ocrEnabled = settings.ocrEnabled;
+        next.ocrWebhookUrl = settings.ocrWebhookUrl;
+        next.hasOcrWebhookToken = settings.hasOcrWebhookToken;
+        next.ocrConfigured = settings.ocrConfigured;
+        next.ocrWebhookToken = "";
       }
       if (clean("team")) {
         next.agents = settings.agents; next.seatLimit = settings.seatLimit;
@@ -13462,6 +13524,12 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         payload.wechatKfSecret = form.wechatKfSecret;
         payload.wechatKfToken = form.wechatKfToken;
         payload.wechatKfEncodingAesKey = form.wechatKfEncodingAesKey;
+        payload.pushCallbackEnabled = form.pushCallbackEnabled;
+        payload.pushCallbackUrl = form.pushCallbackUrl;
+        payload.pushCallbackToken = form.pushCallbackToken;
+        payload.ocrEnabled = form.ocrEnabled;
+        payload.ocrWebhookUrl = form.ocrWebhookUrl;
+        payload.ocrWebhookToken = form.ocrWebhookToken;
       }
       else if (group === "team") {
         payload.agents = form.agents; payload.seatLimit = form.seatLimit;
@@ -13503,6 +13571,15 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
           hasWechatKfEncodingAesKey: prev.hasWechatKfEncodingAesKey
             || Boolean(prev.wechatKfEncodingAesKey),
           wechatKfEncodingAesKey: "",
+          hasPushCallbackToken: prev.hasPushCallbackToken
+            || Boolean(prev.pushCallbackToken),
+          pushCallbackConfigured: prev.pushCallbackEnabled
+            && Boolean(prev.pushCallbackUrl.trim()),
+          pushCallbackToken: "",
+          hasOcrWebhookToken: prev.hasOcrWebhookToken
+            || Boolean(prev.ocrWebhookToken),
+          ocrConfigured: prev.ocrEnabled && Boolean(prev.ocrWebhookUrl.trim()),
+          ocrWebhookToken: "",
         }));
       }
       if (group === "tools") {
@@ -13950,6 +14027,87 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
             }}>
             测试连接（真实换取 access_token）
           </button>
+        </div>
+        <div className="space-y-2 rounded-xl border border-[var(--border)] p-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-bold">APP 离线推送回调</h3>
+            <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+              form.pushCallbackEnabled && form.pushCallbackUrl.trim()
+                ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                : "bg-gray-500/15 text-gray-500"}`}>
+              {!form.pushCallbackEnabled ? "未启用"
+                : form.pushCallbackUrl.trim() ? "已配置（连通性以测试为准）" : "未配置"}
+            </span>
+          </div>
+          <p className="text-xs leading-relaxed text-[var(--dim)]">
+            接口先行：本系统不直连 APNs/FCM/厂商推送、未发布原生 SDK 包。APP 按接入文档
+            （仓库 docs/APP-SDK与离线推送.md）用访客接口接入；启用并填写你自备推送服务的
+            回调地址后，客服/AI 新消息会发一条 HMAC 签名回调，由你的推送服务转发到各
+            推送通道。未启用/未填地址时不发送回调。Token 加密存服务端、回读不显示，
+            留空表示不改已存值。
+          </p>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={form.pushCallbackEnabled} aria-label="启用离线推送回调"
+              onChange={(e) => setForm({ ...form, pushCallbackEnabled: e.target.checked })} />
+            启用离线推送回调
+          </label>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+            <Field label="回调地址（公网 https）">
+              <input aria-label="离线推送回调地址" className={inputCls} value={form.pushCallbackUrl}
+                placeholder="https://push.example.com/juzhong-callback"
+                onChange={(e) => setForm({ ...form, pushCallbackUrl: e.target.value })} />
+            </Field>
+            <Field label={`回调签名 Token${form.hasPushCallbackToken ? "（已保存）" : ""}`}>
+              <input aria-label="离线推送回调Token" type="password" className={inputCls}
+                value={form.pushCallbackToken}
+                placeholder={form.hasPushCallbackToken ? "已保存，留空不改" : "建议填写，用于验签"}
+                onChange={(e) => setForm({ ...form, pushCallbackToken: e.target.value })} />
+            </Field>
+          </div>
+          <button type="button" className={ghostCls}
+            onClick={() => {
+              void api.testPushCallback({})
+                .then((r) => toast(r.message))
+                .catch((e) => toast(e instanceof Error && e.message ? e.message : "测试回调失败"));
+            }}>
+            测试回调（真实发送一条 push_test）
+          </button>
+        </div>
+        <div className="space-y-2 rounded-xl border border-[var(--border)] p-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-bold">图片文字提取（OCR）</h3>
+            <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+              form.ocrEnabled && form.ocrWebhookUrl.trim()
+                ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                : "bg-gray-500/15 text-gray-500"}`}>
+              {!form.ocrEnabled ? "未启用"
+                : form.ocrWebhookUrl.trim() ? "已配置（连通性以提取结果为准）" : "未配置"}
+            </span>
+          </div>
+          <p className="text-xs leading-relaxed text-[var(--dim)]">
+            规则先行：本系统无内置 OCR 引擎。启用并填写你自备 OCR 服务的 Webhook 地址后，
+            访客发的图片会发往该服务提取文字（POST imageBase64，回 {"{text}"}），提取文字
+            显示在工作台图片下方，并参与全文搜索与手机号/邮箱/订单号自动识别。未启用/
+            未填地址时不提取、图片照常收发。Token 加密存服务端、回读不显示，留空不改。
+          </p>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={form.ocrEnabled} aria-label="启用图片文字提取"
+              onChange={(e) => setForm({ ...form, ocrEnabled: e.target.checked })} />
+            启用图片文字提取
+          </label>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+            <Field label="OCR Webhook 地址（公网 https）">
+              <input aria-label="OCR Webhook地址" className={inputCls} value={form.ocrWebhookUrl}
+                placeholder="https://ocr.example.com/extract"
+                onChange={(e) => setForm({ ...form, ocrWebhookUrl: e.target.value })} />
+            </Field>
+            <Field label={`OCR Token${form.hasOcrWebhookToken ? "（已保存）" : ""}`}>
+              <input aria-label="OCR Token" type="password" className={inputCls}
+                value={form.ocrWebhookToken}
+                placeholder={form.hasOcrWebhookToken ? "已保存，留空不改" : ""}
+                onChange={(e) => setForm({ ...form, ocrWebhookToken: e.target.value })} />
+            </Field>
+          </div>
         </div>
       </section>
 

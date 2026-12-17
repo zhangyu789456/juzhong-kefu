@@ -1,6 +1,6 @@
 # 聚众客服
 
-当前版本：**v2.8.8**
+当前版本：**v2.8.9**
 
 100% 独立开发的在线客服系统：访客聊天窗、客服工作台、AI 知识库回复与转人工、知识库、工单、数据统计，JS SDK 为 `window.juzhong` / `window.juzhongLink`。
 
@@ -34,12 +34,17 @@
 
 - 前端：React + TypeScript + Tailwind CSS，Bun 打包到 `public/`（构建产物，不入库）
 - 服务端：Bun + Drizzle + SQLite，动作层在 `server/src/actions.ts`，独立运行器 `server/src/runner.ts` 构建为根目录 `server.bundle.mjs`（构建产物，不入库）
-- 数据库迁移：`drizzle/0001–0035`，构建时复制到 `migrations/`，服务启动时自动执行（幂等，已执行的跳过）
+- 数据库迁移：`drizzle/0001–0036`，构建时复制到 `migrations/`，服务启动时自动执行（幂等，已执行的跳过）
 - 运行时数据：`data/`（`juzhong.db` + 上传文件 `blobs/`），已被 `.gitignore` 挡住，`git pull` 不会碰它
 - 配置：根目录 `.env`（模板 `.env.example`，含密钥不入库）
 - 一行嵌入 SDK：客户网站贴 `<script src="https://客服域名/embed.js" data-channel-id="渠道ID"></script>` 即出现悬浮客服按钮（圆形/胶囊/图标+文字、左右下、主题色、未读角标、移动端全屏），点击展开 iframe 悬浮对话框；样式在后台「设置 → 网站嵌入」选择预览并复制代码，`data-*` 可逐站覆盖，`window.juzhong` 命令契约不变
 - 本地 SDK 替代层：`server/src/sdk.ts` / `client/src/sdk-client.ts`（动作声明、特权契约、前端 RPC），全部原创实现，无外部平台依赖
 - 官方网站：`website/index.html`（单文件静态站，图片资源已内联，无需构建；含产品、解决方案、案例、价格、下载、帮助栏目）
+
+## v2.8.9 发布说明（APP SDK 文档与离线推送回调接口先行 + 图片文字提取规则先行）
+
+- **APP SDK 文档与离线推送回调（接口先行）**：`docs/APP-SDK与离线推送.md` 写明原生 SDK 包未发布、本系统不直连 APNs/FCM/厂商推送；APP 可 WebView 嵌入或原生调访客接口（`visitorStart` 带 `channel=APP`/`memberId`、`visitorSend`、`getConversation` 增量同步）。客服/AI 新消息向管理员自备推送服务发 HMAC-SHA256 签名回调（`eventId` 幂等、预览截断 120 字、单次投递无重试队列），由其转发到各推送通道；设置「渠道」可启用/填地址/Token（加密落库不回读）并真实测试回调，未启用/未配置如实标注不发请求。
+- **图片文字提取（规则先行）**：本系统无内置 OCR，访客真实图片经管理员自备 OCR Webhook 提取（`docs/图片文字提取规则.md`），状态机 `skipped/disabled/not_configured/pending/done/failed` 落库（迁移 0036）；提取文字进工作台展示、全文搜索与客户字段自动识别，客服可手动重新提取，撤回/附件清理同步清文字。未配置如实标注「未提取」不编造。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变。回归 `scripts/test-v289-app-push-ocr.mjs`。
 
 ## v2.8.8 发布说明（触发器改名同步 + 附件保留策略 + 对话保持期 + 敏感词打码模式）
 
@@ -262,7 +267,7 @@ pm2 save && pm2 startup   # 按它输出的命令再执行一次
 
 # 5. 验证后端活着
 curl http://127.0.0.1:3000/health
-# 应返回 {"ok":true,"version":"2.8.8",...}
+# 应返回 {"ok":true,"version":"2.8.9",...}
 ```
 
 然后配 Nginx 双域名（官网 + 程序，见下一节）：仓库根目录 `nginx.conf` 里有两个 `server { }` 段，主域名指向官网静态目录 `website/`，`kefu` 子域名反代客服程序。只部署程序时，用其中 `kefu` 那段即可：把 `location /` 反代段放进你域名的 `server { }`（宝塔：网站 → 你的域名 → 配置文件），删掉原有的静态 `location /` 规则，重载 Nginx。前端页面、接口 `/actions`、健康检查 `/health`、上传文件 `/blobs/` 全部由本服务提供，不需要再配静态目录。再在宝塔「网站 → SSL」申请免费 Let's Encrypt 证书并开启强制 HTTPS。
@@ -285,7 +290,7 @@ curl http://127.0.0.1:3000/health
 5. **HTTPS**：两个域名分别申请免费 Let's Encrypt 证书并开启强制 HTTPS（宝塔：网站 → SSL）。
 6. **验证清单**：
    - 打开 `https://www.你的域名.com/`，官网首页正常，点价格页能看到标准版 ¥9,800 / 专业版 ¥19,800 / 企业版 ¥39,800；
-   - 打开 `https://kefu.你的域名.com/health`，返回 JSON 且版本号为 `2.8.8`（返回网页 HTML 说明反代没生效，看下面排查）；
+   - 打开 `https://kefu.你的域名.com/health`，返回 JSON 且版本号为 `2.8.9`（返回网页 HTML 说明反代没生效，看下面排查）；
    - 打开 `https://kefu.你的域名.com/`，出现登录页，用默认管理员账号登录并立即改密码；
    - 在官网点「登录 / 免费试用」，能跳到 `kefu` 子域名的登录页。
 
