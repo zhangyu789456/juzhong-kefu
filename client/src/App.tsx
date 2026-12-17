@@ -182,26 +182,16 @@ const ASSIGN_REASON_LABEL: Record<string, string> = {
   transfer_accept: "转接接手", transfer_reject: "转接回落",
 };
 
-/* 系统通知中心：系统自带示例通知（自有文案），已读/清空状态存 localStorage；
-   仅应用内提醒，不做真实推送。重要通知未读时在工作台顶部横幅提示。 */
+/* 系统通知中心（v2.8.5）：真实来源只有服务端——抢接/占用释放/
+   @提醒（agent_notifications）+ 管理员发布与账号/授权/AI 额度
+   状态派生（system_notices），已读记服务端跨设备。不再放前端
+   写死的示例通知冒充系统通知；本地只留旧版清理。 */
 type SysNotification = { id: string; title: string; body: string; at: string; important: boolean; read: boolean };
-const NOTIFICATIONS_STORAGE_KEY = "juzhong-notifications-v1";
-const SEED_NOTIFICATIONS: SysNotification[] = [
-  { id: "n-update", title: "版本更新：通知中心与账号状态提示上线", body: "「我的」页新增系统通知入口，重要通知会在工作台顶部横幅提醒；账号状态可在设置中查看与切换。", at: "今天", important: true, read: false },
-  { id: "n-maintain", title: "维护提醒：本周日凌晨短时维护", body: "本周日 02:00–02:30 进行例行维护，期间消息可能延迟送达，请提前安排接待。", at: "昨天", important: true, read: false },
-  { id: "n-tips", title: "使用小提示：对话可按渠道筛选", body: "对话列表现在可按网站 / 微信 / APP / 对话链接筛选，并可搜索访客名或消息内容，筛选条件刷新后保持。", at: "3 天前", important: false, read: false },
-];
 function storedNotifications(): SysNotification[] {
-  try {
-    const raw = localStorage.getItem(NOTIFICATIONS_STORAGE_KEY);
-    if (raw == null) return SEED_NOTIFICATIONS;
-    const parsed = JSON.parse(raw) as SysNotification[];
-    return Array.isArray(parsed) ? parsed.filter((n) => n && typeof n.id === "string") : SEED_NOTIFICATIONS;
-  } catch { return SEED_NOTIFICATIONS; }
+  try { localStorage.removeItem("juzhong-notifications-v1"); } catch { /* 忽略 */ }
+  return [];
 }
-function persistNotifications(list: SysNotification[]) {
-  try { localStorage.setItem(NOTIFICATIONS_STORAGE_KEY, JSON.stringify(list)); } catch { /* 存储不可用时仅本次生效 */ }
-}
+function persistNotifications(_list: SysNotification[]) { /* 已读走服务端，本地不存 */ }
 function storedSelectedConv(): number | null {
   try {
     const v = Number(localStorage.getItem(SELECTED_CONV_STORAGE_KEY));
@@ -769,6 +759,11 @@ type Jz = {
   setPresend: (a: { text: string }) => void;
   setPickerData: (type: string, items: string[]) => void;
   openPicker: (type: string) => void;
+  /* 带上下文咨询（v2.8.5）：setContext 把正在看的商品/订单带进
+     对话（未建会话时作首条上下文，已建会话直接发卡片消息）；
+     sendCard 打开聊天并发送卡片，可带一句话。 */
+  setContext: (card: MessageCard) => void;
+  sendCard: (card: MessageCard, text?: string) => void;
   on: (event: string, handler: (detail: unknown) => void) => void;
   off: (event: string, handler: (detail: unknown) => void) => void;
   /* 实时访客监控：立即上报一次访客心跳（平时 SDK 每 12 秒自动上报） */
@@ -787,6 +782,7 @@ type SdkState = {
   quickReplies: { id: string; label: string; text?: string }[];
   composerActions: { id: string; label: string }[];
   picker: { type: string; items: string[] } | null;
+  pendingCard: { card: MessageCard; text: string; seq: number } | null;
   log: SdkEvent[];
 };
 
@@ -1045,7 +1041,7 @@ export function App() {
   const chatBadge = Math.max(unreadTotal, waitingCount);
   const [sdk, setSdk] = useState<SdkState>(() => ({
     open: false, state: "idle", locale: storedVisitorLocale(), scheme: "light", routing: "",
-    visitorName: "", visitorId: "", presend: "", quickReplies: [], composerActions: [], picker: null, log: [],
+    visitorName: "", visitorId: "", presend: "", quickReplies: [], composerActions: [], picker: null, pendingCard: null, log: [],
   }));
   const locale = normalizeLocale(sdk.locale);
   const t = STRINGS[locale];
@@ -1061,9 +1057,22 @@ export function App() {
     id: `srv-${n.id}`, title: n.title, body: n.body,
     at: fmtTime(n.createdAt, locale), important: n.type === "takeover", read: false,
   }));
+  /* 系统通知（v2.8.5）：管理员发布 + 状态派生，已读在服务端；
+     含已读一并展示在通知中心，未读重要通知进工作台横幅。 */
+  const systemNotifsQ = useQuery({
+    queryKey: ["systemNotices"],
+    queryFn: () => api.listSystemNotices({}),
+    refetchInterval: 30000, enabled: authed,
+  });
+  const systemNotifications: SysNotification[] = (systemNotifsQ.data?.items ?? []).map((n) => ({
+    id: `sys-${n.id}`, title: n.title, body: n.body,
+    at: fmtTime(n.createdAt, locale),
+    important: n.severity !== "info", read: n.isRead,
+  }));
   const allNotifications: SysNotification[] = [
     ...serverNotifications,
-    ...notifications.filter((n) => !n.id.startsWith("srv-")),
+    ...systemNotifications,
+    ...notifications.filter((n) => !n.id.startsWith("srv-") && !n.id.startsWith("sys-")),
   ];
   const unreadNotifications = allNotifications.filter((n) => !n.read).length;
   const setAllNotifications = (list: SysNotification[]) => {
@@ -1077,7 +1086,19 @@ export function App() {
       .map((n) => Number(n.id.slice(4)));
     const ids = [...readIds, ...removedIds];
     if (ids.length) void api.markNotificationsRead({ ids }).catch(() => { /* 下次轮询再同步 */ });
-    setNotifications(list.filter((n) => !n.id.startsWith("srv-")));
+    const prevSys = allNotifications.filter((n) => n.id.startsWith("sys-"));
+    const nextSys = list.filter((n) => n.id.startsWith("sys-"));
+    const sysReadIds = nextSys
+      .filter((n) => n.read && prevSys.some((p) => p.id === n.id && !p.read))
+      .map((n) => Number(n.id.slice(4)));
+    const sysRemoved = prevSys.filter((p) => !nextSys.some((n) => n.id === p.id));
+    if (sysReadIds.length || sysRemoved.length) {
+      void api.markSystemNoticesRead({
+        ids: sysRemoved.length && nextSys.length === 0 ? [] : sysReadIds,
+      }).then(() => qc.invalidateQueries({ queryKey: ["systemNotices"] }))
+        .catch(() => { /* 下次轮询再同步 */ });
+    }
+    setNotifications(list.filter((n) => !n.id.startsWith("srv-") && !n.id.startsWith("sys-")));
   };
   // 来访 / 发消息提醒（设置开关控制，应用内横幅）：在应用层对比轮询结果，
   // 客服不在工作台时新访客/新消息也会记下，回到工作台顶部显示；首次加载不提醒
@@ -1138,7 +1159,7 @@ export function App() {
   useEffect(() => {
     const jz: Jz = {
       identify: (a) => { setSdk((s) => ({ ...s, visitorId: a.id, visitorName: a.profile?.name ?? s.visitorName })); emitRef.current("user:identified", a.id); },
-      reset: () => { setSdk((s) => ({ ...s, visitorId: "", visitorName: "", presend: "" })); emitRef.current("user:reset"); },
+      reset: () => { setSdk((s) => ({ ...s, visitorId: "", visitorName: "", presend: "", pendingCard: null })); emitRef.current("user:reset"); },
       open: () => {
         setSdk((s) => ({ ...s, open: true, state: "connecting" }));
         emitRef.current("chat:open");
@@ -1159,6 +1180,15 @@ export function App() {
       setPresend: (a) => setSdk((s) => ({ ...s, presend: a.text })),
       setPickerData: (type, items) => setSdk((s) => ({ ...s, picker: { type, items } })),
       openPicker: (type) => emitRef.current("picker:request", type),
+      setContext: (card) => {
+        setSdk((s) => ({ ...s, pendingCard: { card, text: "", seq: (s.pendingCard?.seq ?? 0) + 1 } }));
+        emitRef.current("context:set", card.type === "product" ? card.title : card.orderNo);
+      },
+      sendCard: (card, text) => {
+        setSdk((s) => ({ ...s, open: true, state: "open",
+          pendingCard: { card, text: text ?? "", seq: (s.pendingCard?.seq ?? 0) + 1 } }));
+        emitRef.current("card:send", card.type === "product" ? card.title : card.orderNo);
+      },
       on: (event, handler) => {
         const arr = handlersRef.current.get(event) ?? [];
         arr.push(handler);
@@ -2348,6 +2378,89 @@ function UpdatePanel({ settings, toast, invalidate, showServerConfig = false }: 
 }
 
 /* ---------------- 手机「我的」 ---------------- */
+
+/* 账号状态卡（v2.8.5）：授权/坐席/AI 额度/未读通知总览，
+   与工作台横幅同一服务端口径；管理员可在此发布系统通知。 */
+function AccountStatusCard({ currentUser, toast, invalidate, go }: {
+  currentUser: CurrentUser; toast: (t: string) => void;
+  invalidate: () => void; go: (v: View) => void;
+}) {
+  const q = useQuery({
+    queryKey: ["accountStatusOverview"],
+    queryFn: () => api.getAccountStatusOverview({}),
+    refetchInterval: 30000,
+  });
+  const d = q.data;
+  const [showPublish, setShowPublish] = useState(false);
+  const [title, setTitle] = useState("");
+  const [body, setBody] = useState("");
+  const [severity, setSeverity] = useState<"info" | "warn" | "critical">("info");
+  const [audience, setAudience] = useState<"all" | "admin">("all");
+  const publish = useMutation({
+    mutationFn: () => api.publishSystemNotice({ title: title.trim(), body: body.trim(), severity, audience }),
+    onSuccess: () => {
+      toast("系统通知已发布"); setTitle(""); setBody(""); setShowPublish(false); invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "发布失败，请重试"),
+  });
+  if (!d) return null;
+  const cls = d.severity === "critical"
+    ? "border-red-500/30 bg-red-500/8 text-red-700 dark:text-red-300"
+    : d.severity === "warn"
+      ? "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-200"
+      : "border-emerald-500/25 bg-emerald-500/8 text-emerald-700 dark:text-emerald-300";
+  return (
+    <section aria-label="账号状态" className={`mt-4 rounded-2xl border px-4 py-3.5 ${cls}`}>
+      <div className="flex flex-wrap items-center gap-2">
+        <h2 className="text-[15px] font-semibold">账号状态</h2>
+        <span className="text-xs opacity-80">
+          {d.severity === "critical" ? "需立即处理" : d.severity === "warn" ? "临期提醒" : "正常"}
+        </span>
+        {currentUser.role === "admin" && (
+          <span className="ml-auto flex gap-2">
+            <button className="text-xs font-semibold underline" onClick={() => go("settings")}>去设置处理</button>
+            <button className="text-xs font-semibold underline" aria-expanded={showPublish}
+              onClick={() => setShowPublish(!showPublish)}>发布系统通知</button>
+          </span>
+        )}
+      </div>
+      <p className="mt-1 text-sm leading-relaxed">{d.headline}</p>
+      {d.hints.length > 0 && (
+        <ul className="mt-1.5 space-y-0.5 text-[13px] leading-relaxed">
+          {d.hints.map((h, i) => <li key={i}>· {h.text}</li>)}
+        </ul>
+      )}
+      <p className="mt-1.5 text-xs opacity-80">
+        AI 额度：{d.aiQuota.mode === "pack"
+          ? `余额 ${d.aiQuota.balance} 条（累计发放 ${d.aiQuota.totalGranted}、已用 ${d.aiQuota.totalUsed}）`
+          : `自备模型不扣额度（累计模型调用 ${d.aiQuota.totalUsed} 次）`}
+        {d.unreadNotices > 0 ? ` · 未读系统通知 ${d.unreadNotices} 条` : ""}
+      </p>
+      {showPublish && currentUser.role === "admin" && (
+        <div className="mt-3 space-y-2 rounded-xl bg-[var(--surface)] p-3 text-[var(--text)]">
+          <input aria-label="通知标题" className={inputCls} maxLength={80}
+            placeholder="通知标题，如：今晚 23 点短时维护" value={title}
+            onChange={(e) => setTitle(e.target.value)} />
+          <textarea aria-label="通知正文" className={`${inputCls} resize-none`} rows={3} maxLength={1000}
+            placeholder="通知正文（可选）" value={body} onChange={(e) => setBody(e.target.value)} />
+          <div className="flex flex-wrap gap-2">
+            <select aria-label="通知级别" className={inputCls + " w-auto"} value={severity}
+              onChange={(e) => setSeverity(e.target.value as typeof severity)}>
+              <option value="info">普通</option><option value="warn">重要</option><option value="critical">紧急</option>
+            </select>
+            <select aria-label="通知范围" className={inputCls + " w-auto"} value={audience}
+              onChange={(e) => setAudience(e.target.value as typeof audience)}>
+              <option value="all">全体客服</option><option value="admin">仅管理员</option>
+            </select>
+            <button className={btnCls} disabled={!title.trim() || publish.isPending}
+              onClick={() => publish.mutate()}>{publish.isPending ? "发布中…" : "发布"}</button>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
 function Mine({ settings, currentUser, go, toast, invalidate, notifications, setNotifications, onLogout }: {
   settings: Settings; conversations: Conv[]; currentUser: CurrentUser; go: (v: View) => void;
   toast: (t: string) => void; invalidate: () => void;
@@ -2421,6 +2534,7 @@ function Mine({ settings, currentUser, go, toast, invalidate, notifications, set
         </button>
       </div>
 
+      <AccountStatusCard currentUser={currentUser} toast={toast} invalidate={invalidate} go={go} />
       <div className="mt-4 overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
         <button onClick={() => setShowNotifications(!showNotifications)} aria-expanded={showNotifications}
           className="flex w-full items-center gap-3 px-4 py-3.5 text-left active:bg-[var(--surface2)]">
@@ -2592,6 +2706,101 @@ function LinkPreviewCard({ url }: { url: string }) {
       </span>
     </a>
   );
+}
+
+
+/* 商品/订单卡片（v2.8.5）：访客带上下文咨询的结构化卡片，
+   工作台与访客窗同渲染；链接新窗口打开，图片加载失败隐藏。 */
+type MessageCard = NonNullable<Msg["card"]>;
+function cardMoneyText(cents: number | null | undefined, currency: string): string {
+  if (cents == null) return "";
+  return currency === "CNY" ? yuan(cents) : `${currency} ${(cents / 100).toFixed(2)}`;
+}
+function MessageCardView({ card, own }: { card: MessageCard; own: boolean }) {
+  const isProduct = card.type === "product";
+  const price = isProduct
+    ? cardMoneyText(card.priceCents, card.currency)
+    : cardMoneyText(card.amountCents, card.currency);
+  const inner = (
+    <div className="flex gap-3 p-3">
+      {card.imageUrl ? (
+        <img src={card.imageUrl} alt="" loading="lazy" referrerPolicy="no-referrer"
+          className="h-16 w-16 shrink-0 rounded-lg object-cover"
+          onError={(e) => { e.currentTarget.style.display = "none"; }} />
+      ) : (
+        <span className="flex h-16 w-16 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)]/10 text-[var(--accent)]">
+          <Icon name={isProduct ? "wallet" : "ticket"} size={26} />
+        </span>
+      )}
+      <span className="min-w-0 flex-1">
+        <span className="flex items-center gap-2">
+          <span className="shrink-0 rounded-full bg-[var(--accent)]/10 px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)]">
+            {isProduct ? "商品咨询" : "订单咨询"}
+          </span>
+          {!isProduct && card.statusLabel && (
+            <span className="shrink-0 rounded-full bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+              {card.statusLabel}
+            </span>
+          )}
+          {isProduct && card.stockLabel && (
+            <span className="shrink-0 text-[11px] text-[var(--dim)]">{card.stockLabel}</span>
+          )}
+        </span>
+        <span className="mt-1 line-clamp-2 block text-sm font-semibold leading-snug text-[var(--text)]">
+          {isProduct ? card.title : (card.title || `订单 ${card.orderNo}`)}
+        </span>
+        {!isProduct && (
+          <span className="mt-0.5 block truncate text-xs text-[var(--dim)] num">
+            订单号 {card.orderNo}{card.placedAt ? ` · ${card.placedAt}` : ""}
+          </span>
+        )}
+        {isProduct && card.subtitle && (
+          <span className="mt-0.5 line-clamp-1 block text-xs text-[var(--dim)]">{card.subtitle}</span>
+        )}
+        {isProduct && card.sku && (
+          <span className="mt-0.5 block truncate text-xs text-[var(--dim)]">SKU {card.sku}</span>
+        )}
+        {!isProduct && card.logisticsLabel && (
+          <span className="mt-0.5 line-clamp-1 block text-xs text-[var(--dim)]">物流：{card.logisticsLabel}</span>
+        )}
+        {!isProduct && card.items.length > 0 && (
+          <span className="mt-1 block space-y-0.5">
+            {card.items.map((it, i) => (
+              <span key={i} className="flex justify-between gap-2 text-xs text-[var(--dim)]">
+                <span className="min-w-0 truncate">{it.name} ×{it.qty}</span>
+                {it.priceCents != null && <span className="num shrink-0">{cardMoneyText(it.priceCents, card.currency)}</span>}
+              </span>
+            ))}
+          </span>
+        )}
+        {card.attributes.length > 0 && (
+          <span className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5">
+            {card.attributes.map((a, i) => (
+              <span key={i} className="text-xs text-[var(--dim)]">{a.label}：{a.value}</span>
+            ))}
+          </span>
+        )}
+        {price && (
+          <span className="mt-1.5 flex items-baseline gap-2">
+            <span className="text-base font-bold text-[var(--danger)] num">{price}</span>
+            {isProduct && card.originalPriceCents != null
+              && card.priceCents != null && card.originalPriceCents > card.priceCents && (
+              <span className="text-xs text-[var(--dim)] line-through num">
+                {cardMoneyText(card.originalPriceCents, card.currency)}
+              </span>
+            )}
+          </span>
+        )}
+      </span>
+    </div>
+  );
+  const cls = `block w-[min(320px,100%)] overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] text-left shadow-sm ${own ? "ml-auto" : ""}`;
+  return card.url ? (
+    <a href={card.url} target="_blank" rel="noopener noreferrer" className={`${cls} transition-colors hover:bg-[var(--surface2)]`}
+      aria-label={`${isProduct ? "商品" : "订单"}卡片：${isProduct ? card.title : card.orderNo}，点击打开`}>
+      {inner}
+    </a>
+  ) : <div className={cls}>{inner}</div>;
 }
 
 const THREAD_PAGE = 30;
@@ -2863,6 +3072,18 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                   <p className={`rounded-2xl border border-dashed border-[var(--border)] px-3.5 py-2.5 text-sm italic text-[var(--dim)] ${own ? "rounded-br-md" : "rounded-bl-md"}`}>
                     {own ? "你撤回了一条消息" : "对方撤回了一条消息"}
                   </p>
+                ) : m.card ? (
+                  <div className="space-y-1.5">
+                    {!/^\[(商品|订单)咨询\]/.test(m.body) && (
+                      <div className={`whitespace-pre-wrap break-words [overflow-wrap:anywhere] px-3.5 py-2.5 text-sm leading-relaxed ${
+                        own
+                          ? "rounded-2xl rounded-br-md bg-[var(--accent)]/12 text-[var(--text)]"
+                          : "rounded-2xl rounded-bl-md border border-[var(--border)] bg-[var(--surface)] shadow-sm"}`}>
+                        {renderTextWithLinks(translations[m.id] ?? m.body)}
+                      </div>
+                    )}
+                    <MessageCardView card={m.card} own={own} />
+                  </div>
                 ) : m.kind === "image" && m.imageUrl ? (
                   sticker ? (
                     <img src={sticker} alt="小聚表情" width={112} height={112} loading="lazy"
@@ -4721,7 +4942,15 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const lic = settings.licence;
   const maintenanceDaysLeft = lic.maintenanceUntil
     ? Math.ceil((new Date(lic.maintenanceUntil).getTime() - Date.now()) / 86400000) : null;
-  const bannerSeverity: "critical" | "warn" | "ok" =
+  /* v2.8.5 账号状态总览：服务端合并授权/账号/坐席/AI 额度/
+     未读通知同一口径，横幅优先用总览，拉不到时回退本地推导。 */
+  const accountOverviewQ = useQuery({
+    queryKey: ["accountStatusOverview"],
+    queryFn: () => api.getAccountStatusOverview({}),
+    refetchInterval: 30000,
+  });
+  const accountOverview = accountOverviewQ.data;
+  const bannerSeverityLocal: "critical" | "warn" | "ok" =
     lic.status === "invalid" || lic.status === "domain_mismatch"
       || settings.accountStatus === "expired" || settings.accountStatus === "seatsFull"
       ? "critical"
@@ -4745,6 +4974,13 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
       : settings.accountStatus === "seatsFull" ? "坐席已满，暂时不能接待新对话"
       : settings.accountStatus === "expiring" ? "账号即将到期，请提前续费" : "",
   ].filter(Boolean).join(" · ");
+  const bannerSeverity = accountOverview?.severity ?? bannerSeverityLocal;
+  const accountBannerTextFinal = accountOverview
+    ? [accountOverview.headline,
+       ...accountOverview.hints.filter((h) => h.level === "warn").map((h) => h.text),
+       accountOverview.unreadNotices > 0 ? `未读系统通知 ${accountOverview.unreadNotices} 条` : "",
+      ].filter(Boolean).join(" · ")
+    : accountBannerText;
   const accountBannerCls = bannerSeverity === "critical"
     ? "bg-red-500/10 text-red-700 dark:text-red-300"
     : bannerSeverity === "warn"
@@ -4753,7 +4989,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const [bannerDismissedKey, setBannerDismissedKey] = useState(() => {
     try { return localStorage.getItem("juzhong-banner-dismissed") ?? ""; } catch { return ""; }
   });
-  const bannerKey = `${lic.status}|${settings.accountStatus}|${lic.trialDaysLeft}|${maintenanceDaysLeft ?? ""}`;
+  const bannerKey = accountOverview ? `${accountOverview.severity}|${accountOverview.headline}` : `${lic.status}|${settings.accountStatus}|${lic.trialDaysLeft}|${maintenanceDaysLeft ?? ""}`;
   const showAccountBanner = bannerSeverity === "critical" || bannerDismissedKey !== bannerKey;
   const importantUnread = notifications.find((n) => n.important && !n.read);
   // 工作台快捷键：Ctrl/⌘K 搜会话、J/K 上下切换、Esc 关浮层/返回列表（输入中不抢 J/K）
@@ -4962,7 +5198,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
       {showAccountBanner && (
         <div role={bannerSeverity === "critical" ? "alert" : "status"}
           className={`flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1.5 text-[13px] font-medium ${accountBannerCls} ${selected != null ? "max-md:hidden" : ""}`}>
-          <span className="min-w-0 flex-1">{accountBannerText}</span>
+          <span className="min-w-0 flex-1">{accountBannerTextFinal}</span>
           {currentUser.role === "admin" && bannerSeverity !== "ok" && (
             <button className="shrink-0 font-semibold underline" onClick={goSettings}>去设置处理</button>
           )}
@@ -6750,6 +6986,9 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
   const [callRequest, setCallRequest] = useState<CallRequest>(null);
   const visitorIdRef = useRef(storedVisitorId());
   const [pendingInvite, setPendingInvite] = useState<{ id: number; agentName: string } | null>(null);
+  const [pendingCard, setPendingCard] = useState<{ card: MessageCard; text: string; seq: number } | null>(null);
+  const pendingCardRef = useRef(pendingCard);
+  pendingCardRef.current = pendingCard;
   const inviteSeenRef = useRef(0);
 
   const imageSender = useImageSender(convId, "visitor", showToast, invalidate);
@@ -6886,12 +7125,15 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
       routingGroup: routing, memberId: memberId.trim(), locale: visitorLocale,
       monitorVisitorId: visitorIdRef.current,
       monitorHeartbeatToken: storedHeartbeatToken(),
+      ...(pendingCardRef.current
+        ? { card: pendingCardRef.current.card, contextNote: pendingCardRef.current.text } : {}),
     }),
     onSuccess: (r) => {
       setConvId(r.id); localStorage.setItem("visitor-conv", String(r.id));
       if (r.visitorToken) saveVisitorToken(r.id, r.visitorToken);
       postRef.current({ event: "conversation:start", detail: String(r.id) });
       postRef.current({ event: "session:started", detail: String(r.id) });
+      setPendingCard(null);
       invalidate();
     },
     onError: (e) => showToast(e instanceof Error && e.message ? e.message : vt.startFail),
@@ -6911,10 +7153,11 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
   }, [open, params.form, convId, cfg]);
 
   const send = useMutation({
-    mutationFn: (v: { body: string; clientMessageId: string }) => api.visitorSend({
+    mutationFn: (v: { body: string; clientMessageId: string; card?: MessageCard }) => api.visitorSend({
       conversationId: convId ?? 0, body: v.body, quotedMessageId: quote?.id ?? 0,
       visitorToken: storedVisitorToken(convId ?? 0),
       clientMessageId: v.clientMessageId,
+      ...(v.card ? { card: v.card } : {}),
     }),
     onSuccess: (r, v) => { const body = v.body;
       postRef.current({ event: "message", detail: body.slice(0, 40) });
@@ -6936,6 +7179,16 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
     setDraft("");
     send.mutate({ body: text.trim(), clientMessageId: newClientMessageId() });
   };
+  /* 宿主带上下文（v2.8.5）：已有会话直接发卡片，未建会话随
+     visitorStart 带入；sendCard 还会打开聊天窗（宿主层处理）。 */
+  const pendingCardSeqRef = useRef(0);
+  useEffect(() => {
+    if (!pendingCard || convId == null || pendingCard.seq === pendingCardSeqRef.current) return;
+    pendingCardSeqRef.current = pendingCard.seq;
+    send.mutate({ body: pendingCard.text, card: pendingCard.card, clientMessageId: newClientMessageId() });
+    setPendingCard(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingCard, convId]);
   const endConv = useMutation({
     mutationFn: () => api.updateConversation({
       id: convId ?? 0, status: "closed", visitorToken: storedVisitorToken(convId ?? 0),
@@ -7043,7 +7296,7 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
           break;
         case "reset":
           setConvId(null); localStorage.removeItem("visitor-conv"); clearVisitorToken();
-          setName(""); setMemberId(""); setContact(""); setDraft(""); setRated(false);
+          setName(""); setMemberId(""); setContact(""); setDraft(""); setRated(false); setPendingCard(null);
           autoStartedRef.current = false;
           postRef.current({ event: "unread", count: 0 });
           break;
@@ -7065,6 +7318,17 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
           setPicker({ type: String(d.pickerType || ""), items: Array.isArray(d.items) ? d.items.map(String) : [] });
           break;
         case "picker-open": break;
+        case "context":
+        case "send-card":
+          if (d.card && (d.card.type === "product" || d.card.type === "order")) {
+            setPendingCard((prev) => ({
+              card: d.card as MessageCard,
+              text: String(d.text || "").slice(0, 500),
+              seq: (prev?.seq ?? 0) + 1,
+            }));
+            if (d.event === "send-card") setOpen(true);
+          }
+          break;
         case "heartbeat-now": heartbeatRef.current(); break;
         default: break;
       }
@@ -7495,19 +7759,23 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
       sourcePage: t.previewSource, routingGroup: sdk.routing, memberId: memberId.trim(),
       locale: visitorLocale, monitorVisitorId: visitorIdRef.current,
       monitorHeartbeatToken: storedHeartbeatToken(),
+      ...(sdk.pendingCard ? { card: sdk.pendingCard.card, contextNote: sdk.pendingCard.text } : {}),
     }),
     onSuccess: (r) => {
       setConvId(r.id); localStorage.setItem("visitor-conv", String(r.id));
       if (r.visitorToken) saveVisitorToken(r.id, r.visitorToken);
-      emit("conversation:start", String(r.id)); emit("session:started", String(r.id)); invalidate();
+      emit("conversation:start", String(r.id)); emit("session:started", String(r.id));
+      if (sdk.pendingCard) setSdk((prev) => ({ ...prev, pendingCard: null }));
+      invalidate();
     },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : vt.startFail),
   });
   const send = useMutation({
-    mutationFn: (v: { body: string; clientMessageId: string }) => api.visitorSend({
+    mutationFn: (v: { body: string; clientMessageId: string; card?: MessageCard }) => api.visitorSend({
       conversationId: convId ?? 0, body: v.body, quotedMessageId: quote?.id ?? 0,
       visitorToken: storedVisitorToken(convId ?? 0),
       clientMessageId: v.clientMessageId,
+      ...(v.card ? { card: v.card } : {}),
     }),
     onSuccess: (r, v) => { const body = v.body;
       emit("message", body.slice(0, 40)); setQuote(null); invalidate();
@@ -7529,6 +7797,17 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
     setDraft("");
     send.mutate({ body: text.trim(), clientMessageId: newClientMessageId() });
   };
+  /* SDK 带上下文（v2.8.5）：已有会话时 setContext/sendCard 直接
+     发卡片消息；未建会话时随 visitorStart 带入（见 start）。 */
+  const pendingCardSeqRef = useRef(0);
+  useEffect(() => {
+    const pending = sdk.pendingCard;
+    if (!pending || convId == null || pending.seq === pendingCardSeqRef.current) return;
+    pendingCardSeqRef.current = pending.seq;
+    send.mutate({ body: pending.text, card: pending.card, clientMessageId: newClientMessageId() });
+    setSdk((prev) => prev.pendingCard?.seq === pending.seq ? { ...prev, pendingCard: null } : prev);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sdk.pendingCard, convId]);
   const endConv = useMutation({
     mutationFn: () => api.updateConversation({
       id: convId ?? 0, status: "closed",
@@ -10358,6 +10637,7 @@ function Docs({ settings, sdk, goVisitor, toast }: { settings: Settings; sdk: Sd
           <li>聊天内可发转账与红包（红包单笔上限 200 元、转账单笔上限 5000 元），卡片状态就地更新（待领取/已领取/已退回/已过期）。</li>
           <li>支付需自备商户号：管理员在「交易资金 → 支付配置」填微信支付/支付宝商户号与密钥（密钥永不回显），并在商户平台开通相应转账权限；未配置时入口置灰并提示「未配置支付渠道，请先在后台配置」，系统只提供接线和记录、不碰资金。</li>
           <li>SDK 契约不变：window.juzhong / window.juzhongLink / juzhong:ready 与既有命令、事件保持原样，新能力在聊天窗内直接可用，无需改接入代码。</li>
+          <li>带上下文咨询（v2.8.5）：商品页/订单页把卡片带进对话，客服与 AI 一眼看到访客在问什么。嵌入站点可用 data-context-card 传 JSON，或运行时调用 jz.setContext(card)（未建会话作首条上下文、已建会话直接发卡）/ jz.sendCard(card, "这款有货吗？")（打开聊天并发送）。商品卡：{"{type:'product',title,priceCents（整数分）,imageUrl,url,sku,stockLabel,attributes:[{label,value}]}"}；订单卡：{"{type:'order',orderNo,title,amountCents,statusLabel,logisticsLabel,items:[{name,qty,priceCents}],url}"}。链接只认 http/https，服务端校验后落库。</li>
         </ul>
       </section>
 
@@ -11072,6 +11352,106 @@ function LicencePanel({ settings, toast, invalidate }: {
           </button>
         ) : null}
       </div>
+      <AiQuotaPanel toast={toast} invalidate={invalidate} />
+    </div>
+  );
+}
+
+
+/* AI 额度面板（v2.8.5）：99 元/1 万条、299 元/3.5 万条、699 元/9 万条；
+   客户付款后管理员人工确认发放（在线支付未开通不假装自动到账），
+   自备模型可切回不扣费。流水含发放/扣减/退回/调整。 */
+function AiQuotaPanel({ toast, invalidate }: {
+  toast: (t: string) => void; invalidate: () => void;
+}) {
+  const q = useQuery({ queryKey: ["aiQuota"], queryFn: () => api.getAiQuota({}) });
+  const [paymentRef, setPaymentRef] = useState("");
+  const [adjustDelta, setAdjustDelta] = useState("");
+  const [adjustNote, setAdjustNote] = useState("");
+  const refresh = () => { void q.refetch(); invalidate(); };
+  const grant = useMutation({
+    mutationFn: (packCode: "pack99" | "pack299" | "pack699") =>
+      api.grantAiQuotaPack({ packCode, paymentRef: paymentRef.trim() }),
+    onSuccess: (r) => { toast(`额度已入账，余额 ${r.quota.balance} 条`); setPaymentRef(""); refresh(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "发放失败，请重试"),
+  });
+  const adjust = useMutation({
+    mutationFn: () => api.adjustAiQuota({ delta: Number(adjustDelta), note: adjustNote.trim() }),
+    onSuccess: (r) => { toast(`已调整，余额 ${r.quota.balance} 条`); setAdjustDelta(""); setAdjustNote(""); refresh(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "调整失败，请重试"),
+  });
+  const setMode = useMutation({
+    mutationFn: (mode: "own_model" | "pack") => api.setAiQuotaMode({ mode }),
+    onSuccess: (r) => {
+      toast(r.quota.mode === "pack" ? "已切到额度扣减模式" : "已切到自备模型（不扣额度）");
+      refresh();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "切换失败，请重试"),
+  });
+  const quota = q.data?.quota;
+  return (
+    <div className="mt-4 space-y-2.5 border-t border-[var(--border)] pt-4">
+      <h3 className="text-sm font-semibold">AI 额度</h3>
+      <p className="text-sm leading-relaxed text-[var(--dim)]">
+        额度包：99 元/1 万条、299 元/3.5 万条、699 元/9 万条。1 条 = 1 次真实大模型调用
+        （AI 回复/摘要/质检/辅助回复等）；本地规则、FAQ 原文直发与模型失败不扣。
+        自备大模型接口不收额度费。客户付款后在此人工确认发放，在线支付未开通。
+      </p>
+      {quota ? (
+        <>
+          <div className={`rounded-xl px-3 py-2 text-sm font-medium ${
+            quota.exhausted ? "bg-red-500/10 text-red-700 dark:text-red-300"
+            : quota.lowBalance ? "bg-amber-500/12 text-amber-800 dark:text-amber-200"
+            : "bg-[var(--surface2)]"}`} role="status">
+            {quota.mode === "pack"
+              ? `额度扣减中 · 余额 ${quota.balance} 条（累计发放 ${quota.totalGranted}、已用 ${quota.totalUsed}）${quota.exhausted ? " · 已用完，AI 已降级" : quota.lowBalance ? " · 余额不足请补充" : ""}`
+              : `自备模型 · 不扣额度（累计模型调用 ${quota.totalUsed} 次，余额 ${quota.balance} 条未启用）`}
+          </div>
+          <Field label="付款凭证号（防重复入账，可选）">
+            <input aria-label="付款凭证号" className={inputCls} maxLength={80}
+              placeholder="如微信/支付宝交易号" value={paymentRef}
+              onChange={(e) => setPaymentRef(e.target.value)} />
+          </Field>
+          <div className="flex flex-wrap gap-2">
+            {quota.packs.map((pack) => (
+              <button key={pack.code} className={btnCls} disabled={grant.isPending}
+                onClick={() => grant.mutate(pack.code as "pack99" | "pack299" | "pack699")}>
+                发放{pack.name} {pack.priceCents / 100} 元/{pack.credits} 条
+              </button>
+            ))}
+            <button className={ghostCls} disabled={setMode.isPending}
+              onClick={() => setMode.mutate(quota.mode === "pack" ? "own_model" : "pack")}>
+              {quota.mode === "pack" ? "切到自备模型（不扣费）" : "切到额度扣减"}
+            </button>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <input aria-label="调整条数" className={inputCls + " w-32"} type="number"
+              placeholder="调整条数 ±" value={adjustDelta}
+              onChange={(e) => setAdjustDelta(e.target.value)} />
+            <input aria-label="调整原因" className={inputCls + " min-w-40 flex-1"}
+              placeholder="调整原因（必填，记流水）" value={adjustNote}
+              onChange={(e) => setAdjustNote(e.target.value)} />
+            <button className={ghostCls}
+              disabled={!Number(adjustDelta) || !adjustNote.trim() || adjust.isPending}
+              onClick={() => adjust.mutate()}>调整余额</button>
+          </div>
+          {(q.data?.ledger.length ?? 0) > 0 && (
+            <ul className="space-y-1 text-[13px] text-[var(--dim)]" aria-label="AI 额度流水">
+              {q.data?.ledger.slice(0, 10).map((r) => (
+                <li key={r.id} className="flex flex-wrap gap-x-2 rounded-lg bg-[var(--surface2)] px-2.5 py-1.5">
+                  <span className="font-medium text-[var(--text)] num">{r.delta > 0 ? `+${r.delta}` : r.delta} 条</span>
+                  <span>余额 {r.balanceAfter}</span>
+                  <span>{r.note || r.kind}</span>
+                  {r.operator && <span>· {r.operator}</span>}
+                  <span className="num">{r.createdAt.slice(0, 16).replace("T", " ")}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
+      ) : (
+        <p className="text-sm text-[var(--dim)]">{q.isError ? "AI 额度读取失败，请刷新重试" : "加载中…"}</p>
+      )}
     </div>
   );
 }

@@ -79,8 +79,11 @@ export const messages = sqliteTable("messages", {
   body: text("body").notNull(),
   // 消息类型（迁移 0015）：text 文本 / image 图片（含小聚表情，image_url 为
   // blobs 可访问地址或 sticker:<表情名>，body 为「[图片]」/「[表情]」预览文案）
-  kind: text("kind", { enum: ["text", "image"] }).notNull().default("text"),
+  kind: text("kind", { enum: ["text", "image", "product_card", "order_card"] }).notNull().default("text"),
   imageUrl: text("image_url").notNull().default(""),
+  // 商品/订单卡片快照（迁移 0035，v2.8.5）：访客侧卡片协议校验后的
+  // JSON；body 同步存文本摘要，旧客户端/列表预览/搜索按摘要兜底
+  cardJson: text("card_json").notNull().default(""),
   // 敏感词命中（迁移 0016）：本条消息命中的敏感词，多个用「、」分隔；访客消息命中时客服侧标红提醒
   sensitiveHits: text("sensitive_hits").notNull().default(""),
   // 送达状态：sent=已送达，failed=未送达（failure_reason 写明原因，如内容被拦截）
@@ -644,7 +647,7 @@ export const agentNotifications = sqliteTable("agent_notifications", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   agentName: text("agent_name").notNull(),
   conversationId: integer("conversation_id"),
-  type: text("type", { enum: ["takeover", "released", "mention"] }).notNull(),
+  type: text("type", { enum: ["takeover", "released", "mention", "system"] }).notNull(),
   title: text("title").notNull(),
   body: text("body").notNull().default(""),
   isRead: integer("is_read").notNull().default(0),
@@ -756,4 +759,52 @@ export const presenceEvents = sqliteTable("presence_events", {
 export const aiUsage = sqliteTable("ai_usage", {
   day: text("day").primaryKey(),
   calls: integer("calls").notNull().default(0),
+});
+
+// 系统通知（迁移 0035，v2.8.5）：管理员发布（manual）+ 账号/授权/
+// AI 额度状态自动派生（derived，dedupe_key 防重复刷屏）。
+// audience=admin 只给管理员，all 全体客服；expires_at 空=长期。
+export const systemNotices = sqliteTable("system_notices", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  kind: text("kind").notNull().default("manual"),
+  severity: text("severity", { enum: ["info", "warn", "critical"] }).notNull().default("info"),
+  title: text("title").notNull(),
+  body: text("body").notNull().default(""),
+  audience: text("audience", { enum: ["all", "admin"] }).notNull().default("all"),
+  dedupeKey: text("dedupe_key").notNull().default(""),
+  isActive: integer("is_active").notNull().default(1),
+  createdBy: text("created_by").notNull().default(""),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+export const systemNoticeReads = sqliteTable("system_notice_reads", {
+  noticeId: integer("notice_id").notNull(),
+  agentName: text("agent_name").notNull(),
+  readAt: integer("read_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// AI 额度账户（迁移 0035，v2.8.5）：单行 id=1。mode=own_model
+// 自备模型不扣费只计量；mode=pack 按额度包扣减真实模型调用。
+export const aiQuotaAccount = sqliteTable("ai_quota_account", {
+  id: integer("id").primaryKey(),
+  mode: text("mode", { enum: ["own_model", "pack"] }).notNull().default("own_model"),
+  balance: integer("balance").notNull().default(0),
+  totalGranted: integer("total_granted").notNull().default(0),
+  totalUsed: integer("total_used").notNull().default(0),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+// AI 额度流水：grant 发放额度包 / consume 扣减 / refund 模型失败
+// 退回 / adjust 管理员调整。ref_key 唯一防付款凭证重复入账。
+export const aiQuotaLedger = sqliteTable("ai_quota_ledger", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  delta: integer("delta").notNull(),
+  balanceAfter: integer("balance_after").notNull(),
+  kind: text("kind", { enum: ["grant", "consume", "refund", "adjust"] }).notNull(),
+  feature: text("feature").notNull().default(""),
+  packCode: text("pack_code").notNull().default(""),
+  amountCents: integer("amount_cents").notNull().default(0),
+  operator: text("operator").notNull().default(""),
+  note: text("note").notNull().default(""),
+  refKey: text("ref_key").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });

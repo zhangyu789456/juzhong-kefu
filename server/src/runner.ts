@@ -415,6 +415,16 @@ function reserveAiQuota(): void {
   }
   llmMinuteCount++;
 }
+/* AI 额度余额（v2.8.5，迁移 0035）：/health 细项只报模式/余额/
+   累计用量，流水与发放走动作层。表未迁移时回 null 不阻断。 */
+function aiQuotaHealth(): { mode: string; balance: number; totalGranted: number; totalUsed: number } | null {
+  try {
+    const row = sqlite.query(
+      "SELECT mode, balance, total_granted AS totalGranted, total_used AS totalUsed FROM ai_quota_account WHERE id = 1")
+      .get() as { mode: string; balance: number; totalGranted: number; totalUsed: number } | null;
+    return row ?? null;
+  } catch { return null; }
+}
 const inference: Ctx["inference"] = {
   async complete(prompt, options) {
     if (!LLM_API_KEY || !LLM_BASE_URL || !LLM_MODEL) {
@@ -600,6 +610,7 @@ const READ_ONLY = new Set([
   "getCustomerProfile", "getWorkHoursStatus", "listPresenceEvents",
   // v2.8.4：条件导出/话术导出/链接预览只读（话术导入走全局写锁）
   "exportConversationsCsv", "exportPhrases", "getLinkPreview",
+  "getAiQuota", // v2.8.5 AI 额度余额只读（发放/调整走全局写锁）
 ]);
 const locks = new Map<string, Promise<unknown>>();
 const lockDepths = new Map<string, number>();
@@ -1482,6 +1493,7 @@ function healthBody() {
       dailyLimit: LLM_DAILY_LIMIT, usedToday: aiUsageToday(),
       perMinuteLimit: LLM_PER_MINUTE_LIMIT, maxConcurrent: LLM_MAX_CONCURRENT,
       inFlight: llmInFlight,
+      quota: aiQuotaHealth(),
     },
     inFlight,
     locks: { keys: locks.size, queued: [...lockDepths.values()].reduce((a, b) => a + b, 0) },

@@ -1,6 +1,6 @@
 # 聚众客服
 
-当前版本：**v2.8.4**
+当前版本：**v2.8.5**
 
 100% 独立开发的在线客服系统：访客聊天窗、客服工作台、AI 知识库回复与转人工、知识库、工单、数据统计，JS SDK 为 `window.juzhong` / `window.juzhongLink`。
 
@@ -34,12 +34,19 @@
 
 - 前端：React + TypeScript + Tailwind CSS，Bun 打包到 `public/`（构建产物，不入库）
 - 服务端：Bun + Drizzle + SQLite，动作层在 `server/src/actions.ts`，独立运行器 `server/src/runner.ts` 构建为根目录 `server.bundle.mjs`（构建产物，不入库）
-- 数据库迁移：`drizzle/0001–0034`，构建时复制到 `migrations/`，服务启动时自动执行（幂等，已执行的跳过）
+- 数据库迁移：`drizzle/0001–0035`，构建时复制到 `migrations/`，服务启动时自动执行（幂等，已执行的跳过）
 - 运行时数据：`data/`（`juzhong.db` + 上传文件 `blobs/`），已被 `.gitignore` 挡住，`git pull` 不会碰它
 - 配置：根目录 `.env`（模板 `.env.example`，含密钥不入库）
 - 一行嵌入 SDK：客户网站贴 `<script src="https://客服域名/embed.js" data-channel-id="渠道ID"></script>` 即出现悬浮客服按钮（圆形/胶囊/图标+文字、左右下、主题色、未读角标、移动端全屏），点击展开 iframe 悬浮对话框；样式在后台「设置 → 网站嵌入」选择预览并复制代码，`data-*` 可逐站覆盖，`window.juzhong` 命令契约不变
 - 本地 SDK 替代层：`server/src/sdk.ts` / `client/src/sdk-client.ts`（动作声明、特权契约、前端 RPC），全部原创实现，无外部平台依赖
 - 官方网站：`website/index.html`（单文件静态站，图片资源已内联，无需构建；含产品、解决方案、案例、价格、下载、帮助栏目）
+
+## v2.8.5 发布说明（商品/订单卡片与带上下文咨询 + 系统通知与账号状态提示 + AI 额度计量扣减/余额）
+
+- **商品/订单卡片协议（访客侧）**：宿主站点把正在看的商品/订单带进对话——嵌入代码加 `data-context-card='{"type":"product","title":"...","priceCents":9900}'`，或运行时 `jz.setContext(card)`（未建会话作首条上下文、已建会话直接发卡）/ `jz.sendCard(card, "这款有货吗？")`（打开聊天并发送）。商品卡字段：`title/subtitle/priceCents/originalPriceCents/currency/imageUrl/url/sku/stockLabel/attributes[{label,value}]`；订单卡：`orderNo/title/amountCents/status/statusLabel/placedAt/logisticsLabel/imageUrl/url/items[{name,qty,priceCents}]/attributes`。金额一律整数分，链接只认 http/https，服务端 zod 校验后结构化落库（迁移 0035 `messages.card_json`，kind=`product_card/order_card`），正文同步存 `[商品咨询] …`/`[订单咨询] …` 文本摘要，旧客户端/列表预览/全文搜索按摘要兜底。`visitorStart`（card+contextNote）、`visitorSend`、`agentSend` 均可带 card（body 可空）；工作台与访客窗同渲染卡片（图/价格/状态/明细/属性/链接），卡片上下文进 AI 回答、转人工摘要与客户字段自动识别（订单卡自动填订单号字段，专业版口径同前）。
+- **系统通知**：管理员在「我的 → 账号状态」发布通知（全体客服/仅管理员，普通/重要/紧急，可设有效天数、可下线）；账号到期/坐席已满/账号即将到期、授权无效/域名不符/试用剩 ≤2 天/试用结束/维护到期、AI 额度不足/耗尽由真实状态自动派生通知（`dedupe_key` 去重防刷屏）。已读记服务端（`system_notice_reads`）跨设备生效，通知中心合并抢接/@提醒与系统通知；前端写死的示例通知已移除，不再冒充系统通知。
+- **账号状态提示**：`getAccountStatusOverview` 合并授权档位/试用与维护剩余、账号状态、在线坐席用量、AI 额度余额、未读通知数，给出严重度（critical/warn/ok）+ 一行总览 + 可执行提示；工作台顶部横幅与「我的」账号状态卡同一口径，严重状态红色不可关、临期黄色、正常绿色可关本次提醒。
+- **AI 额度计量扣减/余额**：额度包 **99 元/1 万条、299 元/3.5 万条、699 元/9 万条**；1 条 = 1 次真实大模型调用（AI 回复/工具规划/交接摘要/会话摘要/质检/FAQ 提炼/知识草稿/辅助回复/润色统一经 `aiComplete` 计量），本地规则、FAQ 原文直发、引导流程不调用模型不扣，模型调用失败退回已扣条数。默认自备模型模式（`own_model`）不扣费只计量累计调用；客户付款后管理员在设置「授权与版本 → AI 额度」人工确认发放（在线支付未开通，不假装自动到账；付款凭证号防重复入账）即切到扣减模式（`pack`），也可手动调整余额（须填原因）/切回自备模型。余额低于 500 条与耗尽时派生系统通知提醒管理员；耗尽时模型调用被拒，业务走既有降级（知识库匹配/转人工/本地规则）不伪造 AI 回复。扣减走同步事务条件更新防并发透支，流水（发放/扣减/退回/调整）管理员可查，`/health` 细项含额度模式/余额。回归 `scripts/test-v285-cards-notices-ai-quota.mjs`（含本地假模型服务验真实扣减）。管理端登录页未动；微信/QQ 登录与在线支付未配置状态不变。
 
 ## v2.8.4 发布说明（客户字段自动识别 + 对话列表重点字段 + 按条件导出 + 话术拼音检索/批量导入导出 + 链接预览）
 
@@ -241,7 +248,7 @@ pm2 save && pm2 startup   # 按它输出的命令再执行一次
 
 # 5. 验证后端活着
 curl http://127.0.0.1:3000/health
-# 应返回 {"ok":true,"version":"2.8.4",...}
+# 应返回 {"ok":true,"version":"2.8.5",...}
 ```
 
 然后配 Nginx 双域名（官网 + 程序，见下一节）：仓库根目录 `nginx.conf` 里有两个 `server { }` 段，主域名指向官网静态目录 `website/`，`kefu` 子域名反代客服程序。只部署程序时，用其中 `kefu` 那段即可：把 `location /` 反代段放进你域名的 `server { }`（宝塔：网站 → 你的域名 → 配置文件），删掉原有的静态 `location /` 规则，重载 Nginx。前端页面、接口 `/actions`、健康检查 `/health`、上传文件 `/blobs/` 全部由本服务提供，不需要再配静态目录。再在宝塔「网站 → SSL」申请免费 Let's Encrypt 证书并开启强制 HTTPS。
@@ -258,13 +265,13 @@ curl http://127.0.0.1:3000/health
 步骤：
 
 1. **DNS 解析**：在域名服务商处加 A 记录，都指向服务器 IP：`www`、`kefu` 两条（主域名访问官网再加一条 `@`）。
-2. **拉代码并启动程序**：按上面「首次部署」完成 `git clone`、`bun install`、`bun run build`、`pm2 start ecosystem.config.cjs`，`curl http://127.0.0.1:3000/health` 返回 `{"ok":true,"version":"2.8.4",...}`。
+2. **拉代码并启动程序**：按上面「首次部署」完成 `git clone`、`bun install`、`bun run build`、`pm2 start ecosystem.config.cjs`，`curl http://127.0.0.1:3000/health` 返回 `{"ok":true,"version":"2.8.5",...}`。
 3. **改官网按钮域名**：`website/index.html` 里的「登录 / 免费试用」默认指向 `https://kefu.hrsapi.com/`，全局替换成你自己的 `https://kefu.你的域名.com/`。
 4. **Nginx 双域名**：用仓库根目录 `nginx.conf` 的两个 `server { }` 段——主域名段的 `root` 改成仓库里 `website/` 的实际路径，`kefu` 段反代 `127.0.0.1:3000`（含 `/health`、`/actions`、`/blobs/`）。宝塔用户各建一个网站、域名分别填 `www.你的域名.com` 与 `kefu.你的域名.com`，再把对应段合并进各自配置文件。改完 `nginx -t && nginx -s reload`。
 5. **HTTPS**：两个域名分别申请免费 Let's Encrypt 证书并开启强制 HTTPS（宝塔：网站 → SSL）。
 6. **验证清单**：
    - 打开 `https://www.你的域名.com/`，官网首页正常，点价格页能看到标准版 ¥9,800 / 专业版 ¥19,800 / 企业版 ¥39,800；
-   - 打开 `https://kefu.你的域名.com/health`，返回 JSON 且版本号为 `2.8.4`（返回网页 HTML 说明反代没生效，看下面排查）；
+   - 打开 `https://kefu.你的域名.com/health`，返回 JSON 且版本号为 `2.8.5`（返回网页 HTML 说明反代没生效，看下面排查）；
    - 打开 `https://kefu.你的域名.com/`，出现登录页，用默认管理员账号登录并立即改密码；
    - 在官网点「登录 / 免费试用」，能跳到 `kefu` 子域名的登录页。
 

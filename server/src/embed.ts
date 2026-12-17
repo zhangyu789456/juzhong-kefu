@@ -15,6 +15,13 @@
  *   data-hide="1"（不显示悬浮按钮，只留 window.juzhong 命令）
  *   data-proactive-delay="30"  停留主动邀请延迟秒（0=关闭，0–600）
  *   data-proactive-text="您好，有什么可以帮您？"  主动邀请气泡文案（≤60 字）
+ *   data-context-card='{"type":"product","title":"...","priceCents":9900}'
+ *     带上下文咨询（v2.8.5）：把当前商品/订单卡片带进对话；
+ *     也可运行时 jz.setContext(card) / jz.sendCard(card, "一句话")。
+ *     卡片协议：product{title,priceCents,imageUrl,url,sku,stockLabel,
+ *     attributes[{label,value}]} / order{orderNo,title,amountCents,
+ *     statusLabel,logisticsLabel,items[{name,qty,priceCents}],url}，
+ *     金额整数分，链接只认 http/https，服务端校验后落库。
  *
  * 主动邀请（v2.6.0）：页面停留达到延迟且未打开过聊天、未关闭过气泡、
  * 无未读/邀请气泡在显时，弹一次气泡；点击打开聊天，点 × 关闭后本
@@ -27,7 +34,7 @@
  *
  * window.juzhong / window.juzhongLink 与站内 SDK 同一契约：
  * open/close/toggle/identify/reset/setPresend/setLocale/setColorScheme/
- * setRouting/registerQuickReply/registerComposerAction/setPickerData/
+ * setRouting/setContext/sendCard/registerQuickReply/registerComposerAction/setPickerData/
  * openPicker/on/off/heartbeatNow/isOpen/state + juzhong:ready 事件。
  *
  * 视觉量测（visual_reference_first_build，2026-12-14 实看参考图）：
@@ -358,6 +365,10 @@ export function embedScript(defaults: EmbedDefaults): string {
     if (d.event === "ready") {
       iframeReady = true;
       pendingToFrame.splice(0).forEach(function (m) { postToFrame(m); });
+      if (ds.contextCard) {
+        try { postToFrame({ event: "context", card: JSON.parse(ds.contextCard) }); }
+        catch (e) { /* 卡片 JSON 不合法时忽略，不挡聊天 */ }
+      }
       if (isOpen) postToFrame({ event: "open" });
       if (cfg.autoOpen) openChat();
       return;
@@ -393,6 +404,15 @@ export function embedScript(defaults: EmbedDefaults): string {
     setLocale: function (l) { postToFrame({ event: "locale", locale: l }); },
     setColorScheme: function (s) { postToFrame({ event: "scheme", scheme: s }); },
     setRouting: function (g) { postToFrame({ event: "routing", routing: g }); },
+    setContext: function (card) {
+      postToFrame({ event: "context", card: card });
+      emit("context:set", card && card.type === "order" ? (card.orderNo || "") : ((card && card.title) || ""));
+    },
+    sendCard: function (card, text) {
+      openChat();
+      postToFrame({ event: "send-card", card: card, text: text || "" });
+      emit("card:send", card && card.type === "order" ? (card.orderNo || "") : ((card && card.title) || ""));
+    },
     registerComposerAction: function (a) { postToFrame({ event: "composer-action", action: a }); },
     registerQuickReply: function (a) { postToFrame({ event: "quick-reply", reply: a }); },
     setPresend: function (a) { postToFrame({ event: "presend", text: (a && a.text) || "" }); },
