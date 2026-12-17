@@ -53,7 +53,7 @@ const dataOf = (res) => res.body.data ?? {};
 try {
   startServer();
   const health = await waitHealth();
-  check("服务启动且版本 2.8.0", health?.ok && health?.version === "2.8.0",
+  check("服务启动且版本 2.8.1", health?.ok && health?.version === "2.8.1",
     JSON.stringify(health));
   const login = await action("login", { account: "admin", password: "TestPass123!" });
   const t0 = dataOf(login).sessionToken;

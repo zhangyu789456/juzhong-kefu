@@ -58,7 +58,13 @@ import { updateHandlers } from "./privileged";
 import { createPrivilegedExecutor, type Ctx, type PrivilegedContract } from "./sdk";
 import { CURRENT_VERSION } from "./update-core";
 import { embedScript, sanitizeEmbedDefaults } from "./embed";
-import { ensureMasterKey, signBlobUrl, verifyBlobSignature } from "./secret-core";
+import {
+  decryptSecret, ensureMasterKey, signBlobUrl, verifyBlobSignature,
+} from "./secret-core";
+import {
+  decryptWechatKfMessage, verifyWechatKfSignature, wechatKfStatus,
+  wechatKfXmlField, type WechatKfConfig,
+} from "./wechat-kf";
 
 // ---------- 配置校验（启动时一次性校验，报错清晰、直接退出） ----------
 const configErrors: string[] = [];
@@ -583,14 +589,17 @@ const READ_ONLY = new Set([
   "listSensitiveWords", "listSensitiveLogs", "listQaSampleRules",
   "listQaQueue", "getQualityReport", "exportQualityReportCsv", "stats",
   "previewKnowledgeImport", "previewKnowledgeFileImport", "demoSummary",
-  "testHttpTool", "getPayStatus", "getPayConfig", "listChatTransfers",
+  "testHttpTool", "listAiFlows", "testMcpServer", // v2.8.1 "getPayStatus", "getPayConfig", "listChatTransfers",
   "listTransactions", "listAfterSales", "listLedger", "exportLedgerCsv",
   "getFundsSummary", "reconcileFunds", // v2.7.5 本地对账只读
   "listCallHistory", "getCallSignals", "getLiveKitToken", "searchAll",
   "listBlocklist", "listInternalNotes", "getLicence",
   // v2.2.0：客户字段/客户管理/工作时间/上下线记录只读
   "getVisitorConfig", "translateMessage", "listCustomerFieldDefs", "getCustomerFieldValues", "listCustomers",
+  "getWechatKfStatus", // v2.8.2 微信客服状态只读
   "getCustomerProfile", "getWorkHoursStatus", "listPresenceEvents",
+  // v2.8.4：条件导出/话术导出/链接预览只读（话术导入走全局写锁）
+  "exportConversationsCsv", "exportPhrases", "getLinkPreview",
 ]);
 const locks = new Map<string, Promise<unknown>>();
 const lockDepths = new Map<string, number>();
@@ -1707,6 +1716,89 @@ const server = Bun.serve({
           "x-accel-buffering": "no",
         },
       });
+    }
+
+    /* 微信客服回调（v2.8.2 接口先行）：企业微信后台把回调地址设为
+       本站 /wechat-kf/callback。未配置（无资质/凭据未填齐）如实
+       503，不假装接通；配置后 GET 验签解密 echostr 完成后台验证，
+       POST 验签解密事件只记事件类型日志并回 success——消息拉取与
+       工作台会话打通为后续增量，不冒充已收发。 */
+    if (path === "/wechat-kf/callback") {
+      const ip = clientIp(req, srv);
+      const rl = rateLimit(ip, "wechatKfCallback");
+      if (!rl.ok) return new Response("too many requests", { status: 429, headers: SECURITY_HEADERS });
+      let cfg: WechatKfConfig = {
+        enabled: false, corpId: "", secret: "", token: "",
+        encodingAesKey: "", openKfid: "",
+      };
+      try {
+        const row = sqlite.query("SELECT data FROM settings WHERE id = 1").get() as
+          { data: string } | null;
+        if (row) {
+          const raw = JSON.parse(row.data) as Record<string, unknown>;
+          const str = (v: unknown) => (typeof v === "string" ? v : "");
+          cfg = {
+            enabled: raw.wechatKfEnabled === true,
+            corpId: str(raw.wechatKfCorpId),
+            secret: decryptSecret(str(raw.wechatKfSecret)),
+            token: decryptSecret(str(raw.wechatKfToken)),
+            encodingAesKey: decryptSecret(str(raw.wechatKfEncodingAesKey)),
+            openKfid: str(raw.wechatKfOpenKfid),
+          };
+        }
+      } catch { /* 设置读不到按未配置处理 */ }
+      const st = wechatKfStatus(cfg);
+      if (!st.configured) {
+        return new Response(st.message, { status: 503, headers: SECURITY_HEADERS });
+      }
+      const signature = url.searchParams.get("msg_signature") ?? "";
+      const timestamp = url.searchParams.get("timestamp") ?? "";
+      const nonce = url.searchParams.get("nonce") ?? "";
+      if (req.method === "GET") {
+        const echostr = url.searchParams.get("echostr") ?? "";
+        if (!verifyWechatKfSignature(cfg.token, timestamp, nonce, echostr, signature)) {
+          return new Response("signature mismatch", { status: 403, headers: SECURITY_HEADERS });
+        }
+        try {
+          const { message, corpId } = decryptWechatKfMessage(cfg.encodingAesKey, echostr);
+          if (corpId !== cfg.corpId.trim()) {
+            return new Response("corp mismatch", { status: 403, headers: SECURITY_HEADERS });
+          }
+          return new Response(message, { headers: SECURITY_HEADERS });
+        } catch {
+          return new Response("decrypt failed", { status: 400, headers: SECURITY_HEADERS });
+        }
+      }
+      if (req.method === "POST") {
+        const declaredLen = Number(req.headers.get("content-length") || 0);
+        if (declaredLen > 256 * 1024) {
+          return new Response("body too large", { status: 413, headers: SECURITY_HEADERS });
+        }
+        const bodyText = await req.text().catch(() => "");
+        if (bodyText.length > 256 * 1024) {
+          return new Response("body too large", { status: 413, headers: SECURITY_HEADERS });
+        }
+        const encrypt = wechatKfXmlField(bodyText, "Encrypt");
+        if (!encrypt
+          || !verifyWechatKfSignature(cfg.token, timestamp, nonce, encrypt, signature)) {
+          return new Response("signature mismatch", { status: 403, headers: SECURITY_HEADERS });
+        }
+        try {
+          const { message, corpId } = decryptWechatKfMessage(cfg.encodingAesKey, encrypt);
+          if (corpId !== cfg.corpId.trim()) {
+            return new Response("corp mismatch", { status: 403, headers: SECURITY_HEADERS });
+          }
+          // 只记事件类型，不落消息内容；拉消息/进工作台为后续增量
+          log("info", "微信客服回调事件", {
+            event: wechatKfXmlField(message, "Event").slice(0, 60),
+            msgType: wechatKfXmlField(message, "MsgType").slice(0, 60),
+          });
+          return new Response("success", { headers: SECURITY_HEADERS });
+        } catch {
+          return new Response("decrypt failed", { status: 400, headers: SECURITY_HEADERS });
+        }
+      }
+      return new Response("method not allowed", { status: 405, headers: SECURITY_HEADERS });
     }
 
     if (path === "/actions") {

@@ -229,6 +229,29 @@ function storedVisitorId(): string {
     return id;
   } catch { return `v-${Date.now()}-${Math.random().toString(36).slice(2)}`; }
 }
+/* 心跳签名（v2.8.2）：首次心跳服务端签发令牌，存 localStorage 与
+   访客标识配对，之后心跳/邀请回应/监控关联都出示；服务端拒绝
+   （令牌失效/标识被他人占用）时换新标识+清令牌，下次心跳重新签发。 */
+const HEARTBEAT_TOKEN_STORAGE_KEY = "juzhong-heartbeat-token";
+function storedHeartbeatToken(): string {
+  try { return localStorage.getItem(HEARTBEAT_TOKEN_STORAGE_KEY) ?? ""; }
+  catch { return ""; }
+}
+function saveHeartbeatToken(token: string) {
+  try {
+    if (token) localStorage.setItem(HEARTBEAT_TOKEN_STORAGE_KEY, token);
+  } catch { /* 存储不可用时下次心跳重新签发 */ }
+}
+function resetVisitorIdentity(): string {
+  const id = typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `v-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  try {
+    localStorage.setItem(VISITOR_ID_STORAGE_KEY, id);
+    localStorage.removeItem(HEARTBEAT_TOKEN_STORAGE_KEY);
+  } catch { /* 忽略 */ }
+  return id;
+}
 /* 访客设备与浏览器：只按 UA 粗分桌面/手机与常见浏览器名，不采集更多信息 */
 function detectVisitorDevice(): { device: "desktop" | "mobile"; browser: string } {
   const ua = navigator.userAgent;
@@ -553,6 +576,109 @@ type PhraseScopeFilter = "all" | PhraseScope;
 const PHRASE_SCOPE_LABEL: Record<PhraseScope, string> = { team: "团队话术", personal: "个人话术" };
 function filterPhrasesByScope(items: Phrase[], filter: PhraseScopeFilter): Phrase[] {
   return filter === "all" ? items : items.filter((p) => p.scope === filter);
+}
+
+/* 话术拼音首字母检索（v2.8.4，原创）：用浏览器自带中文拼音排序
+   （Intl.Collator zh-u-co-pinyin）把每个汉字与各首字母的界字比较，
+   推导首字母串（如「退款」→ tk），不引入拼音词库；多音字按默认
+   读音。环境不支持拼音排序时退化为纯中文/原文检索。 */
+const PINYIN_BOUNDS: [string, string][] = [
+  ["a", "啊"], ["b", "八"], ["c", "擦"], ["d", "大"], ["e", "额"],
+  ["f", "发"], ["g", "嘎"], ["h", "哈"], ["j", "鸡"], ["k", "卡"],
+  ["l", "拉"], ["m", "妈"], ["n", "那"], ["o", "哦"], ["p", "趴"],
+  ["q", "七"], ["r", "然"], ["s", "三"], ["t", "他"], ["w", "挖"],
+  ["x", "西"], ["y", "压"], ["z", "杂"],
+];
+let pinyinCollator: Intl.Collator | null | undefined;
+const pinyinInitialCache = new Map<string, string>();
+function pinyinInitial(ch: string): string {
+  const hit = pinyinInitialCache.get(ch);
+  if (hit !== undefined) return hit;
+  if (pinyinCollator === undefined) {
+    try {
+      const c = new Intl.Collator("zh-u-co-pinyin");
+      // 不支持拼音排序的环境会把汉字按码点排，界字比较结果不可信，先自检
+      pinyinCollator = c.compare("退", "他") >= 0 && c.compare("退", "挖") < 0 ? c : null;
+    } catch { pinyinCollator = null; }
+  }
+  let initial = "";
+  if (pinyinCollator && /[\u4e00-\u9fff]/.test(ch)) {
+    initial = "a";
+    for (const [letter, bound] of PINYIN_BOUNDS) {
+      if (pinyinCollator.compare(ch, bound) >= 0) initial = letter;
+    }
+  } else if (/[a-z0-9]/i.test(ch)) {
+    initial = ch.toLowerCase();
+  }
+  pinyinInitialCache.set(ch, initial);
+  return initial;
+}
+function pinyinInitials(text: string): string {
+  return [...text].map(pinyinInitial).join("");
+}
+/* 话术检索：中文/原文子串，或纯字母数字时按拼音首字母串匹配
+   （标题+分类优先，正文首字母也算）。 */
+function phraseMatchesQuery(phrase: Phrase, query: string): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  const hay = `${phrase.title} ${phrase.category} ${phrase.body}`.toLowerCase();
+  if (hay.includes(q)) return true;
+  if (!/^[a-z0-9]+$/.test(q)) return false;
+  return pinyinInitials(`${phrase.title}${phrase.category}`).includes(q)
+    || pinyinInitials(phrase.body).includes(q);
+}
+function filterPhrases(items: Phrase[], scope: PhraseScopeFilter, query: string): Phrase[] {
+  return filterPhrasesByScope(items, scope).filter((p) => phraseMatchesQuery(p, query));
+}
+/* 话术批量导入解析（v2.8.4）：每行一条，支持「标题|分类|内容」
+   「标题|内容」与 CSV（标题,分类,内容 / 标题,分类,范围,内容，
+   与导出格式一致，范围列忽略、按导入时所选范围）；首行表头自动跳过。
+   内容里可含逗号时请用 | 分隔或 CSV 引号。 */
+function parsePhraseImport(text: string): { title: string; category: string; body: string }[] {
+  const splitCsv = (line: string): string[] => {
+    const cells: string[] = [];
+    let cur = "", inQuote = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i] as string;
+      if (inQuote) {
+        if (ch === '"' && line[i + 1] === '"') { cur += '"'; i++; }
+        else if (ch === '"') inQuote = false;
+        else cur += ch;
+      } else if (ch === '"') inQuote = true;
+      else if (ch === ",") { cells.push(cur); cur = ""; }
+      else cur += ch;
+    }
+    cells.push(cur);
+    return cells.map((c) => c.trim());
+  };
+  const out: { title: string; category: string; body: string }[] = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let cells = line.includes("|")
+      ? line.split("|").map((c) => c.trim())
+      : line.includes("\t")
+        ? line.split("\t").map((c) => c.trim())
+        : splitCsv(line);
+    if (cells[0] === "标题" || cells[0]?.toLowerCase() === "title") continue;
+    if (cells.length >= 4 && (cells[2] === "团队话术" || cells[2] === "个人话术")) {
+      cells = [cells[0] as string, cells[1] as string, cells.slice(3).join(",")];
+    }
+    const title = (cells[0] ?? "").slice(0, 80);
+    const body = (cells.length >= 3 ? cells.slice(2).join("|") : cells[1] ?? "").slice(0, 2000);
+    const category = (cells.length >= 3 ? cells[1] : "")?.slice(0, 40) || "通用";
+    if (title && body) out.push({ title, category, body });
+    if (out.length >= 200) break;
+  }
+  return out;
+}
+function downloadCsvFile(filename: string, csv: string) {
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  URL.revokeObjectURL(url);
 }
 function PhraseScopeTabs({ value, onChange, items, ariaLabel, large = false }: {
   value: PhraseScopeFilter; onChange: (v: PhraseScopeFilter) => void; items: Phrase[]; ariaLabel: string;
@@ -2414,6 +2540,60 @@ async function copyText(text: string): Promise<boolean> {
   } catch { return false; }
 }
 
+
+/* 链接识别与预览卡（v2.8.4）：消息正文里的 http/https 链接可点开；
+   客服侧另抓标题/摘要/封面做预览卡（服务端公网校验+缓存），
+   抓不到只显示原链接。访客侧只 linkify，不发预览请求。 */
+const URL_IN_TEXT = /(https?:\/\/[^\s<>"'）】」]+)/g;
+function firstUrlInText(text: string): string {
+  const m = text.match(/https?:\/\/[^\s<>"'）】」]+/);
+  return m ? m[0].replace(/[，。、；：！？.,;:!?]+$/, "") : "";
+}
+function renderTextWithLinks(text: string): ReactNode {
+  const parts = text.split(URL_IN_TEXT);
+  if (parts.length === 1) return text;
+  return parts.map((part, i) => {
+    if (!/^https?:\/\//.test(part)) return part;
+    const url = part.replace(/[，。、；：！？.,;:!?]+$/, "");
+    const tail = part.slice(url.length);
+    return (
+      <span key={i}>
+        <a href={url} target="_blank" rel="noopener noreferrer"
+          className="break-all font-medium text-[var(--accent)] underline decoration-[var(--accent)]/40 underline-offset-2">
+          {url}
+        </a>{tail}
+      </span>
+    );
+  });
+}
+function LinkPreviewCard({ url }: { url: string }) {
+  const q = useQuery({
+    queryKey: ["linkPreview", url],
+    queryFn: () => api.getLinkPreview({ url }),
+    staleTime: 10 * 60 * 1000, retry: false,
+  });
+  const d = q.data;
+  if (!d?.ok) return null;
+  return (
+    <a href={d.url} target="_blank" rel="noopener noreferrer"
+      aria-label={`链接预览：${d.title || d.host}`}
+      className="mt-1.5 flex max-w-sm gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2.5 text-left shadow-sm transition-colors hover:bg-[var(--surface2)]">
+      {d.image && (
+        <img src={d.image} alt="" loading="lazy" referrerPolicy="no-referrer"
+          className="h-14 w-14 shrink-0 rounded-lg object-cover"
+          onError={(e) => { e.currentTarget.style.display = "none"; }} />
+      )}
+      <span className="min-w-0">
+        <span className="block truncate text-[13px] font-semibold text-[var(--text)]">{d.title || d.host}</span>
+        {d.description && (
+          <span className="mt-0.5 line-clamp-2 block text-xs leading-relaxed text-[var(--dim)]">{d.description}</span>
+        )}
+        <span className="mt-0.5 block truncate text-[11px] text-[var(--dim)]">{d.host}</span>
+      </span>
+    </a>
+  );
+}
+
 const THREAD_PAGE = 30;
 type PendingImage = { id: number; url: string; status: "sending" | "failed"; retry: () => void };
 const TRANSFER_STATUS_META: Record<ChatTransfer["status"], { label: string; tone: PillTone }> = {
@@ -2713,7 +2893,7 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                           : m.quotedSender === "ai" ? t.aiAgent : agentLabel}：{m.quotedBody}
                       </span>
                     )}
-                    {translations[m.id] ?? m.body}
+                    {renderTextWithLinks(translations[m.id] ?? m.body)}
                   </div>
                 )}
                 {m.sender === "ai" && (
@@ -2735,6 +2915,10 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                   <p className="mt-1 flex items-center gap-1.5 text-xs font-medium text-red-600" role="alert">
                     <span>含敏感词：{m.sensitiveHits}</span>
                   </p>
+                )}
+                {m.kind === "text" && !m.recalledAt && perspective !== "visitor"
+                  && firstUrlInText(m.body) && (
+                  <LinkPreviewCard url={firstUrlInText(m.body)} />
                 )}
                 {orderNo && m.kind !== "image" && (
                   <p className={`mt-1 flex items-center gap-1.5 text-xs text-[var(--dim)] ${own ? "justify-end" : ""}`}>
@@ -3691,6 +3875,75 @@ function AiQualityCard({ conversationId }: { conversationId: number }) {
   );
 }
 
+/* 交接摘要一屏视图（v2.8.1）：诉求/已尝试/情绪意图/关键信息/待办，
+   来源诚实标注（模型生成/本地规则提炼（非 AI 生成）/人工编辑），
+   接手客服可编辑并确认，确认人/时间留痕。 */
+type HandoffSummaryT = { demand: string; attempted: string; emotionIntent: string; keyInfo: string; todo: string };
+const HANDOFF_FIELDS: { key: keyof HandoffSummaryT; label: string }[] = [
+  { key: "demand", label: "客户诉求" }, { key: "attempted", label: "已尝试方案" },
+  { key: "emotionIntent", label: "情绪/意图" }, { key: "keyInfo", label: "关键信息" },
+  { key: "todo", label: "待办" },
+];
+function handoffSourceLabel(source: string): string {
+  return source === "model" ? "模型生成"
+    : source === "local_rule" ? "本地规则提炼（非 AI 生成）"
+    : source === "manual" ? "人工编辑" : "";
+}
+function HandoffSummaryView({ conversationId, summary, source, confirmedBy, confirmedAt, toast, invalidate, editable }: {
+  conversationId: number; summary: HandoffSummaryT | null; source: string;
+  confirmedBy?: string; confirmedAt?: string | null;
+  toast: (t: string) => void; invalidate: () => void; editable?: boolean;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [form, setForm] = useState<HandoffSummaryT>(
+    summary ?? { demand: "", attempted: "", emotionIntent: "", keyInfo: "", todo: "" });
+  const save = useMutation({
+    mutationFn: () => api.updateHandoffSummary({ conversationId, summary: form, confirm: true }),
+    onSuccess: () => { toast("交接摘要已确认"); setEditing(false); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "保存交接摘要失败"),
+  });
+  if (!summary && !editing) return null;
+  return (
+    <div className="mt-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-xs font-semibold text-[var(--dim)]">交接摘要</span>
+        {source && <span className="rounded-full bg-[var(--surface2)] px-2 py-0.5 text-xs text-[var(--dim)]">{handoffSourceLabel(source)}</span>}
+        {confirmedBy
+          ? <span className="text-xs text-[var(--dim)]">已由 {confirmedBy} 确认{confirmedAt ? ` · ${new Date(confirmedAt).toLocaleString()}` : ""}</span>
+          : <span className="text-xs text-amber-700 dark:text-amber-300">待接手客服确认</span>}
+        {editable && !editing && (
+          <button className={`${ghostCls} ml-auto`} onClick={() => { setForm(summary ?? form); setEditing(true); }}>编辑并确认</button>
+        )}
+      </div>
+      {editing ? (
+        <div className="mt-2 space-y-2">
+          {HANDOFF_FIELDS.map(({ key, label }) => (
+            <Field key={key} label={label}>
+              <textarea aria-label={`交接摘要${label}`} className={`${inputCls} resize-none`} rows={2}
+                value={form[key]} onChange={(e) => setForm({ ...form, [key]: e.target.value })} />
+            </Field>
+          ))}
+          <div className="flex justify-end gap-2">
+            <button className={ghostCls} onClick={() => setEditing(false)}>取消</button>
+            <button className={btnCls} disabled={save.isPending} onClick={() => save.mutate()}>
+              {save.isPending ? "保存中…" : "保存并确认"}
+            </button>
+          </div>
+        </div>
+      ) : summary && (
+        <dl className="mt-1.5 space-y-1.5 text-sm leading-relaxed">
+          {HANDOFF_FIELDS.filter(({ key }) => summary[key]).map(({ key, label }) => (
+            <div key={key} className="flex gap-2">
+              <dt className="w-20 shrink-0 text-[var(--dim)]">{label}</dt>
+              <dd className="min-w-0 whitespace-pre-wrap break-words">{summary[key]}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+    </div>
+  );
+}
+
 /* 转接面板：先选目标技能组（组名+成员数），再选组内具体客服或只选组进公共池；
    没有技能组时可直接指定客服。转接原因与一句话摘要必填，待办选填。 */
 const TRANSFER_REASONS = ["问题类型不符", "需要更高权限", "客户要求", "需专家处理"] as const;
@@ -3732,7 +3985,6 @@ function TransferPanel({ conv, skillGroups, groupsLoading, candidates, onClose, 
   const handleSubmit = () => {
     if (!groupName && !agentName) { setError("请选择目标技能组或目标客服"); return; }
     if (!reason) { setError("请选择转接原因"); return; }
-    if (!summary.trim()) { setError("请填写一句话摘要，让接手客服快速了解情况"); return; }
     setError("");
     submit.mutate();
   };
@@ -3792,9 +4044,9 @@ function TransferPanel({ conv, skillGroups, groupsLoading, candidates, onClose, 
               {TRANSFER_REASONS.map((r) => <option key={r} value={r}>{r}</option>)}
             </select>
           </Field>
-          <Field label="一句话摘要（必填）">
+          <Field label="一句话摘要（选填，留空自动生成交接摘要）">
             <input {...FIELDS.transferConversation.summary} aria-label="转接摘要" className={inputCls}
-              placeholder="如：客户要退已拆封商品，需售后确认政策"
+              placeholder="留空将自动生成交接摘要（诉求/已尝试/情绪意图/关键信息/待办）"
               value={summary} onChange={(e) => setSummary(e.target.value)} />
           </Field>
           <Field label="待办（选填）">
@@ -3859,6 +4111,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const [showPhrases, setShowPhrases] = useState(false);
   const [personalPhrase, setPersonalPhrase] = useState({ title: "", body: "" });
   const [phraseScope, setPhraseScope] = useState<PhraseScopeFilter>("all");
+  const [phraseQuery, setPhraseQuery] = useState("");
   const [showProfile, setShowProfile] = useState(false);
   const [showMenu, setShowMenu] = useState(false);
   // 手机端转接摘要默认收起（只露原因+原问题一行），点开看完整摘要；桌面端始终展开
@@ -3876,6 +4129,10 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const [batchTagText, setBatchTagText] = useState("");
   const [batchConfirmClose, setBatchConfirmClose] = useState(false);
   const [batchResult, setBatchResult] = useState("");
+  // 按条件导出（v2.8.4，管理员）：状态/渠道/标签/关键词/日期/重点字段
+  const [exportForm, setExportForm] = useState({
+    status: "", channel: "", tag: "", keyword: "", from: "", to: "", keyField: "",
+  });
   const [quote, setQuote] = useState<QuoteTarget | null>(null);
   useEffect(() => { setQuote(null); }, [selected]);
   // 转接面板 / 拒绝转接原因 / AI 建议浮层
@@ -4071,7 +4328,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   }, [selected, conversations]);
   const phrasesQ = useQuery({ queryKey: ["phrases"], queryFn: () => api.listPhrases({}) });
   const allPhrases = phrasesQ.data?.items ?? [];
-  const visiblePhrases = filterPhrasesByScope(allPhrases, phraseScope);
+  const visiblePhrases = filterPhrases(allPhrases, phraseScope, phraseQuery);
   // 当前对话打开且页面在前台时 3 秒轮询，后台放宽到 12 秒，切回立即拉取
   const pageVisible = usePageVisible();
   const detailVisible = pageVisible && selected != null;
@@ -4265,6 +4522,24 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
       invalidate();
     },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : t.opFail),
+  });
+  const exportConversations = useMutation({
+    mutationFn: () => api.exportConversationsCsv({
+      status: exportForm.status
+        ? exportForm.status as "bot" | "waiting" | "active" | "closed" | "snoozed"
+        : undefined,
+      channel: exportForm.channel, tag: exportForm.tag.trim(),
+      keyword: exportForm.keyword.trim(),
+      keyField: exportForm.keyField as "" | "phone" | "email" | "orderNo" | "any",
+      from: exportForm.from, to: exportForm.to ? `${exportForm.to}T23:59:59` : "",
+    }),
+    onSuccess: (r) => {
+      downloadCsvFile(r.filename, r.csv);
+      toast(r.truncated
+        ? `已导出 ${r.count} 条对话（已达 5000 条上限，请缩小条件再导出剩余部分）`
+        : `已导出 ${r.count} 条对话`);
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "导出失败，请重试"),
   });
   const toTicket = useMutation({
     mutationFn: (c: Conv) => api.saveTicket({
@@ -4921,6 +5196,64 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                 ))}
               </div>
             )}
+            {currentUser.role === "admin" && (
+              <div className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--surface2)]/60 p-2.5" aria-label="按条件导出对话">
+                <p className="text-xs font-semibold">按条件导出对话 CSV</p>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <select aria-label="导出状态" className={`${inputCls} !py-1.5 text-xs`}
+                    value={exportForm.status}
+                    onChange={(e) => setExportForm({ ...exportForm, status: e.target.value })}>
+                    <option value="">全部状态</option>
+                    <option value="bot">AI 接待</option>
+                    <option value="waiting">等待中</option>
+                    <option value="active">接待中</option>
+                    <option value="snoozed">已暂停</option>
+                    <option value="closed">已关闭</option>
+                  </select>
+                  <select aria-label="导出渠道" className={`${inputCls} !py-1.5 text-xs`}
+                    value={exportForm.channel}
+                    onChange={(e) => setExportForm({ ...exportForm, channel: e.target.value })}>
+                    <option value="">全部渠道</option>
+                    <option value="网站">网站</option>
+                    <option value="公众号">公众号</option>
+                    <option value="小程序">小程序</option>
+                    <option value="APP">APP</option>
+                    <option value="对话链接">对话链接</option>
+                  </select>
+                  <input aria-label="导出标签" className={`${inputCls} !py-1.5 text-xs`} placeholder="标签（精确）"
+                    value={exportForm.tag}
+                    onChange={(e) => setExportForm({ ...exportForm, tag: e.target.value })} />
+                  <select aria-label="导出重点字段" className={`${inputCls} !py-1.5 text-xs`}
+                    value={exportForm.keyField}
+                    onChange={(e) => setExportForm({ ...exportForm, keyField: e.target.value })}>
+                    <option value="">重点字段不限</option>
+                    <option value="any">有任一重点字段</option>
+                    <option value="phone">有手机号</option>
+                    <option value="email">有邮箱</option>
+                    <option value="orderNo">有订单号</option>
+                  </select>
+                  <input aria-label="导出关键词" className={`${inputCls} col-span-2 !py-1.5 text-xs`}
+                    placeholder="关键词（访客/联系方式/会员标识/标签）"
+                    value={exportForm.keyword}
+                    onChange={(e) => setExportForm({ ...exportForm, keyword: e.target.value })} />
+                  <label className="text-[11px] text-[var(--dim)]">创建起
+                    <input aria-label="导出开始日期" type="date" className={`${inputCls} mt-0.5 !py-1.5 text-xs`}
+                      value={exportForm.from}
+                      onChange={(e) => setExportForm({ ...exportForm, from: e.target.value })} />
+                  </label>
+                  <label className="text-[11px] text-[var(--dim)]">创建止
+                    <input aria-label="导出结束日期" type="date" className={`${inputCls} mt-0.5 !py-1.5 text-xs`}
+                      value={exportForm.to}
+                      onChange={(e) => setExportForm({ ...exportForm, to: e.target.value })} />
+                  </label>
+                </div>
+                <button className={`${btnCls} w-full !py-1.5 text-xs`}
+                  disabled={exportConversations.isPending}
+                  onClick={() => exportConversations.mutate()}>
+                  {exportConversations.isPending ? "导出中…" : "导出 CSV（不含演示对话）"}
+                </button>
+              </div>
+            )}
             {demoCount > 0 && (
               <label className="flex items-center gap-2 text-xs text-[var(--dim)]">
                 <input type="checkbox" checked={showDemo} onChange={(e) => {
@@ -5005,6 +5338,27 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                   <span className="mt-0.5 block truncate text-[11px] text-[var(--dim)]">
                     {t.keyInfo}：{t.keyInfoLine(t.channels[c.channel] ?? c.channel, memberLevel(c), fmtTime(c.updatedAt, locale))}
                   </span>
+                  {(c.keyFields.phone || c.keyFields.email || c.keyFields.orderNo) && (
+                    <span className="mt-1 flex flex-wrap items-center gap-1" aria-label="重点字段">
+                      {c.keyFields.phone && (
+                        <span className="max-w-full truncate rounded bg-[var(--accent)]/10 px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)] num">
+                          手机 {c.keyFields.phone.length === 11
+                            ? `${c.keyFields.phone.slice(0, 3)}****${c.keyFields.phone.slice(7)}`
+                            : c.keyFields.phone}
+                        </span>
+                      )}
+                      {c.keyFields.email && (
+                        <span className="max-w-full truncate rounded bg-[var(--accent)]/10 px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)]">
+                          邮箱 {c.keyFields.email}
+                        </span>
+                      )}
+                      {c.keyFields.orderNo && (
+                        <span className="max-w-full truncate rounded bg-[var(--accent)]/10 px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)] num">
+                          订单 {c.keyFields.orderNo}
+                        </span>
+                      )}
+                    </span>
+                  )}
                   {c.status === "snoozed" && (
                     <span className="mt-1 flex items-center gap-1.5 text-[11px] text-[var(--dim)]">
                       <Pill tone="violet">已暂停</Pill>
@@ -5299,6 +5653,10 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                       </div>
                     )}
                   </dl>
+                  <HandoffSummaryView conversationId={conv.id}
+                    summary={latestTransfer.handoffSummary}
+                    source={latestTransfer.handoffSummarySource}
+                    toast={toast} invalidate={invalidate} editable />
                   {rejecting ? (
                     <div className="mt-3 space-y-2">
                       <input {...FIELDS.rejectTransfer.reason} aria-label="拒绝转接原因" className={inputCls}
@@ -5325,7 +5683,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                 </section>
               )}
               {/* 转接摘要只要有记录就可查看，不按对话状态隐藏（bot / 已结束同样能看） */}
-              {conv.handoffReason && (
+              {(conv.handoffReason || conv.handoffSummary) && (
                 <section aria-label={t.handoff} className="scrollthin max-h-60 shrink-0 overflow-y-auto border-b border-[var(--border)] bg-[var(--surface2)] px-4 py-3 max-md:px-3.5 max-md:py-2">
                   {/* 手机端折叠条：默认收起只露转接原因+访客原问题一行，点击展开完整摘要，再点收起 */}
                   <button type="button" aria-expanded={handoffExpanded} aria-controls="handoff-summary-details"
@@ -5370,6 +5728,13 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                       <dd className="min-w-0 break-words">{conv.routingGroup || t.pfNotSet}</dd>
                     </div>
                   </dl>
+                  <div className={handoffExpanded ? "" : "max-md:hidden"}>
+                    <HandoffSummaryView conversationId={conv.id}
+                      summary={conv.handoffSummary} source={conv.handoffSummarySource}
+                      confirmedBy={conv.handoffSummaryConfirmedBy}
+                      confirmedAt={conv.handoffSummaryConfirmedAt}
+                      toast={toast} invalidate={invalidate} editable />
+                  </div>
                 </section>
               )}
               {detailQ.isError && (
@@ -5414,8 +5779,11 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                 {showPhrases && (
                   <div className="mb-2 rounded-lg border border-[var(--border)] p-2">
                     {allPhrases.length > 0 && (
-                      <div className="mb-1.5 px-1">
+                      <div className="mb-1.5 flex flex-wrap items-center gap-2 px-1">
                         <PhraseScopeTabs value={phraseScope} onChange={setPhraseScope} items={allPhrases} ariaLabel={t.phraseScopeAria} />
+                        <input aria-label="搜索话术（支持拼音首字母）" className={`${inputCls} min-w-36 flex-1 !py-1.5 text-xs`}
+                          placeholder="搜话术：中文或拼音首字母，如 tk"
+                          value={phraseQuery} onChange={(e) => setPhraseQuery(e.target.value)} />
                       </div>
                     )}
                     <div className="mb-2 flex flex-wrap gap-2 border-b border-[var(--border)] pb-2">
@@ -5437,7 +5805,9 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                             {currentUser.role === "admin" && <button className={ghostCls} onClick={goSettings}>{t.goSettingsAdd}</button>}
                           </div>
                         : visiblePhrases.length === 0
-                          ? <p className="p-2 text-sm text-[var(--dim)]">{t.noScopedPhrases(phraseScope)}</p>
+                          ? <p className="p-2 text-sm text-[var(--dim)]">{phraseQuery.trim()
+                              ? `没有匹配「${phraseQuery.trim()}」的话术，可换中文或拼音首字母试试`
+                              : t.noScopedPhrases(phraseScope)}</p>
                           : visiblePhrases.map((p) => (
                             <button key={p.id} className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-[var(--surface2)]"
                               onClick={() => { setDraft(p.body); setShowPhrases(false); }}>
@@ -5909,6 +6279,11 @@ function CustomerFieldEditor({ conversationId, customerKey, settings, toast, inv
           当前档位未包含填写功能，已有值只读展示；升级专业版后可编辑。
         </p>
       )}
+      {pro && (
+        <p className="text-xs leading-relaxed text-[var(--dim)]">
+          访客消息中的手机号 / 邮箱 / 订单号会自动识别填入对应空字段，不覆盖人工填写。
+        </p>
+      )}
       {defs.map((d) => (
         <Field key={d.id} label={d.name}>
           {d.type === "select" ? (
@@ -6335,8 +6710,6 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
   const configQ = useQuery({ queryKey: ["visitorConfig", visitorLocale],
     queryFn: () => api.getVisitorConfig({ locale: visitorLocale }) });
   const cfg = configQ.data;
-  const color = params.color || cfg?.embed.color || cfg?.widgetColor || "#2563eb";
-  const brandName = cfg?.brandName ?? "聚众客服";
 
   const inFrame = window.parent !== window;
   const [open, setOpen] = useState(!inFrame);
@@ -6358,6 +6731,11 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
   const [memberId, setMemberId] = useState(params.memberId);
   const [routing, setRouting] = useState(params.routing);
   const [channel, setChannel] = useState<(typeof CHANNELS)[number]>("网站");
+  // 渠道级窗口配置（v2.8.2）：标题/主题色按所选渠道，未配回退全局
+  const channelCfg = cfg?.channels.find((c) => c.name === channel);
+  const color = params.color || channelCfg?.widgetColor
+    || cfg?.embed.color || cfg?.widgetColor || "#2563eb";
+  const brandName = channelCfg?.windowTitle || cfg?.brandName || "聚众客服";
   const [draft, setDraft] = useState(params.presend);
   const [scheme, setScheme] = useState("light");
   const [quickReplies, setQuickReplies] = useState<{ id: string; label: string; text?: string }[]>([]);
@@ -6507,6 +6885,7 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
       sourcePage: params.source || params.title || "网站嵌入",
       routingGroup: routing, memberId: memberId.trim(), locale: visitorLocale,
       monitorVisitorId: visitorIdRef.current,
+      monitorHeartbeatToken: storedHeartbeatToken(),
     }),
     onSuccess: (r) => {
       setConvId(r.id); localStorage.setItem("visitor-conv", String(r.id));
@@ -6590,7 +6969,7 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
   });
   const respondInvite = useMutation({
     mutationFn: (response: "accepted" | "declined" | "ignored") =>
-      api.respondInvite({ inviteId: pendingInvite?.id ?? 0, visitorId: visitorIdRef.current, response, locale: visitorLocale }),
+      api.respondInvite({ inviteId: pendingInvite?.id ?? 0, visitorId: visitorIdRef.current, heartbeatToken: storedHeartbeatToken(), response, locale: visitorLocale }),
     onSuccess: (r, response) => {
       if (response === "accepted" && r.conversationId) {
         setConvId(r.conversationId);
@@ -6615,11 +6994,13 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
         const { device, browser } = detectVisitorDevice();
         const r = await api.visitorHeartbeat({
           visitorId: visitorIdRef.current,
+          heartbeatToken: storedHeartbeatToken(),
           visitorName: name,
           url: params.source || window.location.href,
           title: params.title || document.title,
           referrer: document.referrer, device, browser,
         });
+        saveHeartbeatToken(r.heartbeatToken);
         if (r.pendingInvite) {
           setPendingInvite(r.pendingInvite);
           if (inviteSeenRef.current !== r.pendingInvite.id) {
@@ -6629,7 +7010,12 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
             }
           }
         } else { setPendingInvite(null); inviteSeenRef.current = 0; }
-      } catch { /* 心跳失败不打扰访客 */ }
+      } catch (e) {
+        // 心跳令牌失效：换新访客标识，下次心跳重新签发，不打扰访客
+        if (e instanceof Error && e.message.includes("心跳凭证")) {
+          visitorIdRef.current = resetVisitorIdentity();
+        }
+      }
     };
     heartbeatRef.current = () => { void sendBeat(); };
     void sendBeat();
@@ -6977,7 +7363,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
   const inviteSeenRef = useRef(0);
   const respondInvite = useMutation({
     mutationFn: (response: "accepted" | "declined" | "ignored") =>
-      api.respondInvite({ inviteId: pendingInvite?.id ?? 0, visitorId: visitorIdRef.current, response, locale: visitorLocale }),
+      api.respondInvite({ inviteId: pendingInvite?.id ?? 0, visitorId: visitorIdRef.current, heartbeatToken: storedHeartbeatToken(), response, locale: visitorLocale }),
     onSuccess: (r, response) => {
       if (response === "accepted" && r.conversationId) {
         setConvId(r.conversationId);
@@ -6999,10 +7385,12 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
         const { device, browser } = detectVisitorDevice();
         const r = await api.visitorHeartbeat({
           visitorId: visitorIdRef.current,
+          heartbeatToken: storedHeartbeatToken(),
           visitorName: name || sdk.visitorName,
           url: window.location.href, title: document.title,
           referrer: document.referrer, device, browser,
         });
+        saveHeartbeatToken(r.heartbeatToken);
         if (r.pendingInvite) {
           setPendingInvite(r.pendingInvite);
           if (inviteSeenRef.current !== r.pendingInvite.id) {
@@ -7013,7 +7401,11 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
           setPendingInvite(null);
           inviteSeenRef.current = 0;
         }
-      } catch { /* 心跳失败不打扰访客，下次重试 */ }
+      } catch (e) {
+        if (e instanceof Error && e.message.includes("心跳凭证")) {
+          visitorIdRef.current = resetVisitorIdentity();
+        }
+      }
     };
     void send();
     const timer = setInterval(() => { void send(); }, 12000);
@@ -7102,6 +7494,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
       visitorName: name.trim() || vt.defaultVisitorName, contact, channel,
       sourcePage: t.previewSource, routingGroup: sdk.routing, memberId: memberId.trim(),
       locale: visitorLocale, monitorVisitorId: visitorIdRef.current,
+      monitorHeartbeatToken: storedHeartbeatToken(),
     }),
     onSuccess: (r) => {
       setConvId(r.id); localStorage.setItem("visitor-conv", String(r.id));
@@ -7653,16 +8046,127 @@ function KnowledgeLoop({ kbItems, toast, invalidate }: {
 }
 
 /* ---------------- 知识库 ---------------- */
+/* AI 引导流程维护（v2.8.1）：名称/触发关键词/编号步骤，访客消息
+   命中关键词时 AI 按编号步骤回复。步骤每行一步，「标题：说明」。 */
+function AiFlows({ toast, invalidate }: { toast: (t: string) => void; invalidate: () => void }) {
+  const q = useQuery({ queryKey: ["ai-flows"], queryFn: () => api.listAiFlows({}) });
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [showForm, setShowForm] = useState(false);
+  const [form, setForm] = useState({ name: "", keywords: "", steps: "", enabled: true, sortOrder: 0 });
+  const save = useMutation({
+    mutationFn: () => api.saveAiFlow({
+      id: editingId ?? undefined, name: form.name.trim(),
+      triggerKeywords: form.keywords.split(/[、,，\n]/).map((x) => x.trim()).filter(Boolean).slice(0, 20),
+      steps: form.steps.split("\n").map((line) => line.trim()).filter(Boolean).slice(0, 20)
+        .map((line) => {
+          const idx = line.search(/[：:]/);
+          return idx > 0
+            ? { title: line.slice(0, idx).trim(), body: line.slice(idx + 1).trim() }
+            : { title: line, body: "" };
+        }),
+      enabled: form.enabled, sortOrder: form.sortOrder,
+    }),
+    onSuccess: () => { toast("引导流程已保存"); setShowForm(false); setEditingId(null); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "保存引导流程失败"),
+  });
+  const del = useMutation({
+    mutationFn: (id: number) => api.deleteAiFlow({ id }),
+    onSuccess: () => { toast("引导流程已删除"); invalidate(); },
+    onError: () => toast("删除引导流程失败"),
+  });
+  const items = q.data?.items ?? [];
+  return (
+    <section aria-label="AI 引导流程" className="mt-4 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <div>
+          <h2 className="font-semibold">AI 引导流程</h2>
+          <p className="mt-0.5 text-sm text-[var(--dim)]">访客消息含触发关键词时，AI 按编号步骤引导操作（如退货、开发票），优先于知识库检索。</p>
+        </div>
+        <button className={`${btnCls} ml-auto`} onClick={() => {
+          setEditingId(null);
+          setForm({ name: "", keywords: "", steps: "", enabled: true, sortOrder: 0 });
+          setShowForm(true);
+        }}>新增流程</button>
+      </div>
+      {showForm && (
+        <form className="space-y-3 rounded-xl border border-[var(--border)] p-3"
+          onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
+          <Field label="流程名称">
+            <input aria-label="流程名称" className={inputCls} value={form.name} required
+              placeholder="如：退货引导" onChange={(e) => setForm({ ...form, name: e.target.value })} />
+          </Field>
+          <Field label="触发关键词（用、分隔，访客消息含任一即触发）">
+            <input aria-label="触发关键词" className={inputCls} value={form.keywords} required
+              placeholder="如：怎么退货、退货流程" onChange={(e) => setForm({ ...form, keywords: e.target.value })} />
+          </Field>
+          <Field label="编号步骤（每行一步，格式「标题：说明」）">
+            <textarea aria-label="编号步骤" className={`${inputCls} resize-none`} rows={4} value={form.steps} required
+              placeholder={"打开订单详情：在「我的订单」找到要退的订单\n申请退货：点「申请退货」选原因\n寄回商品：按页面地址寄回并填运单号"}
+              onChange={(e) => setForm({ ...form, steps: e.target.value })} />
+          </Field>
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="w-28">
+              <Field label="排序（小者先）">
+                <input aria-label="流程排序" type="number" min={0} max={999} className={inputCls}
+                  value={form.sortOrder}
+                  onChange={(e) => setForm({ ...form, sortOrder: Number(e.target.value) || 0 })} />
+              </Field>
+            </div>
+            <label className="flex items-center gap-2 pb-2 text-sm">
+              <input type="checkbox" checked={form.enabled}
+                onChange={(e) => setForm({ ...form, enabled: e.target.checked })} />启用
+            </label>
+            <span className="ml-auto flex gap-2">
+              <button type="button" className={ghostCls} onClick={() => setShowForm(false)}>取消</button>
+              <button type="submit" className={btnCls} disabled={save.isPending}>保存流程</button>
+            </span>
+          </div>
+        </form>
+      )}
+      {q.isLoading
+        ? <p className="text-sm text-[var(--dim)]">正在加载引导流程…</p>
+        : items.length === 0
+        ? <p className="text-sm text-[var(--dim)]">暂无引导流程。新增后，访客问到触发关键词时 AI 会按编号步骤回复。</p>
+        : items.map((f) => (
+          <article key={f.id} className="rounded-xl border border-[var(--border)] p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="font-medium">{f.name}</h3>
+              <span className={`rounded-full px-2 py-0.5 text-xs ${f.enabled ? "bg-green-100 text-green-700" : "bg-gray-100 text-gray-500"}`}>
+                {f.enabled ? "已启用" : "已停用"}
+              </span>
+              <span className="text-xs text-[var(--dim)] num">命中 {f.hits} 次</span>
+              <span className="ml-auto flex gap-2">
+                <button className={ghostCls} onClick={() => {
+                  setEditingId(f.id);
+                  setForm({ name: f.name, keywords: f.triggerKeywords.join("、"),
+                    steps: f.steps.map((s) => s.body ? `${s.title}：${s.body}` : s.title).join("\n"),
+                    enabled: f.enabled, sortOrder: f.sortOrder });
+                  setShowForm(true);
+                }}>编辑</button>
+                <ConfirmDelete onConfirm={() => del.mutate(f.id)} />
+              </span>
+            </div>
+            <p className="mt-1 text-xs text-[var(--dim)]">触发：{f.triggerKeywords.join("、")}</p>
+            <ol className="mt-1.5 list-decimal space-y-0.5 pl-5 text-sm text-[var(--dim)]">
+              {f.steps.map((s, i) => <li key={i}>{s.title}{s.body ? `：${s.body}` : ""}</li>)}
+            </ol>
+          </article>
+        ))}
+    </section>
+  );
+}
+
 function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalidate: () => void }) {
   const { t, locale } = useLocale();
   const q = useQuery({ queryKey: ["knowledge"], queryFn: () => api.listKnowledge({}) });
   const [search, setSearch] = useState("");
   const [cat, setCat] = useState("全部");
   const [editing, setEditing] = useState<Kb | null>(null);
-  const [form, setForm] = useState({ question: "", answer: "", category: "通用", enabled: true, aliases: "" });
+  const [form, setForm] = useState({ question: "", answer: "", category: "通用", enabled: true, aliases: "", imageUrl: "", imagePreviewUrl: "" });
   const [showForm, setShowForm] = useState(false);
   const save = useMutation({
     mutationFn: () => api.saveKnowledge({ id: editing?.id, question: form.question, answer: form.answer, category: form.category, enabled: form.enabled,
+      imageUrl: form.imageUrl,
       aliases: form.aliases.split(/[、,，\n]/).map((a) => a.trim()).filter(Boolean).slice(0, 5) }),
     onSuccess: () => { toast(t.kbSavedToast); setShowForm(false); setEditing(null); invalidate(); },
     onError: () => toast(t.kbSaveFail),
@@ -7814,10 +8318,11 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
         </div>
         <span className="ml-auto flex gap-2">
           <button className={ghostCls} aria-expanded={showImport} onClick={() => setShowImport((v) => !v)}>{t.kbImport}</button>
-          <button className={btnCls} onClick={() => { setEditing(null); setForm({ question: "", answer: "", category: "通用", enabled: true, aliases: "" }); setShowForm(true); }}>{t.kbAdd}</button>
+          <button className={btnCls} onClick={() => { setEditing(null); setForm({ question: "", answer: "", category: "通用", enabled: true, aliases: "", imageUrl: "", imagePreviewUrl: "" }); setShowForm(true); }}>{t.kbAdd}</button>
         </span>
       </div>
       <KnowledgeLoop kbItems={q.data?.items ?? []} toast={toast} invalidate={invalidate} />
+      <AiFlows toast={toast} invalidate={invalidate} />
       {showImport && (
         <section aria-label={t.kbImportTitle} className="mt-4 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
           <div>
@@ -8022,6 +8527,34 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
           <Field label={t.kbQuestion}><input {...FIELDS.saveKnowledge.question} aria-label={t.kbQuestion} className={inputCls} value={form.question} onChange={(e) => setForm({ ...form, question: e.target.value })} placeholder={t.kbQuestionPh} required /></Field>
           <Field label={t.kbAnswer}><textarea {...FIELDS.saveKnowledge.answer} aria-label={t.kbAnswer} className={`${inputCls} resize-none`} rows={3} value={form.answer} onChange={(e) => setForm({ ...form, answer: e.target.value })} required /></Field>
           <Field label="别名问法（最多 5 条，用、分隔）"><input aria-label="别名问法" className={inputCls} value={form.aliases} onChange={(e) => setForm({ ...form, aliases: e.target.value })} placeholder="如：怎么退货、退货流程" /></Field>
+          <Field label="图片附件（AI 命中本条作答时主动发出，JPG/PNG/WebP/GIF ≤5MB）">
+            <span className="flex flex-wrap items-center gap-3">
+              {form.imagePreviewUrl
+                ? <img src={form.imagePreviewUrl} alt="FAQ 图片附件预览" className="h-16 w-16 rounded-lg border border-[var(--border)] object-cover" />
+                : <span className="text-sm text-[var(--dim)]">暂无图片附件</span>}
+              <label className={ghostCls}>
+                {form.imageUrl ? "更换图片" : "上传图片"}
+                <input type="file" accept="image/jpeg,image/png,image/webp,image/gif" className="hidden"
+                  aria-label="上传 FAQ 图片附件" onChange={async (e) => {
+                    const file = e.target.files?.[0]; e.target.value = "";
+                    if (!file) return;
+                    try {
+                      const { dataBase64, mimeType } = await fileToBase64(file);
+                      const r = await api.uploadKnowledgeImage({ dataBase64,
+                        mimeType: mimeType as "image/jpeg" | "image/png" | "image/webp" | "image/gif" });
+                      setForm((prev) => ({ ...prev, imageUrl: r.imageUrl, imagePreviewUrl: r.imagePreviewUrl }));
+                      toast("图片附件已上传，保存本条后生效");
+                    } catch (err) {
+                      toast(err instanceof Error && err.message ? err.message : "图片上传失败");
+                    }
+                  }} />
+              </label>
+              {form.imageUrl && (
+                <button type="button" className={ghostCls}
+                  onClick={() => setForm({ ...form, imageUrl: "", imagePreviewUrl: "" })}>移除附件</button>
+              )}
+            </span>
+          </Field>
           <div className="flex flex-wrap items-end gap-3">
             <div className="w-40"><Field label={t.kbCategory}><input {...FIELDS.saveKnowledge.category} aria-label={t.kbCategory} className={inputCls} value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })} /></Field></div>
             <label className="flex items-center gap-2 pb-2 text-sm">
@@ -8054,12 +8587,18 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
                 <span className="text-xs text-[var(--dim)] num">{t.kbHits(k.hits)}</span>
                 <span className="ml-auto flex flex-wrap gap-2">
                   <button className={ghostCls} onClick={() => toggle.mutate(k)}>{k.enabled ? t.kbDisable : t.kbEnable}</button>
-                  <button className={ghostCls} onClick={() => { setEditing(k); setForm({ question: k.question, answer: k.answer, category: k.category, enabled: k.enabled, aliases: k.aliases.join("、") }); setShowForm(true); }}>{t.edit}</button>
+                  <button className={ghostCls} onClick={() => { setEditing(k); setForm({ question: k.question, answer: k.answer, category: k.category, enabled: k.enabled, aliases: k.aliases.join("、"), imageUrl: k.imageUrl, imagePreviewUrl: k.imagePreviewUrl }); setShowForm(true); }}>{t.edit}</button>
                   <ConfirmDelete onConfirm={() => del.mutate(k.id)} />
                 </span>
               </div>
               {k.aliases.length > 0 && <p className="mt-1 text-xs text-[var(--dim)]">别名问法：{k.aliases.join("、")}</p>}
               <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-[var(--dim)]">{k.answer}</p>
+              {k.imageUrl && (
+                <p className="mt-2 flex items-center gap-2 text-xs text-[var(--dim)]">
+                  {k.imagePreviewUrl && <img src={k.imagePreviewUrl} alt="FAQ 图片附件" className="h-12 w-12 rounded-lg border border-[var(--border)] object-cover" />}
+                  <span>图片附件：AI 命中本条作答时主动发出</span>
+                </p>
+              )}
             </article>))}
       </div>
     </div>
@@ -8086,6 +8625,9 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
   const [noteDrafts, setNoteDrafts] = useState<Record<number, string>>({});
   const [form, setForm] = useState({ title: "", description: "", contact: "", priority: "普通" as Ticket["priority"], status: "待处理" as Ticket["status"] });
   const errToast = (fallback: string) => (e: unknown) => toast(e instanceof Error && e.message ? e.message : fallback);
+  // v2.8.3 工单负责人权限口径（与服务端一致）：管理员/负责人/未认领可处理
+  const canHandleTicket = (t: Ticket) => currentUser.role === "admin"
+    || !t.owner || t.owner === currentAgent;
   const save = useMutation({
     mutationFn: () => api.saveTicket({ id: editing?.id, ...form, conversationId: editing?.conversationId ?? null, agentName: currentAgent }),
     onSuccess: () => { toast("工单已保存"); setShowForm(false); setEditing(null); invalidate(); },
@@ -8203,7 +8745,7 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
                 <label className="sr-only" htmlFor={`ticket-status-${t.id}`}>工单状态</label>
                 <select id={`ticket-status-${t.id}`} aria-label={`修改工单状态 ${t.title}`}
                   className="rounded-full border border-[var(--border)] bg-[var(--surface2)] px-2 py-1 text-xs disabled:opacity-60"
-                  disabled={t.status === "已关闭" || quickStatus.isPending}
+                  disabled={t.status === "已关闭" || quickStatus.isPending || !canHandleTicket(t)}
                   title="状态只能按待处理→处理中→已解决→已关闭向前流转，不可回退"
                   value={t.status} onChange={(e) => quickStatus.mutate({ ...t, next: e.target.value as Ticket["status"] })}>
                   {TICKET_FLOW.filter((x) => TICKET_FLOW.indexOf(x) >= TICKET_FLOW.indexOf(t.status))
@@ -8214,7 +8756,7 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
                     onClick={() => setExpandedId(expandedId === t.id ? null : t.id)}>
                     {expandedId === t.id ? "收起详情" : `详情${t.events.length ? ` · 处理记录 ${t.events.length}` : ""}`}
                   </button>
-                  <button className={ghostCls} onClick={() => { setEditing(t); setForm({ title: t.title, description: t.description, contact: t.contact, priority: t.priority, status: t.status }); setShowForm(true); }}>编辑</button>
+                  {canHandleTicket(t) && <button className={ghostCls} onClick={() => { setEditing(t); setForm({ title: t.title, description: t.description, contact: t.contact, priority: t.priority, status: t.status }); setShowForm(true); }}>编辑</button>}
                   {currentUser.role === "admin" && <ConfirmDelete onConfirm={() => del.mutate(t.id)} />}
                 </span>
               </div>
@@ -8248,9 +8790,24 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
                     )}
                   </>
                 ) : (
-                  <span className="rounded-full bg-[var(--surface2)] px-2.5 py-1 text-xs font-medium text-[var(--dim)]">
-                    已被 {t.owner} 认领
-                  </span>
+                  <>
+                    <span className="rounded-full bg-[var(--surface2)] px-2.5 py-1 text-xs font-medium text-[var(--dim)]">
+                      已被 {t.owner} 认领
+                    </span>
+                    {currentUser.role === "admin" && t.status !== "已关闭" && settings.agents.some((a) => a.name !== t.owner) && (
+                      <>
+                        <label className="sr-only" htmlFor={`ticket-transfer-${t.id}`}>转交给其他客服</label>
+                        <select id={`ticket-transfer-${t.id}`} aria-label={`转交工单 ${t.title} 给其他客服`}
+                          className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm disabled:opacity-50"
+                          disabled={transfer.isPending} value=""
+                          onChange={(e) => { if (e.target.value) transfer.mutate({ t, toAgent: e.target.value }); }}>
+                          <option value="">管理员转交给…</option>
+                          {settings.agents.filter((a) => a.name !== t.owner)
+                            .map((a) => <option key={a.name} value={a.name}>{a.name}{a.group ? `（${a.group}）` : ""}</option>)}
+                        </select>
+                      </>
+                    )}
+                  </>
                 )}
               </div>
               <p className="mt-2 flex flex-wrap items-center gap-2 text-xs text-[var(--dim)]">
@@ -8298,6 +8855,7 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
                       ))}
                     </ol>
                   )}
+                  {canHandleTicket(t) ? (
                   <div className="mt-4 flex flex-col gap-2 sm:flex-row">
                     <input {...FIELDS.addTicketNote.body} aria-label={`给工单 ${t.title} 添加备注`}
                       className={inputCls} placeholder="添加备注，如：已电话联系客户，等待回复"
@@ -8309,6 +8867,9 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
                       添加备注
                     </button>
                   </div>
+                  ) : (
+                    <p className="mt-4 text-sm text-[var(--dim)]">已被 {t.owner} 认领，只有负责人或管理员可以备注与处理这张工单。</p>
+                  )}
                 </div>
               )}
             </article>))}
@@ -12289,7 +12850,14 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         quickButtons: isForm ? parsedQuick(quick) : s.quickButtons,
       });
       case "embed": return JSON.stringify(s.embed);
-      case "channels": return JSON.stringify(s.channels);
+      case "channels": return JSON.stringify({
+        channels: s.channels,
+        wechatKfEnabled: s.wechatKfEnabled, wechatKfCorpId: s.wechatKfCorpId,
+        wechatKfOpenKfid: s.wechatKfOpenKfid,
+        wechatKfSecret: isForm && s.wechatKfSecret ? "•" : "",
+        wechatKfToken: isForm && s.wechatKfToken ? "•" : "",
+        wechatKfEncodingAesKey: isForm && s.wechatKfEncodingAesKey ? "•" : "",
+      });
       case "team": return JSON.stringify({
         agents: s.agents, seatLimit: s.seatLimit, assignStrategy: s.assignStrategy,
         queueEnabled: s.queueEnabled, returningCustomerFirst: s.returningCustomerFirst,
@@ -12304,7 +12872,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
       case "members": return JSON.stringify(s.memberLevelNames);
       case "workHours": return JSON.stringify(s.workHours);
       case "sla": return JSON.stringify(s.sla);
-      case "tools": return JSON.stringify(s.httpTools.map((t) => ({ ...t, authValue: t.authValue ? "•" : "", hasAuth: undefined })));
+      case "tools": return JSON.stringify({ httpTools: s.httpTools.map((t) => ({ ...t, authValue: t.authValue ? "•" : "", hasAuth: undefined })), mcpServers: s.mcpServers.map((t) => ({ ...t, authValue: t.authValue ? "•" : "", hasAuth: undefined })) });
       default: return "";
     }
   };
@@ -12340,7 +12908,16 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         next.hasQqAppKey = settings.hasQqAppKey; next.qqAppKey = "";
       }
       if (clean("embed")) next.embed = settings.embed;
-      if (clean("channels")) next.channels = settings.channels;
+      if (clean("channels")) {
+        next.channels = settings.channels;
+        next.wechatKfEnabled = settings.wechatKfEnabled;
+        next.wechatKfCorpId = settings.wechatKfCorpId;
+        next.wechatKfOpenKfid = settings.wechatKfOpenKfid;
+        next.hasWechatKfSecret = settings.hasWechatKfSecret; next.wechatKfSecret = "";
+        next.hasWechatKfToken = settings.hasWechatKfToken; next.wechatKfToken = "";
+        next.hasWechatKfEncodingAesKey = settings.hasWechatKfEncodingAesKey;
+        next.wechatKfEncodingAesKey = "";
+      }
       if (clean("team")) {
         next.agents = settings.agents; next.seatLimit = settings.seatLimit;
         next.assignStrategy = settings.assignStrategy; next.queueEnabled = settings.queueEnabled;
@@ -12350,7 +12927,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
       if (clean("members")) next.memberLevelNames = settings.memberLevelNames;
       if (clean("workHours")) next.workHours = settings.workHours;
       if (clean("sla")) next.sla = settings.sla;
-      if (clean("tools")) next.httpTools = settings.httpTools;
+      if (clean("tools")) { next.httpTools = settings.httpTools; next.mcpServers = settings.mcpServers; }
       return next;
     });
     setQuickText((prev) =>
@@ -12367,7 +12944,10 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
     .filter((c) => !c.isDemo && c.status === "active" && c.assignee === name).length;
   const allPhrases = phrasesQ.data?.items ?? [];
   const [phraseScopeFilter, setPhraseScopeFilter] = useState<PhraseScopeFilter>("all");
-  const visiblePhrases = filterPhrasesByScope(allPhrases, phraseScopeFilter);
+  const [phraseQuery, setPhraseQuery] = useState("");
+  const visiblePhrases = filterPhrases(allPhrases, phraseScopeFilter, phraseQuery);
+  const [phraseImportText, setPhraseImportText] = useState("");
+  const [phraseImportScope, setPhraseImportScope] = useState<PhraseScope>("personal");
   const [phraseForm, setPhraseForm] = useState<{ title: string; body: string; category: string; scope: PhraseScope }>({ title: "", body: "", category: "通用", scope: "team" });
   const [editingPhrase, setEditingPhrase] = useState<number | null>(null);
 
@@ -12453,7 +13033,15 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         payload.qqAppId = form.qqAppId; payload.qqRedirectUri = form.qqRedirectUri;
         payload.qqAppKey = form.qqAppKey;
       } else if (group === "embed") payload.embed = form.embed;
-      else if (group === "channels") payload.channels = form.channels;
+      else if (group === "channels") {
+        payload.channels = form.channels;
+        payload.wechatKfEnabled = form.wechatKfEnabled;
+        payload.wechatKfCorpId = form.wechatKfCorpId;
+        payload.wechatKfOpenKfid = form.wechatKfOpenKfid;
+        payload.wechatKfSecret = form.wechatKfSecret;
+        payload.wechatKfToken = form.wechatKfToken;
+        payload.wechatKfEncodingAesKey = form.wechatKfEncodingAesKey;
+      }
       else if (group === "team") {
         payload.agents = form.agents; payload.seatLimit = form.seatLimit;
         payload.assignStrategy = form.assignStrategy; payload.queueEnabled = form.queueEnabled;
@@ -12462,7 +13050,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
       } else if (group === "members") payload.memberLevelNames = form.memberLevelNames;
       else if (group === "workHours") payload.workHours = form.workHours;
       else if (group === "sla") payload.sla = form.sla;
-      else if (group === "tools") payload.httpTools = form.httpTools;
+      else if (group === "tools") { payload.httpTools = form.httpTools; payload.mcpServers = form.mcpServers; }
       return api.saveSettings({ settings: payload });
     },
     onSuccess: (_r, group) => {
@@ -12484,11 +13072,24 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
           hasQqAppKey: prev.hasQqAppKey || Boolean(prev.qqAppKey), qqAppKey: "",
         }));
       }
+      if (group === "channels") {
+        setForm((prev) => ({
+          ...prev,
+          hasWechatKfSecret: prev.hasWechatKfSecret || Boolean(prev.wechatKfSecret),
+          wechatKfSecret: "",
+          hasWechatKfToken: prev.hasWechatKfToken || Boolean(prev.wechatKfToken),
+          wechatKfToken: "",
+          hasWechatKfEncodingAesKey: prev.hasWechatKfEncodingAesKey
+            || Boolean(prev.wechatKfEncodingAesKey),
+          wechatKfEncodingAesKey: "",
+        }));
+      }
       if (group === "tools") {
         // 凭据已落库，表单里清空明文（服务端回读只给 hasAuth），避免保存后仍显示未保存
         setForm((prev) => ({
           ...prev,
           httpTools: prev.httpTools.map((t) => ({ ...t, hasAuth: t.hasAuth || Boolean(t.authValue), authValue: "" })),
+          mcpServers: prev.mcpServers.map((t) => ({ ...t, hasAuth: t.hasAuth || Boolean(t.authValue), authValue: "" })),
         }));
       }
       invalidate();
@@ -12563,6 +13164,9 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
     if (group === "tools" && form.httpTools.some((t) => !t.name.trim() || (t.enabled && !t.url.startsWith("https://")))) {
       toast("AI 工具名称不能为空，启用的工具需填公网 https 地址"); return;
     }
+    if (group === "tools" && form.mcpServers.some((t) => !t.name.trim() || (t.enabled && !t.url.startsWith("https://")))) {
+      toast("MCP 服务器名称不能为空，启用的需填公网 https 地址（仅远程 HTTP MCP，不支持本地 stdio）"); return;
+    }
     saveGroup.mutate(group);
   };
   const groupHeader = (group: SettingsGroupKey, title: string, withSave = true) => (
@@ -12590,6 +13194,28 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
       setPhraseForm({ title: "", body: "", category: "通用", scope: "team" }); setEditingPhrase(null); invalidate();
     },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "保存失败，请重试"),
+  });
+  const importPhrases = useMutation({
+    mutationFn: () => api.importPhrases({
+      scope: phraseImportScope, items: parsePhraseImport(phraseImportText),
+    }),
+    onSuccess: (r) => {
+      toast(`话术导入完成：新增 ${r.added} 条${r.skipped ? `，重复跳过 ${r.skipped} 条` : ""}`);
+      setPhraseImportText("");
+      setPhraseScopeFilter(phraseImportScope);
+      invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "导入失败，请重试"),
+  });
+  const exportPhrases = useMutation({
+    mutationFn: () => api.exportPhrases({ scope: phraseScopeFilter }),
+    onSuccess: (r) => {
+      downloadCsvFile(r.filename, r.csv);
+      toast(r.truncated
+        ? `已导出 ${r.count} 条话术（已达 2000 条上限）`
+        : `已导出 ${r.count} 条话术`);
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "导出失败，请重试"),
   });
   const delPhrase = useMutation({
     mutationFn: (id: number) => api.deletePhrase({ id }), onSuccess: invalidate,
@@ -12752,14 +13378,118 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
 
       <section id="settings-channels" aria-label="接入渠道" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
         {groupHeader("channels", "接入渠道")}
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-          {form.channels.map((c, i) => (
-            <label key={c.name} className="flex items-center gap-2 rounded-lg bg-[var(--surface2)] px-3 py-2.5 text-sm">
-              <input type="checkbox" checked={c.enabled} aria-label={`启用${c.name}渠道`}
-                onChange={(e) => setForm({ ...form, channels: form.channels.map((x, j) => j === i ? { ...x, enabled: e.target.checked } : x) })} />
-              {c.name}
-            </label>
-          ))}
+        <p className="text-xs leading-relaxed text-[var(--dim)]">
+          每渠道可单独设窗口标题/主题色、欢迎语/离线提示、AI 模式与分配技能组；留空或「跟随全局」时用基础设置里的全局值。
+        </p>
+        <div className="space-y-2">
+          {form.channels.map((c, i) => {
+            const patchChannel = (patch: Partial<Settings["channels"][number]>) =>
+              setForm({ ...form, channels: form.channels.map((x, j) => j === i ? { ...x, ...patch } : x) });
+            return (
+              <div key={c.name} className={`space-y-2 rounded-xl border border-[var(--border)] p-3 ${c.enabled ? "" : "opacity-60"}`}>
+                <label className="flex items-center gap-2 text-sm font-semibold">
+                  <input type="checkbox" checked={c.enabled} aria-label={`启用${c.name}渠道`}
+                    onChange={(e) => patchChannel({ enabled: e.target.checked })} />
+                  {c.name}
+                </label>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  <Field label="窗口标题（空=品牌名）">
+                    <input aria-label={`${c.name}窗口标题`} className={inputCls} value={c.windowTitle}
+                      onChange={(e) => patchChannel({ windowTitle: e.target.value })} />
+                  </Field>
+                  <Field label="窗口主题色（空=全局）">
+                    <input aria-label={`${c.name}窗口主题色`} className={inputCls} value={c.widgetColor}
+                      placeholder="#2563eb"
+                      onChange={(e) => patchChannel({ widgetColor: e.target.value })} />
+                  </Field>
+                  <Field label="AI 模式">
+                    <select aria-label={`${c.name}AI模式`} className={inputCls} value={c.aiMode}
+                      onChange={(e) => patchChannel({ aiMode: e.target.value as Settings["channels"][number]["aiMode"] })}>
+                      <option value="inherit">跟随全局</option>
+                      <option value="always">始终 AI 先接待</option>
+                      <option value="offline">客服在线转人工</option>
+                      <option value="off">关闭 AI（全人工）</option>
+                    </select>
+                  </Field>
+                  <Field label="分配技能组（空=不指定）">
+                    <input aria-label={`${c.name}分配技能组`} className={inputCls} value={c.assignGroup}
+                      placeholder="如 售后组"
+                      onChange={(e) => patchChannel({ assignGroup: e.target.value })} />
+                  </Field>
+                  <Field label="欢迎语（空=全局）">
+                    <input aria-label={`${c.name}欢迎语`} className={inputCls} value={c.welcome}
+                      onChange={(e) => patchChannel({ welcome: e.target.value })} />
+                  </Field>
+                  <Field label="离线提示（空=全局）">
+                    <input aria-label={`${c.name}离线提示`} className={inputCls} value={c.offlineMessage}
+                      onChange={(e) => patchChannel({ offlineMessage: e.target.value })} />
+                  </Field>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+        <div className="space-y-2 rounded-xl border border-[var(--border)] p-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-bold">微信客服渠道（企业微信）</h3>
+            <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+              form.wechatKfEnabled && form.wechatKfCorpId && form.wechatKfOpenKfid
+                && (form.hasWechatKfSecret || form.wechatKfSecret)
+                && (form.hasWechatKfToken || form.wechatKfToken)
+                && (form.hasWechatKfEncodingAesKey || form.wechatKfEncodingAesKey)
+                ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                : "bg-gray-500/15 text-gray-500"}`}>
+              {form.wechatKfEnabled && form.wechatKfCorpId && form.wechatKfOpenKfid
+                && (form.hasWechatKfSecret || form.wechatKfSecret)
+                && (form.hasWechatKfToken || form.wechatKfToken)
+                && (form.hasWechatKfEncodingAesKey || form.wechatKfEncodingAesKey)
+                ? "凭据已填齐（未验证连通）" : "未配置"}
+            </span>
+          </div>
+          <p className="text-xs leading-relaxed text-[var(--dim)]">
+            接口先行：需企业微信资质，在企业微信后台开通微信客服后填齐下方凭据，
+            并把回调地址设为 {`${window.location.origin}/wechat-kf/callback`} 完成验证。
+            未配置时不会收发微信客服消息，不假装接通；消息与工作台会话打通为后续增量。
+            密钥加密存服务端、回读不显示，留空表示不改已存值。
+          </p>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={form.wechatKfEnabled} aria-label="启用微信客服渠道"
+              onChange={(e) => setForm({ ...form, wechatKfEnabled: e.target.checked })} />
+            启用微信客服渠道
+          </label>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+            <Field label="企业ID（CorpID）">
+              <input aria-label="微信客服企业ID" className={inputCls} value={form.wechatKfCorpId}
+                onChange={(e) => setForm({ ...form, wechatKfCorpId: e.target.value })} />
+            </Field>
+            <Field label="客服账号ID（open_kfid）">
+              <input aria-label="微信客服账号ID" className={inputCls} value={form.wechatKfOpenKfid}
+                onChange={(e) => setForm({ ...form, wechatKfOpenKfid: e.target.value })} />
+            </Field>
+            <Field label={`微信客服 Secret${form.hasWechatKfSecret ? "（已保存）" : ""}`}>
+              <input aria-label="微信客服Secret" type="password" className={inputCls} value={form.wechatKfSecret}
+                placeholder={form.hasWechatKfSecret ? "已保存，留空不改" : ""}
+                onChange={(e) => setForm({ ...form, wechatKfSecret: e.target.value })} />
+            </Field>
+            <Field label={`回调 Token${form.hasWechatKfToken ? "（已保存）" : ""}`}>
+              <input aria-label="微信客服回调Token" type="password" className={inputCls} value={form.wechatKfToken}
+                placeholder={form.hasWechatKfToken ? "已保存，留空不改" : ""}
+                onChange={(e) => setForm({ ...form, wechatKfToken: e.target.value })} />
+            </Field>
+            <Field label={`回调 EncodingAESKey${form.hasWechatKfEncodingAesKey ? "（已保存）" : ""}`}>
+              <input aria-label="微信客服EncodingAESKey" type="password" className={inputCls} value={form.wechatKfEncodingAesKey}
+                placeholder={form.hasWechatKfEncodingAesKey ? "已保存，留空不改" : ""}
+                onChange={(e) => setForm({ ...form, wechatKfEncodingAesKey: e.target.value })} />
+            </Field>
+          </div>
+          <button type="button" className={ghostCls}
+            onClick={() => {
+              void api.testWechatKfConnection({})
+                .then((r) => toast(r.message))
+                .catch((e) => toast(e instanceof Error && e.message ? e.message : "测试连接失败"));
+            }}>
+            测试连接（真实换取 access_token）
+          </button>
         </div>
       </section>
 
@@ -12998,9 +13728,58 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
           </span>
         </div>
         {allPhrases.length === 0 && <StarterButton toast={toast} invalidate={invalidate} className={ghostCls} />}
-        {allPhrases.length > 0 && (
-          <PhraseScopeTabs value={phraseScopeFilter} onChange={setPhraseScopeFilter} items={allPhrases} ariaLabel="话术列表范围筛选" />
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {allPhrases.length > 0 && (
+            <PhraseScopeTabs value={phraseScopeFilter} onChange={setPhraseScopeFilter} items={allPhrases} ariaLabel="话术列表范围筛选" />
+          )}
+          <input aria-label="搜索话术（支持拼音首字母）" className={`${inputCls} min-w-44 flex-1`}
+            placeholder="搜话术：中文或拼音首字母，如 tk 找「退款」"
+            value={phraseQuery} onChange={(e) => setPhraseQuery(e.target.value)} />
+          <button className={ghostCls} disabled={exportPhrases.isPending || allPhrases.length === 0}
+            onClick={() => exportPhrases.mutate()}>
+            {exportPhrases.isPending ? "导出中…" : "导出话术 CSV"}
+          </button>
+        </div>
+        <details className="rounded-xl border border-[var(--border)] bg-[var(--surface2)]/60 p-3">
+          <summary className="cursor-pointer list-none text-sm font-medium [&::-webkit-details-marker]:hidden">
+            批量导入话术 <span aria-hidden className="text-[11px] text-[var(--dim)]">▾</span>
+          </summary>
+          <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
+            每行一条：标题|分类|内容（也可省略分类写 标题|内容，或粘贴导出的 CSV）。
+            单批最多 200 条，与已有话术重复的自动跳过；团队话术仅管理员可导入。
+          </p>
+          <textarea aria-label="批量导入话术内容" rows={5}
+            className={`${inputCls} mt-2 w-full resize-y`}
+            placeholder={"退款安抚|售后|您好，退款会在 1-3 个工作日内原路退回，请留意到账通知。\n物流查询|物流|您好，您的包裹正在配送中，我帮您确认最新进度。"}
+            value={phraseImportText}
+            onChange={(e) => setPhraseImportText(e.target.value)} />
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <select aria-label="导入话术范围" className={inputCls}
+              value={phraseImportScope}
+              onChange={(e) => setPhraseImportScope(e.target.value as PhraseScope)}>
+              <option value="personal">导入为个人话术（仅我可见）</option>
+              <option value="team">导入为团队话术（全员可见，管理员）</option>
+            </select>
+            <label className={`${ghostCls} cursor-pointer`}>
+              选择文件
+              <input type="file" accept=".csv,.txt,text/csv,text/plain" className="hidden"
+                aria-label="选择话术导入文件"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  void file.text().then((text) => setPhraseImportText(text.slice(0, 200000)));
+                  e.target.value = "";
+                }} />
+            </label>
+            <button className={btnCls}
+              disabled={importPhrases.isPending || parsePhraseImport(phraseImportText).length === 0}
+              onClick={() => importPhrases.mutate()}>
+              {importPhrases.isPending
+                ? "导入中…"
+                : `导入 ${parsePhraseImport(phraseImportText).length} 条话术`}
+            </button>
+          </div>
+        </details>
         <ul className="space-y-1.5">
           {visiblePhrases.map((p: Phrase) => (
             <li key={p.id} className="flex flex-wrap items-center gap-2 rounded-lg bg-[var(--surface2)] px-3 py-2 text-sm">
@@ -13014,7 +13793,9 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
           ))}
           {allPhrases.length === 0 && <li className="text-sm text-[var(--dim)]">暂无话术，添加后工作台回复时可一键插入。</li>}
           {allPhrases.length > 0 && visiblePhrases.length === 0 && (
-            <li className="text-sm text-[var(--dim)]">暂无{PHRASE_SCOPE_LABEL[phraseScopeFilter === "personal" ? "personal" : "team"]}，在上方新建时把范围选为{phraseScopeFilter === "personal" ? "「个人话术」" : "「团队话术」"}即可。</li>
+            <li className="text-sm text-[var(--dim)]">{phraseQuery.trim()
+              ? `没有匹配「${phraseQuery.trim()}」的话术，可换中文或拼音首字母试试。`
+              : `暂无${PHRASE_SCOPE_LABEL[phraseScopeFilter === "personal" ? "personal" : "team"]}，在上方新建时把范围选为${phraseScopeFilter === "personal" ? "「个人话术」" : "「团队话术」"}即可。`}</li>
           )}
         </ul>
       </section>
@@ -13055,6 +13836,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
 }
 
 type HttpTool = Settings["httpTools"][number];
+type McpServerT = Settings["mcpServers"][number];
 function HttpTools({ form, setForm, toast, header }: { form: Settings; setForm: (s: Settings) => void; toast: (t: string) => void; header: ReactNode }) {
   const [testResult, setTestResult] = useState("");
   const test = useMutation({
@@ -13067,6 +13849,16 @@ function HttpTools({ form, setForm, toast, header }: { form: Settings; setForm: 
   });
   const updateTool = (i: number, patch: Partial<HttpTool>) =>
     setForm({ ...form, httpTools: form.httpTools.map((t, j) => j === i ? { ...t, ...patch } : t) });
+  const [mcpTestResult, setMcpTestResult] = useState("");
+  const testMcp = useMutation({
+    mutationFn: (server: McpServerT) => api.testMcpServer({ server }),
+    onSuccess: (r) => setMcpTestResult(r.ok
+      ? `连接成功，工具 ${r.tools.length} 个：${r.tools.map((t) => `${t.name}${t.params.length ? `(${t.params.map((p) => p.name).join(", ")})` : ""}`).join("、") || "（服务器未提供工具）"}`
+      : r.configured ? `连接失败：${r.error}` : r.error),
+    onError: () => setMcpTestResult("MCP 测试连接失败"),
+  });
+  const updateMcp = (i: number, patch: Partial<McpServerT>) =>
+    setForm({ ...form, mcpServers: form.mcpServers.map((t, j) => j === i ? { ...t, ...patch } : t) });
   return (
     <section id="settings-tools" aria-label="AI HTTP 工具" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
       {header}
@@ -13138,6 +13930,60 @@ function HttpTools({ form, setForm, toast, header }: { form: Settings; setForm: 
         </div>
       ))}
       {testResult && <p role="status" className="whitespace-pre-wrap break-words rounded-lg bg-[var(--surface2)] p-3 text-sm">{testResult}</p>}
+      <div className="border-t border-[var(--border)] pt-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="font-semibold">MCP 工具接入（远程 HTTP）</h3>
+          <span className="text-xs text-[var(--dim)]">最多 10 个 · 8 秒超时 · 凭据加密存服务端不回读</span>
+          <button className={`${ghostCls} ml-auto`} disabled={form.mcpServers.length >= 10}
+            onClick={() => setForm({ ...form, mcpServers: [...form.mcpServers, {
+              id: `mcp-${Date.now()}`, name: "我的 MCP 服务", description: "", url: "https://",
+              authType: "none", authValue: "", hasAuth: false, enabled: true,
+            }] })}>添加 MCP 服务器</button>
+        </div>
+        <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+          填写远程 MCP 服务器的公网 https 地址后，AI 可调用它提供的工具查实时数据（握手后拉工具清单，5 分钟缓存）。
+          未配置/未启用时不会调用、不假装已接入；仅支持远程 Streamable HTTP MCP，不支持本地 stdio 进程。
+        </p>
+        {form.mcpServers.length === 0 && (
+          <p className="mt-2 text-sm text-[var(--dim)]">暂未配置 MCP 服务器（未配置状态，AI 只用知识库与上方 HTTP 工具）。</p>
+        )}
+        <div className="mt-2 space-y-2">
+          {form.mcpServers.map((srv, i) => (
+            <div key={srv.id} className="space-y-2 rounded-xl border border-[var(--border)] p-3">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <Field label="服务器名称"><input aria-label="MCP 服务器名称" className={inputCls} value={srv.name}
+                  onChange={(e) => updateMcp(i, { name: e.target.value })} /></Field>
+                <Field label="远程 MCP 地址（公网 https）"><input aria-label="MCP 地址" className={inputCls} value={srv.url}
+                  onChange={(e) => updateMcp(i, { url: e.target.value })} /></Field>
+                <Field label="说明（选填）"><input aria-label="MCP 说明" className={inputCls} value={srv.description}
+                  onChange={(e) => updateMcp(i, { description: e.target.value })} /></Field>
+                <Field label="认证方式">
+                  <select aria-label="MCP 认证方式" className={inputCls} value={srv.authType}
+                    onChange={(e) => updateMcp(i, { authType: e.target.value as McpServerT["authType"] })}>
+                    <option value="none">无认证</option><option value="bearer">Bearer 令牌</option>
+                  </select>
+                </Field>
+              </div>
+              {srv.authType !== "none" && (
+                <Field label="Bearer 令牌凭据"><input aria-label="MCP 凭据" type="password"
+                  placeholder={srv.hasAuth ? "已保存，留空不修改" : ""} className={inputCls} value={srv.authValue}
+                  onChange={(e) => updateMcp(i, { authValue: e.target.value })} /></Field>
+              )}
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-1.5 text-sm">
+                  <input type="checkbox" checked={srv.enabled} aria-label={`启用 MCP ${srv.name}`}
+                    onChange={(e) => updateMcp(i, { enabled: e.target.checked })} />启用
+                </label>
+                <button className={ghostCls} disabled={testMcp.isPending}
+                  onClick={() => testMcp.mutate(srv)}>测试连接（拉工具清单）</button>
+                <button className={ghostCls}
+                  onClick={() => setForm({ ...form, mcpServers: form.mcpServers.filter((_, j) => j !== i) })}>删除服务器</button>
+              </div>
+            </div>
+          ))}
+        </div>
+        {mcpTestResult && <p role="status" className="mt-2 whitespace-pre-wrap break-words rounded-lg bg-[var(--surface2)] p-3 text-sm">{mcpTestResult}</p>}
+      </div>
       <p className="text-xs text-[var(--dim)]">改完记得点本组右上角「保存本组」。</p>
     </section>
   );

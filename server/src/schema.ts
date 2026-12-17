@@ -58,6 +58,13 @@ export const conversations = sqliteTable("conversations", {
   handoffAiAnswer: text("handoff_ai_answer").notNull().default(""),
   handoffReason: text("handoff_reason").notNull().default(""),
   handoffAt: integer("handoff_at", { mode: "timestamp_ms" }),
+  // 交接摘要（迁移 0033，v2.8.1）：JSON 五字段（诉求/已尝试/情绪意图/
+  // 关键信息/待办）；source=model 模型生成 / local_rule 本地规则提炼
+  // （无模型时诚实标注）/ manual 人工编辑确认
+  handoffSummary: text("handoff_summary").notNull().default(""),
+  handoffSummarySource: text("handoff_summary_source").notNull().default(""),
+  handoffSummaryConfirmedBy: text("handoff_summary_confirmed_by").notNull().default(""),
+  handoffSummaryConfirmedAt: integer("handoff_summary_confirmed_at", { mode: "timestamp_ms" }),
   // AI 会话摘要：关闭时尽力生成（要点/待办/情绪三段），客服可手动编辑；生成失败留空
   aiSummary: text("ai_summary").notNull().default(""),
   aiSummaryUpdatedAt: integer("ai_summary_updated_at", { mode: "timestamp_ms" }),
@@ -107,6 +114,9 @@ export const knowledge = sqliteTable("knowledge", {
   // 别名问法（迁移 0030）：JSON 字符串数组，最多 5 条；未匹配问题
   // 「加为问法」落这里，RAG 检索与提示词都带上，提高同义问法命中
   aliases: text("aliases").notNull().default("[]"),
+  // FAQ 图片附件（迁移 0033，v2.8.1）：无签名 /blobs/<key> 路径，
+  // AI 命中该条目作答时主动随答案发一条图片消息；空=无附件
+  imageUrl: text("image_url").notNull().default(""),
   enabled: integer("enabled").notNull().default(1),
   hits: integer("hits").notNull().default(0),
   // 演示标记：1=模板问答（载入常用模板/演示数据），用户改过内容后清零
@@ -190,6 +200,21 @@ export const faqCandidates = sqliteTable("faq_candidates", {
   reviewedBy: text("reviewed_by").notNull().default(""),
   reviewedAt: integer("reviewed_at", { mode: "timestamp_ms" }),
   knowledgeId: integer("knowledge_id"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// AI 引导流程（迁移 0033，v2.8.1）：管理员维护名称/触发关键词/编号
+// 步骤；访客消息命中任一关键词（子串、不分大小写）时 AI 按编号步骤
+// 回复并计 hits，优先于知识库检索。steps/trigger_keywords 为 JSON。
+export const aiFlows = sqliteTable("ai_flows", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull(),
+  triggerKeywords: text("trigger_keywords").notNull().default("[]"),
+  steps: text("steps").notNull().default("[]"),
+  enabled: integer("enabled").notNull().default(1),
+  sortOrder: integer("sort_order").notNull().default(0),
+  hits: integer("hits").notNull().default(0),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
@@ -420,6 +445,9 @@ export const transferRecords = sqliteTable("transfer_records", {
   todo: text("todo").notNull().default(""),
   status: text("status", { enum: ["pending", "accepted", "rejected", "fallback"] }).notNull().default("pending"),
   rejectReason: text("reject_reason").notNull().default(""),
+  // 交接摘要快照（迁移 0033）：转接时自动生成随记录走，接手前一屏看全
+  handoffSummary: text("handoff_summary").notNull().default(""),
+  handoffSummarySource: text("handoff_summary_source").notNull().default(""),
   acceptedBy: text("accepted_by").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
   resolvedAt: integer("resolved_at", { mode: "timestamp_ms" }),
@@ -557,6 +585,9 @@ export const visitorSessions = sqliteTable("visitor_sessions", {
   lastSeenAt: integer("last_seen_at", { mode: "timestamp_ms" }).notNull(),
   pageEnteredAt: integer("page_entered_at", { mode: "timestamp_ms" }).notNull(),
   conversationId: integer("conversation_id"),
+  // 心跳令牌哈希（迁移 0034，v2.8.2）：首次心跳服务端签发、只存
+  // SHA-256，之后心跳/邀请回应须出示；空=旧行待认领签发
+  heartbeatTokenHash: text("heartbeat_token_hash").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 
