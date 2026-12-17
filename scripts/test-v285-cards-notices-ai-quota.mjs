@@ -5,7 +5,7 @@
    耗尽降级、模型失败退回、自备模型不扣）。登录页未动。 */
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -99,7 +99,7 @@ const loginAs = async (account, password) => {
 try {
   startServer();
   const health = await waitHealth();
-  check("服务启动且版本 2.8.5", health?.ok && health?.version === "2.8.5",
+  check("服务启动且版本与 package.json 一致", health?.ok && health?.version === JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version,
     JSON.stringify(health));
   const admin = await loginAs("admin", "TestPass123!");
   check("管理员登录", Boolean(admin));

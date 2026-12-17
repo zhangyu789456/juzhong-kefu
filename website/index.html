@@ -358,6 +358,19 @@ a.card:hover{border-color:var(--brand-tint-2);transform:translateY(-2px);box-sha
 .metrics .m .v{font-size:28px;font-weight:900;color:var(--blue);line-height:1.15}
 .metrics .m .k{color:var(--ink3);font-size:13px}
 .disclaimer{color:var(--ink3);font-size:13px;margin-top:22px}
+/* density strips (v2.8.6) */
+.strip{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-top:26px}
+.strip.c3{grid-template-columns:repeat(3,1fr)}
+.strip .cell{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-md);
+  padding:20px 22px;box-shadow:var(--shadow-card)}
+.strip .cell b{display:block;font-size:16px;margin-bottom:5px;color:var(--ink)}
+.strip .cell span{color:var(--ink2);font-size:14px;line-height:1.65;display:block}
+.strip .cell .tag{color:var(--brand);font-size:12px;font-weight:700;letter-spacing:.06em;margin-bottom:7px}
+.dark-sec .strip .cell{background:rgba(255,255,255,.04);border-color:rgba(255,255,255,.12);box-shadow:none}
+.dark-sec .strip .cell b{color:#fff}.dark-sec .strip .cell span{color:var(--dark-body)}
+.dark-sec .strip .cell .tag{color:#7db1ff}
+@media(max-width:960px){.strip,.strip.c3{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:560px){.strip,.strip.c3{grid-template-columns:1fr}}
 
 /* faq */
 .faq{max-width:840px;margin:0 auto;display:flex;flex-direction:column;gap:12px}
@@ -468,14 +481,14 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
 <div class="hero">
   <div class="wrap hero-grid">
     <div>
-      <span class="eyebrow">当前版本 v2.8.5 · 独立部署</span>
+      <span class="eyebrow">当前版本 v2.8.6 · 独立部署 · 一客一套</span>
       <h1>把客服系统<br>装进<span class="hl">自己的服务器</span></h1>
-      <p class="hero-sub">聚众客服是一套可独立部署的智能客服系统：AI 知识库先接待并标注出处，答不上来转人工，访客聊天、工作台、工单、质检与数据统计一应俱全。</p>
+      <p class="hero-sub">聚众客服是为中小团队准备的独立部署智能客服：装在自己的服务器上，AI 知识库先接待并标注出处，答不上来转人工；访客聊天、工作台、工单、质检、资金与数据统计在一套系统里，聊天记录与客户资料不进第三方平台。</p>
       <div class="hero-cta">
         <a class="btn btn-primary" href="https://juzhong-kefu-production.up.railway.app/">免费试用</a>
         <a href="#/product/web" style="color:var(--brand);font-weight:600;padding:12px 8px;min-height:48px;display:inline-flex;align-items:center">看看产品 →</a>
       </div>
-      <div class="hero-note"><span>一客一部署，数据自有</span><span>AI + 人工协同</span><span>Web / 桌面 / 安卓三端</span></div>
+      <div class="hero-note"><span>一客一部署，数据自有</span><span>AI + 人工协同</span><span>Web / 桌面 / 安卓三端</span><span>7 天全功能试用</span></div>
     </div>
     <div class="hero-visual">
       <div class="mock" aria-label="聚众客服工作台界面示意">
@@ -537,12 +550,12 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
 <div class="databand">
   <div class="wrap">
     <div class="grid">
-      <div><div class="num">v2.8<em>.1</em></div><div class="lbl">当前正式版本</div></div>
+      <div><div class="num">v2.8<em>.6</em></div><div class="lbl">当前正式版本</div></div>
       <div><div class="num">3<em> 端</em></div><div class="lbl">Web · 桌面客户端 · 安卓 App</div></div>
       <div><div class="num">L1–L3</div><div class="lbl">三级技能组转接</div></div>
-      <div><div class="num">4<em> 种</em></div><div class="lbl">知识库文档导入格式</div></div>
+      <div><div class="num">8<em> 种</em></div><div class="lbl">访客窗语言（中英繁日韩西法德）</div></div>
     </div>
-    <p class="band-note">不走 SaaS 多租户：每个客户一套独立部署，访客数据、聊天记录与知识库全部留在自己的服务器上，不按坐席向平台交租。</p>
+    <p class="band-note">不走 SaaS 多租户：每个客户一套独立部署，访客数据、聊天记录与知识库全部留在自己的服务器上。授权离线校验、到期停更不停系统；试用 7 天全功能，到期降标准版不锁数据。</p>
   </div>
 </div>
 
@@ -552,9 +565,15 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
     <div class="sec-head center">
       <span class="eyebrow">多渠道接入</span>
       <h2>访客在哪里，客服就接在哪里</h2>
-      <p class="lead">官网、微信、App、一条链接——所有渠道的咨询汇进同一个工作台，客服不用在多个后台之间来回切换。</p>
+      <p class="lead">官网、微信、App、一条链接——所有渠道的咨询汇进同一个工作台，客服不用在多个后台之间来回切换。每个渠道还能单独设窗口标题、主题色、欢迎语、AI 模式与分配技能组。</p>
     </div>
     <div class="cards" id="channelCards"></div>
+    <div class="strip">
+      <div class="cell"><span class="tag">一行嵌入</span><b>悬浮按钮 + 对话框</b><span>贴一段 embed.js 代码即出现客服入口：样式后台预览、未读角标、停留主动邀请、域名白名单，移动端全屏。</span></div>
+      <div class="cell"><span class="tag">带上下文咨询</span><b>商品 / 订单卡片</b><span>访客正在看的商品或订单随对话带入，客服与 AI 一眼看到在问什么，订单号还能自动填进客户字段。</span></div>
+      <div class="cell"><span class="tag">渠道级配置</span><b>每渠道一套接待规则</b><span>标题、主题色、欢迎与离线文案、AI 开关、进哪个技能组逐渠道可配，未配自动回退全局设置。</span></div>
+      <div class="cell"><span class="tag">如实标注</span><b>微信客服接口先行</b><span>企业微信「微信客服」回调验签与接口层已就绪，需自备企业微信资质开通；消息进工作台为后续增量，不冒充已接通。</span></div>
+    </div>
   </div>
 </section>
 
@@ -564,7 +583,7 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
     <div class="sec-head">
       <span class="eyebrow">AI 客服与人工协同</span>
       <h2>AI 先接待，真人兜底</h2>
-      <p class="lead">常见问题 AI 依据知识库即时作答并标注出处；答不上来或访客要求时，一键转人工，上下文完整交接。</p>
+      <p class="lead">常见问题 AI 依据知识库即时作答并标注出处；答不上来或访客要求时，一键转人工，上下文完整交接。未配置大模型时降级为知识库匹配 + 转人工，不假装有 AI。</p>
     </div>
     <div class="tabbar" role="tablist" aria-label="AI 能力">
       <button class="tabbtn" role="tab" aria-selected="true" data-tab="tab-ai-reply">AI 知识库回复</button>
@@ -587,6 +606,8 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
           <li><span><b>回复带出处</b>，答案可核对、不胡编</span></li>
           <li><span><b>无答案转人工</b>，上下文一并交接</span></li>
           <li><span><b>吉祥物小聚</b>守在聊天窗，亲切不冰冷</span></li>
+          <li><span><b>别名问法与 FAQ 图片</b>，同义问法也能命中，答案可带图</span></li>
+          <li><span><b>引导流程</b>，高频咨询按编号步骤一步步答</span></li>
         </ul>
       </div>
     </div>
@@ -604,6 +625,8 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
           <li><span><b>回复建议</b>，新人也能答得专业</span></li>
           <li><span><b>快捷话术库</b>，输入 / 即调用</span></li>
           <li><span><b>表情贴纸</b>，小聚表情包拉近距离</span></li>
+          <li><span><b>五字段交接摘要</b>，诉求/已尝试/情绪/关键信息/待办一屏看全</span></li>
+          <li><span><b>工具调用</b>，HTTP 工具与远程 MCP 工具查订单、查库存再作答</span></li>
         </ul>
       </div>
     </div>
@@ -623,6 +646,8 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
           <li><span><b>敏感词确认</b>，风险会话及时拦截</span></li>
           <li><span><b>评分报告</b>，按客服、技能组对比</span></li>
           <li><span><b>复核流程</b>，争议评分可申诉重审</span></li>
+          <li><span><b>AI 洞察</b>，高频问题与知识缺口自动汇总</span></li>
+          <li><span><b>未匹配闭环</b>，答不上的问题计数汇总，补成 FAQ 下次命中</span></li>
         </ul>
       </div>
     </div>
@@ -640,6 +665,8 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
           <li><span><b>执行日志</b>，每次触发可追溯</span></li>
           <li><span><b>实时访客监控</b>，在线状态实时更新</span></li>
           <li><span><b>主动邀约</b>，把浏览变成咨询</span></li>
+          <li><span><b>意图自动打标</b>，退款/物流/发票等来意自动归类</span></li>
+          <li><span><b>非工作时间留言转工单</b>，下班咨询不丢失</span></li>
         </ul>
       </div>
     </div>
@@ -652,12 +679,14 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
     <div>
       <span class="eyebrow">客服工作台</span>
       <h2>三栏同屏，一单处理到底</h2>
-      <p class="lead">左边会话列表，中间聊天，右边访客资料与历史。转接、建工单、打电话、发红包，都在同一个界面完成。</p>
+      <p class="lead">左边会话列表，中间聊天，右边访客资料与历史。转接、建工单、打电话、发红包，都在同一个界面完成；待回复按等待最久排序，谁等急了一眼可见。</p>
       <ul class="points">
         <li><span class="ic" data-icon="route"></span><div><b>技能组 L1–L3 转接</b><span>按技能分组接待，棘手问题逐级升级，上下文完整跟随，客户不用重复描述。</span></div></li>
         <li><span class="ic" data-icon="ticket"></span><div><b>工单与 SLA</b><span>会话一键转工单，指派、跟进、超时提醒，复杂问题不丢单。</span></div></li>
         <li><span class="ic" data-icon="phone"></span><div><b>语音 / 视频通话</b><span>会话内直接发起，访客端免安装接听，复杂问题当面说清。</span></div></li>
         <li><span class="ic" data-icon="wallet"></span><div><b>转账红包与交易资金</b><span>聊天内完成转账红包，退款与打款在资金中心可查可管。</span></div></li>
+        <li><span class="ic" data-icon="search"></span><div><b>重点字段与全文搜索</b><span>列表直接显示脱敏手机号/邮箱/订单号，访客报出即自动识别填档；跨会话、工单、知识库一搜直达。</span></div></li>
+        <li><span class="ic" data-icon="zap"></span><div><b>效率小件齐全</b><span>话术拼音首字母检索、批量导入、会话批量操作、免打扰、分配原因说明、系统通知中心。</span></div></li>
       </ul>
     </div>
     <div class="mini" style="padding:22px">
@@ -666,6 +695,7 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
       <div class="mini-row"><span class="pill red">L3</span><div class="grow"><div class="t">专家组 · 疑难问题</div><div class="d">两步接管 · 管理员全局总览</div></div><span class="pill grey">待命</span></div>
       <div class="mini-row"><div class="grow"><div class="t">工单 #1042 · 退款进度查询</div><div class="d">SLA 剩余 2 小时 · 指派给售后组</div></div><span class="pill amber">处理中</span></div>
       <div class="mini-row"><div class="grow"><div class="t">语音通话 · 李女士</div><div class="d">会话内发起 · 访客免安装接听</div></div><span class="pill teal">已接通</span></div>
+      <div class="mini-row"><div class="grow"><div class="t">待回复队列 · 按等待最久排序</div><div class="d">分配原因可查：技能组对口、接待量、排除原因都写明</div></div><span class="pill blue">不漏单</span></div>
     </div>
   </div>
 </section>
@@ -698,11 +728,13 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
     <div>
       <span class="eyebrow">移动端</span>
       <h2>客服在哪里，工作台就在哪里</h2>
-      <p class="lead">访客在手机上点开就能聊；客服用安卓 App 或原生桌面客户端接单，三端同一份数据。</p>
+      <p class="lead">访客在手机上点开就能聊，聊天窗支持 8 种语言；客服用安卓 App 或原生桌面客户端接单，三端同一份数据、同一套账号与坐席。</p>
       <ul class="points">
         <li><span class="ic" data-icon="mobile"></span><div><b>安卓 App</b><span>连接自己的服务器，未读消息本地通知，外出也不漏单。</span></div></li>
         <li><span class="ic" data-icon="monitor"></span><div><b>原生桌面客户端</b><span>不是套壳网页：托盘常驻、未读角标、全局快捷键、断线自动重连。</span></div></li>
         <li><span class="ic" data-icon="globe"></span><div><b>Web 工作台</b><span>浏览器打开即用，访客聊天窗一段代码嵌入官网。</span></div></li>
+        <li><span class="ic" data-icon="lang"></span><div><b>访客窗 8 种语言</b><span>简繁中、英、日、韩、西、法、德，欢迎语与自动回复可按语言配，双向翻译可接自备服务。</span></div></li>
+        <li><span class="ic" data-icon="clock"></span><div><b>平台状态如实标注</b><span>Windows 测试版可下载、安卓已有安装包；macOS 打包中、iOS 待上架，不拿未发布的充数。</span></div></li>
       </ul>
       <p style="margin-top:30px"><a class="btn btn-ghost" href="#/download">查看各平台下载</a></p>
     </div>
@@ -715,11 +747,13 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
     <div>
       <span class="eyebrow">数据分析</span>
       <h2>接待得好不好，数据说了算</h2>
-      <p class="lead">会话量、响应时长、满意度、AI 解决率、质检评分——管理者打开后台就能看清团队状态。</p>
+      <p class="lead">会话量、响应时长、满意度、AI 解决率、质检评分——管理者打开后台就能看清团队状态；导出、对账、备份校验也都有据可查。</p>
       <ul class="points">
         <li><span class="ic" data-icon="chart"></span><div><b>运营统计</b><span>会话量与满意度趋势，按技能组、客服对比。</span></div></li>
         <li><span class="ic" data-icon="shield"></span><div><b>账号与权限</b><span>成员管理、管理员与客服分权、坐席校验、操作日志。</span></div></li>
         <li><span class="ic" data-icon="refresh"></span><div><b>在线更新</b><span>更新包签名校验后才安装，备份与失败自动回滚。</span></div></li>
+        <li><span class="ic" data-icon="download"></span><div><b>条件导出与资金对账</b><span>按状态/渠道/标签/重点字段导出对话 CSV；资金账本本地对账，异常逐项列明。</span></div></li>
+        <li><span class="ic" data-icon="server"></span><div><b>备份与主密钥</b><span>每日自动备份带 SHA-256 清单可校验、可异地同步；加密主密钥单独保管，不进备份。</span></div></li>
       </ul>
     </div>
     <div class="mini" style="padding:24px" aria-label="数据统计示意">
@@ -727,6 +761,7 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
       <div class="mini-row"><div class="grow"><div class="t">AI 独立解决率</div><div class="bar"><i style="width:63%"></i></div></div><span class="score">63%</span></div>
       <div class="mini-row"><div class="grow"><div class="t">平均首次响应</div><div class="bar"><i style="width:88%"></i></div></div><span class="score">18s</span></div>
       <div class="mini-row"><div class="grow"><div class="t">访客满意度</div><div class="bar"><i style="width:94%"></i></div></div><span class="score">4.9</span></div>
+      <div class="mini-row"><div class="grow"><div class="t">AI 额度余额</div><div class="d">自备模型只计量不扣费；额度包按真实调用扣减，失败退回</div></div><span class="pill blue">可查流水</span></div>
       <p style="color:#546a86;font-size:12px;margin:14px 2px 0">界面示意，数据为演示填充。</p>
     </div>
   </div>
@@ -736,36 +771,11 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
 <section class="dark-sec deep" id="all-features">
   <div class="wrap">
     <div class="sec-head center">
-      <span class="eyebrow">功能全清单</span>
+      <span class="eyebrow">功能矩阵 · 全清单</span>
       <h2>一套系统，补齐客服全链路</h2>
+      <p class="lead">从访客进门到售后对账，常用能力都在这一套里；专业版功能在价格页逐项标明，试用期全开。</p>
     </div>
     <div class="fgrid" id="featureGrid"></div>
-  </div>
-</section>
-
-<!-- ============ 3 STEPS ============ -->
-<section id="steps">
-  <div class="wrap">
-    <div class="sec-head center">
-      <span class="eyebrow">快速上手</span>
-      <h2>三步，把客服装进自己的服务器</h2>
-    </div>
-    <div class="steps3">
-      <div class="step-card"><span class="n">1</span><h3>拉取代码部署</h3>
-        <p>从 GitHub 克隆到自己的服务器，安装依赖、构建、启动，独立运行器直接跑起来。</p></div>
-      <div class="step-card"><span class="n">2</span><h3>配置团队与知识库</h3>
-        <p>管理员首次登录强制改密；建成员、分技能组、导入知识库文档，AI 开始照着资料回答。</p></div>
-      <div class="step-card"><span class="n">3</span><h3>接入渠道开始接待</h3>
-        <p>把聊天窗嵌入官网或分享对话链接，小聚先接待、真人兜底。以后升级 git pull 即可。</p></div>
-    </div>
-    <div class="terminal" style="margin-top:28px" aria-label="部署命令示意">
-      <div><span class="c"># 首次部署</span></div>
-      <div><span class="p">$</span> git clone https://github.com/zhangyu789456/juzhong-kefu</div>
-      <div><span class="p">$</span> 安装依赖 &amp;&amp; 构建 &amp;&amp; 启动服务</div>
-      <div><span class="ok">✓ 聚众客服 v2.8.5 已启动</span></div>
-      <div style="margin-top:10px"><span class="c"># 日常升级（数据目录不动，迁移自动执行）</span></div>
-      <div><span class="p">$</span> git pull &amp;&amp; 安装依赖 &amp;&amp; 构建 &amp;&amp; 重启</div>
-    </div>
   </div>
 </section>
 
@@ -782,12 +792,44 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
   </div>
 </section>
 
+<!-- ============ 3 STEPS ============ -->
+<section id="steps">
+  <div class="wrap">
+    <div class="sec-head center">
+      <span class="eyebrow">快速上手</span>
+      <h2>三步，把客服装进自己的服务器</h2>
+    </div>
+    <div class="steps3">
+      <div class="step-card"><span class="n">1</span><h3>拉取代码部署</h3>
+        <p>从 GitHub 克隆到自己的服务器，安装依赖、构建、启动，独立运行器直接跑起来；无授权码自动进入 7 天全功能试用。</p></div>
+      <div class="step-card"><span class="n">2</span><h3>配置团队与知识库</h3>
+        <p>管理员首次登录强制改密；建成员、分技能组、导入知识库文档、录入授权码，AI 开始照着资料回答。</p></div>
+      <div class="step-card"><span class="n">3</span><h3>接入渠道开始接待</h3>
+        <p>把聊天窗嵌入官网或分享对话链接，小聚先接待、真人兜底。以后升级 git pull 即可，数据目录不动、迁移自动执行。</p></div>
+    </div>
+    <div class="terminal" style="margin-top:28px" aria-label="部署命令示意">
+      <div><span class="c"># 首次部署</span></div>
+      <div><span class="p">$</span> git clone https://github.com/zhangyu789456/juzhong-kefu</div>
+      <div><span class="p">$</span> 安装依赖 &amp;&amp; 构建 &amp;&amp; 启动服务</div>
+      <div><span class="ok">✓ 聚众客服 v2.8.6 已启动</span></div>
+      <div style="margin-top:10px"><span class="c"># 日常升级（数据目录不动，迁移自动执行）</span></div>
+      <div><span class="p">$</span> git pull &amp;&amp; 安装依赖 &amp;&amp; 构建 &amp;&amp; 重启</div>
+    </div>
+    <div class="strip c3">
+      <div class="cell"><span class="tag">先试后买</span><b>7 天全功能试用</b><span>不用先付款：装好即全功能试用 5 坐席，到期降标准版、数据不丢，录入授权码恢复购买档位。</span></div>
+      <div class="cell"><span class="tag">上线检查</span><b>授权 / 坐席 / 备份三件事</b><span>在正式域名下录入授权码、把演示坐席改名或离线、确认自动备份与主密钥保管位置。</span></div>
+      <div class="cell"><span class="tag">需要帮忙</span><b>部署服务可选</b><span>可自行部署，也可购买 1,500 元/次部署服务（远程部署 + 域名 HTTPS + 培训 1 次）。</span></div>
+    </div>
+  </div>
+</section>
+
 <!-- ============ FAQ ============ -->
 <section id="faq">
   <div class="wrap">
     <div class="sec-head center">
       <span class="eyebrow">常见问题</span>
       <h2>部署之前，先说清楚</h2>
+      <p class="lead">授权、坐席、试用、续费、备份、AI 额度——售卖闭环的问题在这里和帮助中心都写明，不藏着掖着。</p>
     </div>
     <div class="faq" id="homeFaq"></div>
   </div>
@@ -797,10 +839,11 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
 <div class="cta-band">
   <div class="wrap">
     <h2>把客服系统，装回自己手里</h2>
-    <p>代码与部署说明都在 GitHub 仓库。克隆到你的服务器，几分钟后小聚就开始接待第一位访客。</p>
+    <p>先免费试用 7 天全功能，跑通了再决定。代码与部署说明都在 GitHub 仓库；购买走商务人工确认付款后发授权码，在线支付开通前不假装自动到账。</p>
     <div class="hero-cta">
       <a class="btn btn-white" href="https://github.com/zhangyu789456/juzhong-kefu" target="_blank" rel="noopener">前往 GitHub 仓库</a>
       <a class="btn btn-ghost" href="#/pricing">查看价格方案</a>
+      <a class="btn btn-ghost" href="#/help">先看帮助中心</a>
     </div>
   </div>
 </div>
@@ -957,9 +1000,9 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
     <div class="crumb"><a href="#/">首页</a> / 帮助中心</div>
     <span class="eyebrow">帮助中心</span>
     <h1>遇到问题，先搜一下</h1>
-    <p class="lead">部署、配置、接入、账号——常见问题都在这里。搜不到的，去 GitHub 仓库看部署说明。</p>
+    <p class="lead">部署、配置、接入、使用、账号、授权与售后——常见问题都在这里，可按分类看也可搜索。搜不到的，去 GitHub 仓库看部署说明，或邮件联系商务。</p>
     <div class="search-box">
-      <input id="helpSearch" type="search" placeholder="搜索问题，例如：部署、微信登录、知识库…" aria-label="搜索帮助内容">
+      <input id="helpSearch" type="search" placeholder="搜索问题，例如：授权域名、坐席已满、试用到期、AI 额度…" aria-label="搜索帮助内容">
     </div>
   </div></div>
   <section style="padding-top:48px"><div class="wrap">
@@ -977,7 +1020,7 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
           <p>克隆代码、安装依赖、构建启动；升级时 git pull 四步完成，数据完整保留。</p>
           <a class="more" href="https://github.com/zhangyu789456/juzhong-kefu" target="_blank" rel="noopener">在 GitHub 查看 →</a></div>
         <div class="card"><div class="ic" data-icon="settings"></div><h3>后台配置</h3>
-          <p>成员与技能组、知识库导入、微信 / QQ 登录、短信与支付通道的配置入口说明。</p>
+          <p>成员与技能组、知识库导入、授权码录入、微信 / QQ 登录、短信与支付通道的配置入口说明。</p>
           <a class="more" href="#/help">看常见问题 →</a></div>
         <div class="card"><div class="ic" data-icon="code"></div><h3>接入说明</h3>
           <p>访客聊天窗嵌入官网、对话链接分享、App 与小程序接入方式。</p>
@@ -1007,7 +1050,7 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
         <a href="#/cases">客户案例</a><a href="#/solutions">解决方案</a>
         <a href="https://github.com/zhangyu789456/juzhong-kefu" target="_blank" rel="noopener">GitHub 仓库</a></div>
       <div class="foot-col"><h4>联系方式</h4>
-        <p>部署与试用：GitHub 仓库<br>商务咨询：lux-3557@muse.ai（标准版 ¥9,800 起，购买流程见价格页）<br>当前版本：v2.8.5</p></div>
+        <p>部署与试用：GitHub 仓库<br>商务咨询：lux-3557@muse.ai（标准版 ¥9,800 起，购买流程见价格页）<br>当前版本：v2.8.6</p></div>
     </div>
     <div class="foot-base">
       <span>© 聚众客服 · 独立部署 · 数据自有</span>
@@ -1066,7 +1109,7 @@ document.querySelectorAll('[data-icon]').forEach(function(el){el.innerHTML=icon(
 var PRODUCTS=[
  {slug:'web',icon:'globe',name:'网页客服',desc:'聊天窗嵌入官网，访客点开就能聊',
   hero:'把客服装进你的官网',sub:'一段代码嵌入网站，访客不用注册、不用下载，点开聊天窗就能咨询；AI 先接待，人工随时接手。',
-  feats:[['实时访客监控','谁在浏览、停留多久实时可见，合适时机主动邀约，把浏览变成咨询。'],
+  feats:[['一行嵌入','贴一段 embed.js 代码即出现悬浮按钮与对话框，样式后台预览、未读角标、停留主动邀请、域名白名单。'],['实时访客监控','谁在浏览、停留多久实时可见，合适时机主动邀约，把浏览变成咨询。'],
          ['AI 先接待','常见问题 AI 依据知识库即时作答并标注出处，答不上来自动转人工。'],
          ['吉祥物小聚','原创吉祥物守在聊天窗，表情贴纸拉近距离，接待亲切不冰冷。']],
   steps:['部署聚众客服到自己的服务器','把聊天窗代码嵌入官网页面','配置知识库与技能组，开始接待'],
@@ -1082,7 +1125,7 @@ var PRODUCTS=[
   hero:'微信里的咨询，也进同一个工作台',sub:'微信与 QQ 快捷登录、微信生态渠道接入（需配置自己的 AppID），访客从哪里来，客服都在一处接待。',
   feats:[['微信 / QQ 快捷登录','后台一键开关，填自己的 AppID 与密钥即可启用，密钥不回显。'],
          ['统一工作台','微信生态的咨询与官网咨询汇进同一会话列表，不用来回切换。'],
-         ['未配置不假装','通道没配好时明确提示未配置，绝不假装登录或接入成功。']],
+         ['微信客服接口先行','企业微信「微信客服」回调验签与接口层已就绪，需自备资质开通，消息进工作台为后续增量。'],['未配置不假装','通道没配好时明确提示未配置，绝不假装登录或接入成功。']],
   steps:['在微信开放平台申请应用','在后台填入 AppID 与密钥并开启','访客即可用微信快捷进入咨询'],
   audience:'客户主要在微信生态、希望统一接待的商家'},
  {slug:'app',icon:'mobile',name:'APP 接入',desc:'把客服嵌进你的 App',
@@ -1093,17 +1136,17 @@ var PRODUCTS=[
   steps:['部署聚众客服并完成基础配置','按接入说明把聊天入口嵌进 App','客服端登录工作台开始接待'],
   audience:'有自有 App、需要应用内客服的团队'},
  {slug:'i18n',icon:'lang',name:'多语言',desc:'面向不同语言访客的接待',
-  hero:'访客说什么语言，都能接得住',sub:'知识库按语言组织资料，AI 依据对应资料作答；技能组按语言分工，访客进对组、找对人。',
-  feats:[['多语言知识库','不同语言的资料分别导入维护，AI 照对应资料回答。'],
+  hero:'访客说什么语言，都能接得住',sub:'访客窗 8 种语言（简繁中、英、日、韩、西、法、德），欢迎语与自动回复可按语言配；技能组按语言分工，访客进对组、找对人。',
+  feats:[['访客窗 8 种语言','按浏览器语言或嵌入代码指定语言打开，聊天窗内可切换。'],['按语言配文案','欢迎语、离线与非工作时间提示、触发器自动回复逐语言填写，未配回退默认文案。'],['双向翻译（可选）','接入自备翻译服务后，访客与客服消息可互译；未配置时原文显示，不编造译文。'],
          ['按语言分技能组','L1–L3 技能组可按语言划分，转接带完整上下文。'],
          ['出处可核对','AI 回复标注依据文档，跨语言也能核对来源。']],
   steps:['按语言整理并导入知识库','建立对应语言的技能组','开启接待，访客自动路由'],
-  audience:'有海外访客或多语言客户的团队（具体语言支持以部署版本为准）'},
+  audience:'有海外访客或多语言客户的团队'},
  {slug:'link',icon:'link',name:'对话链接',desc:'一条链接，分享到任何地方',
   hero:'一条链接，就是客服入口',sub:'把对话链接发到短信、邮件、社交平台或印在物料上，访客点开即聊，不用先找到你的官网。',
   feats:[['随处分享','短信、邮件、社群、线下物料，链接到处都能放。'],
          ['点开即聊','访客免注册直接咨询，AI 先接待、人工兜底。'],
-         ['来源可辨','不同渠道用不同链接，访客来源一目了然。']],
+         ['来源可辨','不同渠道用不同链接，访客来源一目了然。'],['带商品/订单上下文','链接与嵌入都可带商品/订单卡片，访客点开即带着正在看的东西咨询。']],
   steps:['部署并配置好接待规则','生成对话链接','分享到你的各个渠道'],
   audience:'需要在官网之外多处放置客服入口的团队'}
 ];
@@ -1126,7 +1169,15 @@ var FEATURES=[
  ['monitor','原生桌面客户端','托盘常驻、快捷键、自动重连'],
  ['mobile','安卓 App','连自己的服务器，未读通知'],
  ['server','独立部署','一客一部署，数据自有'],
- ['download','在线更新','签名校验、备份与自动回滚']
+ ['download','在线更新','签名校验、备份与自动回滚'],
+ ['lang','访客窗 8 种语言','欢迎语按语言配，可接双向翻译'],
+ ['chat','商品 / 订单卡片','带上下文咨询，订单号自动填档'],
+ ['book','知识闭环','未匹配汇总、历史提炼、审核入库'],
+ ['route','五字段交接摘要','转接一屏看全诉求与待办'],
+ ['search','重点字段识别','手机号/邮箱/订单号自动填档'],
+ ['download','条件导出与对账','对话 CSV 导出、资金本地对账'],
+ ['zap','系统通知中心','授权/坐席/额度状态自动提醒'],
+ ['shield','离线授权与备份校验','域名绑定、清单哈希、主密钥分离']
 ];
 
 var CASES=[
@@ -1165,6 +1216,9 @@ var FAQS=[
  ['AI 回复需要自己准备什么？','在后台配置 AI 模型，并把产品资料以 txt、md、docx 或 pdf 导入知识库。AI 依据你的资料作答并标注出处，答不上来时自动转人工。'],
  ['客服能在手机和电脑上用吗？','可以。除了 Web 工作台，还有原生桌面客户端（托盘常驻、未读提醒、全局快捷键）和安卓 App（连接自己的服务器、未读通知），三端数据互通。Windows 测试版可下载，macOS 安装包打包中，iOS 待上架。'],
  ['账号安全怎么保障？','密码加盐哈希存储，连续输错 5 次锁定 15 分钟；管理员与普通客服分权，普通客服只能处理自己的会话；成员停用、强制下线、操作日志一应俱全。'],
+ ['7 天试用到期会怎样？','无授权码自动 7 天全功能试用（5 坐席）；到期按标准版功能继续运行，专业版功能关闭并明示，数据不丢、不锁系统，录入授权码即恢复购买档位。'],
+ ['坐席已满是什么意思？','坐席是同一时间能在线接待的人数（标准 5 / 专业 20 / 企业不限），账号可以多开。管理员可把不在岗客服强制离线腾位；长期不够可加购坐席（800 元/席）或升级档位，重签授权码后粘贴生效。'],
+ ['维护到期 / 续费怎么算？','首年维护含升级与支持，次年起维护费为授权价 15%/年。维护到期系统与档位继续可用、仅在线更新停止；续费从旧到期日顺延，提前续不损失剩余天数。'],
  ['价格怎么算？','一次性授权费：标准版 9,800 元（5 坐席）、专业版 19,800 元（20 坐席）、企业版 39,800 元（不限坐席），首年维护免费，次年起维护费为授权价的 15%。AI 额度包 99 / 299 / 699 元可选，自备模型接口不收。部署服务 1,500 元/次。可先免费试用。']
 ];
 
@@ -1180,7 +1234,15 @@ var HELP=[
  {cat:'使用',q:'技能组和 L1–L3 转接怎么用？',a:'按技能建组并分配成员，访客按规则进组；处理不了的会话可转接到更高级别，转接时聊天记录与访客资料一并带过去。'},
  {cat:'使用',q:'知识库文档支持哪些格式？',a:'支持 txt、md、docx、pdf 导入，导入时可预览编辑并自动去重。'},
  {cat:'账号',q:'忘记管理员密码怎么办？',a:'用登录页的找回密码流程；成员密码可由管理员在成员管理里重置，重置后旧登录会话失效。'},
- {cat:'账号',q:'管理员和普通客服有什么区别？',a:'管理员可管理成员、配置系统、看全局数据；普通客服只能处理自己的会话与工单、查看自己的数据。'}
+ {cat:'账号',q:'管理员和普通客服有什么区别？',a:'管理员可管理成员、配置系统、看全局数据；普通客服只能处理自己的会话与工单、查看自己的数据。'},
+ {cat:'授权与售后',q:'授权码在哪里录入？提示域名不一致怎么办？',a:'管理员在后台「设置 → 授权与版本」粘贴完整授权码保存，生效后显示档位、坐席上限与维护到期日，授权码只存服务端不回显。授权绑定购买时确认的域名，请在该域名下访问再录入；通配码 *.example.com 只覆盖子域名不含裸域，本机/内网地址跳过域名校验可先验货。正式域名仍提示不一致，先查反向代理是否透传 Host；换域名联系销售方重签（免费一次，之后按维护处理）。'},
+ {cat:'授权与售后',q:'提示坐席已满，客服登录不了怎么办？',a:'坐席是同一时间能在线接待的人数（标准 5 / 专业 20 / 企业不限），账号可以多开、同时在线受限。管理员可在设置中把不在岗客服强制离线腾位；初始演示坐席默认在线占席，正式使用前请改名或离线。长期不够用可加购坐席（800 元/席）或升级档位，销售方重签授权码后粘贴生效。'},
+ {cat:'授权与售后',q:'试用到期会怎样？数据会丢吗？',a:'无授权码自动 7 天全功能试用（5 坐席）。到期按标准版功能范围继续运行，专业版功能关闭并明示；数据不丢、不锁系统，录入授权码即恢复购买档位。'},
+ {cat:'授权与售后',q:'维护到期会停系统吗？续费怎么算？',a:'不会停。维护到期后系统、档位与坐席继续可用，仅在线更新停止。首年维护含版本升级、安全补丁与远程支持，次年起维护费为授权价 15%/年；续费后重签授权码，维护期从旧到期日顺延，提前续费不损失剩余天数，粘贴新码即恢复更新。'},
+ {cat:'授权与售后',q:'备份在哪里？主密钥为什么要单独保管？',a:'系统默认每日自动备份数据库与上传文件到 data/backups/（保留最近 7 份），每份带 SHA-256 校验清单，可配置 S3 兼容对象存储异地同步。落库的第三方密钥经 AES-256-GCM 加密，主密钥在 data/.master-key 或 .env 的 SECRET_ENCRYPTION_KEY，故意不进备份；换机/恢复必须一并带走主密钥，丢了聊天与工单不受影响，但已加密的第三方密钥只能重新录入。恢复前先校验备份清单，校验不过不要用它恢复。'},
+ {cat:'授权与售后',q:'AI 额度怎么计？自备模型接口收费吗？',a:'自备大模型接口不收额度费，系统只计量调用次数。额度包 99 元/1 万条、299 元/3.5 万条、699 元/9 万条，1 条 = 1 次真实模型调用（AI 回复/摘要/质检/辅助回复等），本地规则、FAQ 原文直发与模型失败不扣（失败退回）。付款后由管理员在设置「授权与版本 → AI 额度」确认发放（在线支付未开通，不假装自动到账），余额低于 500 条与耗尽时会通知管理员，耗尽后 AI 降级为知识库匹配/转人工。'},
+ {cat:'授权与售后',q:'怎么购买？在线支付开通了吗？',a:'购买走五步：选套餐（可先试用）→ 邮件商务咨询确认域名与坐席 → 付款 → 签发授权码 → 部署交付。在线支付尚未开通，由商务人工确认付款后发码；不要向任何人发送管理员密码或第三方密钥，售后不需要这些。'},
+ {cat:'授权与售后',q:'授权码丢了或换服务器怎么办？',a:'联系销售方按台账（客户名 + 授权编号）重发/重签。换服务器把 data/ 目录与主密钥一并迁移，域名不变授权码可继续用；迁移后先校验备份再启动，确认 /health 版本与后台授权状态正常。'}
 ];
 
 var PRICE_COMPARE=[
@@ -1268,8 +1330,8 @@ document.getElementById('priceCompare').innerHTML=PRICE_COMPARE.map(function(row
 }).join('');
 
 /* help */
-var helpCats=['部署','配置','接入','使用','账号'];
-var helpCatIcons={'部署':'server','配置':'settings','接入':'code','使用':'chat','账号':'users'};
+var helpCats=['部署','配置','接入','使用','账号','授权与售后'];
+var helpCatIcons={'部署':'server','配置':'settings','接入':'code','使用':'chat','账号':'users','授权与售后':'shield'};
 document.getElementById('helpCats').innerHTML=helpCats.map(function(c){
   var n=HELP.filter(function(h){return h.cat===c;}).length;
   return '<button class="card" data-help-cat="'+c+'" style="text-align:left;font-family:inherit;color:var(--ink)">'+
