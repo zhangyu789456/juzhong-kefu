@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /** v2.7.6 回归：备份完整性校验/恢复演练接口（管理员鉴权、清单哈希、
     篡改检出、演练目录清理、health 记录）+ 在线更新回滚含数据库
-    （假更新服务签发坏新版 2.7.11 改库后健康检查失败，假 PM2 配合
+    （假更新服务签发坏新版（当前版 patch+1，动态推导）改库后健康检查失败，假 PM2 配合
     看护停服恢复：程序/migrations/数据库全部回到更新前，失败版库
     另存保留）。临时目录起服务，不碰生产数据。 */
 import {
@@ -14,6 +14,12 @@ import { fileURLToPath } from "node:url";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { Database } from "bun:sqlite";
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+/* 动态版本号：当前版读 package.json，坏新版 = patch+1，
+   发新版时本测试不用再改硬编码版本/快照路径 */
+const VERSION = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version;
+const NEXT_VERSION = VERSION.replace(/\.(\d+)$/, (_, n) => `.${Number(n) + 1}`);
+const MIGRATION_COUNT = readdirSync(join(ROOT, "migrations"))
+  .filter((f) => f.endsWith(".sql")).length;
 let passed = 0, failed = 0;
 const check = (n, c, x = "") => { c ? (passed++, console.log(`  ✓ ${n}`)) : (failed++, console.log(`  ✗ ${n} ${x}`)); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -66,20 +72,27 @@ for (const s of [procA.stdout, procA.stderr]) void (async () => {
   const r = s.getReader(); for (;;) { const { done } = await r.read(); if (done) break; }
 })();
 try {
-  const health = await waitHealth(baseA, "2.7.11");
-  check("health version 2.7.11", health?.version === "2.7.11", JSON.stringify(health));
+  const health = await waitHealth(baseA, VERSION);
+  check(`health version ${VERSION}`, health?.version === VERSION, JSON.stringify(health));
   const action = makeAction(baseA);
   const admin = await adminLogin(action);
   check("管理员登录", Boolean(admin));
   const ver = await action("getVersionInfo", { sessionToken: admin });
-  check("版本历史首条 2.7.11",
-    ver.body.data?.currentVersion === "2.7.11" && ver.body.data?.history?.[0]?.version === "2.7.11",
+  check(`版本历史首条 ${VERSION}`,
+    ver.body.data?.currentVersion === VERSION && ver.body.data?.history?.[0]?.version === VERSION,
     JSON.stringify(ver.body).slice(0, 200));
 
-  const bk = await fetch(`${baseA}/admin/backup`, {
-    method: "POST", headers: { "x-session-token": admin },
-  });
-  const bkBody = await bk.json().catch(() => ({}));
+  /* 手动备份可能撞启动自动备份：v2.7.12 起服务端排队等待，
+     测试侧仍带重试兜底（旧版 409 时等自动备份完成再备） */
+  let bk = null, bkBody = {};
+  for (let i = 0; i < 20; i++) {
+    bk = await fetch(`${baseA}/admin/backup`, {
+      method: "POST", headers: { "x-session-token": admin },
+    });
+    bkBody = await bk.json().catch(() => ({}));
+    if (bk.status === 200) break;
+    await sleep(1500);
+  }
   check("手动备份成功", bk.status === 200 && bkBody.ok === true, JSON.stringify(bkBody).slice(0, 200));
 
   const verify = async (headers, body) => {
@@ -105,7 +118,7 @@ try {
   check("校验含 blobs 包项",
     (v1.body.checks ?? []).some((c) => c.name.includes("blobs") && c.ok));
   check("校验计数含账号/迁移", (v1.body.counts?.accounts ?? 0) >= 1
-    && (v1.body.counts?.migrations ?? 0) >= 29, JSON.stringify(v1.body.counts));
+    && (v1.body.counts?.migrations ?? 0) >= MIGRATION_COUNT, JSON.stringify(v1.body.counts));
   check("演练目录已清理",
     !readdirSync(join(dataDirA, "backups")).some((f) => f.startsWith(".drill-")));
   const healthDetail = await (await fetch(`${baseA}/health`,
@@ -187,31 +200,36 @@ const updPort = 39400 + Math.floor(Math.random() * 300);
 const baseB = `http://127.0.0.1:${portB}`;
 
 // 坏新版：改库（建表+记新迁移）后健康检查恒失败
-const brokenBundle = `
+let brokenBundle = `
 import { Database } from "bun:sqlite";
 import { join } from "node:path";
 const db = new Database(join(process.env.DATA_DIR, "juzhong.db"));
 db.exec("CREATE TABLE IF NOT EXISTS bad_marker_v277 (x TEXT)");
 db.exec("INSERT INTO bad_marker_v277 VALUES ('bad')");
-db.query("INSERT INTO __migrations (name, applied_at) VALUES ('0030_fake.sql', ?) ON CONFLICT(name) DO NOTHING").run(Date.now());
+db.query("INSERT INTO __migrations (name, applied_at) VALUES ('__FAKE_MIGRATION__', ?) ON CONFLICT(name) DO NOTHING").run(Date.now());
 db.close();
 Bun.serve({ port: Number(process.env.PORT), hostname: "127.0.0.1",
-  fetch: () => Response.json({ ok: false, version: "2.7.11" }, { status: 500 }) });
+  fetch: () => Response.json({ ok: false, version: "__NEXT__" }, { status: 500 }) });
 `;
 const migrationNames = readdirSync(join(deployRoot, "migrations"))
   .filter((f) => f.endsWith(".sql")).sort();
+const fakeMigration = `${String(
+  Math.max(...migrationNames.map((n) => parseInt(n, 10) || 0)) + 1,
+).padStart(4, "0")}_fake.sql`;
+brokenBundle = brokenBundle.replace("__FAKE_MIGRATION__", fakeMigration)
+  .replace("__NEXT__", NEXT_VERSION);
 const zip = makeZip([
   { name: "server.bundle.mjs", data: Buffer.from(brokenBundle) },
-  { name: "public/index.html", data: Buffer.from("<html>bad 2.7.11</html>") },
+  { name: "public/index.html", data: Buffer.from(`<html>bad ${NEXT_VERSION}</html>`) },
   ...migrationNames.map((n) => ({
     name: `migrations/${n}`, data: Buffer.from("-- fake migration\n"),
   })),
-  { name: "migrations/0030_fake.sql", data: Buffer.from("CREATE TABLE bad_marker_v277 (x TEXT);\n") },
+  { name: `migrations/${fakeMigration}`, data: Buffer.from("CREATE TABLE bad_marker_v277 (x TEXT);\n") },
 ]);
 const zipSha = createHash("sha256").update(zip).digest("hex");
 const { publicKey, privateKey } = generateKeyPairSync("ed25519");
 const publicPem = publicKey.export({ type: "spki", format: "pem" }).toString();
-const payload = ["juzhong-update-v1", "server", "2.7.11", "stable", "all",
+const payload = ["juzhong-update-v1", "server", NEXT_VERSION, "stable", "all",
   zipSha, String(zip.length)].join("\n");
 const signature = sign(null, Buffer.from(payload, "utf8"), privateKey).toString("base64");
 const updateServer = Bun.serve({
@@ -220,7 +238,7 @@ const updateServer = Bun.serve({
     const url = new URL(req.url);
     if (url.pathname === "/api/updates/check") {
       return Response.json({
-        ok: true, updateAvailable: true, latestVersion: "2.7.11", changelog: ["坏版演练"],
+        ok: true, updateAvailable: true, latestVersion: NEXT_VERSION, changelog: ["坏版演练"],
         forced: false, downloadUrl: "/pkg.zip", sha256: zipSha, size: zip.length,
         signature, keyId: "ed25519-1", channel: "stable",
       });
@@ -277,8 +295,8 @@ const pm2 = (cmd) => Bun.spawnSync([join(binDir, "pm2"), cmd, "juzhong-test"],
 
 try {
   pm2("restart");
-  const health = await waitHealth(baseB, "2.7.11");
-  check("部署布局服务启动 2.7.11", health?.version === "2.7.11", JSON.stringify(health));
+  const health = await waitHealth(baseB, VERSION);
+  check(`部署布局服务启动 ${VERSION}`, health?.version === VERSION, JSON.stringify(health));
   const action = makeAction(baseB);
   const admin = await adminLogin(action);
   check("部署布局管理员登录", Boolean(admin));
@@ -290,25 +308,25 @@ try {
     JSON.stringify(tx.body).slice(0, 200));
 
   const chk = await action("checkUpdate", { sessionToken: admin });
-  check("检查到坏新版 2.7.11", chk.body.data?.status === "update_available"
-    && chk.body.data?.latestVersion === "2.7.11", JSON.stringify(chk.body).slice(0, 300));
-  const applied = await action("applyUpdate", { sessionToken: admin, version: "2.7.11" });
+  check(`检查到坏新版 ${NEXT_VERSION}`, chk.body.data?.status === "update_available"
+    && chk.body.data?.latestVersion === NEXT_VERSION, JSON.stringify(chk.body).slice(0, 300));
+  const applied = await action("applyUpdate", { sessionToken: admin, version: NEXT_VERSION });
   check("安装坏新版被接受（将触发看护回滚）", applied.body.data?.ok === true,
     JSON.stringify(applied.body).slice(0, 300));
 
   // 等看护：3 次健康失败 -> 停服 -> 恢复程序/migrations/数据库 -> 重启旧版
   const updatesDir = join(dataDirB, "updates");
-  const failedRecord = join(updatesDir, "update-failed-2.7.11.json");
+  const failedRecord = join(updatesDir, `update-failed-${NEXT_VERSION}.json`);
   let rolled = null;
   const deadline = Date.now() + 90000;
   while (Date.now() < deadline) {
     if (existsSync(failedRecord)) {
-      const h = await waitHealth(baseB, "2.7.11", 15000);
+      const h = await waitHealth(baseB, VERSION, 15000);
       if (h) { rolled = h; break; }
     }
     await sleep(1000);
   }
-  check("回滚后健康检查回到 2.7.11", rolled?.version === "2.7.11");
+  check(`回滚后健康检查回到 ${VERSION}`, rolled?.version === VERSION);
   const failedJson = existsSync(failedRecord)
     ? JSON.parse(readFileSync(failedRecord, "utf8")) : {};
   check("失败记录明示数据库已恢复", failedJson.dbRestored === true,
@@ -324,9 +342,9 @@ try {
     fdb.close();
     check("另存的失败版库含坏版改动", Boolean(bad));
   }
-  check("pending 标记已清理", !existsSync(join(updatesDir, "pending-2.7.11.json")));
-  check("新版迁移文件已删除", !existsSync(join(deployRoot, "migrations", "0030_fake.sql")));
-  const snapshotPath = join(updatesDir, "backup-2.7.11", "juzhong.db");
+  check("pending 标记已清理", !existsSync(join(updatesDir, `pending-${NEXT_VERSION}.json`)));
+  check("新版迁移文件已删除", !existsSync(join(deployRoot, "migrations", fakeMigration)));
+  const snapshotPath = join(updatesDir, `backup-${VERSION}`, "juzhong.db");
   check("更新前数据库快照保留", existsSync(snapshotPath));
   if (existsSync(snapshotPath)) {
     const sdb = new Database(snapshotPath, { readonly: true });
@@ -342,7 +360,7 @@ try {
   const liveBad = live.query(
     "SELECT name FROM sqlite_master WHERE type='table' AND name='bad_marker_v277'").get();
   const liveMig = live.query(
-    "SELECT name FROM __migrations WHERE name='0030_fake.sql'").get();
+    "SELECT name FROM __migrations WHERE name = ?").get(fakeMigration);
   live.close();
   check("线上库无坏表/无坏迁移记录", !liveBad && !liveMig);
   const txs = await action("listTransactions", { sessionToken: admin });

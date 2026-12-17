@@ -221,6 +221,18 @@ export function connectSse(onInvalidate: () => void): () => void {
   let es: EventSource | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let failures = 0;
+  let hadConnected = false;
+  /* 断线退避重连不设次数上限：服务重启/部署常超过旧版 3 次×3 秒窗口，
+     放弃后实时通知要等刷新页面才恢复。3 秒起、翻倍、封顶 30 秒；
+     期间轮询照常兜底，压力与轮询同量级。仅「SSE 未开启（404）/
+     令牌失效（401）/跨站拒绝（403）」是确定性失败，停止重试；
+     503（订阅票/连接数暂时满）与 5xx、网络错误都按暂时故障重试。 */
+  const scheduleRetry = () => {
+    if (closed) return;
+    failures++;
+    const delay = Math.min(30000, 3000 * 2 ** Math.min(failures - 1, 4));
+    retryTimer = setTimeout(() => void connect(), delay);
+  };
   const connect = async () => {
     if (closed) return;
     let ticket = "";
@@ -228,30 +240,36 @@ export function connectSse(onInvalidate: () => void): () => void {
       const r = await fetch("./events/ticket", {
         method: "POST",
         headers: { "x-session-token": token },
+        signal: AbortSignal.timeout(10000),
       });
-      if (!r.ok) { sseConnected = false; return; } // 未开启/令牌失效：轮询兜底
+      if (!r.ok) {
+        sseConnected = false;
+        if (r.status === 404 || r.status === 401 || r.status === 403) return;
+        scheduleRetry();
+        return;
+      }
       const body = await r.json().catch(() => null) as { ticket?: unknown } | null;
       ticket = typeof body?.ticket === "string" ? body.ticket : "";
-    } catch { /* 网络抖动走下方重试 */ }
+    } catch { /* 网络抖动/换票超时走下方重试 */ }
     if (closed) return;
-    if (!ticket) {
-      failures++;
-      if (failures <= 3) retryTimer = setTimeout(() => void connect(), 3000);
-      else sseConnected = false;
-      return;
-    }
-    es = new EventSource(`./events?ticket=${encodeURIComponent(ticket)}`);
-    es.addEventListener("ready", () => { failures = 0; sseConnected = true; });
-    es.addEventListener("invalidate", () => onInvalidate());
-    es.onerror = () => {
+    if (!ticket) { sseConnected = false; scheduleRetry(); return; }
+    const source = new EventSource(`./events?ticket=${encodeURIComponent(ticket)}`);
+    es = source;
+    source.addEventListener("ready", () => {
+      failures = 0;
+      sseConnected = true;
+      // 重连成功立即刷新一次，补上断线期间错过的变更通知
+      if (hadConnected) onInvalidate();
+      hadConnected = true;
+    });
+    source.addEventListener("invalidate", () => onInvalidate());
+    source.onerror = () => {
+      if (es !== source) return; // 同一连接重复 error 只排一次重连
       sseConnected = false;
-      es?.close();
+      source.close();
       es = null;
-      if (closed) return;
-      failures++;
-      // 连续失败 3 次放弃（轮询照常）；成功连上过则 failures 已清零，
-      // 断线后换新票重连，不让 EventSource 拿废票无限重连
-      if (failures <= 3) retryTimer = setTimeout(() => void connect(), 3000);
+      // 换新票重连，不让 EventSource 拿废票无限重连
+      scheduleRetry();
     };
   };
   void connect();

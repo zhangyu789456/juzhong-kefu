@@ -483,25 +483,54 @@ const privilegedTransport = async (contract: PrivilegedContract, parsedArgs: unk
 };
 
 // ---------- SSE 实时通知（可选开关，默认关；只发「有变更」信号不带业务数据） ----------
-const sseClients = new Set<ReadableStreamDefaultController<Uint8Array>>();
+type SseIdentity = { kind: "session" | "visitor"; idHash: string };
+const sseClients = new Map<ReadableStreamDefaultController<Uint8Array>, SseIdentity>();
 /* v2.7.11：订阅票——EventSource 不能带请求头，此前客服/访客长期令牌
    直接拼在 /events?token= 查询串里，会进反代访问日志与浏览器历史，
    泄露即可冒充登录会话。现在先 POST /events/ticket 用请求头带长期
    令牌换 60 秒一次性票（只存哈希、用过即废），/events 只认票。 */
 const SSE_TICKET_TTL_MS = 60_000;
-const sseTickets = new Map<string, number>(); // sha256(ticket) -> expiresAt
+/* v2.7.12：票据绑定换票身份（只存令牌哈希）。此前票与身份无关：
+   登出/停用/改密后 60 秒内票仍可用、已连上的 SSE 永不复检；且单
+   身份可无限换票填满全局 2000 票池挡住所有人。现在换票/消费/
+   心跳都复检身份仍有效（客服会话须账号启用且已改初始密码），
+   单身份未用票上限 10 张。 */
+const SSE_TICKETS_PER_IDENTITY = 10;
+const sseTickets = new Map<string,
+  { expiresAt: number; identity: SseIdentity }>(); // sha256(ticket) -> 票
 function pruneSseTickets(now = Date.now()) {
-  for (const [k, exp] of sseTickets) if (exp <= now) sseTickets.delete(k);
+  for (const [k, t] of sseTickets) if (t.expiresAt <= now) sseTickets.delete(k);
 }
-function sseTokenOk(table: "sessions" | "visitor_tokens", value: string): boolean {
-  if (!value) return false;
+function sseIdentityOk(identity: SseIdentity): boolean {
   try {
-    const id = createHash("sha256").update(value).digest("hex");
+    if (identity.kind === "session") {
+      const row = sqlite.query(
+        `SELECT s.expires_at AS expiresAt FROM sessions s
+         JOIN accounts a ON a.id = s.account_id
+         WHERE s.id = ? AND a.enabled = 1 AND a.must_change_password = 0`)
+        .get(identity.idHash) as { expiresAt: number } | null;
+      return Boolean(row && row.expiresAt > Date.now());
+    }
     const row = sqlite.query(
-      `SELECT expires_at FROM ${table} WHERE id = ?`).get(id) as
-      { expires_at: number } | null;
+      "SELECT expires_at FROM visitor_tokens WHERE id = ?")
+      .get(identity.idHash) as { expires_at: number } | null;
     return Boolean(row && row.expires_at > Date.now());
   } catch { return false; }
+}
+function sseIdentityOf(
+  sessionToken: string, visitorToken: string,
+): SseIdentity | null {
+  const candidates: [SseIdentity["kind"], string][] = [
+    ["session", sessionToken], ["visitor", visitorToken],
+  ];
+  for (const [kind, value] of candidates) {
+    if (!value) continue;
+    const identity: SseIdentity = {
+      kind, idHash: createHash("sha256").update(value).digest("hex"),
+    };
+    if (sseIdentityOk(identity)) return identity;
+  }
+  return null;
 }
 let sseCoalesce: ReturnType<typeof setTimeout> | null = null;
 function broadcastInvalidate() {
@@ -510,7 +539,7 @@ function broadcastInvalidate() {
   sseCoalesce = setTimeout(() => {
     sseCoalesce = null;
     const payload = new TextEncoder().encode(`event: invalidate\ndata: {"at":${Date.now()}}\n\n`);
-    for (const c of sseClients) {
+    for (const c of sseClients.keys()) {
       // 慢消费者背压：desiredSize<=0 说明上条还没被 socket 排空，
       // 继续 enqueue 只会无界堆内存；直接断开该订阅，客户端靠
       // 轮询兜底并可重连（EventSource 自动重连）。
@@ -548,6 +577,7 @@ const READ_ONLY = new Set([
   "listVisitors", "getVisitorHistory", "listSkillGroups", "listTransfers",
   "listConversationEvents", "listOccupancy", "listNotifications",
   "listKnowledge", "listKnowledgeImports", "listPhrases", "listTickets",
+  "listUnmatchedQuestions", "listFaqCandidates", // v2.7.12 知识闭环只读列表
   "listMacros", "listTriggerRules", "listTriggerLogs", "getCustomerTimeline",
   "suggestReply", "polishReply", "getAiQuality", "getAiInsights",
   "listSensitiveWords", "listSensitiveLogs", "listQaSampleRules",
@@ -653,13 +683,25 @@ const VISITOR_SENSITIVE_ACTIONS = new Set([
   "createChatTransfer", "claimChatTransfer", "returnChatTransfer",
 ]);
 const rateBuckets = new Map<string, { windowStart: number; count: number }>();
-function rateLimit(ip: string, action: string): { ok: boolean; retryAfterSec: number } {
+/* v2.7.12：访客模式（无登录会话）的留言工单/结束评价/撤回此前走
+   general 3000/分，访客可高速刷工单与评价；按 visitor-sensitive
+   收紧。客服带会话调用同名动作不受影响。 */
+const VISITOR_MODE_SENSITIVE_ACTIONS = new Set([
+  "saveTicket", "updateConversation", "recallMessage",
+]);
+function rateLimit(
+  ip: string, action: string, args?: any,
+): { ok: boolean; retryAfterSec: number } {
+  const visitorModeSensitive = VISITOR_MODE_SENSITIVE_ACTIONS.has(action)
+    && !args?.sessionToken;
   const limit = AUTH_ACTIONS.has(action) ? RATE_AUTH
-    : VISITOR_SENSITIVE_ACTIONS.has(action) ? RATE_VISITOR_SENSITIVE
+    : VISITOR_SENSITIVE_ACTIONS.has(action) || visitorModeSensitive
+      ? RATE_VISITOR_SENSITIVE
     : VISITOR_ACTIONS.has(action) ? RATE_VISITOR : RATE_GENERAL;
   if (!limit) return { ok: true, retryAfterSec: 0 };
   const cls = AUTH_ACTIONS.has(action) ? "auth"
-    : VISITOR_SENSITIVE_ACTIONS.has(action) ? "visitor-sensitive"
+    : VISITOR_SENSITIVE_ACTIONS.has(action) || visitorModeSensitive
+      ? "visitor-sensitive"
     : VISITOR_ACTIONS.has(action) ? "visitor" : "general";
   const key = `${ip}|${cls}`;
   const now = Date.now();
@@ -837,12 +879,24 @@ async function packBlobsTarGz(outFile: string): Promise<{ files: number; bytes: 
   try { chmodSync(outFile, 0o600); } catch { /* 非 POSIX 平台忽略 */ }
   return { files, bytes };
 }
-let backupInFlight = false;
-async function runBackup(reason: string): Promise<
-  { stamp: string; manifest: string; files: { name: string; sizeBytes: number; sha256: string }[] } | null
-> {
-  if (backupInFlight) return null;
-  backupInFlight = true;
+type BackupResult = {
+  stamp: string; manifest: string;
+  files: { name: string; sizeBytes: number; sha256: string }[];
+} | null;
+/* v2.7.12 备份串行队列：手动备份撞上自动备份（启动/定时）时排队
+   等待前一份完成后再备一份新的，不再直接 409 让管理员重试；
+   每位调用方都拿到自己那一份的结果。队列只串行备份本身，
+   不阻塞其他请求。 */
+let backupQueue: Promise<unknown> = Promise.resolve();
+function runBackup(reason: string): Promise<BackupResult> {
+  const run = backupQueue.then(
+    () => runBackupOnce(reason),
+    () => runBackupOnce(reason),
+  );
+  backupQueue = run.catch(() => null);
+  return run;
+}
+async function runBackupOnce(reason: string): Promise<BackupResult> {
   const tmpFiles: string[] = [];
   try {
     mkdirSync(BACKUP_DIR, { recursive: true });
@@ -947,8 +1001,6 @@ async function runBackup(reason: string): Promise<
     for (const f of tmpFiles) { try { rmSync(f, { force: true }); } catch { /* 清理失败下次备份再清 */ } }
     log("error", "数据库备份失败", { reason, error: (e as Error).message });
     return null;
-  } finally {
-    backupInFlight = false;
   }
 }
 /* v2.7.6 备份完整性校验 + 恢复演练（管理员 POST /admin/backup/verify）：
@@ -1508,8 +1560,8 @@ const server = Bun.serve({
       }
       const result = await runBackup("manual");
       if (!result) {
-        return Response.json({ error: "备份正在进行或失败，请看服务日志后重试" },
-          { status: 409, headers: SECURITY_HEADERS });
+        return Response.json({ error: "备份失败，请看服务日志后重试" },
+          { status: 500, headers: SECURITY_HEADERS });
       }
       return Response.json({ ok: true, ...result, masterKeyIncluded: false },
         { headers: SECURITY_HEADERS });
@@ -1565,21 +1617,31 @@ const server = Bun.serve({
         return Response.json({ error: "SSE 未开启（服务端 SSE_ENABLED=false），请使用轮询" },
           { status: 404, headers: SECURITY_HEADERS });
       }
-      const sessionToken = req.headers.get("x-session-token") ?? "";
-      const visitorToken = req.headers.get("x-visitor-token") ?? "";
-      if (!sseTokenOk("sessions", sessionToken)
-        && !sseTokenOk("visitor_tokens", visitorToken)) {
+      const identity = sseIdentityOf(
+        req.headers.get("x-session-token") ?? "",
+        req.headers.get("x-visitor-token") ?? "");
+      if (!identity) {
         return Response.json({ error: "令牌无效或已过期" },
           { status: 401, headers: SECURITY_HEADERS });
       }
       pruneSseTickets();
+      let mine = 0;
+      for (const t of sseTickets.values()) {
+        if (t.identity.kind === identity.kind
+          && t.identity.idHash === identity.idHash) mine++;
+      }
+      if (mine >= SSE_TICKETS_PER_IDENTITY) {
+        return Response.json(
+          { error: "SSE 订阅票换取过于频繁，请稍后重试或使用轮询" },
+          { status: 429, headers: SECURITY_HEADERS });
+      }
       if (sseTickets.size >= 2000) {
         return Response.json({ error: "SSE 订阅票过多，请稍后重试或使用轮询" },
           { status: 503, headers: SECURITY_HEADERS });
       }
       const ticket = randomBytes(32).toString("base64url");
       sseTickets.set(createHash("sha256").update(ticket).digest("hex"),
-        Date.now() + SSE_TICKET_TTL_MS);
+        { expiresAt: Date.now() + SSE_TICKET_TTL_MS, identity });
       return Response.json(
         { ticket, expiresInSec: SSE_TICKET_TTL_MS / 1000 },
         { headers: { ...SECURITY_HEADERS, "cache-control": "no-store" } });
@@ -1600,23 +1662,28 @@ const server = Bun.serve({
       const ticket = url.searchParams.get("ticket") ?? "";
       const ticketHash = ticket
         ? createHash("sha256").update(ticket).digest("hex") : "";
-      const ticketExp = ticketHash ? sseTickets.get(ticketHash) : undefined;
+      const ticketEntry = ticketHash ? sseTickets.get(ticketHash) : undefined;
       if (ticketHash) sseTickets.delete(ticketHash);
-      if (!ticketExp || ticketExp <= Date.now()) {
+      // 消费时复检换票身份：换票后登出/停用/令牌轮换的票立即失效
+      if (!ticketEntry || ticketEntry.expiresAt <= Date.now()
+        || !sseIdentityOk(ticketEntry.identity)) {
         return Response.json({ error: "订阅票无效或已过期，请重新换票" },
           { status: 401, headers: SECURITY_HEADERS });
       }
+      const sseIdentity = ticketEntry.identity;
       let controller: ReadableStreamDefaultController<Uint8Array>;
       let heartbeat: ReturnType<typeof setInterval>;
       const stream = new ReadableStream<Uint8Array>({
         start(c) {
           controller = c;
-          sseClients.add(c);
+          sseClients.set(c, sseIdentity);
           c.enqueue(new TextEncoder().encode(`event: ready\ndata: {"version":"${VERSION}"}\n\n`));
           heartbeat = setInterval(() => {
             // 心跳 15 秒 < 空闲超时，正常订阅不被误杀；背压（慢消费者
             // 连心跳都排不空）直接断开，防缓冲无界堆积
-            if (c.desiredSize != null && c.desiredSize <= 0) {
+            // 身份复检：登出/停用/访客令牌轮换后断开订阅，不再推送
+            if (!sseIdentityOk(sseIdentity)
+              || (c.desiredSize != null && c.desiredSize <= 0)) {
               clearInterval(heartbeat);
               sseClients.delete(c);
               try { c.close(); } catch { /* 已断开 */ }
@@ -1683,7 +1750,7 @@ const server = Bun.serve({
       }
       const actionName = String(body.action || "");
       const ip = clientIp(req, srv);
-      const rl = rateLimit(ip, actionName);
+      const rl = rateLimit(ip, actionName, body.args ?? {});
       if (!rl.ok) {
         log("warn", "请求被限流", { action: actionName, ip, retryAfterSec: rl.retryAfterSec });
         return Response.json(

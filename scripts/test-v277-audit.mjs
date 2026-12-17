@@ -42,15 +42,24 @@ const para = (t, style = "") => `<w:p>${style ? `<w:pPr><w:pStyle w:val="${style
 const dataDir = mkdtempSync(join(tmpdir(), "juzhong-v277-"));
 const port = 38900 + Math.floor(Math.random() * 200);
 const base = `http://127.0.0.1:${port}`;
-const proc = Bun.spawn(["bun", join(ROOT, "server.bundle.mjs")], {
-  cwd: ROOT,
-  env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", DATA_DIR: dataDir,
-    INITIAL_ADMIN_PASSWORD: "InitialPass123!", HEALTH_DETAIL_TOKEN: "test-health-token" },
-  stdout: "pipe", stderr: "pipe",
-});
-for (const s of [proc.stdout, proc.stderr]) void (async () => {
-  const r = s.getReader(); for (;;) { const { done } = await r.read(); if (done) break; }
-})();
+const serverEnv = { ...process.env, PORT: String(port), HOST: "127.0.0.1", DATA_DIR: dataDir,
+    INITIAL_ADMIN_PASSWORD: "InitialPass123!", HEALTH_DETAIL_TOKEN: "test-health-token" };
+let proc = null;
+const startServer = () => {
+  proc = Bun.spawn(["bun", join(ROOT, "server.bundle.mjs")], {
+    cwd: ROOT, env: serverEnv, stdout: "pipe", stderr: "pipe",
+  });
+  for (const s of [proc.stdout, proc.stderr]) void (async () => {
+    const r = s.getReader(); for (;;) { const { done } = await r.read(); if (done) break; }
+  })();
+};
+const stopServer = async () => {
+  if (!proc) return;
+  proc.kill();
+  await Promise.race([proc.exited, sleep(5000)]);
+  proc = null;
+};
+startServer();
 const action = async (name, args = {}) => {
   const r = await fetch(`${base}/actions`, {
     method: "POST", headers: { "content-type": "application/json" },
@@ -64,7 +73,7 @@ try {
     try { const r = await fetch(`${base}/health`); if (r.ok) health = await r.json(); } catch {}
     if (!health) await sleep(300);
   }
-  check("health version 2.7.11", health?.version === "2.7.11", JSON.stringify(health));
+  check("health version 2.7.12", health?.version === "2.7.12", JSON.stringify(health));
   check("health 公开无细项", health && !("db" in health) && !("backup" in health));
   const wrongTok = await (await fetch(`${base}/health`,
     { headers: { "x-health-token": "wrong-token" } })).json();
@@ -108,9 +117,9 @@ try {
   const admin = relogin.body.data?.sessionToken || "";
   check("管理员登录", Boolean(admin));
   const ver = await action("getVersionInfo", { sessionToken: admin });
-  check("版本历史首条 2.7.11",
-    ver.body.data?.currentVersion === "2.7.11"
-    && ver.body.data?.history?.[0]?.version === "2.7.11",
+  check("版本历史首条 2.7.12",
+    ver.body.data?.currentVersion === "2.7.12"
+    && ver.body.data?.history?.[0]?.version === "2.7.12",
     JSON.stringify(ver.body).slice(0, 200));
 
   /* /admin/backup 跨站 Origin 拒绝、同源放行到鉴权层 */
@@ -153,9 +162,11 @@ try {
     String(bombRes.body.error || "").includes("Word"),
     `${bombRes.status} ${JSON.stringify(bombRes.body).slice(0, 200)}`);
   const alive = await fetch(`${base}/health`);
-  check("炸弹后服务存活", alive.ok && (await alive.json()).version === "2.7.11");
+  check("炸弹后服务存活", alive.ok && (await alive.json()).version === "2.7.12");
 
-  /* 过期会话/旧验证码清理（启动 10 秒后首轮） */
+  /* 过期会话/旧验证码清理：首轮在启动后 1 秒、之后每小时一轮。
+     样本在服务运行中插入会错过首轮（旧测试靠等首轮时序、服务
+     启动慢时偶发失败），改为插入后重启服务，断言重启首轮清理。 */
   const db = new Database(join(dataDir, "juzhong.db"));
   const now = Date.now();
   db.query("INSERT INTO sessions (id, account_id, expires_at, created_at, last_seen_at) VALUES (?, 1, ?, ?, ?)")
@@ -163,6 +174,17 @@ try {
   db.query("INSERT INTO verification_codes (target, purpose, code_hash, expires_at, attempts, created_at) VALUES (?, 'login', 'x', ?, 0, ?)")
     .run("13800008888", now - 8 * 86400000, now - 8 * 86400000);
   db.close();
+  await stopServer();
+  startServer();
+  let healthAfterRestart = null;
+  for (let i = 0; i < 60 && !healthAfterRestart; i++) {
+    try {
+      const r = await fetch(`${base}/health`);
+      if (r.ok) healthAfterRestart = await r.json();
+    } catch {}
+    if (!healthAfterRestart) await sleep(300);
+  }
+  check("插入样本后重启服务成功", Boolean(healthAfterRestart?.ok));
   let pruned = false;
   for (let i = 0; i < 40 && !pruned; i++) {
     await sleep(500);
@@ -174,7 +196,7 @@ try {
   }
   check("过期会话/旧验证码被清理", pruned);
 } finally {
-  proc.kill();
+  await stopServer();
   await sleep(300);
   rmSync(dataDir, { recursive: true, force: true });
 }

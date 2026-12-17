@@ -83,10 +83,10 @@ for (const dark of [false, true]) {
 }
 
 // —— 版本一致 ——
-ok(pkg.version === "2.7.11", `package.json 版本 ${pkg.version}`);
-ok(read("server/src/update-core.ts").includes('CURRENT_VERSION = "2.7.11"'), "update-core 版本 2.7.11");
-ok(site.includes("v2.7.11"), "官网版本 v2.7.11");
-ok(read("README.md").includes("v2.7.11"), "README 版本 v2.7.11");
+ok(pkg.version === "2.7.12", `package.json 版本 ${pkg.version}`);
+ok(read("server/src/update-core.ts").includes('CURRENT_VERSION = "2.7.12"'), "update-core 版本 2.7.12");
+ok(site.includes("v2.7.12"), "官网版本 v2.7.12");
+ok(read("README.md").includes("v2.7.12"), "README 版本 v2.7.12");
 
 // —— 登录页尺寸未动（用户曾取消改长度指令） ——
 ok(app.includes("h-[330px]"), "登录品牌区 330px 未动");
@@ -112,6 +112,42 @@ ok(app.includes("未配置"), "未配置渠道如实标注仍在");
 // —— 原创边界：UI 文件不含竞品品牌 ——
 for (const [name, src] of [["App.tsx", app], ["theme.css", theme], ["website", site], ["embed.ts", embed]])
   ok(!/chatwoot|合从/i.test(src), `${name} 无竞品品牌字样`);
+
+
+// —— 2026-12-17 UI 审计修复防回退 ——
+// 状态/优先级徽章：令牌浅底+深字，禁止实底白字（旧等待中 2.15:1、已关闭 2.56:1）
+ok(!app.includes("STATUS_COLOR") && !app.includes("priColor"), "状态/优先级不再用实底色表");
+ok(app.includes("STATUS_STYLE") && app.includes("priStyle"), "状态/优先级走令牌浅底深字");
+for (const [fg, bg] of [["--success", "--surface"], ["--warning", "--surface"],
+  ["--info", "--surface"], ["--violet", "--surface"], ["--danger", "--surface"]]) {
+  const r = ratio(tokenVal(theme, fg), tokenVal(theme, bg));
+  ok(r >= 4.5, `浅色状态字 ${fg} on ${bg} 对比度 ${r.toFixed(2)} ≥4.5`);
+}
+for (const [fg, bg] of [["--success", "--surface"], ["--warning", "--surface"],
+  ["--violet", "--surface"], ["--dim", "--surface2"]]) {
+  const r = ratio(tokenVal(theme, fg, true), tokenVal(theme, bg, true));
+  ok(r >= 4.5, `深色状态字 ${fg} on ${bg} 对比度 ${r.toFixed(2)} ≥4.5`);
+}
+ok(!app.includes("text-[10px]"), "全站最小字号不低于 11px 令牌下限");
+// 商家自选主题色：前景自动可读，禁止主题色底固定白字
+ok(app.includes("const onColor") && app.includes("readableChip"), "访客主题色前景自适应存在");
+ok(!/style=\{\{ background: (color|settings\.widgetColor) \}\}/.test(app), "主题色底无固定白字残留");
+ok(embed.includes("var fg =") && embed.includes('color:" + fg + "'), "悬浮启动钮前景随主题色自适应");
+ok(embed.includes(".jz-bubble-x{position:absolute;top:0;right:2px;min-width:36px;min-height:36px"), "主动邀请关闭钮触摸目标 36px");
+// 触摸目标与小徽章对比度
+ok((app.match(/flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-lg/g) || []).length >= 2, "访客窗关闭钮 36px");
+ok((app.match(/flex h-9 w-9 items-center justify-center text-xl/g) || []).length >= 2, "评价星触摸目标 36px");
+ok(app.includes('"bg-amber-700 font-semibold text-white"'), "星标筛选选中态对比度达标");
+ok(!app.includes("bg-red-500 px-1.5 text-[11px] font-bold text-white"), "未读角标不用 red-500 白字");
+// 官网演示图/标签/终端注释对比度
+for (const c of ["#0b7c72", "#b45309", "#7a4fc9"]) {
+  const r = ratio("#ffffff", c);
+  ok(site.includes(`background:${c}`) && r >= 4.5, `官网演示头像 ${c} 白字对比度 ${r.toFixed(2)} ≥4.5`);
+}
+ok(ratio("#546a86", "#edf2f7") >= 4.5 && site.includes(".pill.grey{background:#edf2f7;color:#546a86}"), "官网灰标签对比度达标");
+ok(ratio("#8a5a08", "#fdf0d7") >= 4.5 && !site.includes("#9a6a0d"), "官网琥珀标签对比度达标");
+ok(ratio("#7e97bd", "#0a1830") >= 4.5 && site.includes(".terminal .c{color:#7e97bd}"), "官网终端注释对比度达标");
+ok(ratio("#0b6e64", "#e0f6f3") >= 4.5 && ratio("#1d4fc4", "#e8effd") >= 4.5, "官网青/蓝标签对比度达标");
 
 console.log(fail ? `\n${fail} 项失败` : "\n全部通过");
 process.exit(fail ? 1 : 0);

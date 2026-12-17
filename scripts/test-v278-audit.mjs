@@ -33,12 +33,22 @@ const port = 39100 + Math.floor(Math.random() * 200);
 const base = `http://127.0.0.1:${port}`;
 const env = { ...process.env, PORT: String(port), HOST: "127.0.0.1", DATA_DIR: dataDir };
 delete env.INITIAL_ADMIN_PASSWORD; // 走随机初始密码落盘路径
-const proc = Bun.spawn(["bun", join(ROOT, "server.bundle.mjs")], {
-  cwd: ROOT, env, stdout: "pipe", stderr: "pipe",
-});
-for (const s of [proc.stdout, proc.stderr]) void (async () => {
-  const r = s.getReader(); for (;;) { const { done } = await r.read(); if (done) break; }
-})();
+let proc = null;
+const startServer = () => {
+  proc = Bun.spawn(["bun", join(ROOT, "server.bundle.mjs")], {
+    cwd: ROOT, env, stdout: "pipe", stderr: "pipe",
+  });
+  for (const s of [proc.stdout, proc.stderr]) void (async () => {
+    const r = s.getReader(); for (;;) { const { done } = await r.read(); if (done) break; }
+  })();
+};
+const stopServer = async () => {
+  if (!proc) return;
+  proc.kill();
+  await Promise.race([proc.exited, sleep(5000)]);
+  proc = null;
+};
+startServer();
 const action = async (name, args = {}) => {
   const r = await fetch(`${base}/actions`, {
     method: "POST", headers: { "content-type": "application/json" },
@@ -52,7 +62,7 @@ try {
     try { const r = await fetch(`${base}/health`); if (r.ok) health = await r.json(); } catch {}
     if (!health) await sleep(300);
   }
-  check("health version 2.7.11", health?.version === "2.7.11", JSON.stringify(health));
+  check("health version 2.7.12", health?.version === "2.7.12", JSON.stringify(health));
 
   /* 并发首访：20 个 authStatus 同时进来，只建一个管理员且全成功 */
   const results = await Promise.all(
@@ -79,12 +89,14 @@ try {
   const admin = relogin.body.data?.sessionToken || "";
   check("管理员改密后登录", Boolean(admin));
   const ver = await action("getVersionInfo", { sessionToken: admin });
-  check("版本历史首条 2.7.11",
-    ver.body.data?.currentVersion === "2.7.11"
-    && ver.body.data?.history?.[0]?.version === "2.7.11",
+  check("版本历史首条 2.7.12",
+    ver.body.data?.currentVersion === "2.7.12"
+    && ver.body.data?.history?.[0]?.version === "2.7.12",
     JSON.stringify(ver.body).slice(0, 200));
 
-  /* 通话信令清理样本先埋下（启动 10 秒后首轮清理） */
+  /* 通话信令清理样本埋下后重启：首轮清理在启动后 1 秒、之后
+     每小时一轮，运行中插入会错过首轮（旧测试时序偶发失败），
+     改为插入后重启并断言重启首轮清理（会话在库里、重启仍有效）。 */
   const now = Date.now();
   const db1 = new Database(join(dataDir, "juzhong.db"));
   db1.query("INSERT INTO call_signals (session_id, sender, kind, payload, created_at) VALUES (999001, 'visitor', 'ice-candidate', '{}', ?)")
@@ -92,6 +104,17 @@ try {
   db1.query("INSERT INTO call_signals (session_id, sender, kind, payload, created_at) VALUES (999002, 'visitor', 'ice-candidate', '{}', ?)")
     .run(now);
   db1.close();
+  await stopServer();
+  startServer();
+  let healthAfterRestart = null;
+  for (let i = 0; i < 60 && !healthAfterRestart; i++) {
+    try {
+      const r = await fetch(`${base}/health`);
+      if (r.ok) healthAfterRestart = await r.json();
+    } catch {}
+    if (!healthAfterRestart) await sleep(300);
+  }
+  check("插入信令样本后重启服务成功", Boolean(healthAfterRestart?.ok));
 
   /* 存量畸形图片路径：整段对话仍可读，该图按无图处理 */
   const vs = await action("visitorStart", { visitorName: "审计访客甲" });
@@ -142,7 +165,7 @@ try {
   }
   check("7 天前通话信令清理、新信令保留", pruned);
 } finally {
-  proc.kill();
+  await stopServer();
   await sleep(300);
   rmSync(dataDir, { recursive: true, force: true });
 }

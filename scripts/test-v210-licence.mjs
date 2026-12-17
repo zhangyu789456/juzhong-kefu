@@ -90,16 +90,16 @@ try {
     // 标准版：5坐席、专业功能拦截
     const std = issue({ tier: "standard", domain: "kefu.example.com" });
     r = await action("activateLicence", { sessionToken: admin, code: std },
-      { "x-forwarded-host": "other.example.com" });
+      { "host": "other.example.com" });
     check("换域名录入被拒", !r.ok && /域名/.test(r.error), r.error);
     r = await action("activateLicence", { sessionToken: admin, code: std },
-      { "x-forwarded-host": "kefu.example.com" });
+      { "host": "kefu.example.com" });
     check("标准版录入生效", r.ok && r.data.licence.tier === "standard" && r.data.licence.seatLimit === 5, JSON.stringify(r));
     r = await action("createSkillGroup", { sessionToken: admin, name: "标准组" },
-      { "x-forwarded-host": "kefu.example.com" });
+      { "host": "kefu.example.com" });
     check("标准版技能组被服务端拦截", !r.ok && /专业版/.test(r.error), r.error);
     r = await action("listVisitors", { sessionToken: admin },
-      { "x-forwarded-host": "kefu.example.com" });
+      { "host": "kefu.example.com" });
     check("标准版实时访客被拦截", !r.ok && /专业版/.test(r.error), r.error);
     // 篡改 payload 坐席（签名失效）
     const [p, payloadB64, sig] = std.split(".");
@@ -107,7 +107,7 @@ try {
     payload.seats = 50;
     const tampered = `${p}.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.${sig}`;
     r = await action("activateLicence", { sessionToken: admin, code: tampered },
-      { "x-forwarded-host": "kefu.example.com" });
+      { "host": "kefu.example.com" });
     check("篡改坐席授权码被拒", !r.ok && /签名/.test(r.error), r.error);
 
     // 专业版 20 坐席 + 超席加购

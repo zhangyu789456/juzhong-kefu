@@ -88,6 +88,9 @@ export const knowledge = sqliteTable("knowledge", {
   question: text("question").notNull(),
   answer: text("answer").notNull(),
   category: text("category").notNull().default("通用"),
+  // 别名问法（迁移 0030）：JSON 字符串数组，最多 5 条；未匹配问题
+  // 「加为问法」落这里，RAG 检索与提示词都带上，提高同义问法命中
+  aliases: text("aliases").notNull().default("[]"),
   enabled: integer("enabled").notNull().default(1),
   hits: integer("hits").notNull().default(0),
   // 演示标记：1=模板问答（载入常用模板/演示数据），用户改过内容后清零
@@ -129,6 +132,50 @@ export const knowledgeImportItems = sqliteTable("knowledge_import_items", {
   beforeJson: text("before_json").notNull().default(""),
   afterJson: text("after_json").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 未匹配问题工作流（迁移 0030）：AI 未命中/低置信/知识库为空时
+// 记录访客问题，按规范化文本去重计数；同会话 10 分钟内重复问
+// 不重复计数（防刷屏）。status: pending 待处理 / ignored 已忽略
+// （可找回）/ resolved 已新建 FAQ 或加为问法。
+export const unmatchedQuestions = sqliteTable("unmatched_questions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  question: text("question").notNull(),
+  normalized: text("normalized").notNull().unique(),
+  reason: text("reason", { enum: ["no_match", "low_confidence", "kb_empty"] })
+    .notNull().default("no_match"),
+  status: text("status", { enum: ["pending", "ignored", "resolved"] })
+    .notNull().default("pending"),
+  count: integer("count").notNull().default(1),
+  firstAt: integer("first_at", { mode: "timestamp_ms" }).notNull(),
+  lastAt: integer("last_at", { mode: "timestamp_ms" }).notNull(),
+  lastConversationId: integer("last_conversation_id"),
+  relatedConversationIds: text("related_conversation_ids").notNull().default("[]"),
+  resolvedKnowledgeId: integer("resolved_knowledge_id"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 历史对话提炼 FAQ 候选（迁移 0030）：从真实对话提炼的问答候选，
+// 人工审核通过才入知识库。sourceType=model 大模型提炼 /
+// local_rule 本地规则提炼（未配置模型时如实标注，不假装 AI）。
+export const faqCandidates = sqliteTable("faq_candidates", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  question: text("question").notNull(),
+  normalized: text("normalized").notNull().unique(),
+  answer: text("answer").notNull(),
+  category: text("category").notNull().default("通用"),
+  sourceType: text("source_type", { enum: ["model", "local_rule"] })
+    .notNull().default("local_rule"),
+  sourceConversationIds: text("source_conversation_ids").notNull().default("[]"),
+  occurrences: integer("occurrences").notNull().default(1),
+  status: text("status", { enum: ["pending", "approved", "rejected"] })
+    .notNull().default("pending"),
+  reviewedBy: text("reviewed_by").notNull().default(""),
+  reviewedAt: integer("reviewed_at", { mode: "timestamp_ms" }),
+  knowledgeId: integer("knowledge_id"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 
 export const phrases = sqliteTable("phrases", {

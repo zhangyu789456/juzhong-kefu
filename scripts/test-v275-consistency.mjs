@@ -34,7 +34,7 @@ try {
     try { const r = await fetch(`${base}/health`); if (r.ok) health = await r.json(); } catch {}
     if (!health) await Bun.sleep(200);
   }
-  check("health version 2.7.5", health?.version === "2.7.11", JSON.stringify(health));
+  check("health version 2.7.5", health?.version === "2.7.12", JSON.stringify(health));
 
   await action("authStatus", {});
   const login = await action("login", { account: "admin", password: "InitialPass123!" });
@@ -49,7 +49,7 @@ try {
 
   const ver = await action("getVersionInfo", { sessionToken: admin });
   check("版本历史首条 2.7.5",
-    ver.body.data?.currentVersion === "2.7.11" && ver.body.data?.history?.[0]?.version === "2.7.11",
+    ver.body.data?.currentVersion === "2.7.12" && ver.body.data?.history?.[0]?.version === "2.7.12",
     JSON.stringify(ver.body).slice(0, 200));
 
   // ---- 建订单 + 订单号防重 ----

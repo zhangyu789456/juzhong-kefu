@@ -90,9 +90,36 @@ function stickerImg(imageUrl: string): string | null {
 function yuan(cents: number): string { return `¥${(cents / 100).toFixed(2)}`; }
 type CurrentUser = NonNullable<ApiResponse<typeof api, "getSession">["user"]>;
 
-const STATUS_COLOR: Record<string, string> = { bot: "#16a34a", waiting: "#f59e0b", active: "#2563eb", closed: "#94a3b8", snoozed: "#7c3aed" };
+/* 状态徽章走令牌「浅底+深字」双通道：旧实底白字在琥珀/灰/绿底上仅 2.2-3.3:1，
+   小字不达 WCAG AA 4.5:1；令牌对浅/深色均 >=5:1（见 docs/DESIGN-SYSTEM.md）。 */
+const STATUS_STYLE: Record<string, { fg: string; bg: string }> = {
+  bot: { fg: "var(--success)", bg: "var(--success-soft)" },
+  waiting: { fg: "var(--warning)", bg: "var(--warning-soft)" },
+  active: { fg: "var(--info)", bg: "var(--info-soft)" },
+  closed: { fg: "var(--dim)", bg: "var(--surface2)" },
+  snoozed: { fg: "var(--violet)", bg: "var(--violet-soft)" },
+};
+const statusStyle = (status: string): { fg: string; bg: string } =>
+  STATUS_STYLE[status] ?? { fg: "var(--dim)", bg: "var(--surface2)" };
+/* 商家自选主题色可为任意浅色：按钮/顶栏文字色按相对亮度自动取白或深墨，
+   快捷回复字色与底色对比不足 4.5:1 时回落到可读色，避免白字压浅底看不见。 */
+function hexLum(hex: string): number {
+  const m = /^#([0-9a-f]{6})$/i.exec(hex.trim());
+  if (!m) return 0;
+  const n = parseInt(m[1] ?? "0", 16);
+  const v = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((c) => c / 255)
+    .map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * (v[0] ?? 0) + 0.7152 * (v[1] ?? 0) + 0.0722 * (v[2] ?? 0);
+}
+function contrastOf(a: string, b: string): number {
+  const x = hexLum(a), y = hexLum(b);
+  return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+}
+const onColor = (bg: string) => (contrastOf("#ffffff", bg) >= contrastOf("#16233f", bg) ? "#ffffff" : "#16233f");
+const readableChip = (color: string, dark: boolean) =>
+  contrastOf(color, dark ? "#1c2436" : "#ffffff") >= 4.5 ? color : dark ? "#ffffff" : "#16233f";
 const CHANNELS = ["网站", "公众号", "小程序", "APP", "对话链接"] as const;
-const PIE_COLORS = ["#2563eb", "#16a34a", "#f59e0b", "#8b5cf6", "#ec4899"];
+const PIE_COLORS = ["#2563eb", "#16a34a", "#b45309", "#8b5cf6", "#ec4899"];
 
 /* QA-001：对话筛选与选中对话持久化到 localStorage，刷新后恢复，不再回到「全部」/
    按首条待接入重算。存的值先校验：筛选只认已知状态，选中只认正整数 id；
@@ -237,19 +264,26 @@ function fmtTime(iso: string, locale: Locale = "zh-CN") {
    上传更换的头像优先（settings.avatarUrls），加载失败回落字母头像，不出破图。
    点击任意头像打开头像操作（上传更换 / 删除恢复默认）。 */
 const AVATAR_PHOTOS = [avatar1, avatar2, avatar3, avatar4, avatar5, avatar6, avatar7, avatar8, avatar9, avatar10];
-const AvatarContext = createContext<{ urls: Record<string, string>; openEditor: (name: string) => void }>({
-  urls: {}, openEditor: () => {},
+/* canEdit 仅管理端为 true：嵌入访客窗不在 Provider 内，头像只是展示，
+   不能做成可聚焦的「点击更换」按钮误导访客（键盘还会多一个无用停靠点）。 */
+const AvatarContext = createContext<{
+  urls: Record<string, string>; openEditor: (name: string) => void; canEdit?: boolean;
+}>({
+  urls: {}, openEditor: () => {}, canEdit: false,
 });
 function defaultAvatarPhoto(name: string): string {
   let hash = 0;
   for (let i = 0; i < name.length; i++) hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
   return AVATAR_PHOTOS[hash % AVATAR_PHOTOS.length] as string;
 }
-function Avatar({ name, size = 36, className = "", kind }: {
+function Avatar({ name, size = 36, className = "", kind, interactive }: {
   name: string; size?: number; className?: string; kind?: "ai";
+  /* interactive=false：纯展示（嵌在列表按钮内时避免嵌套交互/抢键盘焦点） */
+  interactive?: boolean;
 }) {
   const { t } = useLocale();
-  const { urls, openEditor } = useContext(AvatarContext);
+  const { urls, openEditor, canEdit } = useContext(AvatarContext);
+  const editable = interactive ?? canEdit ?? false;
   const [failedSrc, setFailedSrc] = useState("");
   const src = urls[name] ?? (kind === "ai" ? avatarAi : defaultAvatarPhoto(name));
   const hues = [210, 150, 30, 270, 340, 180];
@@ -258,18 +292,23 @@ function Avatar({ name, size = 36, className = "", kind }: {
     e.stopPropagation(); e.preventDefault(); openEditor(name);
   };
   return (
-    <span role="button" tabIndex={0} title={`更换${name}的头像`} aria-label={`${name}的头像，点击更换或删除`}
-      onClick={open}
-      onKeyDown={(e) => { if ((e.key === "Enter" && !e.nativeEvent.isComposing) || e.key === " ") open(e); }}
-      className={`relative inline-flex shrink-0 cursor-pointer overflow-hidden rounded-full ${className}`}
+    <span role={editable ? "button" : undefined} tabIndex={editable ? 0 : undefined}
+      title={editable ? `更换${name}的头像` : undefined}
+      aria-label={editable ? `${name}的头像，点击更换或删除` : undefined}
+      onClick={editable ? open : undefined}
+      onKeyDown={editable
+        ? (e) => { if ((e.key === "Enter" && !e.nativeEvent.isComposing) || e.key === " ") open(e); }
+        : undefined}
+      className={`relative inline-flex shrink-0 overflow-hidden rounded-full ${editable ? "cursor-pointer" : ""} ${className}`}
       style={{ width: size, height: size }}>
       {failedSrc === src ? (
         <span aria-hidden className="flex h-full w-full items-center justify-center font-semibold text-white"
-          style={{ background: `hsl(${hue} 60% 45%)`, fontSize: size * 0.42 }}>
+          /* 明度 32%：各色相白字对比度均 ≥4.5:1（45% 时青/绿仅约 2.4-2.6:1） */
+          style={{ background: `hsl(${hue} 60% 32%)`, fontSize: size * 0.42 }}>
           {name.slice(0, 1) || t.visitor.slice(0, 1)}
         </span>
       ) : (
-        <img src={src} alt={`${name}的头像`} width={size} height={size}
+        <img src={src} alt={editable ? `${name}的头像` : ""} width={size} height={size}
           className="h-full w-full object-cover" loading="lazy"
           onError={() => setFailedSrc(src)} />
       )}
@@ -453,7 +492,7 @@ function QuoteBar({ quote, onCancel }: { quote: QuoteTarget; onCancel: () => voi
         <span className="font-medium text-[var(--dim)]">引用 {quote.senderName}：</span>
         <span className="break-words">{quote.body}</span>
       </span>
-      <button aria-label="取消引用" className="shrink-0 px-1 text-base leading-none text-[var(--dim)]" onClick={onCancel}>×</button>
+      <button aria-label="取消引用" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-base leading-none text-[var(--dim)]" onClick={onCancel}>×</button>
     </div>
   );
 }
@@ -538,7 +577,7 @@ function Pill({ tone, children, title }: { tone: PillTone; children: ReactNode; 
   return (
     <span title={title} className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold"
       style={{ color, background: `color-mix(in srgb, ${color} 14%, transparent)` }}>
-      <span aria-hidden className="h-1.5 w-1.5 rounded-full" style={{ background: color }} />
+      <span aria-hidden className="h-1.5 w-1.5 rounded-full" style={{ background: color, color: onColor(color) }} />
       {children}
     </span>
   );
@@ -640,6 +679,7 @@ function useModalFocus(open: boolean, onClose?: () => void) {
     (focusables()[0] ?? node).focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && closeRef.current) {
+        e.preventDefault();
         e.stopPropagation();
         closeRef.current();
       } else if (e.key === "Tab") {
@@ -647,7 +687,12 @@ function useModalFocus(open: boolean, onClose?: () => void) {
         if (!f.length) { e.preventDefault(); return; }
         const first = f[0] as HTMLElement;
         const last = f[f.length - 1] as HTMLElement;
-        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        /* 焦点落在弹窗容器（点空白处）或已跑到背景时，旧逻辑只拦首/末
+           元素，Shift+Tab 会逃到背景页。焦点不在可聚焦列表内一律拉回。 */
+        if (!f.includes(document.activeElement as HTMLElement)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        } else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
         else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
       }
     };
@@ -669,7 +714,7 @@ function newClientMessageId(): string {
    停留时长分级，失败用 role=alert 立即播报，其余 role=status。 */
 type ToastKind = "success" | "warn" | "error" | "info";
 function toastKindOf(text: string): ToastKind {
-  if (/失败|错误|不能|无法|超过|已满|不存在|未生效|被占用|拒绝|未送达|抢接/.test(text)) return "error";
+  if (/失败|错误|不能|无法|超过|已满|不存在|未生效|被占用|拒绝|未送达|抢接|超时/.test(text)) return "error";
   if (/请先|请填写|请输入|请检查|提醒|注意|未配置|尚未|不能为空|需要先/.test(text)) return "warn";
   if (/已保存|已发送|已复制|已删除|已更换|已恢复|已撤回|已生成|已开启|已关闭|成功|完成|已收到|已加入|已更新/.test(text)) return "success";
   return "info";
@@ -1130,7 +1175,7 @@ export function App() {
 
   return (
     <LocaleContext.Provider value={{ locale, t, setLocale: applyLocale }}>
-    <AvatarContext.Provider value={{ urls: settings?.avatarUrls ?? {}, openEditor: setAvatarEditName }}>
+    <AvatarContext.Provider value={{ urls: settings?.avatarUrls ?? {}, openEditor: setAvatarEditName, canEdit: true }}>
     <div className="flex min-h-screen bg-[var(--bg)] text-[var(--text)]">
       {/* 桌面侧栏 */}
       <aside className="sticky top-0 hidden h-screen w-[var(--layout-nav-w)] shrink-0 flex-col bg-[var(--navy)] text-white md:flex">
@@ -1154,7 +1199,7 @@ export function App() {
                       title={n.pro && proLocked ? "专业版功能，升级后可用" : undefined}
                       className={`jz-nav-item flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm ${n.pro && proLocked ? "opacity-45" : ""}`}>
                       <Icon name={n.icon} size={18} />{n.label}
-                      {n.pro && proLocked ? <span className="rounded-full bg-white/15 px-1.5 py-0.5 text-[10px]">专业版</span> : null}
+                      {n.pro && proLocked ? <span className="rounded-full bg-white/15 px-1.5 py-0.5 text-[11px]">专业版</span> : null}
                       {n.dot ? <span aria-hidden className="ml-auto h-2 w-2 shrink-0 rounded-full bg-red-500" /> : null}
                     </button>
                   ))}
@@ -1202,7 +1247,9 @@ export function App() {
         </div>
       </aside>
 
-      <main className={`min-w-0 flex-1 md:pb-0 ${view === "workbench" ? "" : "pb-20"}`}>
+      {/* 手机底栏含 safe-area（刘海屏约 +34px）：底部留白必须一并算入，
+          否则页面末尾操作被底栏遮住（pb-20 在带安全区的机型不够） */}
+      <main className={`min-w-0 flex-1 md:pb-0 ${view === "workbench" ? "" : "max-md:pb-[calc(5rem+env(safe-area-inset-bottom))]"}`}>
         {!settings ? (
           settingsQ.isError ? (
             <div className="px-6 py-16 text-center">
@@ -1285,12 +1332,12 @@ export function App() {
       {/* Toast 层级（z-50）低于抽屉/菜单遮罩（z-60）与抽屉本体（z-70），且不拦截点按，不会盖住抽屉关闭按钮 */}
       {toast && (
         <div role={toast.kind === "error" ? "alert" : "status"}
-          className={`pointer-events-none fixed bottom-24 left-1/2 z-50 flex max-w-[92vw] -translate-x-1/2 items-center gap-2 rounded-full border-l-4 bg-[var(--navy)] px-4 py-2 text-sm text-white shadow-lg md:bottom-8 ${
+          className={`pointer-events-none fixed bottom-[calc(6rem+env(safe-area-inset-bottom))] left-1/2 z-50 flex max-w-[92vw] -translate-x-1/2 items-center gap-2 rounded-full border-l-4 bg-[var(--navy)] px-4 py-2 text-sm text-white shadow-lg md:bottom-8 ${
             toast.kind === "error" ? "border-red-400" : toast.kind === "warn" ? "border-amber-400"
             : toast.kind === "success" ? "border-emerald-400" : "border-sky-400"}`}>
           <span aria-hidden className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold ${
-            toast.kind === "error" ? "bg-red-500" : toast.kind === "warn" ? "bg-amber-500"
-            : toast.kind === "success" ? "bg-emerald-500" : "bg-sky-500"}`}>
+            toast.kind === "error" ? "bg-red-600" : toast.kind === "warn" ? "bg-amber-700"
+            : toast.kind === "success" ? "bg-emerald-700" : "bg-sky-700"}`}>
             {toast.kind === "error" ? "!" : toast.kind === "warn" ? "!" : toast.kind === "success" ? "✓" : "i"}
           </span>
           <span className="min-w-0">{toast.text}</span>
@@ -1301,7 +1348,7 @@ export function App() {
         <div ref={avatarModalRef} tabIndex={-1} className="fixed inset-0 z-[85] flex items-end justify-center bg-black/40 p-4 sm:items-center" role="dialog" aria-modal="true" aria-label={`${avatarEditName}的头像操作`}>
           <div className="w-full max-w-sm rounded-2xl bg-[var(--surface)] p-5 shadow-2xl">
             <div className="flex items-center gap-3">
-              <Avatar name={avatarEditName} size={52} />
+              <Avatar name={avatarEditName} size={52} interactive={false} />
               <div className="min-w-0">
                 <h2 className="truncate font-bold">{avatarEditName}的头像</h2>
                 <p className="text-xs text-[var(--dim)]">
@@ -2242,7 +2289,7 @@ function Mine({ settings, currentUser, go, toast, invalidate, notifications, set
                         <span className="flex items-center gap-2">
                           {!n.read && <span aria-hidden className="h-2 w-2 shrink-0 rounded-full bg-red-500" />}
                           <span className={`min-w-0 flex-1 truncate text-sm ${n.read ? "text-[var(--dim)]" : "font-semibold"}`}>{n.title}</span>
-                          {n.important && <span className="shrink-0 rounded-full bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-600">{t.notificationImportant}</span>}
+                          {n.important && <span className="shrink-0 rounded-full bg-[var(--danger-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--danger)]">{t.notificationImportant}</span>}
                           <span className="shrink-0 text-xs text-[var(--dim)]">{n.at}</span>
                         </span>
                         <span className="mt-1 block text-sm leading-relaxed text-[var(--dim)]">{n.body}</span>
@@ -2515,6 +2562,11 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
           </button>
         </p>
       )}
+      {flow.length === 0 && pendingImages.length === 0 && (
+        <p role="status" className="px-4 py-10 text-center text-sm text-[var(--dim)]">
+          {perspective === "visitor" ? "暂无消息，在下方输入框发送第一条消息吧。" : "暂无消息，等待访客发送或在下方主动回复。"}
+        </p>
+      )}
       {visible.map((item, i) => {
         const prev = visible[i - 1];
         const showTime = !prev || item.at - prev.at > 30 * 60_000
@@ -2590,7 +2642,7 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                     } : undefined}
                     onTouchEnd={() => { if (longPressRef.current) clearTimeout(longPressRef.current); }}
                     onTouchMove={() => { if (longPressRef.current) clearTimeout(longPressRef.current); }}
-                    className={`whitespace-pre-wrap break-words px-3.5 py-2.5 text-sm leading-relaxed max-md:px-3.5 max-md:py-2 max-md:text-[15px] ${
+                    className={`whitespace-pre-wrap break-words [overflow-wrap:anywhere] px-3.5 py-2.5 text-sm leading-relaxed max-md:px-3.5 max-md:py-2 max-md:text-[15px] ${
                       own
                         ? "rounded-2xl rounded-br-md bg-[var(--accent)]/12 text-[var(--text)]"
                         : "rounded-2xl rounded-bl-md border border-[var(--border)] bg-[var(--surface)] shadow-sm"}`}>
@@ -2656,7 +2708,7 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                   <p className={`mt-1 flex items-center gap-2 text-xs font-medium text-red-600 ${own ? "justify-end" : ""}`} role="alert">
                     <span>{t.notDelivered(m.failureReason || t.sendFail)}</span>
                     {onRetry && (
-                      <button className="rounded-full bg-red-500/10 px-2.5 py-0.5 font-semibold text-red-600"
+                      <button className="rounded-full bg-[var(--danger-soft)] px-2.5 py-0.5 font-semibold text-[var(--danger)]"
                         aria-label={`${t.retrySend}：${m.body.slice(0, 20)}`} onClick={() => onRetry(m.id)}>
                         {t.retrySend}
                       </button>
@@ -3369,7 +3421,7 @@ function CallManager({ conversationId, role, peerName, toast, invalidate, reques
             </>
           )}
         </div>
-        <p className="pb-2 text-center text-[11px] text-white/50">
+        <p className="pb-2 text-center text-[11px] text-white/70">
           通话经 LiveKit 中继或浏览器点对点连接；麦克风/摄像头受限时将如实提示
         </p>
       </div>
@@ -3843,9 +3895,10 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
       return !open;
     });
   };
-  // 侧栏 208px（md 起）+ 档案栏 288px（lg 起且展开时）之外按 480px 钳制列表宽；
+  // 侧栏 224px（md 起，--layout-nav-w 令牌；旧值 208 与令牌脱节会把聊天区挤到 480 以下）
+  // + 档案栏 288px（lg 起且展开时）之外按 480px 钳制列表宽；
   // 聊天区至少 480px 只在 1280px 及以上视口成立，1024–1215px 视口下不成立
-  const sidebarW = viewportW >= 768 ? 208 : 0;
+  const sidebarW = viewportW >= 768 ? 224 : 0;
   const profileW = viewportW >= 1024 && profileOpen ? 288 : 0;
   const maxListWidth = Math.max(240, Math.min(420, viewportW - sidebarW - profileW - 480));
   const effectiveListWidth = Math.min(listWidth, maxListWidth);
@@ -4306,6 +4359,8 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
         else if (showTransfer) setShowTransfer(false);
         else if (showMenu) setShowMenu(false);
         else if (showProfile) setShowProfile(false);
+        /* 输入中按 Esc 只失焦：直接返回列表会清掉未发送草稿（selected 变化清 draft） */
+        else if (isTypingTarget(e)) (e.target as HTMLElement).blur();
         else if (selected != null) setSelected(null);
       } else if (!isTypingTarget(e) && !e.altKey && !e.ctrlKey && !e.metaKey && (e.key === "j" || e.key === "k")) {
         if (filtered.length === 0) return;
@@ -4364,7 +4419,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
         <p className="text-xs text-[var(--dim)]">{t.convCountLabel(customerConvCount(conv))}{conv.tags ? ` · ${conv.tags}` : ""}</p>
       </div>
       <dl className="space-y-1.5 text-sm">
-        <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfStatus}</dt><dd style={{ color: STATUS_COLOR[conv.status] }} className="font-medium">{t.status[conv.status]}</dd></div>
+        <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfStatus}</dt><dd style={{ color: statusStyle(conv.status).fg }} className="font-medium">{t.status[conv.status]}</dd></div>
         <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfAssignee}</dt><dd className="flex items-center gap-1.5">{conv.assignee || t.pfAiUnassigned}{conv.occupancy && <Pill tone="green">处理中</Pill>}</dd></div>
         <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfGroup}</dt><dd>{conv.routingGroup || t.pfNotSet}</dd></div>
         <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfSource}</dt><dd className="max-w-[55%] truncate">{conv.sourcePage || "—"}</dd></div>
@@ -4422,7 +4477,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   );
 
   return (
-    <div className={`flex flex-col md:h-screen ${selected != null ? "h-[100dvh]" : "h-[calc(100dvh-3.75rem)]"}`}>
+    <div className={`flex flex-col md:h-screen ${selected != null ? "h-[100dvh]" : "h-[calc(100dvh-3.75rem-env(safe-area-inset-bottom))]"}`}>
       {/* 手机顶栏：品牌 + 在线状态，打开对话时隐藏（聊天自带顶栏） */}
       <header className={`items-center gap-2.5 border-b border-[var(--border)] bg-[var(--surface)] px-4 pb-2.5 pt-safe md:hidden ${selected != null ? "hidden" : "flex"}`}>
         <span className="relative mt-2.5">
@@ -4490,7 +4545,8 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
           <div key={label} className="min-w-0 px-3 py-2.5 text-center sm:px-4 sm:text-left">
             <p className="truncate text-[11px] font-medium text-[var(--dim)] sm:text-xs">{label}</p>
             <p className="mt-0.5 text-lg font-bold leading-tight num sm:text-xl" style={{ color }}>
-              {overviewQ.isLoading && value == null ? "…" : value ?? 0}
+              {overviewQ.isLoading && value == null ? "…"
+                : overviewQ.isError && value == null ? "—" : value ?? 0}
             </p>
           </div>
         ))}
@@ -4535,15 +4591,15 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                       }}
                       className="block w-full rounded-lg bg-[var(--surface)] px-2.5 py-2 text-left transition-colors hover:bg-[var(--surface2)]">
                       <span className="flex items-center gap-1.5 text-xs font-semibold">
-                        <span className="shrink-0 rounded bg-[var(--accent)]/10 px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+                        <span className="shrink-0 rounded bg-[var(--accent)]/10 px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)]">
                           {item.kind === "message" ? "消息" : item.kind === "ticket" ? "工单" : "知识库"}
                         </span>
                         <span className="min-w-0 flex-1 truncate">{item.title}</span>
                         {item.isDemo && <DemoBadge />}
-                        <span className="shrink-0 text-[10px] font-normal text-[var(--dim)] num">{fmtTime(item.createdAt, locale)}</span>
+                        <span className="shrink-0 text-[11px] font-normal text-[var(--dim)] num">{fmtTime(item.createdAt, locale)}</span>
                       </span>
                       <span className="mt-0.5 block truncate text-xs text-[var(--dim)]">{item.snippet}</span>
-                      <span className="mt-0.5 block text-[10px] text-[var(--dim)]">{item.meta}</span>
+                      <span className="mt-0.5 block text-[11px] text-[var(--dim)]">{item.meta}</span>
                     </button>
                   ))}
                 </div>
@@ -4561,7 +4617,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
               <summary className="flex min-h-9 cursor-pointer list-none items-center gap-1.5 rounded-lg px-1 text-xs font-medium text-[var(--dim)] hover:text-[var(--text)] [&::-webkit-details-marker]:hidden">
                 更多筛选
                 {(channelFilter !== "all" || starredOnly || tagFilter || batchMode) && (
-                  <span className="rounded-full bg-[var(--accent)]/10 px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent)]">已启用</span>
+                  <span className="rounded-full bg-[var(--accent)]/10 px-1.5 py-0.5 text-[11px] font-semibold text-[var(--accent)]">已启用</span>
                 )}
                 <span aria-hidden className="ml-auto transition-transform group-open:rotate-180">▾</span>
               </summary>
@@ -4574,7 +4630,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
             </div>
             <div className="flex items-center gap-1.5">
               <button aria-pressed={starredOnly} onClick={() => setStarredOnly(!starredOnly)}
-                className={`shrink-0 rounded-full px-2.5 py-1 text-xs max-md:min-h-9 max-md:px-3 max-md:text-[13px] ${starredOnly ? "bg-amber-500 font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}>
+                className={`shrink-0 rounded-full px-2.5 py-1 text-xs max-md:min-h-9 max-md:px-3 max-md:text-[13px] ${starredOnly ? "bg-amber-700 font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}>
                 ★ 星标{starredOnly ? " ×" : ""}
               </button>
               <span className="text-[11px] text-[var(--dim)]">置顶会话排在列表最前</span>
@@ -4672,6 +4728,9 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
             </div>
             {bucketQ.isLoading && !bucketQ.data ? (
               <SkeletonRows rows={6} label="正在加载对话…" />
+            ) : bucketQ.isError && !bucketQ.data ? (
+              /* 查询失败不能伪装成「暂无会话」空状态，会误导客服以为没人咨询 */
+              <ErrorState text="对话列表加载失败，请检查网络后重试。" onRetry={() => void bucketQ.refetch()} />
             ) : filtered.length === 0 ? (
               <Empty image={emptyChatPng} imageAlt="小聚聊天空状态" text={conversations.length === 0 ? t.noConv
                 : starredOnly ? "还没有星标对话。在会话顶部点 ☆ 即可星标，方便回头跟进。"
@@ -4703,24 +4762,24 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
               <button onClick={() => setSelected(c.id)}
                 className={`flex min-w-0 flex-1 items-center gap-3 px-4 py-3 text-left transition-colors active:bg-[var(--surface2)] sm:items-start sm:px-3.5 sm:py-3`}>
                 <span className="relative shrink-0">
-                  <Avatar name={c.visitorName} size={48} className="max-md:rounded-[14px]" />
-                  {c.unread > 0 && <span className="absolute -right-1.5 -top-1.5 min-w-5 rounded-full bg-red-500 px-1 text-center text-[11px] font-bold leading-5 text-white num sm:hidden">{c.unread}</span>}
+                  <Avatar name={c.visitorName} size={48} interactive={false} className="max-md:rounded-[14px]" />
+                  {c.unread > 0 && <span className="absolute -right-1.5 -top-1.5 min-w-5 rounded-full bg-red-600 px-1 text-center text-[11px] font-bold leading-5 text-white num sm:hidden">{c.unread}</span>}
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="flex items-baseline gap-2">
                     <span className="truncate text-[15px] font-semibold sm:text-sm">{c.visitorName}</span>
                     <MemberBadge settings={settings} name={c.visitorName} memberId={c.memberId} />
                     {c.pinned && <span aria-label="已置顶" title="已置顶" className="shrink-0 text-[11px] font-semibold text-[var(--accent)]">置顶</span>}
-                    {c.starred && <span aria-label="已星标" title="已星标" className="shrink-0 text-[13px] leading-none text-amber-500">★</span>}
+                    {c.starred && <span aria-label="已星标" title="已星标" className="shrink-0 text-[13px] leading-none text-amber-600 dark:text-amber-400">★</span>}
                     {c.priority === "紧急" && <Pill tone="red">紧急</Pill>}
                     {c.priority === "高" && <Pill tone="amber">高优先级</Pill>}
-                    <span className="hidden shrink-0 rounded px-1 text-[10px] font-medium text-white sm:inline" style={{ background: STATUS_COLOR[c.status] }}>{t.status[c.status]}</span>
+                    <span className="hidden shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium sm:inline" style={{ background: statusStyle(c.status).bg, color: statusStyle(c.status).fg }}>{t.status[c.status]}</span>
                     {c.isDemo && <DemoBadge />}
                     <span className="ml-auto shrink-0 text-[11px] text-[var(--dim)] num">{fmtTime(c.updatedAt, locale)}</span>
                   </span>
                   <span className="mt-1 flex items-center gap-1.5 text-[13px] text-[var(--dim)] sm:mt-0.5 sm:text-xs">
-                    <span className="shrink-0 rounded bg-[var(--surface2)] px-1.5 py-0.5 text-[10px] font-medium">{t.channels[c.channel] ?? c.channel}</span>
-                    <span className="shrink-0 font-medium sm:hidden" style={{ color: STATUS_COLOR[c.status] }}>{t.status[c.status]}</span>
+                    <span className="shrink-0 rounded bg-[var(--surface2)] px-1.5 py-0.5 text-[11px] font-medium">{t.channels[c.channel] ?? c.channel}</span>
+                    <span className="shrink-0 font-medium sm:hidden" style={{ color: statusStyle(c.status).fg }}>{t.status[c.status]}</span>
                     <span className="truncate">{c.lastMessage || t.noMessage}</span>
                   </span>
                   <span className="mt-0.5 block truncate text-[11px] text-[var(--dim)]">
@@ -4739,7 +4798,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                     </span>
                   )}
                 </span>
-                {c.unread > 0 && <span className="mt-1 hidden shrink-0 rounded-full bg-red-500 px-1.5 text-[11px] font-bold text-white num sm:block">{c.unread}</span>}
+                {c.unread > 0 && <span className="mt-1 hidden shrink-0 rounded-full bg-red-600 px-1.5 text-[11px] font-bold text-white num sm:block">{c.unread}</span>}
               </button>
               </div>
             ))}
@@ -4748,7 +4807,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
 
         {/* 会话列表拖宽把手（桌面端）：拖动/方向键调整，双击恢复 320px，宽度持久化 */}
         <div role="separator" aria-orientation="vertical" aria-label={t.resizeList}
-          aria-valuemin={240} aria-valuemax={420} aria-valuenow={effectiveListWidth} tabIndex={0}
+          aria-valuemin={240} aria-valuemax={maxListWidth} aria-valuenow={effectiveListWidth} tabIndex={0}
           title={t.resizeList}
           onPointerDown={startListDrag}
           onDoubleClick={() => persistListWidth(320)}
@@ -4756,6 +4815,9 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
             if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
               e.preventDefault();
               persistListWidth(Math.max(240, Math.min(maxListWidth, effectiveListWidth + (e.key === "ArrowRight" ? 16 : -16))));
+            } else if (e.key === "Home" || e.key === "End") {
+              e.preventDefault();
+              persistListWidth(e.key === "Home" ? 240 : maxListWidth);
             }
           }}
           className={`relative z-10 -mx-[3px] hidden w-1.5 shrink-0 cursor-col-resize touch-none outline-none transition-colors hover:bg-[var(--accent)]/40 focus-visible:bg-[var(--accent)]/50 sm:block ${draggingList ? "bg-[var(--accent)]/50" : ""}`} />
@@ -4786,7 +4848,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                   <p className="flex flex-wrap items-center gap-2 text-sm font-semibold">
                     <span className="truncate">{conv.visitorName}</span>
                     <MemberBadge settings={settings} name={conv.visitorName} memberId={conv.memberId} />
-                    <span className="text-xs font-normal" style={{ color: STATUS_COLOR[conv.status] }}>{t.status[conv.status]}</span></p>
+                    <span className="text-xs font-normal" style={{ color: statusStyle(conv.status).fg }}>{t.status[conv.status]}</span></p>
                   <p className="truncate text-xs text-[var(--dim)]">{t.channels[conv.channel] ?? conv.channel}{conv.assignee ? ` · ${t.handlingBy(conv.assignee)}` : ""}</p>
                 </div>
                 <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
@@ -4813,9 +4875,10 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                     </button>
                   )}
                                     {/* 次级操作收进「更多」：顶栏只留接入/通话/档案等高频动作，其余一键可达 */}
-                  <details className="group relative shrink-0">
+                  <details className="group relative shrink-0"
+                    onKeyDown={(e) => { if (e.key === "Escape") e.currentTarget.open = false; }}>
                     <summary aria-label={t.moreActions} className={`${ghostCls} flex cursor-pointer list-none items-center gap-1 [&::-webkit-details-marker]:hidden`}>
-                      更多 <span aria-hidden className="text-[10px] transition-transform group-open:rotate-180">▾</span>
+                      更多 <span aria-hidden className="text-[11px] transition-transform group-open:rotate-180">▾</span>
                     </summary>
                     <div className="absolute right-0 top-full z-[70] mt-1.5 flex w-60 flex-wrap items-center gap-2 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-2.5 shadow-xl">
 <button aria-label={conv.pinned ? "取消置顶" : "置顶会话"} aria-pressed={conv.pinned}
@@ -4827,7 +4890,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                   </button>
                   <button aria-label={conv.starred ? "取消星标" : "星标会话"} aria-pressed={conv.starred}
                     title={conv.starred ? "取消星标" : "星标会话"}
-                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full border text-base ${conv.starred ? "border-amber-400 bg-amber-500/10 text-amber-500" : "border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}
+                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full border text-base ${conv.starred ? "border-amber-400 bg-amber-500/10 text-amber-600 dark:text-amber-400" : "border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}
                     onClick={() => update.mutate({ id: conv.id, starred: !conv.starred },
                       { onSuccess: () => toast(conv.starred ? "已取消星标" : "会话已星标") })}>
                     {conv.starred ? "★" : "☆"}
@@ -4886,7 +4949,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
               {occupiedByOther && occupancy && (
                 <div role="status" className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--info)]/10 px-4 py-2 text-sm max-md:px-3.5">
                   <span className="relative shrink-0">
-                    <Avatar name={occupancy.by} size={28} />
+                    <Avatar name={occupancy.by} size={28} interactive={false} />
                     <span aria-hidden className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-[var(--surface)] bg-green-500" />
                   </span>
                   <span className="min-w-0 flex-1">
@@ -5070,6 +5133,12 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                     </div>
                   </dl>
                 </section>
+              )}
+              {detailQ.isError && (
+                <div role="alert" className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--danger-soft)] px-4 py-2 text-sm text-[var(--danger)]">
+                  <span className="min-w-0 flex-1">对话内容加载失败，下方可能不是最新消息。</span>
+                  <button className="shrink-0 font-semibold underline" onClick={() => void detailQ.refetch()}>重试</button>
+                </div>
               )}
               <Thread messages={messages} agentLabel={conv.assignee || me} visitorName={conv.visitorName}
                 threadKey={conv.id} toast={toast} onRetry={(id) => retrySend.mutate(id)}
@@ -6339,11 +6408,11 @@ function EmbedVisitorInner({ params, applyLocale }: {
     <div ref={chatKb.ref} role="dialog" aria-label={t.chatWindowAria}
       style={chatKb.inset ? { paddingBottom: chatKb.inset } : undefined}
       className={`flex h-[100dvh] w-full flex-col overflow-hidden ${dark ? "bg-[#1c2436] text-white" : "bg-white text-[#1a2233]"}`}>
-      <div className="flex shrink-0 items-center gap-2.5 px-4 py-3 text-white max-md:pt-safe-offset-3" style={{ background: color }}>
+      <div className="flex shrink-0 items-center gap-2.5 px-4 py-3 text-white max-md:pt-safe-offset-3" style={{ background: color, color: onColor(color) }}>
         <img src={mascotMainImg} alt="小聚" width={34} height={34} className="h-[34px] w-[34px] shrink-0 rounded-full object-cover" />
         <div className="min-w-0 flex-1">
           <p className="truncate text-sm font-semibold">{brandName}</p>
-          <p className="text-xs text-white/80">
+          <p className="text-xs opacity-85">
             {conv?.status === "waiting" ? t.transferring
               : conv?.status === "active" ? t.agentHandling(conv.assignee || t.agentFallback)
               : conv?.status === "closed" ? t.convEnded
@@ -6362,14 +6431,14 @@ function EmbedVisitorInner({ params, applyLocale }: {
             </button>
           </>
         )}
-        <button aria-label={t.closeChat} className="rounded-full px-2 py-1 text-lg leading-none hover:bg-white/20"
+        <button aria-label={t.closeChat} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-lg leading-none hover:bg-white/20"
           onClick={() => { setOpen(false); postRef.current({ event: "close" }); }}>×</button>
       </div>
 
       {configQ.isError ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
           <p className="text-sm opacity-70">{t.loadFail}</p>
-          <button className={btnCls} style={{ background: color }} onClick={() => void configQ.refetch()}>{t.reload}</button>
+          <button className={btnCls} style={{ background: color, color: onColor(color) }} onClick={() => void configQ.refetch()}>{t.reload}</button>
         </div>
       ) : !cfg ? (
         <p className="flex flex-1 items-center justify-center text-sm opacity-60">{t.loading}</p>
@@ -6398,7 +6467,7 @@ function EmbedVisitorInner({ params, applyLocale }: {
               {noChannel && (
                 <p className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-700 dark:bg-amber-500/10 dark:text-amber-300">{t.noChannel}</p>
               )}
-              <button className={`${btnCls} w-full`} style={{ background: color }}
+              <button className={`${btnCls} w-full`} style={{ background: color, color: onColor(color) }}
                 disabled={start.isPending || noChannel}
                 onClick={() => {
                   const enabled = cfg.channels.find((c) => c.enabled)?.name;
@@ -6415,7 +6484,7 @@ function EmbedVisitorInner({ params, applyLocale }: {
             </p>
           )}
           {!params.form && start.isError && !noChannel && (
-            <button className={`${btnCls} w-full`} style={{ background: color }}
+            <button className={`${btnCls} w-full`} style={{ background: color, color: onColor(color) }}
               onClick={() => { autoStartedRef.current = false; start.mutate(); }}>{t.reload}</button>
           )}
         </div>
@@ -6438,7 +6507,7 @@ function EmbedVisitorInner({ params, applyLocale }: {
               onCall={(type) => setCallRequest({ type, nonce: Date.now() })} />
             <div className="scrollx-hide mb-2 flex flex-nowrap gap-1.5 overflow-x-auto pb-0.5">
               {[...cfg.quickButtons, ...quickReplies.map((q) => q.label)].map((q, i) => (
-                <button key={`${q}-${i}`} className="shrink-0 rounded-full border px-2.5 py-1 text-xs" style={{ borderColor: color, color }}
+                <button key={`${q}-${i}`} className="shrink-0 rounded-full border px-2.5 py-1 text-xs" style={{ borderColor: color, color: readableChip(color, dark) }}
                   onClick={() => doSend(quickReplies.find((x) => x.label === q)?.text ?? q)}>{q}</button>
               ))}
               {composerActions.map((a) => (
@@ -6457,7 +6526,7 @@ function EmbedVisitorInner({ params, applyLocale }: {
                   <span className="mr-1 text-xs opacity-70">{t.rateLabel}</span>
                   {[1, 2, 3, 4, 5].map((n) => (
                     <button key={n} role="radio" aria-checked={rateScore === n} aria-label={t.rateAria(n)}
-                      className={`px-0.5 text-xl ${n <= rateScore ? "text-amber-400" : "text-[var(--dim)]/40"}`}
+                      className={`flex h-9 w-9 items-center justify-center text-xl ${n <= rateScore ? "text-amber-600 dark:text-amber-400" : "text-[var(--dim)]/40"}`}
                       onClick={() => setRateScore(n)}>★</button>
                   ))}
                   {rateScore > 0 && <span className="ml-1 text-xs text-[var(--dim)] num">{rateScore}/5</span>}
@@ -6465,7 +6534,7 @@ function EmbedVisitorInner({ params, applyLocale }: {
                 <input aria-label="评价留言（选填）" className={inputCls} maxLength={300}
                   placeholder="一句话评价（选填），如：回复很快，问题解决了"
                   value={rateComment} onChange={(e) => setRateComment(e.target.value)} />
-                <button className={`${btnCls} w-full`} style={{ background: color }}
+                <button className={`${btnCls} w-full`} style={{ background: color, color: onColor(color) }}
                   disabled={rateScore === 0 || rate.isPending} onClick={() => rate.mutate()}>
                   {rate.isPending ? "提交中…" : "提交评价"}
                 </button>
@@ -6478,7 +6547,7 @@ function EmbedVisitorInner({ params, applyLocale }: {
                 value={draft} placeholder={send.isPending ? t.aiReplyingPh : t.inputMsgPh}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && !e.shiftKey) { e.preventDefault(); doSend(draft); } }} />
-              <button className={btnCls} style={{ background: color }}
+              <button className={btnCls} style={{ background: color, color: onColor(color) }}
                 disabled={!draft.trim() || send.isPending} onClick={() => doSend(draft)}>{t.send}</button>
             </div>
             <div className="mt-2 flex gap-3 text-xs opacity-70">
@@ -6497,7 +6566,7 @@ function EmbedVisitorInner({ params, applyLocale }: {
         <div className={`shrink-0 space-y-2 border-t p-3 ${dark ? "border-white/10" : "border-gray-100"}`}>
           <textarea aria-label={t.leave} className={`${inputCls} resize-none`} rows={3} value={leaveText}
             placeholder={t.leavePh} onChange={(e) => setLeaveText(e.target.value)} />
-          <button className={`${btnCls} w-full`} style={{ background: color }}
+          <button className={`${btnCls} w-full`} style={{ background: color, color: onColor(color) }}
             disabled={!leaveText.trim() || leave.isPending} onClick={() => leave.mutate()}>{t.submitLeave}</button>
         </div>
       )}
@@ -6512,7 +6581,7 @@ function EmbedVisitorInner({ params, applyLocale }: {
             </div>
           </div>
           <div className="mt-3 flex gap-2">
-            <button className={`${btnCls} flex-1`} style={{ background: color }} disabled={respondInvite.isPending}
+            <button className={`${btnCls} flex-1`} style={{ background: color, color: onColor(color) }} disabled={respondInvite.isPending}
               onClick={() => respondInvite.mutate("accepted")}>{t.vmInviteAccept}</button>
             <button className={`${ghostCls} flex-1`} disabled={respondInvite.isPending}
               onClick={() => respondInvite.mutate("declined")}>{t.vmInviteDecline}</button>
@@ -6826,11 +6895,11 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
           <div role="dialog" aria-label={t.chatWindowAria} ref={chatKb.ref}
             style={chatKb.inset ? { paddingBottom: chatKb.inset } : undefined}
             className={`absolute bottom-24 right-4 flex h-[min(520px,calc(100%-7rem))] w-[min(360px,calc(100%-2rem))] flex-col overflow-hidden rounded-2xl shadow-2xl max-md:fixed max-md:inset-0 max-md:z-50 max-md:h-[100dvh] max-md:w-auto max-md:rounded-none ${dark ? "bg-[#1c2436] text-white" : "bg-white text-[#1a2233]"}`}>
-            <div className="flex shrink-0 items-center gap-2.5 px-4 py-3 text-white max-md:pt-safe-offset-3" style={{ background: settings.widgetColor }}>
+            <div className="flex shrink-0 items-center gap-2.5 px-4 py-3 text-white max-md:pt-safe-offset-3" style={{ background: settings.widgetColor, color: onColor(settings.widgetColor) }}>
               <img src={mascotMainImg} alt="小聚" width={34} height={34} className="h-[34px] w-[34px] shrink-0 rounded-full object-cover" />
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-semibold">{settings.brandName}</p>
-                <p className="text-xs text-white/80">
+                <p className="text-xs opacity-85">
                   {conv?.status === "waiting" ? t.transferring : conv?.status === "active" ? t.agentHandling(conv.assignee || t.agentFallback) : conv?.status === "closed" ? t.convEnded : t.aiOnlineNamed(settings.aiName)}
                 </p>
               </div>
@@ -6846,7 +6915,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                   </button>
                 </>
               )}
-              <button aria-label={t.closeChat} className="rounded-full px-2 py-1 text-lg leading-none hover:bg-white/20"
+              <button aria-label={t.closeChat} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-lg leading-none hover:bg-white/20"
                 onClick={() => window.juzhong?.((jz) => jz.close())}>×</button>
             </div>
 
@@ -6908,7 +6977,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                     onCall={(type) => setCallRequest({ type, nonce: Date.now() })} />
                   <div className="scrollx-hide mb-2 flex flex-wrap gap-1.5 max-md:-mx-3.5 max-md:flex-nowrap max-md:overflow-x-auto max-md:px-3.5 max-md:pb-0.5">
                     {[...settings.quickButtons, ...sdk.quickReplies.map((q) => q.label)].map((q, i) => (
-                      <button key={`${q}-${i}`} className="shrink-0 rounded-full border px-2.5 py-1 text-xs max-md:px-3.5 max-md:py-2 max-md:text-[13px]" style={{ borderColor: settings.widgetColor, color: settings.widgetColor }}
+                      <button key={`${q}-${i}`} className="shrink-0 rounded-full border px-2.5 py-1 text-xs max-md:px-3.5 max-md:py-2 max-md:text-[13px]" style={{ borderColor: settings.widgetColor, color: readableChip(settings.widgetColor, dark) }}
                         onClick={() => { emit("message:button-click", q); doSend(sdk.quickReplies.find((x) => x.label === q)?.text ?? q); }}>{q}</button>
                     ))}
                     {sdk.composerActions.map((a) => (
@@ -6927,7 +6996,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                         <span className="mr-1 text-xs opacity-70">{t.rateLabel}</span>
                         {[1, 2, 3, 4, 5].map((n) => (
                           <button key={n} role="radio" aria-checked={rateScore === n} aria-label={t.rateAria(n)}
-                            className={`px-0.5 text-xl ${n <= rateScore ? "text-amber-400" : "text-[var(--dim)]/40"}`}
+                            className={`flex h-9 w-9 items-center justify-center text-xl ${n <= rateScore ? "text-amber-600 dark:text-amber-400" : "text-[var(--dim)]/40"}`}
                             onClick={() => setRateScore(n)}>★</button>
                         ))}
                         {rateScore > 0 && <span className="ml-1 text-xs text-[var(--dim)] num">{rateScore}/5</span>}
@@ -6947,7 +7016,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                       value={draft} placeholder={send.isPending ? t.aiReplyingPh : t.inputMsgPh}
                       onChange={(e) => setDraft(e.target.value)}
                       onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && !e.shiftKey) { e.preventDefault(); doSend(draft); } }} />
-                    <button className={`${btnCls} max-md:h-11 max-md:shrink-0 max-md:rounded-full max-md:px-5`} style={{ background: settings.widgetColor }} disabled={!draft.trim() || send.isPending} onClick={() => doSend(draft)}>{t.send}</button>
+                    <button className={`${btnCls} max-md:h-11 max-md:shrink-0 max-md:rounded-full max-md:px-5`} style={{ background: settings.widgetColor, color: onColor(settings.widgetColor) }} disabled={!draft.trim() || send.isPending} onClick={() => doSend(draft)}>{t.send}</button>
                   </div>
                   <p className="mt-1.5 hidden text-[11px] opacity-60 md:block">Enter 发送 · Shift + Enter 换行</p>
                   <div className="mt-2 flex gap-3 text-xs opacity-70">
@@ -6973,7 +7042,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
         {/* 悬浮按钮 */}
         <button aria-label={sdk.open ? t.launcherClose : t.launcherOpen}
           className="absolute bottom-5 right-5 flex h-[var(--launcher-size)] w-[var(--launcher-size)] items-center justify-center rounded-full text-2xl text-white shadow-[var(--shadow-lg)] transition-transform hover:-translate-y-0.5"
-          style={{ background: settings.widgetColor }}
+          style={{ background: settings.widgetColor, color: onColor(settings.widgetColor) }}
           onClick={() => { emit("launcher:click"); window.juzhong?.((jz) => jz.toggle()); }}>
           {sdk.open ? "×" : <Icon name="chat" size={26} />}
         </button>
@@ -7027,6 +7096,240 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
   );
 }
 
+/* ---- AI 知识闭环（v2.7.12）：未匹配问题工作流 + 历史对话提炼审核 ----
+   未匹配问题来自 AI 未命中/低置信/知识库为空的真实访客提问，
+   管理员可新建 FAQ、加为别名问法、忽略/找回；历史对话提炼只出
+   待审核候选，通过后才入知识库，未配置模型时如实标注本地规则。 */
+function KnowledgeLoop({ kbItems, toast, invalidate }: {
+  kbItems: Kb[]; toast: (t: string) => void; invalidate: () => void;
+}) {
+  const [tab, setTab] = useState<"unmatched" | "candidates">("unmatched");
+  const [uStatus, setUStatus] = useState<"pending" | "ignored" | "resolved">("pending");
+  const [cStatus, setCStatus] = useState<"pending" | "approved" | "rejected">("pending");
+  const [notice, setNotice] = useState("");
+  const [uDrafts, setUDrafts] = useState<Record<number, { answer: string; category: string; knowledgeId: string }>>({});
+  const [cDrafts, setCDrafts] = useState<Record<number, { question: string; answer: string; category: string }>>({});
+  const uq = useQuery({
+    queryKey: ["unmatched-questions", uStatus],
+    queryFn: () => api.listUnmatchedQuestions({ status: uStatus }),
+  });
+  const cq = useQuery({
+    queryKey: ["faq-candidates", cStatus],
+    queryFn: () => api.listFaqCandidates({ status: cStatus }),
+  });
+  const errToast = (fallback: string) => (e: unknown) =>
+    toast(e instanceof Error && e.message ? e.message : fallback);
+  const resolve = useMutation({
+    mutationFn: (v: { id: number; mode: "create" | "alias" | "ignore" | "restore" }) => {
+      const d = uDrafts[v.id] ?? { answer: "", category: "通用", knowledgeId: "" };
+      return api.resolveUnmatchedQuestion({
+        id: v.id, mode: v.mode,
+        answer: d.answer.trim(), category: d.category.trim() || "通用",
+        knowledgeId: d.knowledgeId ? Number(d.knowledgeId) : null,
+      });
+    },
+    onSuccess: (r) => { toast(r.message); invalidate(); },
+    onError: errToast("处理失败"),
+  });
+  const extract = useMutation({
+    mutationFn: () => api.extractFaqCandidates({ days: 30 }),
+    onSuccess: (r) => {
+      setNotice(r.notice);
+      toast(`提炼完成：新增候选 ${r.created} 条，更新 ${r.updated} 条，跳过 ${r.skipped} 条`);
+      setTab("candidates"); setCStatus("pending");
+      invalidate();
+    },
+    onError: errToast("提炼失败"),
+  });
+  const review = useMutation({
+    mutationFn: (v: { id: number; decision: "approve" | "reject";
+      question: string; answer: string; category: string }) =>
+      api.reviewFaqCandidate(v),
+    onSuccess: (r) => { toast(r.message); invalidate(); },
+    onError: errToast("审核失败"),
+  });
+  const reasonLabel = { no_match: "未命中", low_confidence: "低置信", kb_empty: "知识库为空" } as const;
+  const tabBtn = (active: boolean) =>
+    `rounded-full px-3 py-1.5 text-sm ${active
+      ? "bg-[var(--accent-bg)] font-semibold text-white"
+      : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`;
+  return (
+    <section aria-label="AI 知识闭环" className="mt-4 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+      <div className="flex flex-wrap items-center gap-3">
+        <div>
+          <h2 className="font-semibold">AI 知识闭环</h2>
+          <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+            AI 答不上来的问题自动汇总到这里，补成 FAQ 或问法后下次就能命中；历史对话可提炼候选，审核通过才入知识库。
+          </p>
+        </div>
+        <button className={`${ghostCls} ml-auto`} disabled={extract.isPending}
+          onClick={() => extract.mutate()}>
+          {extract.isPending ? "提炼中…" : "从近30天对话提炼候选"}
+        </button>
+      </div>
+      {notice && <p className="text-sm text-[var(--dim)]">{notice}</p>}
+      <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="知识闭环页签">
+        <button role="tab" aria-selected={tab === "unmatched"} className={tabBtn(tab === "unmatched")}
+          onClick={() => setTab("unmatched")}>
+          未匹配问题{uq.data ? `（待处理 ${uq.data.counts.pending}）` : ""}
+        </button>
+        <button role="tab" aria-selected={tab === "candidates"} className={tabBtn(tab === "candidates")}
+          onClick={() => setTab("candidates")}>
+          提炼候选{cq.data ? `（待审核 ${cq.data.counts.pending}）` : ""}
+        </button>
+      </div>
+      {tab === "unmatched" ? (
+        <>
+          <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="未匹配问题状态">
+            {([["pending", "待处理"], ["ignored", "已忽略"], ["resolved", "已解决"]] as const).map(([k, label]) => (
+              <button key={k} role="tab" aria-selected={uStatus === k} className={tabBtn(uStatus === k)}
+                onClick={() => setUStatus(k)}>{label}</button>
+            ))}
+          </div>
+          {uq.isLoading
+            ? <p className="text-sm text-[var(--dim)]">加载中…</p>
+            : uq.isError
+            ? <p role="alert" className="text-sm text-red-700 dark:text-red-300">未匹配问题加载失败，请刷新重试。</p>
+            : (uq.data?.items.length ?? 0) === 0
+            ? <p className="text-sm text-[var(--dim)]">暂无{uStatus === "pending" ? "待处理" : uStatus === "ignored" ? "已忽略" : "已解决"}的未匹配问题。AI 未命中或低置信的访客问题会出现在这里。</p>
+            : uq.data!.items.map((u) => {
+              const d = uDrafts[u.id] ?? { answer: "", category: "通用", knowledgeId: "" };
+              const setD = (patch: Partial<typeof d>) =>
+                setUDrafts((prev) => ({ ...prev, [u.id]: { ...d, ...patch } }));
+              return (
+                <article key={u.id} className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="font-medium">{u.question}</h3>
+                    <span className="rounded-full bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-700 dark:bg-amber-950 dark:text-amber-300">{reasonLabel[u.reason]}</span>
+                    <span className="text-xs text-[var(--dim)] num">出现 {u.count} 次 · 最近 {new Date(u.lastAt).toLocaleString("zh-CN")} · 相关对话 {u.relatedConversationIds.map((id) => `#${id}`).join("、") || "无"}</span>
+                  </div>
+                  {u.status === "pending" && (
+                    <>
+                      <div className="flex flex-wrap items-end gap-2">
+                        <div className="min-w-56 flex-1">
+                          <Field label="新建 FAQ 的答案">
+                            <textarea aria-label={`为「${u.question}」填写 FAQ 答案`} className={`${inputCls} resize-none`} rows={2}
+                              placeholder="填写标准答案后点「新建 FAQ」" value={d.answer}
+                              onChange={(e) => setD({ answer: e.target.value })} />
+                          </Field>
+                        </div>
+                        <div className="w-28">
+                          <Field label="分类">
+                            <input aria-label="FAQ 分类" className={inputCls} value={d.category}
+                              onChange={(e) => setD({ category: e.target.value })} />
+                          </Field>
+                        </div>
+                        <button className={btnCls} disabled={resolve.isPending}
+                          onClick={() => {
+                            if (!d.answer.trim()) { toast("请先填写 FAQ 答案"); return; }
+                            resolve.mutate({ id: u.id, mode: "create" });
+                          }}>新建 FAQ</button>
+                      </div>
+                      <div className="flex flex-wrap items-end gap-2">
+                        <div className="min-w-56 flex-1">
+                          <Field label="或加为已有条目的别名问法">
+                            <select aria-label="选择要加问法的知识条目" className={inputCls} value={d.knowledgeId}
+                              onChange={(e) => setD({ knowledgeId: e.target.value })}>
+                              <option value="">选择知识条目…</option>
+                              {kbItems.map((k) => (
+                                <option key={k.id} value={k.id}>{k.question}（问法 {k.aliases.length}/5）</option>
+                              ))}
+                            </select>
+                          </Field>
+                        </div>
+                        <button className={ghostCls} disabled={resolve.isPending}
+                          onClick={() => {
+                            if (!d.knowledgeId) { toast("请先选择要加问法的知识条目"); return; }
+                            resolve.mutate({ id: u.id, mode: "alias" });
+                          }}>加为问法</button>
+                        <button className={`${ghostCls} ml-auto`} disabled={resolve.isPending}
+                          onClick={() => resolve.mutate({ id: u.id, mode: "ignore" })}>忽略</button>
+                      </div>
+                    </>
+                  )}
+                  {u.status === "ignored" && (
+                    <button className={ghostCls} disabled={resolve.isPending}
+                      onClick={() => resolve.mutate({ id: u.id, mode: "restore" })}>找回待处理</button>
+                  )}
+                  {u.status === "resolved" && (
+                    <p className="text-xs text-[var(--dim)]">已处理{u.resolvedKnowledgeId ? `，对应知识条目 #${u.resolvedKnowledgeId}` : ""}；若之后又未命中会自动重新打开。</p>
+                  )}
+                </article>
+              );
+            })}
+        </>
+      ) : (
+        <>
+          <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="提炼候选状态">
+            {([["pending", "待审核"], ["approved", "已通过"], ["rejected", "已驳回"]] as const).map(([k, label]) => (
+              <button key={k} role="tab" aria-selected={cStatus === k} className={tabBtn(cStatus === k)}
+                onClick={() => setCStatus(k)}>{label}</button>
+            ))}
+          </div>
+          {cq.isLoading
+            ? <p className="text-sm text-[var(--dim)]">加载中…</p>
+            : cq.isError
+            ? <p role="alert" className="text-sm text-red-700 dark:text-red-300">提炼候选加载失败，请刷新重试。</p>
+            : (cq.data?.items.length ?? 0) === 0
+            ? <p className="text-sm text-[var(--dim)]">暂无{cStatus === "pending" ? "待审核" : cStatus === "approved" ? "已通过" : "已驳回"}候选。点右上角「从近30天对话提炼候选」生成。</p>
+            : cq.data!.items.map((c) => {
+              const d = cDrafts[c.id] ?? { question: c.question, answer: c.answer, category: c.category };
+              const setD = (patch: Partial<typeof d>) =>
+                setCDrafts((prev) => ({ ...prev, [c.id]: { ...d, ...patch } }));
+              return (
+                <article key={c.id} className="space-y-2 rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface2)] p-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded-full bg-[var(--surface)] px-2 py-0.5 text-xs text-[var(--dim)]">
+                      {c.sourceType === "model" ? "大模型提炼" : "本地规则提炼（非 AI 生成）"}
+                    </span>
+                    <span className="text-xs text-[var(--dim)] num">出现 {c.occurrences} 次 · 来源对话 {c.sourceConversationIds.map((id) => `#${id}`).join("、") || "无"}</span>
+                    {c.status !== "pending" && (
+                      <span className="text-xs text-[var(--dim)]">{c.status === "approved" ? "已通过" : "已驳回"} · {c.reviewedBy}</span>
+                    )}
+                  </div>
+                  {c.status === "pending" ? (
+                    <>
+                      <Field label="候选问题">
+                        <input aria-label="候选问题" className={inputCls} value={d.question}
+                          onChange={(e) => setD({ question: e.target.value })} />
+                      </Field>
+                      <Field label="候选答案">
+                        <textarea aria-label="候选答案" className={`${inputCls} resize-none`} rows={3} value={d.answer}
+                          onChange={(e) => setD({ answer: e.target.value })} />
+                      </Field>
+                      <div className="flex flex-wrap items-end gap-2">
+                        <div className="w-32">
+                          <Field label="分类">
+                            <input aria-label="候选分类" className={inputCls} value={d.category}
+                              onChange={(e) => setD({ category: e.target.value })} />
+                          </Field>
+                        </div>
+                        <span className="ml-auto flex gap-2">
+                          <button className={ghostCls} disabled={review.isPending}
+                            onClick={() => review.mutate({ id: c.id, decision: "reject", ...d })}>驳回</button>
+                          <button className={btnCls} disabled={review.isPending}
+                            onClick={() => {
+                              if (!d.question.trim() || !d.answer.trim()) { toast("问题和答案不能为空"); return; }
+                              review.mutate({ id: c.id, decision: "approve", ...d });
+                            }}>审核通过入知识库</button>
+                        </span>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <h3 className="font-medium">{c.question}</h3>
+                      <p className="whitespace-pre-wrap text-sm leading-relaxed text-[var(--dim)]">{c.answer}</p>
+                    </>
+                  )}
+                </article>
+              );
+            })}
+        </>
+      )}
+    </section>
+  );
+}
+
 /* ---------------- 知识库 ---------------- */
 function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalidate: () => void }) {
   const { t, locale } = useLocale();
@@ -7034,10 +7337,11 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
   const [search, setSearch] = useState("");
   const [cat, setCat] = useState("全部");
   const [editing, setEditing] = useState<Kb | null>(null);
-  const [form, setForm] = useState({ question: "", answer: "", category: "通用", enabled: true });
+  const [form, setForm] = useState({ question: "", answer: "", category: "通用", enabled: true, aliases: "" });
   const [showForm, setShowForm] = useState(false);
   const save = useMutation({
-    mutationFn: () => api.saveKnowledge({ id: editing?.id, ...form }),
+    mutationFn: () => api.saveKnowledge({ id: editing?.id, question: form.question, answer: form.answer, category: form.category, enabled: form.enabled,
+      aliases: form.aliases.split(/[、,，\n]/).map((a) => a.trim()).filter(Boolean).slice(0, 5) }),
     onSuccess: () => { toast(t.kbSavedToast); setShowForm(false); setEditing(null); invalidate(); },
     onError: () => toast(t.kbSaveFail),
   });
@@ -7188,9 +7492,10 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
         </div>
         <span className="ml-auto flex gap-2">
           <button className={ghostCls} aria-expanded={showImport} onClick={() => setShowImport((v) => !v)}>{t.kbImport}</button>
-          <button className={btnCls} onClick={() => { setEditing(null); setForm({ question: "", answer: "", category: "通用", enabled: true }); setShowForm(true); }}>{t.kbAdd}</button>
+          <button className={btnCls} onClick={() => { setEditing(null); setForm({ question: "", answer: "", category: "通用", enabled: true, aliases: "" }); setShowForm(true); }}>{t.kbAdd}</button>
         </span>
       </div>
+      <KnowledgeLoop kbItems={q.data?.items ?? []} toast={toast} invalidate={invalidate} />
       {showImport && (
         <section aria-label={t.kbImportTitle} className="mt-4 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
           <div>
@@ -7394,6 +7699,7 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
           onSubmit={(e) => { e.preventDefault(); if (!form.question.trim() || !form.answer.trim()) { toast(t.kbNeedQa); return; } save.mutate(); }}>
           <Field label={t.kbQuestion}><input {...FIELDS.saveKnowledge.question} aria-label={t.kbQuestion} className={inputCls} value={form.question} onChange={(e) => setForm({ ...form, question: e.target.value })} placeholder={t.kbQuestionPh} required /></Field>
           <Field label={t.kbAnswer}><textarea {...FIELDS.saveKnowledge.answer} aria-label={t.kbAnswer} className={`${inputCls} resize-none`} rows={3} value={form.answer} onChange={(e) => setForm({ ...form, answer: e.target.value })} required /></Field>
+          <Field label="别名问法（最多 5 条，用、分隔）"><input aria-label="别名问法" className={inputCls} value={form.aliases} onChange={(e) => setForm({ ...form, aliases: e.target.value })} placeholder="如：怎么退货、退货流程" /></Field>
           <div className="flex flex-wrap items-end gap-3">
             <div className="w-40"><Field label={t.kbCategory}><input {...FIELDS.saveKnowledge.category} aria-label={t.kbCategory} className={inputCls} value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })} /></Field></div>
             <label className="flex items-center gap-2 pb-2 text-sm">
@@ -7426,10 +7732,11 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
                 <span className="text-xs text-[var(--dim)] num">{t.kbHits(k.hits)}</span>
                 <span className="ml-auto flex flex-wrap gap-2">
                   <button className={ghostCls} onClick={() => toggle.mutate(k)}>{k.enabled ? t.kbDisable : t.kbEnable}</button>
-                  <button className={ghostCls} onClick={() => { setEditing(k); setForm({ question: k.question, answer: k.answer, category: k.category, enabled: k.enabled }); setShowForm(true); }}>{t.edit}</button>
+                  <button className={ghostCls} onClick={() => { setEditing(k); setForm({ question: k.question, answer: k.answer, category: k.category, enabled: k.enabled, aliases: k.aliases.join("、") }); setShowForm(true); }}>{t.edit}</button>
                   <ConfirmDelete onConfirm={() => del.mutate(k.id)} />
                 </span>
               </div>
+              {k.aliases.length > 0 && <p className="mt-1 text-xs text-[var(--dim)]">别名问法：{k.aliases.join("、")}</p>}
               <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-[var(--dim)]">{k.answer}</p>
             </article>))}
       </div>
@@ -7498,7 +7805,7 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
     onSuccess: (_r, t) => { toast(`工单已改为「${t.next}」`); invalidate(); },
     onError: (e) => { errToast("操作失败")(e); invalidate(); },
   });
-  const priColor: Record<string, string> = { 低: "#94a3b8", 普通: "#2563eb", 高: "#f59e0b", 紧急: "#dc2626" };
+  const priStyle: Record<string, { fg: string; bg: string }> = { 低: { fg: "var(--dim)", bg: "var(--surface2)" }, 普通: { fg: "var(--info)", bg: "var(--info-soft)" }, 高: { fg: "var(--warning)", bg: "var(--warning-soft)" }, 紧急: { fg: "var(--danger)", bg: "var(--danger-soft)" } };
   return (
     <div className="mx-auto max-w-4xl px-4 pb-10 pt-safe">
       <div className="flex flex-wrap items-center gap-3 pt-5">
@@ -7556,7 +7863,7 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
           : items.map((t) => (
             <article key={t.id} className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="rounded px-1.5 py-0.5 text-xs font-semibold text-white" style={{ background: priColor[t.priority] }}>{t.priority}</span>
+                <span className="rounded px-1.5 py-0.5 text-xs font-semibold" style={{ background: (priStyle[t.priority] ?? { fg: "var(--info)", bg: "var(--info-soft)" }).bg, color: (priStyle[t.priority] ?? { fg: "var(--info)", bg: "var(--info-soft)" }).fg }}>{t.priority}</span>
                 <h2 className="font-semibold">{t.title}</h2>
                 {t.source === "off_hours" && <Pill tone="violet">非工作时间留言</Pill>}
                 {t.isDemo && <DemoBadge />}
@@ -7853,8 +8160,8 @@ function Customers({ settings, open, toast, invalidate }: {
             </label>
             <span className="flex shrink-0 flex-col items-end gap-1 text-right text-xs text-[var(--dim)]">
               <span className="flex items-center gap-1.5">
-                <span className="rounded px-1.5 py-0.5 text-[10px] font-medium text-white" style={{ background: STATUS_COLOR[r.latestStatus] }}>{t.status[r.latestStatus]}</span>
-                {r.unread > 0 && <span className="rounded-full bg-red-500 px-1.5 text-[11px] font-bold text-white num">{r.unread}</span>}
+                <span className="rounded px-1.5 py-0.5 text-[11px] font-medium" style={{ background: statusStyle(r.latestStatus).bg, color: statusStyle(r.latestStatus).fg }}>{t.status[r.latestStatus]}</span>
+                {r.unread > 0 && <span className="rounded-full bg-red-600 px-1.5 text-[11px] font-bold text-white num">{r.unread}</span>}
               </span>
               <span className="num">{t.custConvs(r.conversationCount)} · {fmtTime(r.lastActiveAt, locale)}</span>
               {r.avgSatisfaction != null && (
@@ -7934,7 +8241,7 @@ function CustomerProfilePanel({ customerKey, settings, open, toast, invalidate }
                 <li key={conv.id}>
                   <button onClick={() => open(conv.id)}
                     className="flex w-full flex-wrap items-center gap-x-2 gap-y-1 rounded-lg bg-[var(--surface2)] px-3 py-2 text-left text-sm hover:bg-[var(--surface)]">
-                    <span className="rounded px-1.5 py-0.5 text-[10px] font-medium text-white" style={{ background: STATUS_COLOR[conv.status] }}>
+                    <span className="rounded px-1.5 py-0.5 text-[11px] font-medium" style={{ background: statusStyle(conv.status).bg, color: statusStyle(conv.status).fg }}>
                       {t.status[conv.status]}
                     </span>
                     <span>{t.channels[conv.channel] ?? conv.channel}</span>
@@ -8498,7 +8805,7 @@ function Stats({ currentUser }: { currentUser: CurrentUser }) {
           <ul className="space-y-2">
             {s.byAgent.map((a, i) => (
               <li key={a.name} className="flex items-center gap-3 text-sm">
-                <span className="w-6 text-[var(--dim)] num">{i + 1}</span><Avatar name={a.name} size={28} />
+                <span className="w-6 text-[var(--dim)] num">{i + 1}</span><Avatar name={a.name} size={28} interactive={false} />
                 <span className="font-medium">{a.name}</span>
                 <span className="ml-auto num text-[var(--dim)]">{t.agentConvs(a.value)}</span>
               </li>
@@ -8912,7 +9219,7 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
                 <div className="mt-4 grid gap-4 md:grid-cols-2">
                   <div>
                     <h3 className="text-sm font-semibold">按客服</h3>
-                    <div className="mt-2 overflow-x-auto rounded-xl border border-[var(--border)]">
+                    <div className="jz-table-wrap mt-2 rounded-xl border border-[var(--border)]">
                       <table className="w-full text-left text-sm">
                         <thead><tr className="text-xs text-[var(--dim)]">
                           <th className="px-3 py-2 font-medium">客服</th><th className="px-3 py-2 font-medium">会话</th>
@@ -8935,7 +9242,7 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
                   </div>
                   <div>
                     <h3 className="text-sm font-semibold">按技能组</h3>
-                    <div className="mt-2 overflow-x-auto rounded-xl border border-[var(--border)]">
+                    <div className="jz-table-wrap mt-2 rounded-xl border border-[var(--border)]">
                       <table className="w-full text-left text-sm">
                         <thead><tr className="text-xs text-[var(--dim)]">
                           <th className="px-3 py-2 font-medium">技能组</th><th className="px-3 py-2 font-medium">会话</th>
@@ -11344,13 +11651,13 @@ function OccupancyOverview() {
         <ul className="mt-2 space-y-1.5">
           {items.map((it) => (
             <li key={it.conversationId} className="flex flex-wrap items-center gap-2 rounded-lg bg-[var(--surface2)] px-3 py-2 text-sm">
-              <Avatar name={it.visitorName} size={28} />
+              <Avatar name={it.visitorName} size={28} interactive={false} />
               <span className="min-w-0 flex-1">
                 <span className="font-medium">{it.visitorName}</span>
                 <span className="text-[var(--dim)]"> · {t.channels[it.channel] ?? it.channel}</span>
               </span>
               <span className="flex items-center gap-1.5">
-                <Avatar name={it.assignee} size={24} />
+                <Avatar name={it.assignee} size={24} interactive={false} />
                 <span className="font-medium">{it.assignee}</span>
                 <Pill tone={it.occupantPresence === "offline" ? "gray" : it.occupantPresence === "busy" ? "amber" : "green"}>
                   {it.occupantPresence === "online" ? "在线" : it.occupantPresence === "busy" ? "忙碌" : "离线"}
@@ -11405,12 +11712,12 @@ function EmbedLauncherPreview({ embed, color, open, badge }: {
         embed.style === "circle" ? "h-14 w-14 rounded-full"
         : embed.style === "pill" ? "h-[52px] rounded-full px-[22px] text-[15px] font-semibold"
         : "h-14 rounded-[18px] px-[18px] text-[15px] font-semibold"}`}
-        style={{ background: color }}>
+        style={{ background: color, color: onColor(color) }}>
         {icon}
         {embed.style !== "circle" && <span>{open ? "收起" : embed.label}</span>}
       </span>
       {badge != null && badge > 0 && !open && (
-        <span aria-hidden className="absolute -right-1 -top-1 flex h-5 min-w-5 items-center justify-center rounded-full border-2 border-white bg-red-500 px-1 text-xs font-bold text-white">
+        <span aria-hidden className="absolute -right-1 -top-1 flex h-5 min-w-5 items-center justify-center rounded-full border-2 border-white bg-red-600 px-1 text-xs font-bold text-white">
           {badge > 99 ? "99+" : badge}
         </span>
       )}
@@ -11558,11 +11865,11 @@ function EmbedSettings({ form, setForm, toast, header }: {
                   [side]: Math.min(e.offsetX, 24), bottom: Math.min(e.offsetY, 24) + 68,
                   height: 236,
                 } as CSSProperties}>
-                <div className="flex shrink-0 items-center gap-2 px-3.5 py-2.5 text-white" style={{ background: color }}>
+                <div className="flex shrink-0 items-center gap-2 px-3.5 py-2.5 text-white" style={{ background: color, color: onColor(color) }}>
                   <img src={mascotMainImg} alt="" width={26} height={26} className="h-[26px] w-[26px] rounded-full object-cover" />
                   <span className="min-w-0 flex-1">
                     <span className="block truncate text-[13px] font-semibold">{form.brandName}</span>
-                    <span className="block text-[11px] text-white/80">{form.aiName}在线</span>
+                    <span className="block text-[11px] opacity-85">{form.aiName}在线</span>
                   </span>
                   <button aria-label="收起预览对话框" className="rounded-full px-1.5 text-base leading-none hover:bg-white/20"
                     onClick={() => setPreviewOpen(false)}>×</button>
@@ -11573,13 +11880,13 @@ function EmbedSettings({ form, setForm, toast, header }: {
                   </p>
                   <div className="flex flex-wrap gap-1.5">
                     {form.quickButtons.slice(0, 3).map((q) => (
-                      <span key={q} className="rounded-full border px-2.5 py-1 text-[11px]" style={{ borderColor: color, color }}>{q}</span>
+                      <span key={q} className="rounded-full border px-2.5 py-1 text-[11px]" style={{ borderColor: color, color: readableChip(color, false) }}>{q}</span>
                     ))}
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-2 border-t border-gray-100 p-2.5">
-                  <span className="flex-1 rounded-lg border border-gray-200 px-3 py-2 text-[13px] text-gray-400">输入消息…</span>
-                  <span className="rounded-lg px-3 py-2 text-[13px] font-medium text-white" style={{ background: color }}>发送</span>
+                  <span className="flex-1 rounded-lg border border-gray-200 px-3 py-2 text-[13px] text-gray-500">输入消息…</span>
+                  <span className="rounded-lg px-3 py-2 text-[13px] font-medium text-white" style={{ background: color, color: onColor(color) }}>发送</span>
                 </div>
               </div>
             )}

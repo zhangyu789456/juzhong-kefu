@@ -185,7 +185,7 @@ header.hidden{transform:translateY(-100%)}
 .kv{display:flex;justify-content:space-between;gap:8px;font-size:12px;padding:7px 0;border-bottom:1px dashed #e6eef5;color:#546a86;white-space:nowrap}
 .kv b{color:#16283f;font-weight:600}
 .chip{display:inline-block;background:#e8effd;color:#1d4fc4;border-radius:999px;padding:2px 10px;font-size:11px;font-weight:700;margin:8px 4px 0 0}
-.chip.amber{background:#fdf0d7;color:#9a6a0d}
+.chip.amber{background:#fdf0d7;color:#8a5a08}
 @media(max-width:1180px) and (min-width:1021px){.mock-body{grid-template-columns:52px 172px minmax(0,1fr)}.mock-side{display:none}}
 @media(max-width:640px){.mock-body{grid-template-columns:52px minmax(0,1fr)}.mock-list,.mock-side{display:none}}
 
@@ -306,9 +306,9 @@ a.card:hover{border-color:var(--brand-tint-2);transform:translateY(-2px);box-sha
 .mini-row .t{font-weight:700}
 .mini-row .d{color:#546a86;font-size:12px}
 .pill{min-height:28px;display:inline-flex;align-items:center;font-size:12px;font-weight:700;border-radius:999px;padding:3px 11px;flex:none;white-space:nowrap}
-.pill.blue{background:#e8effd;color:#1d4fc4}.pill.teal{background:#e0f6f3;color:#0a7d72}
-.pill.amber{background:#fdf0d7;color:#9a6a0d}.pill.red{background:#fde8e9;color:#c62f35}
-.pill.grey{background:#edf2f7;color:#64798f}
+.pill.blue{background:#e8effd;color:#1d4fc4}.pill.teal{background:#e0f6f3;color:#0b6e64}
+.pill.amber{background:#fdf0d7;color:#8a5a08}.pill.red{background:#fde8e9;color:#c62f35}
+.pill.grey{background:#edf2f7;color:#546a86}
 .score{font-family:"JetBrains Mono",monospace;font-weight:600;font-size:18px}
 .bar{height:8px;background:#e6eef5;border-radius:4px;overflow:hidden;margin-top:7px}
 .bar i{display:block;height:100%;background:#2563eb;border-radius:4px}
@@ -461,14 +461,14 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
 .modal .btn{width:100%;margin-bottom:12px}
 .terminal{background:#0a1830;color:#c9e4dc;border-radius:18px;padding:26px;box-shadow:var(--shadow);
   font-family:"JetBrains Mono",monospace;font-size:14px;line-height:2;overflow-x:auto;max-width:100%}
-.terminal .c{color:#5f7ea3}.terminal .p{color:#2dd4bf}.terminal .ok{color:#7ee2a8}
+.terminal .c{color:#7e97bd}.terminal .p{color:#2dd4bf}.terminal .ok{color:#7ee2a8}
 </style>
 
 <!-- ============ HERO ============ -->
 <div class="hero">
   <div class="wrap hero-grid">
     <div>
-      <span class="eyebrow">当前版本 v2.7.11 · 独立部署</span>
+      <span class="eyebrow">当前版本 v2.7.12 · 独立部署</span>
       <h1>把客服系统<br>装进<span class="hl">自己的服务器</span></h1>
       <p class="hero-sub">聚众客服是一套可独立部署的智能客服系统：AI 知识库先接待并标注出处，答不上来转人工，访客聊天、工作台、工单、质检与数据统计一应俱全。</p>
       <div class="hero-cta">
@@ -486,11 +486,11 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
             <h4>进行中的会话</h4>
             <div class="conv on"><div class="ava" style="background:#2563eb">李</div>
               <div style="min-width:0"><div class="nm">李女士 <time>刚刚</time></div><div class="pv">发票抬头可以改吗？</div></div><span class="bdg">2</span></div>
-            <div class="conv"><div class="ava" style="background:#0aa79a">王</div>
+            <div class="conv"><div class="ava" style="background:#0b7c72">王</div>
               <div style="min-width:0"><div class="nm">王先生 <time>3分钟</time></div><div class="pv">已转接至售后组</div></div></div>
-            <div class="conv"><div class="ava" style="background:#f5a623">访</div>
+            <div class="conv"><div class="ava" style="background:#b45309">访</div>
               <div style="min-width:0"><div class="nm">访客 8821 <time>8分钟</time></div><div class="pv">AI 已自动回复</div></div></div>
-            <div class="conv"><div class="ava" style="background:#8a63d2">陈</div>
+            <div class="conv"><div class="ava" style="background:#7a4fc9">陈</div>
               <div style="min-width:0"><div class="nm">陈小姐 <time>15分钟</time></div><div class="pv">好的，谢谢</div></div></div>
           </div>
           <div class="mock-chat">
@@ -537,7 +537,7 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
 <div class="databand">
   <div class="wrap">
     <div class="grid">
-      <div><div class="num">v2.7<em>.9</em></div><div class="lbl">当前正式版本</div></div>
+      <div><div class="num">v2.7<em>.12</em></div><div class="lbl">当前正式版本</div></div>
       <div><div class="num">3<em> 端</em></div><div class="lbl">Web · 桌面客户端 · 安卓 App</div></div>
       <div><div class="num">L1–L3</div><div class="lbl">三级技能组转接</div></div>
       <div><div class="num">4<em> 种</em></div><div class="lbl">知识库文档导入格式</div></div>
@@ -580,6 +580,7 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
         <div class="mini">
           <div class="mini-row"><div class="grow"><div class="t">「发票抬头写错了能改吗？」</div><div class="d">AI 回复 · 依据《发票政策》第 3 节 · 已附操作入口</div></div><span class="pill blue">带出处</span></div>
           <div class="mini-row"><div class="grow"><div class="t">「我的情况比较特殊……」</div><div class="d">知识库无匹配答案 · 自动转售后组人工接待</div></div><span class="pill amber">转人工</span></div>
+          <div class="mini-row"><div class="grow"><div class="t">未匹配问题自动收集</div><div class="d">答不上来的问题按次数汇总，管理员一键新建 FAQ 或加为问法；历史对话可提炼候选，审核后入知识库</div></div><span class="pill blue">知识闭环</span></div>
         </div>
         <ul class="feat-list">
           <li><span><b>文档导入</b>，txt / md / docx / pdf 预览去重</span></li>
@@ -761,7 +762,7 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
       <div><span class="c"># 首次部署</span></div>
       <div><span class="p">$</span> git clone https://github.com/zhangyu789456/juzhong-kefu</div>
       <div><span class="p">$</span> 安装依赖 &amp;&amp; 构建 &amp;&amp; 启动服务</div>
-      <div><span class="ok">✓ 聚众客服 v2.7.11 已启动</span></div>
+      <div><span class="ok">✓ 聚众客服 v2.7.12 已启动</span></div>
       <div style="margin-top:10px"><span class="c"># 日常升级（数据目录不动，迁移自动执行）</span></div>
       <div><span class="p">$</span> git pull &amp;&amp; 安装依赖 &amp;&amp; 构建 &amp;&amp; 重启</div>
     </div>
@@ -1006,7 +1007,7 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
         <a href="#/cases">客户案例</a><a href="#/solutions">解决方案</a>
         <a href="https://github.com/zhangyu789456/juzhong-kefu" target="_blank" rel="noopener">GitHub 仓库</a></div>
       <div class="foot-col"><h4>联系方式</h4>
-        <p>部署与试用：GitHub 仓库<br>商务咨询：lux-3557@muse.ai（标准版 ¥9,800 起，购买流程见价格页）<br>当前版本：v2.7.11</p></div>
+        <p>部署与试用：GitHub 仓库<br>商务咨询：lux-3557@muse.ai（标准版 ¥9,800 起，购买流程见价格页）<br>当前版本：v2.7.12</p></div>
     </div>
     <div class="foot-base">
       <span>© 聚众客服 · 独立部署 · 数据自有</span>

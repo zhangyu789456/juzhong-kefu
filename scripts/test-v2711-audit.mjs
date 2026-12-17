@@ -59,7 +59,7 @@ const errOf = (res) => String(res.body?.error?.message ?? res.body?.error ?? "")
 try {
   startServer();
   const health = await waitHealth();
-  check("health version 2.7.11", health?.version === "2.7.11", JSON.stringify(health));
+  check("health version 2.7.12", health?.version === "2.7.12", JSON.stringify(health));
 
   const login = await action("login", { account: "admin", password: "TestPass123!" });
   const t0 = login.body.data?.sessionToken;
@@ -72,18 +72,18 @@ try {
   check("管理员登录", Boolean(admin));
 
   const ver = await action("getVersionInfo", { sessionToken: admin });
-  check("版本历史首条 2.7.11",
-    ver.body.data?.currentVersion === "2.7.11"
-    && ver.body.data?.history?.[0]?.version === "2.7.11",
+  check("版本历史首条 2.7.12",
+    ver.body.data?.currentVersion === "2.7.12"
+    && ver.body.data?.history?.[0]?.version === "2.7.12",
     JSON.stringify(ver.body).slice(0, 200));
   const site = readFileSync(join(root, "website/index.html"), "utf8");
-  check("官网版本 v2.7.11 且无 v2.7.10 残留",
-    site.includes("v2.7.11") && !site.includes("v2.7.10"));
+  check("官网版本 v2.7.12 且无 v2.7.11 残留",
+    site.includes("v2.7.12") && !site.includes("v2.7.11"));
   const readme = readFileSync(join(root, "README.md"), "utf8");
-  check("README 当前版本 v2.7.11 且含发布说明",
-    readme.includes("当前版本：**v2.7.11**") && readme.includes("## v2.7.11 发布说明"));
+  check("README 当前版本 v2.7.12 且含发布说明",
+    readme.includes("当前版本：**v2.7.12**") && readme.includes("## v2.7.12 发布说明"));
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-  check("package.json 版本 2.7.11", pkg.version === "2.7.11");
+  check("package.json 版本 2.7.12", pkg.version === "2.7.12");
   const apiTs = readFileSync(join(root, "client/src/api.ts"), "utf8");
   check("前端 SSE 不再把长期令牌拼进 URL",
     apiTs.includes("./events/ticket") && !apiTs.includes("events?token="));
@@ -219,7 +219,7 @@ try {
   const firstText = first?.value ? new TextDecoder().decode(first.value) : "";
   check("带票订阅成功并收到 ready",
     sseRes.status === 200 && firstText.includes("event: ready")
-    && firstText.includes('"version":"2.7.11"'),
+    && firstText.includes('"version":"2.7.12"'),
     `status=${sseRes.status} first=${firstText.slice(0, 120)}`);
   await reader?.cancel().catch(() => {});
   const replay = await fetch(`${base}/events?ticket=${encodeURIComponent(ticketBody.ticket)}`);

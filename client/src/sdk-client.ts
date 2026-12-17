@@ -30,11 +30,18 @@ type ClientOf<T> = {
 export type ApiRequest<T, K extends keyof T> = T[K] extends (args: infer A) => unknown ? A : never;
 export type ApiResponse<T, K extends keyof T> = T[K] extends (...args: any[]) => Promise<infer R> ? R : never;
 
+/* 长动作：含 AI/外部渠道调用、批量落库、导出对账或大文件上传，
+   服务端动作超时默认 60 秒（含排队），前端 30 秒先掐断会误报失败、
+   诱发重复提交（导入/打款/导出）。与服务端 ACTION_TIMEOUT_MS 对齐给 65 秒。 */
 const LONG_ACTIONS = new Set([
   "visitorSend", "suggestReply", "polishReply", "getAiInsights",
   "previewKnowledgeImport", "previewKnowledgeFileImport",
+  "confirmKnowledgeFileImport", "undoKnowledgeImport",
   "executeMacro", "batchUpdateConversations", "testHttpTool",
   "checkUpdate", "applyUpdate", "runQaSampling",
+  "exportLedgerCsv", "exportQualityReportCsv", "reconcileFunds",
+  "executeAfterSalePayout", "executeTransferPayout",
+  "sendVerificationCode", "sendImageMessage", "loadDemo",
 ]);
 
 export function createActionClient<T extends Record<string, ActionDef<any, any>>>(): ClientOf<T> {
@@ -56,7 +63,9 @@ export function createActionClient<T extends Record<string, ActionDef<any, any>>
               LONG_ACTIONS.has(prop) ? 65000 : 30000),
           });
         } catch (e) {
-          if (e instanceof DOMException && e.name === "TimeoutError") throw new Error("请求超时，请重试");
+          /* 超时不等于失败：服务端可能已落库生效。文案明示先确认再重试，
+             避免导入/打款/发送类动作被盲目重发造成重复副作用。 */
+          if (e instanceof DOMException && e.name === "TimeoutError") throw new Error("请求超时未确认结果，可能已生效，请先刷新确认再重试");
           throw new Error("网络连接失败，请检查网络后重试");
         }
         let body: { data?: unknown; error?: string } = {};
