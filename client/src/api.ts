@@ -115,15 +115,19 @@ function capCache<K, V>(map: Map<K, V>, max: number) {
 }
 
 export async function listConversationsSync(
-  args: { bucket?: "mine" | "waiting" | "all" | "snoozed" | "closed"; tag?: string; starredOnly?: boolean } = {},
+  args: { bucket?: "mine" | "waiting" | "all" | "snoozed" | "closed"; tag?: string;
+    starredOnly?: boolean; awaitingOnly?: boolean;
+    sort?: "recent" | "waiting_longest" } = {},
 ): Promise<ConvListResult> {
   const bucket = args.bucket ?? "all";
   const tag = args.tag ?? "";
-  const key = `${storedSessionToken()}|${bucket}|${tag}|${args.starredOnly ? "starred" : ""}`;
+  const sort = args.sort ?? "recent";
+  const key = `${storedSessionToken()}|${bucket}|${tag}|${args.starredOnly ? "starred" : ""}|${args.awaitingOnly ? "awaiting" : ""}|${sort}`;
   let cache = listCaches.get(key);
   const full = !cache || Date.now() - cache.lastFull > FULL_REFRESH_MS;
   const res = await api.listConversations({
     bucket, tag, starredOnly: args.starredOnly ?? false,
+    awaitingOnly: args.awaitingOnly ?? false, sort,
     sinceUpdatedAt: full ? 0 : (cache?.since ?? 0),
     includeSearchText: full,
   });
@@ -151,8 +155,18 @@ export async function listConversationsSync(
   }
   cache.since = res.sync.serverTime;
   const conversations = [...cache.rows.values()]
-    .sort((a, b) => (Number(b.pinned) - Number(a.pinned))
-      || (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : b.id - a.id))
+    .sort((a, b) => {
+      if (a.pinned !== b.pinned) return Number(b.pinned) - Number(a.pinned);
+      // 等待最久排序（v2.7.13）：增量合并后本地同口径重排，
+      // waitingSince 为空（非待回复）排最后
+      if (sort === "waiting_longest") {
+        const aw = a.waitingSince, bw = b.waitingSince;
+        if (aw && bw && aw !== bw) return aw < bw ? -1 : 1;
+        if (aw && !bw) return -1;
+        if (!aw && bw) return 1;
+      }
+      return a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : b.id - a.id;
+    })
     .slice(0, 200);
   return { conversations, removedIds: [], sync: res.sync };
 }

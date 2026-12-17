@@ -26,6 +26,14 @@ export const conversations = sqliteTable("conversations", {
   // 当前接待客服接手该会话的时间（迁移 0016）：占用提示与抢接确认里的「已处理多久」
   // 由此算出；接待人变更时更新，接待人清空/会话离开进行中时清空
   handledAt: integer("handled_at", { mode: "timestamp_ms" }),
+  // 分配详情（迁移 0031）：为什么派给当前接待人。assign_reason 为机器
+  // 口径（round_robin/priority/returning_customer/self_accept/transfer/
+  // manual_assign/macro/trigger/takeover/transfer_accept/transfer_reject），
+  // assign_detail 为给客服看的人话说明（候选人数/接待量/排除原因等），
+  // assigned_at 为本次分配时刻。接待人清空时三者一并清空，旧会话为空。
+  assignReason: text("assign_reason").notNull().default(""),
+  assignDetail: text("assign_detail").notNull().default(""),
+  assignedAt: integer("assigned_at", { mode: "timestamp_ms" }),
   unread: integer("unread").notNull().default(0),
   tags: text("tags").notNull().default(""),
   note: text("note").notNull().default(""),
@@ -40,6 +48,9 @@ export const conversations = sqliteTable("conversations", {
   routingGroup: text("routing_group").notNull().default(""),
   // 会员标识：访客接入时传入的会员 ID（询前表单可填），工作台列表/档案展示
   memberId: text("member_id").notNull().default(""),
+  // 访客语言（迁移 0032，v2.8.0）：建会话时归一化的访客窗语言，
+  // 欢迎语/触发器自动回复按此取文案；旧会话默认 zh-CN
+  locale: text("locale").notNull().default("zh-CN"),
   // 演示标记：1=载入演示数据产生，不进统计/客户汇总，可一键清除
   isDemo: integer("is_demo").notNull().default(0),
   // 转人工摘要：访客原问题 / AI 已给答案（没有则「未给出答案」）/ 转接原因 / 转接时间
@@ -68,6 +79,11 @@ export const messages = sqliteTable("messages", {
   // 送达状态：sent=已送达，failed=未送达（failure_reason 写明原因，如内容被拦截）
   deliveryStatus: text("delivery_status", { enum: ["sent", "failed"] }).notNull().default("sent"),
   failureReason: text("failure_reason").notNull().default(""),
+  // 未送达原因分类（迁移 0031）：blocked_content 内容被拦截 /
+  // platform_unavailable 平台不可用 / channel_unconfigured 渠道未配置 /
+  // visitor_unreachable 访客不可达 / network 网络异常 / unknown 未知；
+  // 已送达为空。旧数据为空时读取侧按 failure_reason 文案推导分类。
+  failureCategory: text("failure_category").notNull().default(""),
   // AI 回答依据来源（如「知识库：退款政策」）；未命中知识条目时为空字符串，不编造来源
   sourceRef: text("source_ref").notNull().default(""),
   // 引用回复（迁移 0024）：被引用消息 id + 发送时快照（正文截断/发送方），

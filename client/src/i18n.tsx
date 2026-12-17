@@ -1,9 +1,10 @@
 import { createContext, useContext } from "react";
 
-/* 界面文案包：目前支持中文（zh-CN）与英文（en）两套。
-   工作台与访客端的主要文案从这里取；用户自己填写的内容
-   （品牌名、欢迎语、知识库、话术、对话消息等）不翻译、原样显示。
-   双向翻译（消息互译）尚未开通，界面只留入口并明确标注未开通。 */
+/* 界面文案包：工作台/登录页中文（zh-CN）与英文（en）两套；
+   访客窗另有 8 种语言包（见下方 VISITOR_STRINGS，v2.8.0）。
+   用户自己填写的内容（品牌名、知识库、话术、对话消息等）不机翻；
+   欢迎语等按语言存设置。双向翻译由设置开关+自备 Webhook 控制，
+   未开启/未配置时原文显示并明示状态。 */
 export type Locale = "zh-CN" | "en";
 export const LOCALE_STORAGE_KEY = "juzhong-locale";
 
@@ -56,8 +57,8 @@ const ZH = {
   phraseTeamBadge: "团队",
   phrasePersonalBadge: (owner: string) => `个人 · ${owner || "我"}`,
   language: "语言",
-  translateEntry: "双向翻译（未开通）",
-  translateSoon: "双向翻译尚未开通，敬请期待",
+  translateEntry: "双向翻译",
+  translateSoon: "双向翻译未开启或未配置翻译服务，消息按原文显示（在设置里开启并配置）",
   /* 手机「我的」 */
   online: "在线",
   offline: "离线",
@@ -452,7 +453,7 @@ window.juzhong(jz => {
     ["reset()", "清除访客身份"],
     ["open() / close() / toggle()", "打开 / 关闭 / 切换聊天窗口"],
     ["heartbeatNow()", "立即上报一次访客心跳（平时 SDK 每 12 秒自动上报，用于实时访客监控）"],
-    ["setLocale(locale)", "切换界面语言：zh-CN 中文 / en English，工作台与访客端同步切换并记住选择（其他语言回退中文）；消息双向翻译尚未开通"],
+    ["setLocale(locale)", "切换访客窗语言：zh-CN/en/zh-TW/ja/ko/es/fr/de 共 8 种（其他语言回退中文），工作台与登录页仍中英双语；欢迎语/自动回复按访客语言下发，未配语言回退默认文案；消息双向翻译见设置开关，未开启/未配置时原文显示"],
     ["setColorScheme(scheme)", "浅色 / 深色"],
     ["setRouting(group)", "指定技能组（不能指定具体客服）"],
     ["registerComposerAction(action)", "在输入区注册自定义动作按钮"],
@@ -550,7 +551,7 @@ X-API-Key: <你的密钥>
     "指定具体某位客服：做不到，只能 setRouting 指定技能组。",
     "当前提供：网页接入 snippet（占位 CDN，见第 1 节）、本页内 JS SDK 与对话链接入口（第 2、3 节）、工作台扩展 postMessage（第 4 节）、AI HTTP 工具（第 5 节）。",
     "当前未提供：微信客服接入、APP 原生 SDK、npm 包，请勿按已提供的方式接入；设置中的渠道名称只是对话来源标记，不代表已对接微信 / APP 原生能力。",
-    "消息双向翻译尚未开通，界面只留入口并明确标注未开通。",
+    "消息双向翻译由设置开关控制：开启并配置自备公网 https 翻译 Webhook 后，消息下可点「翻译」真实互译；未开启或未配置时原文显示并明示状态，不编造译文。",
     "微信 / QQ 快捷登录见第 7 节：渠道可在设置中分别开关，未配齐对应开放平台凭证前点击图标会明确提示未配置，不伪造登录成功；真实推送通知当前未提供，系统通知与来访/消息提醒均为应用内提醒。",
   ],
   /* 数据统计页 */
@@ -784,8 +785,8 @@ const EN: Strings = {
   phraseTeamBadge: "Team",
   phrasePersonalBadge: (owner) => `Personal · ${owner || "Me"}`,
   language: "Language",
-  translateEntry: "Two-way translation (not available yet)",
-  translateSoon: "Two-way translation is not available yet",
+  translateEntry: "Translation",
+  translateSoon: "Translation is off or no translation service is configured; messages show in the original language (enable it in Settings)",
   online: "Online",
   offline: "Offline",
   me: "Me",
@@ -1173,7 +1174,7 @@ window.juzhong(jz => {
     ["reset()", "Clear the visitor identity"],
     ["open() / close() / toggle()", "Open / close / toggle the chat window"],
     ["heartbeatNow()", "Report one visitor heartbeat immediately (the SDK otherwise reports automatically every 12 seconds for live visitor monitoring)"],
-    ["setLocale(locale)", "Switch the interface language: zh-CN / en, synced across workbench and visitor side and remembered (other locales fall back to Chinese); two-way message translation is not available yet"],
+    ["setLocale(locale)", "Switch the visitor window language: zh-CN/en/zh-TW/ja/ko/es/fr/de (others fall back to Chinese); workbench and login stay Chinese/English. Welcome and auto-replies follow the visitor language with fallback to the default text; message translation is controlled in Settings and shows the original when off or unconfigured"],
     ["setColorScheme(scheme)", "Light / dark"],
     ["setRouting(group)", "Route to a skill group (not a specific agent)"],
     ["registerComposerAction(action)", "Register a custom action button in the composer"],
@@ -1272,7 +1273,7 @@ X-API-Key: <your key>
     "Routing to one specific agent: not possible — setRouting selects a skill group only.",
     "Currently provided: the web embed snippet (placeholder CDN, section 1), the in-page JS SDK and chat-link entry (sections 2–3), the workspace-extension postMessage (section 4), and AI HTTP tools (section 5).",
     "Not currently provided: WeChat customer-service integration, native app SDKs, and an npm package — do not integrate as if they existed. Channel names in Settings are only conversation-source labels and do not mean WeChat / native app capabilities are connected.",
-    "Two-way message translation is not available yet; the interface only shows an entry point clearly marked as such.",
+    "Message translation is controlled in Settings: enable it and configure your own public HTTPS translation webhook to translate messages; when off or unconfigured, the original text is shown with a clear status.",
     "WeChat / QQ quick sign-in is covered in section 7: each channel can be switched in Settings, and until its open-platform credentials are complete, tapping the icon shows an explicit not-configured notice instead of a fake success. Real push notifications are not currently provided — system notifications and visit/message alerts are in-app only.",
   ],
   statsTitle: "Statistics",
@@ -1478,6 +1479,339 @@ export const LocaleContext = createContext<LocaleContextValue>({
 });
 export function useLocale(): LocaleContextValue {
   return useContext(LocaleContext);
+}
+
+/* ---- 访客窗语言包（v2.8.0 扩容）----
+   工作台/登录页仍中英双语（Locale/STRINGS 不变，登录页未动）；
+   访客窗（嵌入 iframe + 访客端预览聊天窗）扩到 8 种语言。
+   商家自填内容（品牌名/欢迎语/快捷按钮/消息）不机翻：欢迎语等
+   按语言存设置，未配语言回退默认原文。归一化口径与服务端
+   normalizeVisitorLocale 一致，未知语言回退简体中文。 */
+export const VISITOR_LOCALES = ["zh-CN", "en", "zh-TW", "ja", "ko", "es", "fr", "de"] as const;
+export type VisitorLocale = (typeof VISITOR_LOCALES)[number];
+export const VISITOR_LOCALE_LABELS: Record<VisitorLocale, string> = {
+  "zh-CN": "简体中文", en: "English", "zh-TW": "繁體中文", ja: "日本語",
+  ko: "한국어", es: "Español", fr: "Français", de: "Deutsch",
+};
+export const VISITOR_LOCALE_STORAGE_KEY = "juzhong-visitor-locale";
+export function normalizeVisitorLocale(value: string): VisitorLocale {
+  const v = (value || "").trim().toLowerCase().replace(/_/g, "-");
+  if (v.startsWith("zh-tw") || v.startsWith("zh-hk") || v.startsWith("zh-mo") || v.includes("hant")) return "zh-TW";
+  if (v.startsWith("zh")) return "zh-CN";
+  if (v.startsWith("en")) return "en";
+  if (v.startsWith("ja")) return "ja";
+  if (v.startsWith("ko")) return "ko";
+  if (v.startsWith("es")) return "es";
+  if (v.startsWith("fr")) return "fr";
+  if (v.startsWith("de")) return "de";
+  return "zh-CN";
+}
+export function storedVisitorLocale(): VisitorLocale {
+  try {
+    const saved = localStorage.getItem(VISITOR_LOCALE_STORAGE_KEY);
+    if (saved) return normalizeVisitorLocale(saved);
+    const legacy = localStorage.getItem(LOCALE_STORAGE_KEY);
+    if (legacy) return normalizeVisitorLocale(legacy);
+  } catch { /* 存储不可用走浏览器语言 */ }
+  try { return normalizeVisitorLocale(navigator.language || "zh-CN"); }
+  catch { return "zh-CN"; }
+}
+export function saveVisitorLocale(locale: VisitorLocale) {
+  try { localStorage.setItem(VISITOR_LOCALE_STORAGE_KEY, locale); } catch { /* 仅本次 */ }
+}
+/* 按语言文案表取文案：未配该语言回退默认原文（与服务端同口径）。 */
+export function pickLocalized(
+  map: Partial<Record<VisitorLocale, string>> | undefined,
+  locale: VisitorLocale, fallback: string,
+): string {
+  const v = locale === "zh-CN" ? "" : map?.[locale]?.trim();
+  return v || fallback;
+}
+
+export type VisitorStrings = {
+  language: string; chatWindowAria: string; closeChat: string;
+  transferring: string; agentHandling: (a: string) => string; convEnded: string;
+  aiOnlineNamed: (name: string) => string; yourName: string; yourNamePh: string;
+  contactLabel: string; contactPh: string; memberIdLabel: string; memberIdPh: string;
+  channelLabel: string; channels: Record<string, string>; noChannel: string;
+  connecting: string; startChat: string; leaveUs: string;
+  aiReplying: (name: string) => string; rateLabel: string; rateAria: (n: number) => string;
+  rateCommentPh: string; submitRate: string; submitting: string;
+  inputMsgAria: string; inputMsgPh: string; aiReplyingPh: string; send: string;
+  leave: string; endConv: string; newConv: string; leavePh: string; submitLeave: string;
+  loadFail: string; reload: string; loading: string; startFail: string; enterMsg: string;
+  thanksRate: string; leaveTitle: (name: string) => string; leaveSubmitted: string;
+  leaveFail: string; defaultVisitorName: string; agentFallback: string;
+  sendFail: string; opFail: string; voiceCall: string; videoCall: string;
+  offHoursTitle: string; offHoursHint: string;
+  inviteTitle: string; inviteBody: (a: string) => string;
+  inviteAccept: string; inviteDecline: string; inviteIgnore: string;
+  inviteAccepted: string; inviteDeclined: string; inviteIgnored: string; inviteFail: string;
+  translate: string; translateOff: string; translateNotConfigured: string;
+  translateDisabledMsg: string; translateNotConfiguredMsg: string; translateFailedMsg: string;
+  showOriginal: string; translating: string;
+};
+
+const VISITOR_ZH: VisitorStrings = {
+  language: ZH.language, chatWindowAria: ZH.chatWindowAria, closeChat: ZH.closeChat,
+  transferring: ZH.transferring, agentHandling: ZH.agentHandling, convEnded: ZH.convEnded,
+  aiOnlineNamed: ZH.aiOnlineNamed, yourName: ZH.yourName, yourNamePh: ZH.yourNamePh,
+  contactLabel: ZH.contactLabel, contactPh: ZH.contactPh,
+  memberIdLabel: "会员标识（选填）", memberIdPh: "如会员号，客服侧会显示会员标识",
+  channelLabel: ZH.channelLabel, channels: ZH.channels, noChannel: ZH.noChannel,
+  connecting: ZH.connecting, startChat: ZH.startChat, leaveUs: ZH.leaveUs,
+  aiReplying: ZH.aiReplying, rateLabel: ZH.rateLabel, rateAria: ZH.rateAria,
+  rateCommentPh: "一句话评价（选填），如：回复很快，问题解决了", submitRate: "提交评价", submitting: "提交中…",
+  inputMsgAria: ZH.inputMsgAria, inputMsgPh: ZH.inputMsgPh, aiReplyingPh: ZH.aiReplyingPh,
+  send: ZH.send, leave: ZH.leave, endConv: ZH.endConv, newConv: ZH.newConv,
+  leavePh: ZH.leavePh, submitLeave: ZH.submitLeave, loadFail: ZH.loadFail, reload: ZH.reload,
+  loading: ZH.loading, startFail: ZH.startFail, enterMsg: ZH.enterMsg, thanksRate: ZH.thanksRate,
+  leaveTitle: ZH.leaveTitle, leaveSubmitted: ZH.leaveSubmitted, leaveFail: ZH.leaveFail,
+  defaultVisitorName: ZH.defaultVisitorName, agentFallback: ZH.agentFallback,
+  sendFail: ZH.sendFail, opFail: ZH.opFail, voiceCall: "语音通话", videoCall: "视频通话",
+  offHoursTitle: "当前不在工作时间内",
+  offHoursHint: "直接留言即可，系统会自动生成工单，客服会在工作时间处理。",
+  inviteTitle: ZH.vmInviteTitle, inviteBody: ZH.vmInviteBody,
+  inviteAccept: ZH.vmInviteAccept, inviteDecline: ZH.vmInviteDecline, inviteIgnore: ZH.vmInviteIgnore,
+  inviteAccepted: ZH.vmInviteAccepted, inviteDeclined: ZH.vmInviteDeclined,
+  inviteIgnored: ZH.vmInviteIgnored, inviteFail: ZH.vmInviteFail,
+  translate: "翻译", translateOff: "双向翻译（未开启）", translateNotConfigured: "双向翻译（未配置）",
+  translateDisabledMsg: "双向翻译未开启，消息按原文显示",
+  translateNotConfiguredMsg: "双向翻译已开启但未配置翻译服务，消息按原文显示",
+  translateFailedMsg: "翻译失败，消息按原文显示",
+  showOriginal: "原文", translating: "翻译中…",
+};
+const VISITOR_EN: VisitorStrings = {
+  language: EN.language, chatWindowAria: EN.chatWindowAria, closeChat: EN.closeChat,
+  transferring: EN.transferring, agentHandling: EN.agentHandling, convEnded: EN.convEnded,
+  aiOnlineNamed: EN.aiOnlineNamed, yourName: EN.yourName, yourNamePh: EN.yourNamePh,
+  contactLabel: EN.contactLabel, contactPh: EN.contactPh,
+  memberIdLabel: "Member ID (optional)", memberIdPh: "e.g. your member number, shown to agents",
+  channelLabel: EN.channelLabel, channels: EN.channels, noChannel: EN.noChannel,
+  connecting: EN.connecting, startChat: EN.startChat, leaveUs: EN.leaveUs,
+  aiReplying: EN.aiReplying, rateLabel: EN.rateLabel, rateAria: EN.rateAria,
+  rateCommentPh: "One-line review (optional)", submitRate: "Submit rating", submitting: "Submitting…",
+  inputMsgAria: EN.inputMsgAria, inputMsgPh: EN.inputMsgPh, aiReplyingPh: EN.aiReplyingPh,
+  send: EN.send, leave: EN.leave, endConv: EN.endConv, newConv: EN.newConv,
+  leavePh: EN.leavePh, submitLeave: EN.submitLeave, loadFail: EN.loadFail, reload: EN.reload,
+  loading: EN.loading, startFail: EN.startFail, enterMsg: EN.enterMsg, thanksRate: EN.thanksRate,
+  leaveTitle: EN.leaveTitle, leaveSubmitted: EN.leaveSubmitted, leaveFail: EN.leaveFail,
+  defaultVisitorName: EN.defaultVisitorName, agentFallback: EN.agentFallback,
+  sendFail: EN.sendFail, opFail: EN.opFail, voiceCall: "Voice call", videoCall: "Video call",
+  offHoursTitle: "Outside business hours",
+  offHoursHint: "Leave a message and a ticket will be created automatically for business hours.",
+  inviteTitle: EN.vmInviteTitle, inviteBody: EN.vmInviteBody,
+  inviteAccept: EN.vmInviteAccept, inviteDecline: EN.vmInviteDecline, inviteIgnore: EN.vmInviteIgnore,
+  inviteAccepted: EN.vmInviteAccepted, inviteDeclined: EN.vmInviteDeclined,
+  inviteIgnored: EN.vmInviteIgnored, inviteFail: EN.vmInviteFail,
+  translate: "Translate", translateOff: "Translation (off)", translateNotConfigured: "Translation (not configured)",
+  translateDisabledMsg: "Translation is off; messages are shown in the original language",
+  translateNotConfiguredMsg: "Translation is on but no translation service is configured; messages are shown in the original language",
+  translateFailedMsg: "Translation failed; showing the original message",
+  showOriginal: "Original", translating: "Translating…",
+};
+
+export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
+  "zh-CN": VISITOR_ZH,
+  en: VISITOR_EN,
+  "zh-TW": {
+    language: "語言", chatWindowAria: "線上客服聊天視窗", closeChat: "關閉聊天視窗",
+    transferring: "正在為您轉接人工…", agentHandling: (a) => `${a} 正在接待`,
+    convEnded: "對話已結束 · 發訊息可重新開啟", aiOnlineNamed: (n) => `${n} 線上`,
+    yourName: "您的稱呼", yourNamePh: "如：王小明",
+    contactLabel: "聯絡方式（選填，方便回訪）", contactPh: "手機號或電子郵件",
+    memberIdLabel: "會員標識（選填）", memberIdPh: "如會員號，客服側會顯示",
+    channelLabel: "諮詢管道", channels: { "網站": "網站", "公众号": "官方帳號", "小程序": "小程式", "APP": "App", "对话链接": "對話連結" },
+    noChannel: "目前沒有啟用的接入管道，請先在設定中開啟至少一個，或直接留言。",
+    connecting: "正在連接…", startChat: "開始諮詢", leaveUs: "留言給我們",
+    aiReplying: (n) => `${n} 正在回覆…`, rateLabel: "為本次服務評分：", rateAria: (n) => `評分 ${n} 星`,
+    rateCommentPh: "一句話評價（選填）", submitRate: "提交評價", submitting: "提交中…",
+    inputMsgAria: "輸入訊息", inputMsgPh: "輸入訊息，Enter 傳送", aiReplyingPh: "AI 正在回覆…",
+    send: "傳送", leave: "留言", endConv: "結束對話", newConv: "新對話",
+    leavePh: "寫下您的問題和聯絡方式，我們會盡快回覆", submitLeave: "提交留言（生成工單）",
+    loadFail: "客服系統載入失敗，請檢查網路後重試。", reload: "重新載入", loading: "正在載入客服系統…",
+    startFail: "開啟對話失敗", enterMsg: "請輸入訊息內容", thanksRate: "感謝您的評價",
+    leaveTitle: (n) => `訪客留言：${n}`, leaveSubmitted: "留言已提交，我們會盡快回覆", leaveFail: "留言提交失敗",
+    defaultVisitorName: "訪客", agentFallback: "客服", sendFail: "傳送失敗，請重試", opFail: "操作失敗，請重試",
+    voiceCall: "語音通話", videoCall: "視訊通話",
+    offHoursTitle: "目前不在工作時間內", offHoursHint: "直接留言即可，系統會自動生成工單，客服會在工作時間處理。",
+    inviteTitle: "客服邀請您對話", inviteBody: (a) => `${a} 邀請您開始對話，有問題可以直接問`,
+    inviteAccept: "接受", inviteDecline: "拒絕", inviteIgnore: "忽略",
+    inviteAccepted: "已接受邀請，正在為您接通客服", inviteDeclined: "已拒絕邀請",
+    inviteIgnored: "已忽略邀請", inviteFail: "邀請處理失敗，請重試",
+    translate: "翻譯", translateOff: "雙向翻譯（未開啟）", translateNotConfigured: "雙向翻譯（未配置）",
+    translateDisabledMsg: "雙向翻譯未開啟，訊息按原文顯示",
+    translateNotConfiguredMsg: "雙向翻譯已開啟但未配置翻譯服務，訊息按原文顯示",
+    translateFailedMsg: "翻譯失敗，訊息按原文顯示", showOriginal: "原文", translating: "翻譯中…",
+  },
+  ja: {
+    language: "言語", chatWindowAria: "オンラインサポートのチャット", closeChat: "チャットを閉じる",
+    transferring: "担当者におつなぎしています…", agentHandling: (a) => `${a} が対応中です`,
+    convEnded: "会話は終了しました · メッセージで再開できます", aiOnlineNamed: (n) => `${n} オンライン`,
+    yourName: "お名前", yourNamePh: "例：山田太郎",
+    contactLabel: "連絡先（任意）", contactPh: "電話番号またはメール",
+    memberIdLabel: "会員ID（任意）", memberIdPh: "会員番号など（担当者に表示されます）",
+    channelLabel: "相談チャネル", channels: { "网站": "ウェブサイト", "公众号": "公式アカウント", "小程序": "ミニプログラム", "APP": "アプリ", "对话链接": "チャットリンク" },
+    noChannel: "有効なチャネルがありません。設定で1つ以上有効にするか、メッセージを残してください。",
+    connecting: "接続中…", startChat: "相談を始める", leaveUs: "メッセージを残す",
+    aiReplying: (n) => `${n} が返信中…`, rateLabel: "今回の対応を評価：", rateAria: (n) => `${n} 星`,
+    rateCommentPh: "一言レビュー（任意）", submitRate: "評価を送信", submitting: "送信中…",
+    inputMsgAria: "メッセージを入力", inputMsgPh: "メッセージを入力、Enterで送信", aiReplyingPh: "AIが返信中…",
+    send: "送信", leave: "メッセージ", endConv: "会話を終了", newConv: "新しい会話",
+    leavePh: "ご質問と連絡先をご記入ください。できるだけ早く返信します", submitLeave: "送信（チケット作成）",
+    loadFail: "読み込みに失敗しました。接続を確認して再試行してください。", reload: "再読み込み", loading: "読み込み中…",
+    startFail: "会話を開始できませんでした", enterMsg: "メッセージを入力してください", thanksRate: "評価ありがとうございます",
+    leaveTitle: (n) => `訪問者メッセージ：${n}`, leaveSubmitted: "メッセージを受け付けました", leaveFail: "送信に失敗しました",
+    defaultVisitorName: "訪問者", agentFallback: "担当者", sendFail: "送信に失敗しました", opFail: "操作に失敗しました",
+    voiceCall: "音声通話", videoCall: "ビデオ通話",
+    offHoursTitle: "現在は営業時間外です", offHoursHint: "メッセージを残していただければチケットを作成し、営業時間内に対応します。",
+    inviteTitle: "担当者からの招待", inviteBody: (a) => `${a} がチャットに招待しています`,
+    inviteAccept: "受け入れる", inviteDecline: "断る", inviteIgnore: "無視",
+    inviteAccepted: "招待を受け入れました。接続しています", inviteDeclined: "招待を断りました",
+    inviteIgnored: "招待を無視しました", inviteFail: "招待の処理に失敗しました",
+    translate: "翻訳", translateOff: "翻訳（オフ）", translateNotConfigured: "翻訳（未設定）",
+    translateDisabledMsg: "翻訳はオフです。原文で表示します",
+    translateNotConfiguredMsg: "翻訳はオンですが翻訳サービスが未設定のため原文で表示します",
+    translateFailedMsg: "翻訳に失敗しました。原文で表示します", showOriginal: "原文", translating: "翻訳中…",
+  },
+  ko: {
+    language: "언어", chatWindowAria: "온라인 상담 채팅", closeChat: "채팅 닫기",
+    transferring: "상담원에게 연결 중입니다…", agentHandling: (a) => `${a} 님이 상담 중입니다`,
+    convEnded: "대화가 종료되었습니다 · 메시지를 보내면 다시 시작됩니다", aiOnlineNamed: (n) => `${n} 온라인`,
+    yourName: "이름", yourNamePh: "예: 김민준",
+    contactLabel: "연락처(선택)", contactPh: "휴대폰 번호 또는 이메일",
+    memberIdLabel: "회원 ID(선택)", memberIdPh: "회원 번호 등(상담원에게 표시)",
+    channelLabel: "상담 채널", channels: { "网站": "웹사이트", "公众号": "공식 계정", "小程序": "미니 프로그램", "APP": "앱", "对话链接": "채팅 링크" },
+    noChannel: "활성화된 채널이 없습니다. 설정에서 하나 이상 켜거나 메시지를 남겨 주세요.",
+    connecting: "연결 중…", startChat: "상담 시작", leaveUs: "메시지 남기기",
+    aiReplying: (n) => `${n} 님이 답변 중…`, rateLabel: "이번 서비스 평가:", rateAria: (n) => `${n}점`,
+    rateCommentPh: "한 줄 평가(선택)", submitRate: "평가 제출", submitting: "제출 중…",
+    inputMsgAria: "메시지 입력", inputMsgPh: "메시지 입력, Enter 전송", aiReplyingPh: "AI 답변 중…",
+    send: "전송", leave: "메시지", endConv: "대화 종료", newConv: "새 대화",
+    leavePh: "질문과 연락처를 남겨 주세요. 최대한 빨리 답변하겠습니다", submitLeave: "제출(티켓 생성)",
+    loadFail: "불러오기에 실패했습니다. 연결을 확인하고 다시 시도해 주세요.", reload: "다시 불러오기", loading: "불러오는 중…",
+    startFail: "대화를 시작하지 못했습니다", enterMsg: "메시지를 입력해 주세요", thanksRate: "평가해 주셔서 감사합니다",
+    leaveTitle: (n) => `방문자 메시지: ${n}`, leaveSubmitted: "메시지가 접수되었습니다", leaveFail: "제출에 실패했습니다",
+    defaultVisitorName: "방문자", agentFallback: "상담원", sendFail: "전송에 실패했습니다", opFail: "작업에 실패했습니다",
+    voiceCall: "음성 통화", videoCall: "영상 통화",
+    offHoursTitle: "현재 업무 시간이 아닙니다", offHoursHint: "메시지를 남기시면 티켓이 자동 생성되어 업무 시간에 처리됩니다.",
+    inviteTitle: "상담 초대", inviteBody: (a) => `${a} 님이 대화를 초대했습니다`,
+    inviteAccept: "수락", inviteDecline: "거절", inviteIgnore: "무시",
+    inviteAccepted: "초대를 수락했습니다. 연결 중입니다", inviteDeclined: "초대를 거절했습니다",
+    inviteIgnored: "초대를 무시했습니다", inviteFail: "초대 처리에 실패했습니다",
+    translate: "번역", translateOff: "번역(꺼짐)", translateNotConfigured: "번역(미설정)",
+    translateDisabledMsg: "번역이 꺼져 있어 원문으로 표시합니다",
+    translateNotConfiguredMsg: "번역은 켜져 있지만 번역 서비스가 설정되지 않아 원문으로 표시합니다",
+    translateFailedMsg: "번역에 실패해 원문으로 표시합니다", showOriginal: "원문", translating: "번역 중…",
+  },
+  es: {
+    language: "Idioma", chatWindowAria: "Chat de atención en línea", closeChat: "Cerrar el chat",
+    transferring: "Conectando con un agente…", agentHandling: (a) => `${a} le está atendiendo`,
+    convEnded: "Conversación terminada · Envíe un mensaje para reabrirla", aiOnlineNamed: (n) => `${n} en línea`,
+    yourName: "Su nombre", yourNamePh: "Ej.: María García",
+    contactLabel: "Contacto (opcional)", contactPh: "Teléfono o correo electrónico",
+    memberIdLabel: "ID de miembro (opcional)", memberIdPh: "Ej.: su número de miembro",
+    channelLabel: "Canal", channels: { "网站": "Sitio web", "公众号": "Cuenta oficial", "小程序": "Mini programa", "APP": "App", "对话链接": "Enlace de chat" },
+    noChannel: "No hay canales activos. Active al menos uno en ajustes o deje un mensaje.",
+    connecting: "Conectando…", startChat: "Iniciar consulta", leaveUs: "Dejar un mensaje",
+    aiReplying: (n) => `${n} está respondiendo…`, rateLabel: "Valore este servicio:", rateAria: (n) => `${n} estrellas`,
+    rateCommentPh: "Comentario breve (opcional)", submitRate: "Enviar valoración", submitting: "Enviando…",
+    inputMsgAria: "Escribir un mensaje", inputMsgPh: "Escriba un mensaje, Enter para enviar", aiReplyingPh: "La IA está respondiendo…",
+    send: "Enviar", leave: "Mensaje", endConv: "Terminar", newConv: "Nueva conversación",
+    leavePh: "Escriba su pregunta y contacto; responderemos pronto", submitLeave: "Enviar (crear ticket)",
+    loadFail: "No se pudo cargar. Compruebe su conexión e inténtelo de nuevo.", reload: "Recargar", loading: "Cargando…",
+    startFail: "No se pudo iniciar la conversación", enterMsg: "Escriba un mensaje", thanksRate: "Gracias por su valoración",
+    leaveTitle: (n) => `Mensaje del visitante: ${n}`, leaveSubmitted: "Mensaje recibido", leaveFail: "No se pudo enviar",
+    defaultVisitorName: "Visitante", agentFallback: "Agente", sendFail: "No se pudo enviar", opFail: "Algo salió mal, inténtelo de nuevo",
+    voiceCall: "Llamada de voz", videoCall: "Videollamada",
+    offHoursTitle: "Fuera del horario de atención", offHoursHint: "Deje un mensaje y se creará un ticket automáticamente.",
+    inviteTitle: "Invitación a chatear", inviteBody: (a) => `${a} le invita a iniciar una conversación`,
+    inviteAccept: "Aceptar", inviteDecline: "Rechazar", inviteIgnore: "Ignorar",
+    inviteAccepted: "Invitación aceptada, conectando", inviteDeclined: "Invitación rechazada",
+    inviteIgnored: "Invitación ignorada", inviteFail: "No se pudo procesar la invitación",
+    translate: "Traducir", translateOff: "Traducción (desactivada)", translateNotConfigured: "Traducción (sin configurar)",
+    translateDisabledMsg: "La traducción está desactivada; se muestra el texto original",
+    translateNotConfiguredMsg: "La traducción está activada pero no hay servicio configurado; se muestra el texto original",
+    translateFailedMsg: "La traducción falló; se muestra el texto original", showOriginal: "Original", translating: "Traduciendo…",
+  },
+  fr: {
+    language: "Langue", chatWindowAria: "Chat d'assistance en ligne", closeChat: "Fermer le chat",
+    transferring: "Mise en relation avec un conseiller…", agentHandling: (a) => `${a} vous répond`,
+    convEnded: "Conversation terminée · Envoyez un message pour la rouvrir", aiOnlineNamed: (n) => `${n} en ligne`,
+    yourName: "Votre nom", yourNamePh: "Ex. : Marie Dupont",
+    contactLabel: "Contact (facultatif)", contactPh: "Téléphone ou e-mail",
+    memberIdLabel: "ID membre (facultatif)", memberIdPh: "Ex. : votre numéro de membre",
+    channelLabel: "Canal", channels: { "网站": "Site web", "公众号": "Compte officiel", "小程序": "Mini-programme", "APP": "App", "对话链接": "Lien de chat" },
+    noChannel: "Aucun canal actif. Activez-en au moins un dans les réglages ou laissez un message.",
+    connecting: "Connexion…", startChat: "Commencer", leaveUs: "Laisser un message",
+    aiReplying: (n) => `${n} répond…`, rateLabel: "Évaluez ce service :", rateAria: (n) => `${n} étoiles`,
+    rateCommentPh: "Commentaire bref (facultatif)", submitRate: "Envoyer l'évaluation", submitting: "Envoi…",
+    inputMsgAria: "Saisir un message", inputMsgPh: "Saisissez un message, Entrée pour envoyer", aiReplyingPh: "L'IA répond…",
+    send: "Envoyer", leave: "Message", endConv: "Terminer", newConv: "Nouvelle conversation",
+    leavePh: "Écrivez votre question et votre contact, nous répondrons vite", submitLeave: "Envoyer (créer un ticket)",
+    loadFail: "Échec du chargement. Vérifiez votre connexion et réessayez.", reload: "Recharger", loading: "Chargement…",
+    startFail: "Impossible de démarrer la conversation", enterMsg: "Saisissez un message", thanksRate: "Merci pour votre évaluation",
+    leaveTitle: (n) => `Message du visiteur : ${n}`, leaveSubmitted: "Message reçu", leaveFail: "Échec de l'envoi",
+    defaultVisitorName: "Visiteur", agentFallback: "Conseiller", sendFail: "Échec de l'envoi", opFail: "Une erreur est survenue, réessayez",
+    voiceCall: "Appel vocal", videoCall: "Appel vidéo",
+    offHoursTitle: "En dehors des heures d'ouverture", offHoursHint: "Laissez un message, un ticket sera créé automatiquement.",
+    inviteTitle: "Invitation à discuter", inviteBody: (a) => `${a} vous invite à discuter`,
+    inviteAccept: "Accepter", inviteDecline: "Refuser", inviteIgnore: "Ignorer",
+    inviteAccepted: "Invitation acceptée, connexion en cours", inviteDeclined: "Invitation refusée",
+    inviteIgnored: "Invitation ignorée", inviteFail: "Échec du traitement de l'invitation",
+    translate: "Traduire", translateOff: "Traduction (désactivée)", translateNotConfigured: "Traduction (non configurée)",
+    translateDisabledMsg: "La traduction est désactivée ; texte original affiché",
+    translateNotConfiguredMsg: "La traduction est activée mais aucun service n'est configuré ; texte original affiché",
+    translateFailedMsg: "Échec de la traduction ; texte original affiché", showOriginal: "Original", translating: "Traduction…",
+  },
+  de: {
+    language: "Sprache", chatWindowAria: "Online-Support-Chat", closeChat: "Chat schließen",
+    transferring: "Verbindung mit einem Mitarbeiter…", agentHandling: (a) => `${a} betreut Sie`,
+    convEnded: "Gespräch beendet · Nachricht senden zum Wiederöffnen", aiOnlineNamed: (n) => `${n} online`,
+    yourName: "Ihr Name", yourNamePh: "z. B. Anna Müller",
+    contactLabel: "Kontakt (optional)", contactPh: "Telefon oder E-Mail",
+    memberIdLabel: "Mitglieds-ID (optional)", memberIdPh: "z. B. Ihre Mitgliedsnummer",
+    channelLabel: "Kanal", channels: { "网站": "Website", "公众号": "Offizielles Konto", "小程序": "Mini-Programm", "APP": "App", "对话链接": "Chat-Link" },
+    noChannel: "Kein aktiver Kanal. Aktivieren Sie mindestens einen in den Einstellungen oder hinterlassen Sie eine Nachricht.",
+    connecting: "Verbinden…", startChat: "Anfrage starten", leaveUs: "Nachricht hinterlassen",
+    aiReplying: (n) => `${n} antwortet…`, rateLabel: "Diesen Service bewerten:", rateAria: (n) => `${n} Sterne`,
+    rateCommentPh: "Kurze Bewertung (optional)", submitRate: "Bewertung senden", submitting: "Senden…",
+    inputMsgAria: "Nachricht eingeben", inputMsgPh: "Nachricht eingeben, Enter zum Senden", aiReplyingPh: "KI antwortet…",
+    send: "Senden", leave: "Nachricht", endConv: "Beenden", newConv: "Neues Gespräch",
+    leavePh: "Schreiben Sie Ihre Frage und Ihren Kontakt, wir antworten bald", submitLeave: "Senden (Ticket erstellen)",
+    loadFail: "Laden fehlgeschlagen. Bitte Verbindung prüfen und erneut versuchen.", reload: "Neu laden", loading: "Laden…",
+    startFail: "Gespräch konnte nicht gestartet werden", enterMsg: "Bitte Nachricht eingeben", thanksRate: "Vielen Dank für Ihre Bewertung",
+    leaveTitle: (n) => `Besuchernachricht: ${n}`, leaveSubmitted: "Nachricht erhalten", leaveFail: "Senden fehlgeschlagen",
+    defaultVisitorName: "Besucher", agentFallback: "Mitarbeiter", sendFail: "Senden fehlgeschlagen", opFail: "Etwas ist schiefgelaufen, bitte erneut versuchen",
+    voiceCall: "Sprachanruf", videoCall: "Videoanruf",
+    offHoursTitle: "Außerhalb der Geschäftszeiten", offHoursHint: "Hinterlassen Sie eine Nachricht, ein Ticket wird automatisch erstellt.",
+    inviteTitle: "Chat-Einladung", inviteBody: (a) => `${a} lädt Sie zum Chat ein`,
+    inviteAccept: "Annehmen", inviteDecline: "Ablehnen", inviteIgnore: "Ignorieren",
+    inviteAccepted: "Einladung angenommen, Verbindung läuft", inviteDeclined: "Einladung abgelehnt",
+    inviteIgnored: "Einladung ignoriert", inviteFail: "Einladung konnte nicht verarbeitet werden",
+    translate: "Übersetzen", translateOff: "Übersetzung (aus)", translateNotConfigured: "Übersetzung (nicht konfiguriert)",
+    translateDisabledMsg: "Übersetzung ist aus; Originaltext wird angezeigt",
+    translateNotConfiguredMsg: "Übersetzung ist an, aber kein Dienst konfiguriert; Originaltext wird angezeigt",
+    translateFailedMsg: "Übersetzung fehlgeschlagen; Originaltext wird angezeigt", showOriginal: "Original", translating: "Übersetzen…",
+  },
+};
+
+/* 访客窗语言选择（下拉，8 种）：只影响访客窗，不动工作台/登录页。 */
+export function VisitorLanguageSelect({ locale, onChange, dark = false }: {
+  locale: VisitorLocale; onChange: (locale: VisitorLocale) => void; dark?: boolean;
+}) {
+  const vt = VISITOR_STRINGS[locale];
+  return (
+    <select aria-label={vt.language} value={locale}
+      onChange={(e) => onChange(normalizeVisitorLocale(e.target.value))}
+      className={`shrink-0 rounded-full border px-2 py-1 text-xs ${dark
+        ? "border-white/30 bg-white/15 text-white [&>option]:text-black"
+        : "border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"}`}>
+      {VISITOR_LOCALES.map((loc) => (
+        <option key={loc} value={loc}>{VISITOR_LOCALE_LABELS[loc]}</option>
+      ))}
+    </select>
+  );
 }
 
 /* 界面语言切换：中文 / English，与 JS SDK setLocale 共用同一状态并持久化 */

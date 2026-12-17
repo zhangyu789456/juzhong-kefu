@@ -589,7 +589,7 @@ const READ_ONLY = new Set([
   "listCallHistory", "getCallSignals", "getLiveKitToken", "searchAll",
   "listBlocklist", "listInternalNotes", "getLicence",
   // v2.2.0：客户字段/客户管理/工作时间/上下线记录只读
-  "getVisitorConfig", "listCustomerFieldDefs", "getCustomerFieldValues", "listCustomers",
+  "getVisitorConfig", "translateMessage", "listCustomerFieldDefs", "getCustomerFieldValues", "listCustomers",
   "getCustomerProfile", "getWorkHoursStatus", "listPresenceEvents",
 ]);
 const locks = new Map<string, Promise<unknown>>();

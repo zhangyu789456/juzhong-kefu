@@ -31,6 +31,44 @@ function withSyncTransaction<T>(ctx: Ctx, fn: (tx: AppTx) => T): T {
 const channelEnum = z.enum(["网站", "公众号", "小程序", "APP", "对话链接"]);
 const statusEnum = z.enum(["bot", "waiting", "active", "closed", "snoozed"]);
 
+/* 多语言（v2.8.0）：访客窗语言包扩到 8 种，工作台/登录页仍中英双语。
+   访客语言在建会话时归一化落库（conversations.locale，迁移 0032），
+   欢迎语/离线提示/非工作时间提示/触发器自动回复按该语言取文案，
+   未配置的语言回退默认文案（不机翻冒充已配置）。归一化口径与前端
+   client/src/i18n.tsx 的 normalizeVisitorLocale 保持一致。 */
+const visitorLocaleEnum = z.enum(["zh-CN", "en", "zh-TW", "ja", "ko", "es", "fr", "de"]);
+type VisitorLocale = z.infer<typeof visitorLocaleEnum>;
+const VISITOR_LOCALES = visitorLocaleEnum.options;
+function normalizeVisitorLocale(value: string): VisitorLocale {
+  const v = (value || "").trim().toLowerCase().replace(/_/g, "-");
+  if (v.startsWith("zh-tw") || v.startsWith("zh-hk") || v.startsWith("zh-mo") || v.includes("hant")) return "zh-TW";
+  if (v.startsWith("zh")) return "zh-CN";
+  if (v.startsWith("en")) return "en";
+  if (v.startsWith("ja")) return "ja";
+  if (v.startsWith("ko")) return "ko";
+  if (v.startsWith("es")) return "es";
+  if (v.startsWith("fr")) return "fr";
+  if (v.startsWith("de")) return "de";
+  return "zh-CN";
+}
+/* 按语言存的文案表：只存非默认语言（zh-CN 用主字段），空串不存。 */
+const localizedTextSchema = (max: number) =>
+  z.partialRecord(visitorLocaleEnum, z.string().trim().max(max)).default({});
+type LocalizedText = Partial<Record<VisitorLocale, string>>;
+function cleanLocalizedText(map: LocalizedText | undefined): LocalizedText {
+  const out: LocalizedText = {};
+  for (const loc of VISITOR_LOCALES) {
+    if (loc === "zh-CN") continue;
+    const v = map?.[loc]?.trim();
+    if (v) out[loc] = v;
+  }
+  return out;
+}
+function pickLocalizedText(map: LocalizedText | undefined, locale: VisitorLocale, fallback: string): string {
+  const v = locale === "zh-CN" ? "" : map?.[locale]?.trim();
+  return v || fallback;
+}
+
 const httpToolParam = z.object({
   name: z.string().trim().min(1).max(60),
   type: z.enum(["string", "number", "boolean", "array"]),
@@ -58,6 +96,8 @@ const workHoursInnerSchema = z.object({
   enabled: z.boolean().default(false),
   timezone: z.string().trim().min(1).max(60).default("Asia/Shanghai"),
   offHoursMessage: z.string().trim().max(300).default("当前不在工作时间内，您的留言将自动生成工单，我们会在工作时间尽快处理。"),
+  // 非工作时间提示按访客语言存（v2.8.0）：未配语言回退 offHoursMessage
+  offHoursMessageByLocale: localizedTextSchema(300),
   days: z.array(z.object({
     weekday: z.number().int().min(0).max(6),
     enabled: z.boolean(),
@@ -68,9 +108,15 @@ const workHoursInnerSchema = z.object({
 const workHoursSchema = workHoursInnerSchema.default({
   enabled: false, timezone: "Asia/Shanghai",
   offHoursMessage: "当前不在工作时间内，您的留言将自动生成工单，我们会在工作时间尽快处理。",
+  offHoursMessageByLocale: {},
   days: [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({
     weekday, enabled: weekday >= 1 && weekday <= 5, start: "09:00", end: "18:00",
   })),
+});
+
+/* saveSettings 专用：旧客户端保存 workHours 时不带按语言提示，保留原值。 */
+const workHoursSaveSchema = workHoursInnerSchema.extend({
+  offHoursMessageByLocale: z.partialRecord(visitorLocaleEnum, z.string().trim().max(300)).optional(),
 });
 
 /* 网站嵌入悬浮窗（/embed.js 一行接入）：样式/位置/主题色/文案/边距。
@@ -113,6 +159,20 @@ const settingsSchema = z.object({
   brandName: z.string().trim().min(1).max(40),
   welcome: z.string().max(300),
   offlineMessage: z.string().max(300),
+  /* 欢迎语/离线提示按访客语言存（v2.8.0）：主字段即简体中文/默认，
+     表里只存其余语言，访客语言未配时回退主字段原文，不机翻冒充。 */
+  welcomeByLocale: localizedTextSchema(300),
+  offlineByLocale: localizedTextSchema(300),
+  /* 双向翻译开关（v2.8.0）：开启后经管理员自备的公网 https Webhook
+     翻译（POST {text, sourceLocale, targetLocale}，回 {translatedText}，
+     可带 Bearer token）。未开启/开启未配地址时消息一律原文显示并
+     明示状态，不伪造译文。token 只存服务端（加密落库、回读只给
+     has 标记），translationConfigured 为回读推导、保存不作数。 */
+  translationEnabled: z.boolean().default(false),
+  translationWebhookUrl: z.string().trim().max(500).default(""),
+  translationWebhookToken: z.string().max(500).default(""),
+  hasTranslationWebhookToken: z.boolean().default(false),
+  translationConfigured: z.boolean().default(false),
   aiMode: z.enum(["always", "offline", "off"]),
   aiName: z.string().trim().min(1).max(30),
   widgetColor: z.string().max(20),
@@ -159,6 +219,12 @@ const settingsSchema = z.object({
   // 声音提醒：工作台新访客/新消息横幅触发时播放内置提示音（默认开启；
   // 浏览器自动播放限制下需用户先在页面点过一次才出声；不是真实推送通知）
   soundReminder: z.boolean().default(true),
+  // 免打扰（v2.7.13）：客服姓名 -> 免打扰截止 ISO 时间。只静音该客服
+  // 工作台的来访/新消息横幅与提示音，不改变在线状态、不影响自动分配
+  // （忙碌才不派新对话），也不是真实推送（当前未提供）。只能经
+  // setDoNotDisturb 修改本人，saveSettings 一律保留旧值；getSettings
+  // 对非管理员只下发本人一条。
+  dndByAgent: z.record(z.string().max(30), z.string().max(40)).default({}),
   // 头像覆盖：姓名 -> blobs key（上传更换的头像）；avatarUrls 为回读时解析的
   // 可访问地址，不落库。只能经 setAvatar/removeAvatar 修改，saveSettings 保留旧值。
   avatarOverrides: z.record(z.string().max(80), z.string().max(200)).default({}),
@@ -280,6 +346,13 @@ const defaultSettings: Settings = {
   brandName: "聚众客服",
   welcome: "您好，我是智能客服小助手，有什么可以帮您？",
   offlineMessage: "当前客服不在线，您可以留言，我们会尽快回复。",
+  welcomeByLocale: {},
+  offlineByLocale: {},
+  translationEnabled: false,
+  translationWebhookUrl: "",
+  translationWebhookToken: "",
+  hasTranslationWebhookToken: false,
+  translationConfigured: false,
   aiMode: "always",
   aiName: "AI 客服",
   widgetColor: "#2563eb",
@@ -312,6 +385,7 @@ const defaultSettings: Settings = {
   notifyVisit: true,
   notifyMessage: true,
   soundReminder: true,
+  dndByAgent: {},
   avatarOverrides: {},
   avatarUrls: {},
   quickLoginWechatEnabled: true,
@@ -359,6 +433,7 @@ const defaultSettings: Settings = {
   workHours: {
     enabled: false, timezone: "Asia/Shanghai",
     offHoursMessage: "当前不在工作时间内，您的留言将自动生成工单，我们会在工作时间尽快处理。",
+    offHoursMessageByLocale: {},
     days: [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({
       weekday, enabled: weekday >= 1 && weekday <= 5, start: "09:00", end: "18:00",
     })),
@@ -397,7 +472,7 @@ async function loadSettingsRaw(ctx: Ctx): Promise<Settings> {
     /* v2.5.1 密钥加密：落库密文先解密再过 schema（密文长度超字段上限，
        不能直接校验）；旧明文识别后在下方迁移重写为密文。 */
     const secretFields = ["wechatAppSecret", "qqAppKey", "verifySmsToken",
-      "verifyEmailToken", "licenceCode"] as const;
+      "verifyEmailToken", "licenceCode", "translationWebhookToken"] as const;
     let legacyPlaintextSecret = false;
     for (const f of secretFields) {
       const v = raw[f];
@@ -456,6 +531,8 @@ async function loadSettings(ctx: Ctx): Promise<Settings> {
   s.licence = state;
   s.seatLimit = state.seatLimit;
   s.hasLicenceCode = Boolean(s.licenceCode);
+  s.hasTranslationWebhookToken = Boolean(s.translationWebhookToken);
+  s.translationConfigured = Boolean(s.translationWebhookUrl.trim());
   return s;
 }
 function licenceOf(s: Settings): LicenceState { return s.licence; }
@@ -487,7 +564,7 @@ function isValidTimezone(timezone: string): boolean {
   try { new Intl.DateTimeFormat("en-US", { timeZone: timezone }); return true; }
   catch { return false; }
 }
-function workHoursState(s: Settings, now = new Date()): WorkHoursState {
+function workHoursState(s: Settings, now = new Date(), locale: VisitorLocale = "zh-CN"): WorkHoursState {
   const wh = s.workHours;
   const dayOf = (weekday: number) => wh.days.find((d) => d.weekday === weekday);
   const scheduleLabel = wh.days
@@ -527,7 +604,7 @@ function workHoursState(s: Settings, now = new Date()): WorkHoursState {
   }
   return {
     enabled: true, inHours, timezone: tz,
-    message: inHours ? "" : wh.offHoursMessage,
+    message: inHours ? "" : pickLocalizedText(wh.offHoursMessageByLocale, locale, wh.offHoursMessage),
     todayLabel, nextOpenLabel, scheduleLabel,
   };
 }
@@ -570,12 +647,13 @@ async function writeSettingsNow(ctx: Ctx, s: Settings, bumpRevision: boolean) {
   const settingsRevision = bumpRevision ? storedRevision + 1 : storedRevision;
   /* v2.5.1：密钥字段落库前 AES-GCM 加密（secret-core），内存/接口
      仍是明文口径；所有 settings 写路径必须走这里，禁止直写 JSON。 */
-  const data = JSON.stringify({ ...s, settingsRevision, hasWechatSecret: false, hasQqAppKey: false, hasAccountPassword: false, hasVerifySmsToken: false, hasVerifyEmailToken: false, payApiKey: "", hasPayApiKey: false, hasLicenceCode: false,
+  const data = JSON.stringify({ ...s, settingsRevision, hasWechatSecret: false, hasQqAppKey: false, hasAccountPassword: false, hasVerifySmsToken: false, hasVerifyEmailToken: false, hasTranslationWebhookToken: false, translationConfigured: false, payApiKey: "", hasPayApiKey: false, hasLicenceCode: false,
     wechatAppSecret: encryptSecret(s.wechatAppSecret),
     qqAppKey: encryptSecret(s.qqAppKey),
     verifySmsToken: encryptSecret(s.verifySmsToken),
     verifyEmailToken: encryptSecret(s.verifyEmailToken),
     licenceCode: encryptSecret(s.licenceCode),
+    translationWebhookToken: encryptSecret(s.translationWebhookToken),
     httpTools: s.httpTools.map((t) => ({ ...t, authValue: encryptSecret(t.authValue) })),
   });
   if (existing[0]) await db.update(schema.settings).set({ data }).where(eq(schema.settings.id, 1));
@@ -962,17 +1040,40 @@ async function pruneOfflineVisitorsInner(ctx: Ctx, now: number): Promise<void> {
    按 AI 接待模式决定初始状态（always: AI 先接待；offline: 有客服在线
    直接进人工队列；off: 全部人工），直接进人工队列的先记转接原因，
    再由 AI 或系统发欢迎语。返回对话 id 与初始状态。 */
+/* 系统转接/非工作时间尾句的内置文案（v2.8.0 原创）：商家自填文案
+   （欢迎语等）按语言存设置，这里只补系统固定句，未知语言回退中文。 */
+const SYSTEM_TEXT: Record<string, LocalizedText & { "zh-CN": string }> = {
+  transferring: {
+    "zh-CN": "已为您转接人工客服，请稍候。", en: "Connecting you to a human agent, please wait.",
+    "zh-TW": "已為您轉接人工客服，請稍候。", ja: "担当者におつなぎしています。少々お待ちください。",
+    ko: "상담원에게 연결 중입니다. 잠시만 기다려 주세요.", es: "Le estamos conectando con un agente, espere un momento.",
+    fr: "Nous vous mettons en relation avec un conseiller, veuillez patienter.",
+    de: "Wir verbinden Sie mit einem Mitarbeiter, bitte warten Sie einen Moment.",
+  },
+  offHoursTail: {
+    "zh-CN": "您现在留言即可，我们会生成工单跟进。", en: "Leave a message now and we will create a ticket to follow up.",
+    "zh-TW": "您現在留言即可，我們會生成工單跟進。", ja: "今メッセージを残していただければ、チケットを作成して対応します。",
+    ko: "지금 메시지를 남기시면 티켓을 만들어 처리하겠습니다.", es: "Deje un mensaje ahora y crearemos un ticket para darle seguimiento.",
+    fr: "Laissez un message maintenant, nous créerons un ticket pour le suivi.",
+    de: "Hinterlassen Sie jetzt eine Nachricht, wir erstellen ein Ticket zur Nachverfolgung.",
+  },
+};
+function systemText(key: string, locale: VisitorLocale): string {
+  const map = SYSTEM_TEXT[key] as LocalizedText & { "zh-CN": string };
+  return map[locale] || map["zh-CN"];
+}
 async function createVisitorConversation(ctx: Ctx, args: {
   visitorName: string; contact?: string; channel: string; sourcePage?: string;
-  routingGroup?: string; memberId?: string;
+  routingGroup?: string; memberId?: string; locale?: string;
 }): Promise<{ id: number; status: "bot" | "waiting" | "active" | "closed" | "snoozed"; workHours: WorkHoursState }> {
   await assertVisitorNotBlocked(ctx, {
     memberId: args.memberId, contact: args.contact, visitorName: args.visitorName,
   });
   const db = ctx.db<typeof schema>();
   const s = await loadSettings(ctx);
+  const locale = normalizeVisitorLocale(args.locale ?? "");
   const anyOnline = s.agents.some((a) => a.online);
-  const wh = workHoursState(s);
+  const wh = workHoursState(s, new Date(), locale);
   const offHours = wh.enabled && !wh.inHours;
   // always: AI 先接待；offline: 有客服在线直接转人工队列，没人在线才 AI 接待；off: 全部人工
   // 非工作时间：先不进人工队列（bot 占位），访客留言时自动转工单并进等待队列
@@ -985,6 +1086,7 @@ async function createVisitorConversation(ctx: Ctx, args: {
     // 技能组单独存放，不污染客户备注 note
     routingGroup: args.routingGroup ?? "",
     memberId: args.memberId ?? "",
+    locale,
     // 一进来就进人工队列的，先记转接原因；原问题等访客开口后补齐
     ...(status === "waiting" ? {
       handoffAiAnswer: "未给出答案",
@@ -996,10 +1098,12 @@ async function createVisitorConversation(ctx: Ctx, args: {
   if (!id) throw new Error("创建对话失败");
   if (offHours) {
     await addMessage(ctx, id, "system",
-      `${wh.message}${wh.nextOpenLabel ? `下次工作时间：${wh.nextOpenLabel}。` : ""}您现在留言即可，我们会生成工单跟进。`);
+      `${wh.message}${wh.nextOpenLabel && locale === "zh-CN" ? `下次工作时间：${wh.nextOpenLabel}。` : ""}${systemText("offHoursTail", locale)}`);
   } else {
     await addMessage(ctx, id, status === "bot" ? "ai" : "system",
-      s.aiMode === "off" ? s.offlineMessage : status === "waiting" ? "已为您转接人工客服，请稍候。" : s.welcome);
+      s.aiMode === "off" ? pickLocalizedText(s.offlineByLocale, locale, s.offlineMessage)
+        : status === "waiting" ? systemText("transferring", locale)
+        : pickLocalizedText(s.welcomeByLocale, locale, s.welcome));
   }
   // 触发器：新会话创建事件（关键词条件无访客消息可匹配，不会命中）
   const newConv = (await db.select().from(schema.conversations)
@@ -1420,16 +1524,26 @@ const convOut = z.object({
   assignee: z.string(), unread: z.number(), tags: z.string(),
   note: z.string(), satisfaction: z.number().nullable(), satisfactionComment: z.string(),
   pinned: z.boolean(), starred: z.boolean(), sourcePage: z.string(),
-  routingGroup: z.string(), memberId: z.string(), isDemo: z.boolean(), snoozedUntil: z.string().nullable(), handoffQuestion: z.string(), handoffAiAnswer: z.string(),
+  routingGroup: z.string(), memberId: z.string(), isDemo: z.boolean(), snoozedUntil: z.string().nullable(), handoffQuestion: z.string(),
+  // 访客语言（v2.8.0）：建会话时归一化落库，旧会话为 zh-CN
+  locale: visitorLocaleEnum, handoffAiAnswer: z.string(),
   handoffReason: z.string(), handoffAt: z.string().nullable(),
   aiSummary: z.string(), aiSummaryUpdatedAt: z.string().nullable(),
   // 占用：当前接待客服接手时间 + 占用快照（他人占用时前端据此显示提示条/置灰输入框）；
   // 未被占用（等待中/无人接待/占用已过期）时为 null
   handledAt: z.string().nullable(), occupancy: occupancyOut.nullable(),
+  // 分配详情（v2.7.13）：为什么派给当前接待人；未分配/旧会话为空
+  assignReason: z.string(), assignDetail: z.string(), assignedAt: z.string().nullable(),
+  // 待回复与等待时长（v2.7.13）：awaitingReply=最后一封非系统消息是
+  // 访客发的且会话在等待中/接待中；waitingSince 为本轮等待起点
+  // （等待中取转人工时刻与首封未回复访客消息较早者，接待中取首封
+  // 未回复访客消息时刻），waitingSeconds 为服务端现算秒数。
+  awaitingReply: z.boolean(), waitingSince: z.string().nullable(), waitingSeconds: z.number(),
   lastMessage: z.string(), lastMessageSourceRef: z.string(), searchText: z.string(), createdAt: z.string(), updatedAt: z.string(),
 });
 type ConvRow = typeof schema.conversations.$inferSelect;
-function convToOut(r: ConvRow, lastMessage = "", openings: string[] = [], searchText = "", lastMessageSourceRef = "", occupancy: Occupancy | null = null): z.infer<typeof convOut> {
+type AwaitingInfo = { awaitingReply: boolean; waitingSinceMs: number | null };
+function convToOut(r: ConvRow, lastMessage = "", openings: string[] = [], searchText = "", lastMessageSourceRef = "", occupancy: Occupancy | null = null, awaiting: AwaitingInfo = { awaitingReply: false, waitingSinceMs: null }): z.infer<typeof convOut> {
   return {
     id: r.id, visitorName: r.visitorName, contact: r.contact, channel: r.channel,
     status: r.status, priority: r.priority,
@@ -1437,6 +1551,7 @@ function convToOut(r: ConvRow, lastMessage = "", openings: string[] = [], search
     satisfaction: r.satisfaction, satisfactionComment: r.satisfactionComment,
     pinned: r.pinned === 1, starred: r.starred === 1, sourcePage: r.sourcePage,
     routingGroup: r.routingGroup, memberId: r.memberId, isDemo: r.isDemo === 1,
+    locale: normalizeVisitorLocale(r.locale),
     snoozedUntil: r.snoozedUntil ? r.snoozedUntil.toISOString() : null, handoffQuestion: r.handoffQuestion,
     // 存量摘要里若把开场白问候语记成了答案，展示时归一化为「未给出答案」
     handoffAiAnswer: normalizeHandoffAnswer(r.handoffAiAnswer, openings), handoffReason: r.handoffReason,
@@ -1444,6 +1559,13 @@ function convToOut(r: ConvRow, lastMessage = "", openings: string[] = [], search
     aiSummary: r.aiSummary,
     aiSummaryUpdatedAt: r.aiSummaryUpdatedAt ? r.aiSummaryUpdatedAt.toISOString() : null,
     handledAt: r.handledAt ? r.handledAt.toISOString() : null, occupancy,
+    assignReason: r.assignReason, assignDetail: r.assignDetail,
+    assignedAt: r.assignedAt ? r.assignedAt.toISOString() : null,
+    awaitingReply: awaiting.awaitingReply,
+    waitingSince: awaiting.awaitingReply && awaiting.waitingSinceMs != null
+      ? new Date(awaiting.waitingSinceMs).toISOString() : null,
+    waitingSeconds: awaiting.awaitingReply && awaiting.waitingSinceMs != null
+      ? Math.max(0, Math.floor((Date.now() - awaiting.waitingSinceMs) / 1000)) : 0,
     lastMessage, lastMessageSourceRef, searchText,
     createdAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString(),
   };
@@ -1454,6 +1576,11 @@ const msgOut = z.object({
   sender: z.enum(["visitor", "ai", "agent", "system"]), body: z.string(),
   kind: z.enum(["text", "image"]), imageUrl: z.string(),
   deliveryStatus: z.enum(["sent", "failed"]), failureReason: z.string(),
+  // 未送达原因分类（v2.7.13）：已送达为 none；label/hint 给客服看，
+  // retryable 表示原样重发是否有意义（内容被拦截须先改内容）。
+  failureCategory: z.enum(["none", "blocked_content", "platform_unavailable",
+    "channel_unconfigured", "visitor_unreachable", "network", "unknown"]),
+  failureLabel: z.string(), failureHint: z.string(), failureRetryable: z.boolean(),
   sourceRef: z.string(), sensitiveHits: z.string(), createdAt: z.string(),
   quotedMessageId: z.number().nullable(), quotedBody: z.string(), quotedSender: z.string(),
   recalledAt: z.string().nullable(),
@@ -1473,8 +1600,73 @@ const visitorOut = z.object({
   lastInvite: z.object({ status: z.string(), agentName: z.string(), createdAt: z.string() }).nullable(),
 });
 
+/* 未送达原因分类（v2.7.13）：发送时落 failure_category，旧数据为空
+   时按 failure_reason 文案推导。分类只描述已知原因，不编造渠道状态：
+   当前真实失败来源只有模拟失败（内容被拦截/平台账号不可用）与历史
+   文案，其余分类供后续渠道接入时复用同一口径。 */
+const FAILURE_CATEGORY_META = {
+  blocked_content: { label: "内容被拦截", hint: "请修改内容（去掉敏感词/违规表述）后再发送，原样重发仍会被拦截", retryable: false },
+  platform_unavailable: { label: "平台不可用", hint: "渠道平台暂时不可用，稍后点重发即可；持续失败请管理员检查渠道账号", retryable: true },
+  channel_unconfigured: { label: "渠道未配置", hint: "该渠道尚未配置完成，请管理员先在设置里配齐渠道凭证再发送", retryable: false },
+  visitor_unreachable: { label: "访客不可达", hint: "访客当前不在线或已离开，消息未送达；可留言转工单跟进", retryable: true },
+  network: { label: "网络异常", hint: "网络波动导致未送达，检查连接后点重发", retryable: true },
+  unknown: { label: "未知原因", hint: "原因未明，可点重发一次；仍失败请把原文复制后重新发送", retryable: true },
+} as const;
+type FailureCategory = keyof typeof FAILURE_CATEGORY_META;
+function classifyFailure(reason: string, stored = ""): {
+  category: "none" | FailureCategory; label: string; hint: string; retryable: boolean;
+} {
+  if (!reason && !stored) return { category: "none", label: "", hint: "", retryable: false };
+  let category: FailureCategory = "unknown";
+  if (stored in FAILURE_CATEGORY_META) category = stored as FailureCategory;
+  else if (/拦截|敏感|违规|blocked/i.test(reason)) category = "blocked_content";
+  else if (/未配置|未开通|凭证|AppID|AppSecret/i.test(reason)) category = "channel_unconfigured";
+  else if (/平台|账号不可用|渠道.*(失败|异常)/i.test(reason)) category = "platform_unavailable";
+  else if (/访客.*(离线|不在线|离开)|不可达|unreachable/i.test(reason)) category = "visitor_unreachable";
+  else if (/网络|超时|timeout|network/i.test(reason)) category = "network";
+  const meta = FAILURE_CATEGORY_META[category];
+  return { category, label: meta.label, hint: meta.hint, retryable: meta.retryable };
+}
+
+/* 待回复/等待起点批量计算（v2.7.13）：最后一封非系统、未撤回消息
+   是访客发的，且会话在等待中/接待中 = 待回复。等待起点取首封未
+   回复访客消息（最后一封客服/AI 消息之后的访客消息最早一封）；
+   等待中会话再与转人工时刻取较早者（客户从转人工起就在等）。 */
+async function awaitingInfoMap(ctx: Ctx, rows: ConvRow[]): Promise<Map<number, AwaitingInfo>> {
+  const out = new Map<number, AwaitingInfo>();
+  if (!rows.length) return out;
+  const ids = rows.map((r) => r.id);
+  const found = rawDb(ctx).all(sql`
+    SELECT c.id AS cid,
+      (SELECT sender FROM messages WHERE conversation_id = c.id
+        AND sender <> 'system' AND recalled_at IS NULL
+        ORDER BY id DESC LIMIT 1) AS last_sender,
+      (SELECT MIN(created_at) FROM messages WHERE conversation_id = c.id
+        AND sender = 'visitor' AND recalled_at IS NULL
+        AND id > COALESCE((SELECT MAX(id) FROM messages
+          WHERE conversation_id = c.id AND sender IN ('agent', 'ai')
+          AND recalled_at IS NULL), 0)) AS first_unanswered_at
+    FROM conversations c
+    WHERE c.id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})`);
+  const byId = new Map(found.map((r) => [Number(r.cid), r]));
+  for (const r of rows) {
+    const f = byId.get(r.id);
+    const awaitingReply = (r.status === "waiting" || r.status === "active")
+      && f?.last_sender === "visitor";
+    let waitingSinceMs: number | null = null;
+    if (awaitingReply) {
+      const first = f?.first_unanswered_at == null ? null : Number(f.first_unanswered_at);
+      const handoff = r.status === "waiting" && r.handoffAt ? r.handoffAt.getTime() : null;
+      waitingSinceMs = first != null && handoff != null ? Math.min(first, handoff)
+        : first ?? handoff ?? r.createdAt.getTime();
+    }
+    out.set(r.id, { awaitingReply, waitingSinceMs });
+  }
+  return out;
+}
+
 function addMessageTx(tx: AppTx, conversationId: number, sender: "visitor" | "ai" | "agent" | "system", body: string,
-  delivery?: { deliveryStatus: "sent" | "failed"; failureReason: string }, sourceRef = "",
+  delivery?: { deliveryStatus: "sent" | "failed"; failureReason: string; failureCategory?: string }, sourceRef = "",
   image?: { kind: "image"; imageUrl: string }, sensitiveHits = "",
   quote?: { quotedMessageId: number; quotedBody: string; quotedSender: string },
   clientMsgId = ""): number {
@@ -1486,7 +1678,7 @@ function addMessageTx(tx: AppTx, conversationId: number, sender: "visitor" | "ai
   return inserted[0]?.id ?? 0;
 }
 async function addMessage(ctx: Ctx, conversationId: number, sender: "visitor" | "ai" | "agent" | "system", body: string,
-  delivery?: { deliveryStatus: "sent" | "failed"; failureReason: string }, sourceRef = "",
+  delivery?: { deliveryStatus: "sent" | "failed"; failureReason: string; failureCategory?: string }, sourceRef = "",
   image?: { kind: "image"; imageUrl: string }, sensitiveHits = "",
   quote?: { quotedMessageId: number; quotedBody: string; quotedSender: string },
   clientMsgId = "") {
@@ -1863,7 +2055,8 @@ async function offHoursTicket(
 async function buildHandoff(ctx: Ctx, conversationId: number, trigger: string, reason: string, currentAiReply = "") {
   const db = ctx.db<typeof schema>();
   const s = await loadSettings(ctx);
-  const openings = [s.welcome, s.offlineMessage];
+  const openings = [s.welcome, s.offlineMessage,
+    ...Object.values(s.welcomeByLocale), ...Object.values(s.offlineByLocale)];
   const msgs = await db.select().from(schema.messages)
     .where(eq(schema.messages.conversationId, conversationId)).orderBy(asc(schema.messages.id)).limit(500);
   const visitorMsgs = msgs.filter((m) => m.sender === "visitor");
@@ -2545,6 +2738,7 @@ async function releaseStaleForConversation(ctx: Ctx, conv: ConvRow, s: Settings,
      原接待人且仍 active 才释放，没改动直接返回 false。 */
   const changed = await db.update(schema.conversations).set({
     status: "waiting", assignee: "", handledAt: null, snoozedUntil: null, updatedAt: new Date(),
+    ...CLEAR_ASSIGN,
   }).where(and(eq(schema.conversations.id, conv.id),
     eq(schema.conversations.status, "active"),
     eq(schema.conversations.assignee, conv.assignee)))
@@ -3077,6 +3271,26 @@ function assertCanAccept(s: Settings) {
 const CURRENT_VERSION_DATE = "2026-12-17";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
   {
+    version: "2.8.0", date: "2026-12-17",
+    notes: [
+      "访客窗多语言：语言包由中/英扩到 8 种（简体中文/English/繁體中文/日本語/한국어/Español/Français/Deutsch），嵌入访客窗与访客端预览可切换，data-language/setLocale 同步生效，未知语言回退中文；工作台与登录页仍中英双语、登录页未动",
+      "欢迎语/离线提示/非工作时间提示按访客语言存：设置里逐语言填写，建会话时访客语言归一化落库并按语言发欢迎语，未配置的语言回退默认文案原文，不机翻冒充已配置",
+      "触发器自动回复按语言存：每条自动回复可逐语言填文案，按会话访客语言发送，未配回退默认回复；旧规则无按语言文案行为不变",
+      "双向翻译开关：设置里可开启并配置自备公网 https 翻译 Webhook（POST {text, sourceLocale, targetLocale} 回 {translatedText}，token 加密存服务端）；未开启或开启未配置时消息一律原文显示并明示状态，配置后消息下点「翻译」真实调用，失败如实提示不编造译文。微信/QQ/在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "2.7.13", date: "2026-12-17",
+    notes: [
+      "工作台效率包：分配详情（为什么派给他）——自动分配写清策略/候选与排除人数/当前接待量/技能组对口情况，主动接入/转交/手动指派/宏/触发器/抢接/转接接手与回落同样留痕，客户档案栏可查分配依据与时间，旧会话无记录时如实标注",
+      "待回复筛选与等待时长排序：最后一封非系统消息是访客发的等待中/接待中会话可一键筛出，列表可按等待最久排序，每行明示已等待时长（10 分钟起提醒色、30 分钟起警示色）；筛选与排序下推服务端，量大不被窗口截断",
+      "免打扰：每位客服可设 1 小时/到明天上午 9 点/自定义截止（最长 7 天，存服务端跨设备生效），期间静音本人来访/新消息横幅与提示音；不改变在线状态、不影响自动分配，真实推送当前未提供不假装",
+      "账号/授权状态横幅：工作台顶部合并真实授权状态（档位/试用剩余/维护到期/域名不符/授权无效）与账号状态、在线坐席用量，异常红色警示、临期黄色提醒，管理员可直达设置处理，非异常可关闭本次提醒",
+      "未送达原因分类：失败消息按内容被拦截/平台不可用/渠道未配置/访客不可达/网络异常/未知分类展示并给处理建议（改内容再发/稍后重发/先配渠道），旧失败记录按原因文案推导分类",
+      "口径明示：工单列表回总数与截断标记，超 300 张时明示仅显示最近更新 300 张、筛选搜索只在已显示范围内；全文检索 total 改为精确校验命中数并标注是否精确总数/实际返回条数，候选超 300 时明示至少命中数。管理端登录页未动，微信/QQ/在线支付未配置状态不变",
+    ],
+  },
+  {
     version: "2.7.12", date: "2026-12-17",
     notes: [
       "AI 知识闭环：AI 未命中/低置信/知识库为空的访客问题自动汇总为未匹配问题（去重计数、防刷屏、相关对话可查），管理员可新建 FAQ、加为别名问法（每条最多 5 条）、忽略与找回；历史对话可提炼 FAQ 候选，人工审核通过才入知识库，未配置大模型时用本地规则提炼并如实标注，不假装 AI",
@@ -3416,6 +3630,12 @@ async function assertAssignable(ctx: Ctx, assignee: string, conversationId: numb
   if (load >= agent.capacity) throw new Error(`坐席 ${assignee} 接待已满（当前接待 ${load}/${agent.capacity}），不能分配新对话`);
 }
 const FAILURE_REASONS = { blocked: "内容被拦截", platform: "平台账号不可用" } as const;
+/* 分配详情（v2.7.13）：每次接待人变更都写清为什么派给他，工作台
+   档案栏展示；接待人清空时详情一并清空，不留过期说明误导下一位。 */
+function assignPatch(reason: string, detail: string) {
+  return { assignReason: reason, assignDetail: detail.slice(0, 500), assignedAt: new Date() };
+}
+const CLEAR_ASSIGN = { assignReason: "", assignDetail: "", assignedAt: null } as const;
 
 /* ================= 技能组与分级转接 =================
 技能组按问题类型分工（售前/售后/技术/投诉等），管理员维护、全员只读；
@@ -4127,7 +4347,9 @@ z.object({ type: z.literal("source_page"), contains: z.string().trim().min(1).ma
 type TriggerCondition = z.infer<typeof triggerConditionSchema>;
 
 const triggerActionSchema = z.discriminatedUnion("type", [
-z.object({ type: z.literal("auto_reply"), body: z.string().trim().min(1).max(2000)}),
+z.object({ type: z.literal("auto_reply"), body: z.string().trim().min(1).max(2000),
+  // 自动回复按访客语言存（v2.8.0）：body 为默认/中文，未配语言回退 body
+  bodiesByLocale: localizedTextSchema(2000)}),
 z.object({ type: z.literal("add_tags"), tags: z.array(z.string().trim().min(1).max(30)).min(1).max(20)}),
 z.object({ type: z.literal("assign_agent"), agent: z.string().trim().min(1).max(30)}),
 z.object({ type: z.literal("assign_group"), group: z.string().trim().min(1).max(30)}),
@@ -4161,6 +4383,11 @@ events: z.array(triggerEventEnum),
 conditions: z.array(triggerConditionSchema), actions: z.array(triggerActionSchema),
 sortOrder: z.number(), createdAt: z.string(), updatedAt: z.string(),
 });
+/* 保存前清理自动回复的按语言文案：去空串与 zh-CN（主字段即默认）。 */
+function cleanTriggerActions(actions: TriggerAction[]): TriggerAction[] {
+  return actions.map((a) => a.type === "auto_reply"
+    ? { ...a, bodiesByLocale: cleanLocalizedText(a.bodiesByLocale) } : a);
+}
 function triggerRuleToOut(r: TriggerRuleRow): z.infer<typeof triggerRuleOut> {
 const safe = <T,>(raw: string, fallback: T): T => {
 try { return JSON.parse(raw) as T;} catch { return fallback;}
@@ -4275,8 +4502,9 @@ const fresh = (await db.select().from(schema.conversations)
 if (!fresh) throw new Error("对话不存在");
 switch (a.type) {
 case "auto_reply": {
-await addMessage(ctx, fresh.id, "ai", a.body, undefined, `触发器：${ruleName}`);
-return { ok: true, detail: `已自动回复：${a.body.slice(0, 60)}`};
+const replyBody = pickLocalizedText(a.bodiesByLocale, normalizeVisitorLocale(fresh.locale), a.body);
+await addMessage(ctx, fresh.id, "ai", replyBody, undefined, `触发器：${ruleName}`);
+return { ok: true, detail: `已自动回复：${replyBody.slice(0, 60)}`};
 }
 case "add_tags": {
 const merged = [...new Set([...splitConvTags(fresh.tags),...a.tags])];
@@ -4289,6 +4517,7 @@ if (fresh.status === "closed") throw new Error("对话已结束，不能指派")
 await assertAssignable(ctx, a.agent, fresh.id);
 await db.update(schema.conversations).set({
 assignee: a.agent, status: "active", unread: 0, snoozedUntil: null, updatedAt: new Date(),
+...assignPatch("trigger", `触发器「${ruleName}」自动指派给 ${a.agent}`),
 }).where(eq(schema.conversations.id, fresh.id));
 await addMessage(ctx, fresh.id, "system", `客服 ${a.agent} 已接入`);
 return { ok: true, detail: `已指派给 ${a.agent}`};
@@ -4322,7 +4551,7 @@ todo: "", status: "pending",
 }).returning({ id: schema.transferRecords.id});
 await db.update(schema.conversations).set({
 routingGroup: a.group, assignee: "", status: "waiting",
-snoozedUntil: null, updatedAt: new Date(),
+snoozedUntil: null, handledAt: null, updatedAt: new Date(), ...CLEAR_ASSIGN,
 }).where(eq(schema.conversations.id, fresh.id));
 await addMessage(ctx, fresh.id, "system", `已为您转接至${a.group}，请稍候`);
 return { ok: true, detail: `已转组至 ${a.group}（转接记录 ${inserted[0]?.id?? ""} 待接手）`};
@@ -5303,23 +5532,125 @@ export const Actions = {
   /* 嵌入访客窗公开配置：只下发展示字段（品牌/欢迎语/主题色/快捷按钮/
      渠道开关/悬浮样式），不含任何密钥与内部设置，访客 iframe 未登录可读。 */
   getVisitorConfig: defineAction({
-    description: "嵌入访客窗公开配置（品牌、欢迎语、AI 名字、主题色、快捷按钮、渠道开关、悬浮按钮样式），无密钥、未登录可读",
-    request: z.object({}),
+    description: "嵌入访客窗公开配置（品牌、按访客语言的欢迎语/离线提示、AI 名字、主题色、快捷按钮、渠道开关、悬浮按钮样式、翻译开关状态），无密钥、未登录可读；locale 传访客语言时 welcome/offlineMessage 按该语言下发，未配语言回退默认文案",
+    request: z.object({ locale: z.string().max(20).default("") }),
     response: z.object({
       brandName: z.string(), welcome: z.string(), offlineMessage: z.string(),
+      welcomeByLocale: localizedTextSchema(300), offlineByLocale: localizedTextSchema(300),
+      locales: z.array(visitorLocaleEnum),
+      translation: z.object({ enabled: z.boolean(), configured: z.boolean() }),
       aiName: z.string(), widgetColor: z.string(),
       quickButtons: z.array(z.string()),
       channels: z.array(z.object({ name: channelEnum, enabled: z.boolean() })),
       channelId: z.string(), embed: embedInnerSchema,
     }),
-    async handler(ctx) {
+    async handler(ctx, args) {
       const s = await loadSettings(ctx);
+      const locale = normalizeVisitorLocale(args.locale);
       return {
-        brandName: s.brandName, welcome: s.welcome, offlineMessage: s.offlineMessage,
+        brandName: s.brandName,
+        welcome: pickLocalizedText(s.welcomeByLocale, locale, s.welcome),
+        offlineMessage: pickLocalizedText(s.offlineByLocale, locale, s.offlineMessage),
+        welcomeByLocale: cleanLocalizedText(s.welcomeByLocale),
+        offlineByLocale: cleanLocalizedText(s.offlineByLocale),
+        locales: [...VISITOR_LOCALES],
+        translation: { enabled: s.translationEnabled, configured: s.translationConfigured },
         aiName: s.aiName, widgetColor: s.widgetColor,
         quickButtons: s.quickButtons, channels: s.channels,
         channelId: s.channelId, embed: s.embed,
       };
+    },
+  }),
+
+  /* 双向翻译（v2.8.0）：客服会话或本会话访客令牌二选一鉴权，只译本
+     会话内一条文本消息。开关未开/开启未配 Webhook 时如实回
+     disabled/not_configured 且译文为空，界面显示原文并明示状态；
+     配了才真实调用管理员自备的公网 https Webhook（SSRF 防护同
+     AI HTTP 工具：https、公网解析、不跟随重定向、13 秒超时、
+     响应限 64KB），失败回 failed 不编造译文。 */
+  translateMessage: defineAction({
+    description: "翻译本会话一条文本消息到目标语言：翻译开关未开回 disabled、开启未配 Webhook 回 not_configured（译文为空、显示原文），配置后经管理员自备公网 https Webhook 真实翻译，失败回 failed 不编造",
+    request: z.object({
+      sessionToken: sessionTokenField, visitorToken: visitorTokenField,
+      conversationId: z.number().int().positive(),
+      messageId: z.number().int().positive(),
+      targetLocale: z.string().max(20).default("zh-CN"),
+    }),
+    response: z.object({
+      status: z.enum(["disabled", "not_configured", "ok", "failed"]),
+      translatedText: z.string(), targetLocale: visitorLocaleEnum, message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const targetLocale = normalizeVisitorLocale(args.targetLocale);
+      const db = ctx.db<typeof schema>();
+      const conv = (await db.select().from(schema.conversations)
+        .where(eq(schema.conversations.id, args.conversationId)))[0];
+      if (!conv) throw new Error("对话不存在");
+      const authUser = await optionalAuthStrict(ctx, args.sessionToken);
+      if (!authUser) await requireVisitorToken(ctx, args.conversationId, args.visitorToken);
+      const msg = (await db.select().from(schema.messages)
+        .where(and(eq(schema.messages.id, args.messageId),
+          eq(schema.messages.conversationId, args.conversationId))))[0];
+      if (!msg || msg.kind !== "text" || !msg.body.trim() || msg.recalledAt) {
+        throw new Error("这条消息不可翻译");
+      }
+      const s = await loadSettings(ctx);
+      if (!s.translationEnabled) {
+        return { status: "disabled" as const, translatedText: "", targetLocale,
+          message: "双向翻译未开启，消息按原文显示" };
+      }
+      if (!s.translationConfigured) {
+        return { status: "not_configured" as const, translatedText: "", targetLocale,
+          message: "双向翻译已开启但未配置翻译 Webhook，消息按原文显示" };
+      }
+      const sourceLocale = normalizeVisitorLocale(conv.locale);
+      let url: URL;
+      try { url = new URL(s.translationWebhookUrl); } catch {
+        return { status: "failed" as const, translatedText: "", targetLocale,
+          message: "翻译 Webhook 地址不合法，消息按原文显示" };
+      }
+      if (url.protocol !== "https:" || url.username || url.password
+        || isPrivateHostLiteral(url.hostname)) {
+        return { status: "failed" as const, translatedText: "", targetLocale,
+          message: "翻译 Webhook 必须是公网 https 地址，消息按原文显示" };
+      }
+      try { await assertPublicHost(url); } catch {
+        return { status: "failed" as const, translatedText: "", targetLocale,
+          message: "翻译 Webhook 域名解析到内网或无法解析，消息按原文显示" };
+      }
+      try {
+        const res = await fetch(url.toString(), {
+          method: "POST", redirect: "manual",
+          headers: { "Content-Type": "application/json",
+            ...(s.translationWebhookToken
+              ? { Authorization: `Bearer ${s.translationWebhookToken}` } : {}) },
+          body: JSON.stringify({ text: msg.body.slice(0, 4000),
+            sourceLocale, targetLocale,
+            conversationId: args.conversationId, messageId: args.messageId }),
+          signal: AbortSignal.timeout(13000),
+        });
+        if (res.status >= 300 && res.status < 400) {
+          return { status: "failed" as const, translatedText: "", targetLocale,
+            message: "翻译 Webhook 返回重定向，已拒绝跟随，消息按原文显示" };
+        }
+        const buf = await readBodyCapped(res, 64 * 1024);
+        if (!buf || !res.ok) {
+          return { status: "failed" as const, translatedText: "", targetLocale,
+            message: `翻译服务调用失败（HTTP ${res.status}），消息按原文显示` };
+        }
+        const data = JSON.parse(new TextDecoder().decode(buf)) as Record<string, unknown>;
+        const text = typeof data.translatedText === "string" ? data.translatedText.trim() : "";
+        if (!text || text.length > 4000) {
+          return { status: "failed" as const, translatedText: "", targetLocale,
+            message: "翻译服务未返回有效译文（需 JSON {translatedText}），消息按原文显示" };
+        }
+        return { status: "ok" as const, translatedText: text, targetLocale, message: "" };
+      } catch (e) {
+        return { status: "failed" as const, translatedText: "", targetLocale,
+          message: e instanceof Error && e.name === "TimeoutError"
+            ? "翻译服务超过 13 秒超时，消息按原文显示"
+            : "翻译服务调用失败，消息按原文显示" };
+      }
     },
   }),
 
@@ -5348,6 +5679,8 @@ export const Actions = {
           verifySmsUrl: "", verifySmsTemplateId: "", verifySmsSignName: "",
           verifyEmailUrl: "", verifyEmailFrom: "",
           memberLevels: {}, avatarOverrides: {},
+          dndByAgent: s.dndByAgent[authUser.agentName]
+            ? { [authUser.agentName]: s.dndByAgent[authUser.agentName] as string } : {},
           agents: s.agents.map((a) => ({
             ...a, account: a.name === authUser.agentName ? a.account : "",
           })),
@@ -5359,6 +5692,9 @@ export const Actions = {
         qqAppKey: "", hasQqAppKey: Boolean(s.qqAppKey),
         // 验证码发送服务 token 只存服务端，回读只给是否已配置标记
         verifySmsToken: "", hasVerifySmsToken: Boolean(s.verifySmsToken),
+        // 翻译 Webhook token 只存服务端；地址仅管理员可见，普通客服只知是否已配置
+        translationWebhookToken: "", hasTranslationWebhookToken: Boolean(s.translationWebhookToken),
+        ...(isAdmin ? {} : { translationWebhookUrl: "" }),
         verifyEmailToken: "", hasVerifyEmailToken: Boolean(s.verifyEmailToken),
         // 账号安全区展示当前登录账号绑定的手机号/邮箱；密码哈希绝不下发
         accountPhone: authUser.phone, accountEmail: authUser.email,
@@ -5385,9 +5721,15 @@ export const Actions = {
       // workHours/embed/intentAutoTag 可选：旧客户端（桌面/移动）不带
       // 这些字段保存时保留原排班/原悬浮样式（含主动邀请）/原打标开关
       settings: settingsSchema.extend({
-        workHours: workHoursInnerSchema.optional(),
+        workHours: workHoursSaveSchema.optional(),
         embed: embedSaveSchema.optional(),
         intentAutoTag: z.boolean().optional(),
+        // v2.8.0 多语言/翻译：旧客户端不带时保留原值，不被默认清空
+        welcomeByLocale: z.partialRecord(visitorLocaleEnum, z.string().trim().max(300)).optional(),
+        offlineByLocale: z.partialRecord(visitorLocaleEnum, z.string().trim().max(300)).optional(),
+        translationEnabled: z.boolean().optional(),
+        translationWebhookUrl: z.string().trim().max(500).optional(),
+        translationWebhookToken: z.string().max(500).optional(),
         // v2.7.4 乐观并发：新客户端带回读到的修订号，旧客户端不带=兼容放行
         settingsRevision: z.number().int().min(0).optional(),
       }) }),
@@ -5407,7 +5749,17 @@ export const Actions = {
       }
       const merged = {
         ...args.settings,
-        workHours: args.settings.workHours ?? prev.workHours,
+        welcomeByLocale: cleanLocalizedText(args.settings.welcomeByLocale ?? prev.welcomeByLocale),
+        offlineByLocale: cleanLocalizedText(args.settings.offlineByLocale ?? prev.offlineByLocale),
+        translationEnabled: args.settings.translationEnabled ?? prev.translationEnabled,
+        translationWebhookUrl: args.settings.translationWebhookUrl ?? prev.translationWebhookUrl,
+        translationWebhookToken: args.settings.translationWebhookToken || prev.translationWebhookToken || "",
+        hasTranslationWebhookToken: false, translationConfigured: false,
+        workHours: args.settings.workHours ? {
+          ...args.settings.workHours,
+          offHoursMessageByLocale: cleanLocalizedText(
+            args.settings.workHours.offHoursMessageByLocale ?? prev.workHours.offHoursMessageByLocale),
+        } : prev.workHours,
         // embed 整体缺失保留原样式；带了但缺主动邀请字段（旧客户端）
         // 时只补那两个字段的原值，其余按提交值
         embed: args.settings.embed ? {
@@ -5433,6 +5785,7 @@ export const Actions = {
         verifyEmailToken: args.settings.verifyEmailToken || prev.verifyEmailToken || "",
         hasVerifyEmailToken: false,
         avatarOverrides: prev.avatarOverrides,
+        dndByAgent: prev.dndByAgent,
         avatarUrls: {},
         memberLevels: prev.memberLevels,
         lastAssignedAgent: prev.lastAssignedAgent,
@@ -5455,6 +5808,14 @@ export const Actions = {
       const onlineSeats = merged.agents.filter((a) => a.enabled && a.presence !== "offline").length;
       if (onlineSeats > merged.seatLimit) {
         throw new Error(`坐席已满：当前在线 ${onlineSeats} 人，已超过坐席上限 ${merged.seatLimit} 个，请先将不在岗的客服强制离线再上线`);
+      }
+      if (merged.translationWebhookUrl) {
+        let okUrl = false;
+        try {
+          const u = new URL(merged.translationWebhookUrl);
+          okUrl = u.protocol === "https:" && !u.username && !u.password;
+        } catch { okUrl = false; }
+        if (!okUrl) throw new Error("翻译 Webhook 请填写公网 https 地址（或留空表示未配置，消息按原文显示）");
       }
       if (!isValidTimezone(merged.workHours.timezone)) {
         throw new Error("工作时间时区不合法，请填写 IANA 时区名称，如 Asia/Shanghai");
@@ -5938,7 +6299,7 @@ export const Actions = {
   }),
 
   listConversations: defineAction({
-    description: "列出对话（含最后一条消息预览），按最近更新倒序；bucket 可筛 mine 我负责的/waiting 等待中/all 全部/snoozed 已暂停/closed 已关闭，tag 按标签筛选；已暂停到期的会话读取时自动回流等待中。v1.8.0 增量同步：传 sinceUpdatedAt（上次响应的 sync.serverTime）只返回此后变更的对话与移出当前筛选的 removedIds，客户端本地合并；不传或传 0 为全量（旧客户端行为不变）",
+    description: "列出对话（含最后一条消息预览、分配详情、待回复与等待时长），默认按最近更新倒序、sort=waiting_longest 按等待最久在前，awaitingOnly 只看待回复；bucket 可筛 mine 我负责的/waiting 等待中/all 全部/snoozed 已暂停/closed 已关闭，tag 按标签筛选；已暂停到期的会话读取时自动回流等待中。v1.8.0 增量同步：传 sinceUpdatedAt（上次响应的 sync.serverTime）只返回此后变更的对话与移出当前筛选的 removedIds，客户端本地合并；不传或传 0 为全量（旧客户端行为不变）",
     request: z.object({
       sessionToken: sessionTokenField,
       bucket: z.enum(["mine", "waiting", "all", "snoozed", "closed"]).default("all"),
@@ -5947,6 +6308,11 @@ export const Actions = {
       // 增量客户端可关掉 searchText（本地保留旧值拼接），省下每行最多 4000 字
       includeSearchText: z.boolean().default(true),
       starredOnly: z.boolean().default(false),
+      // 待回复筛选（v2.7.13）：最后一封非系统消息是访客发的等待中/
+      // 接待中会话；sort=waiting_longest 按等待时长从长到短（置顶仍
+      // 在前），默认 recent 按最近更新。旧客户端不传行为不变。
+      awaitingOnly: z.boolean().default(false),
+      sort: z.enum(["recent", "waiting_longest"]).default("recent"),
     }),
     response: z.object({
       conversations: z.array(convOut),
@@ -5979,6 +6345,35 @@ export const Actions = {
         fullConds.push(eq(cv.status, args.bucket));
       }
       if (args.starredOnly) fullConds.push(eq(cv.starred, 1));
+      /* v2.7.13 待回复下推 SQL（与 awaitingInfoMap 同口径）：状态
+         等待中/接待中且最后一封非系统未撤回消息是访客发的。 */
+      const awaitingCond = sql`${cv.status} IN ('waiting', 'active')
+        AND (SELECT sender FROM messages WHERE conversation_id = ${cv.id}
+          AND sender <> 'system' AND recalled_at IS NULL
+          ORDER BY id DESC LIMIT 1) = 'visitor'`;
+      if (args.awaitingOnly) fullConds.push(awaitingCond);
+      /* 等待起点表达式（与 awaitingInfoMap 同口径）：首封未回复访客
+         消息时刻，等待中再与转人工时刻取较早者；无未回复消息的
+         会话排最后（NULLS LAST 语义用 CASE 模拟，兼容旧 SQLite）。 */
+      const waitingSinceExpr = sql`CASE
+        WHEN ${cv.status} = 'waiting' AND ${cv.handoffAt} IS NOT NULL
+          AND (${sql`(SELECT MIN(created_at) FROM messages WHERE conversation_id = ${cv.id}
+            AND sender = 'visitor' AND recalled_at IS NULL
+            AND id > COALESCE((SELECT MAX(id) FROM messages
+              WHERE conversation_id = ${cv.id} AND sender IN ('agent', 'ai')
+              AND recalled_at IS NULL), 0))`} IS NULL
+            OR ${cv.handoffAt} < ${sql`(SELECT MIN(created_at) FROM messages WHERE conversation_id = ${cv.id}
+              AND sender = 'visitor' AND recalled_at IS NULL
+              AND id > COALESCE((SELECT MAX(id) FROM messages
+                WHERE conversation_id = ${cv.id} AND sender IN ('agent', 'ai')
+                AND recalled_at IS NULL), 0))`})
+        THEN ${cv.handoffAt}
+        ELSE ${sql`(SELECT MIN(created_at) FROM messages WHERE conversation_id = ${cv.id}
+          AND sender = 'visitor' AND recalled_at IS NULL
+          AND id > COALESCE((SELECT MAX(id) FROM messages
+            WHERE conversation_id = ${cv.id} AND sender IN ('agent', 'ai')
+            AND recalled_at IS NULL), 0))`}
+        END`;
       if (args.tag) {
         fullConds.push(sql`instr(',' || replace(replace(replace(replace(replace(${cv.tags}, '，', ','), '、', ','), ' ', ''), char(9), ','), char(10), ',') || ',', ${`,${args.tag.replace(/\s+/g, "")},`}) > 0`);
       }
@@ -5988,9 +6383,16 @@ export const Actions = {
           .orderBy(desc(schema.conversations.updatedAt)).limit(201)
         : await db.select().from(schema.conversations)
           .where(fullConds.length ? and(...fullConds) : undefined)
-          .orderBy(desc(schema.conversations.updatedAt)).limit(201);
+          .orderBy(...(args.sort === "waiting_longest"
+            ? [desc(cv.pinned), sql`(${waitingSinceExpr}) IS NULL`, asc(waitingSinceExpr), desc(cv.updatedAt)]
+            : [desc(schema.conversations.updatedAt)])).limit(201);
       const truncated = changed.length > 200;
+      // 增量模式靠 removedIds 通知移出筛选，待回复判定要对变更行现算
+      const changedAwaiting = incremental && args.awaitingOnly
+        ? await awaitingInfoMap(ctx, changed) : null;
       const matches = (r: ConvRow) => {
+        if (args.awaitingOnly && changedAwaiting
+          && !changedAwaiting.get(r.id)?.awaitingReply) return false;
         if (args.bucket === "mine" && !(r.assignee === authUser.agentName && r.status !== "closed")) return false;
         if (args.bucket === "waiting" && r.status !== "waiting") return false;
         if (args.bucket === "snoozed" && r.status !== "snoozed") return false;
@@ -6056,9 +6458,20 @@ export const Actions = {
       }
       const s = await loadSettings(ctx);
       const activity = await agentActivityMap(ctx);
+      const awaitingMap = await awaitingInfoMap(ctx, rows);
+      const sortedRows = [...rows].sort((a, b) => {
+        if (b.pinned !== a.pinned) return b.pinned - a.pinned;
+        if (args.sort === "waiting_longest") {
+          const aw = awaitingMap.get(a.id)?.waitingSinceMs ?? null;
+          const bw = awaitingMap.get(b.id)?.waitingSinceMs ?? null;
+          if (aw != null && bw != null && aw !== bw) return aw - bw;
+          if (aw != null && bw == null) return -1;
+          if (aw == null && bw != null) return 1;
+        }
+        return b.updatedAt.getTime() - a.updatedAt.getTime();
+      });
       return {
-        conversations: [...rows].sort((a, b) => (b.pinned - a.pinned)
-          || (b.updatedAt.getTime() - a.updatedAt.getTime())).map((r) => convToOut(r, last.get(r.id) ?? "", [s.welcome, s.offlineMessage], args.includeSearchText ? (searchParts.get(r.id) ?? []).join(" ") : "", lastSource.get(r.id) ?? "", occupancyOf(r, s, activity))),
+        conversations: sortedRows.map((r) => convToOut(r, last.get(r.id) ?? "", [s.welcome, s.offlineMessage, ...Object.values(s.welcomeByLocale), ...Object.values(s.offlineByLocale)], args.includeSearchText ? (searchParts.get(r.id) ?? []).join(" ") : "", lastSource.get(r.id) ?? "", occupancyOf(r, s, activity), awaitingMap.get(r.id))),
         removedIds,
         sync: { serverTime, full: !incremental, truncated },
       };
@@ -6128,12 +6541,16 @@ export const Actions = {
       const pending = visitorMode ? undefined : (await db.select().from(schema.transferRecords)
         .where(and(eq(schema.transferRecords.conversationId, args.id), eq(schema.transferRecords.status, "pending")))
         .orderBy(desc(schema.transferRecords.id)).limit(1))[0];
-      const conv = convToOut(row, lastBody, [s.welcome, s.offlineMessage], "", lastSource,
-        visitorMode ? null : occupancyOf(row, s, activity));
+      const convAwaiting = visitorMode ? undefined
+        : (await awaitingInfoMap(ctx, [row])).get(row.id);
+      const conv = convToOut(row, lastBody, [s.welcome, s.offlineMessage, ...Object.values(s.welcomeByLocale), ...Object.values(s.offlineByLocale)], "", lastSource,
+        visitorMode ? null : occupancyOf(row, s, activity), convAwaiting);
       if (visitorMode) {
         // 访客只看自己的对话：内部备注/标签/转人工摘要/AI 摘要/联系方式不下发
         conv.note = ""; conv.tags = ""; conv.contact = ""; conv.memberId = "";
         conv.handoffQuestion = ""; conv.handoffAiAnswer = ""; conv.handoffReason = "";
+        conv.assignReason = ""; conv.assignDetail = ""; conv.assignedAt = null;
+        conv.awaitingReply = false; conv.waitingSince = null; conv.waitingSeconds = 0;
         conv.handoffAt = null; conv.aiSummary = ""; conv.aiSummaryUpdatedAt = null;
         conv.pinned = false; conv.starred = false;
       }
@@ -6157,6 +6574,10 @@ export const Actions = {
             })()
             : m.imageUrl,
           deliveryStatus: m.deliveryStatus, failureReason: m.failureReason,
+          ...(() => { const f = classifyFailure(
+            m.deliveryStatus === "failed" ? m.failureReason : "", m.failureCategory);
+            return { failureCategory: f.category, failureLabel: f.label,
+              failureHint: f.hint, failureRetryable: f.retryable }; })(),
           sourceRef: visitorMode ? "" : m.sourceRef,
           sensitiveHits: visitorMode ? "" : m.sensitiveHits,
           createdAt: m.createdAt.toISOString(),
@@ -6179,6 +6600,8 @@ export const Actions = {
       sourcePage: z.string().max(200).default(""),
       routingGroup: z.string().max(30).default(""),
       memberId: z.string().trim().max(80).default(""),
+      // 访客语言（v2.8.0）：归一化后落库，欢迎语/自动回复按此语言；不带回退中文
+      locale: z.string().max(20).default(""),
       // 实时访客监控关联：访客端 SDK 的访客标识，带上后监控页显示该访客已发起对话
       monitorVisitorId: z.string().trim().max(80).default(""),
     }),
@@ -6187,6 +6610,7 @@ export const Actions = {
       const { id, workHours } = await createVisitorConversation(ctx, {
         visitorName: args.visitorName, contact: args.contact, channel: args.channel,
         sourcePage: args.sourcePage, routingGroup: args.routingGroup, memberId: args.memberId,
+        locale: args.locale,
       });
       const visitorToken = await issueVisitorToken(ctx, id);
       await linkVisitorSessionConversation(ctx, args.monitorVisitorId, id);
@@ -6344,6 +6768,7 @@ export const Actions = {
       inviteId: z.number().int().positive(),
       visitorId: z.string().trim().min(1).max(80),
       response: z.enum(["accepted", "declined", "ignored"]),
+      locale: z.string().max(20).default(""),
     }),
     response: z.object({ ok: z.boolean(), conversationId: z.number().nullable(), visitorToken: z.string().nullable() }),
     async handler(ctx, args) {
@@ -6371,7 +6796,7 @@ export const Actions = {
         }
         const { id } = await createVisitorConversation(ctx, {
           visitorName: session.visitorName || "访客", channel: "网站",
-          sourcePage: session.currentUrl.slice(0, 200),
+          sourcePage: session.currentUrl.slice(0, 200), locale: args.locale,
         });
         const visitorToken = await issueVisitorToken(ctx, id);
         await db.update(schema.visitorInvites).set({ status: "accepted", conversationId: id, respondedAt: now }).where(eq(schema.visitorInvites.id, invite.id));
@@ -6684,7 +7109,9 @@ export const Actions = {
       quotedMessageId: z.number().int().min(0).default(0),
       clientMessageId: z.string().trim().max(64).default(""),
     }),
-    response: z.object({ ok: z.boolean(), delivered: z.boolean(), failureReason: z.string(), needConfirm: z.boolean(), hits: z.array(z.string()) }),
+    response: z.object({ ok: z.boolean(), delivered: z.boolean(), failureReason: z.string(),
+      failureCategory: z.string(), failureLabel: z.string(), failureHint: z.string(),
+      needConfirm: z.boolean(), hits: z.array(z.string()) }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
@@ -6694,9 +7121,13 @@ export const Actions = {
       // v2.7.4 幂等：同一 clientMessageId 已落库=重试，回原送达结果
       const dupMsg = await findDuplicateMessage(ctx, conv.id, args.clientMessageId, "agent");
       if (dupMsg) {
+        const dupFail = classifyFailure(
+          dupMsg.deliveryStatus === "failed" ? dupMsg.failureReason : "", dupMsg.failureCategory);
         return {
           ok: true, delivered: dupMsg.deliveryStatus === "sent",
-          failureReason: dupMsg.failureReason, needConfirm: false, hits: [],
+          failureReason: dupMsg.failureReason,
+          failureCategory: dupFail.category, failureLabel: dupFail.label, failureHint: dupFail.hint,
+          needConfirm: false, hits: [],
         };
       }
       // 接待身份以登录账号为准，不信任前端传入的 agentName
@@ -6714,13 +7145,16 @@ export const Actions = {
       // 敏感词发送前提醒：命中且未确认时不发送，返回命中词由客服决定改后重发或确认坚持发送
       const agentHits = matchSensitiveWords(await loadSensitiveWords(ctx), args.body);
       if (agentHits.length && !args.confirmSensitive) {
-        return { ok: false, delivered: false, failureReason: "", needConfirm: true, hits: agentHits.map((w) => w.word) };
+        return { ok: false, delivered: false, failureReason: "", failureCategory: "none",
+          failureLabel: "", failureHint: "", needConfirm: true, hits: agentHits.map((w) => w.word) };
       }
       const failureReason = args.simulateFailure === "none" ? "" : FAILURE_REASONS[args.simulateFailure];
+      const failureCategory = args.simulateFailure === "blocked" ? "blocked_content"
+        : args.simulateFailure === "platform" ? "platform_unavailable" : "";
       const quote = await resolveQuote(ctx, conv.id, args.quotedMessageId);
       const sentMsgId = await addMessage(ctx, conv.id, "agent", args.body, failureReason
-        ? { deliveryStatus: "failed", failureReason }
-        : { deliveryStatus: "sent", failureReason: "" },
+        ? { deliveryStatus: "failed", failureReason, failureCategory }
+        : { deliveryStatus: "sent", failureReason: "", failureCategory: "" },
         "", undefined, agentHits.map((w) => w.word).join("、"), quote,
         scopedClientMsgId("agent", args.clientMessageId));
       // 确认坚持发送要记日志（命中词、发送人、时间可追溯）
@@ -6730,6 +7164,7 @@ export const Actions = {
       await db.update(schema.conversations).set({
         status: "active", assignee: conv.assignee || agentName, unread: 0, snoozedUntil: null,
         handledAt: conv.handledAt ?? new Date(), updatedAt: new Date(),
+        ...(freshAccept ? assignPatch("self_accept", `${agentName} 主动回复并接入该会话`) : {}),
       }).where(eq(schema.conversations.id, conv.id));
       // 回复即接入：第一次由无人接待变为有人接待时记一条接入事件（只记事件，不追加消息）
       if (freshAccept) await addConversationEvent(ctx, conv.id, "accept", agentName, "", agentName, `客服 ${agentName} 接入会话`);
@@ -6738,7 +7173,10 @@ export const Actions = {
         .where(eq(schema.tickets.conversationId, conv.id)).limit(20);
       for (const t of linked) await markTicketFirstResponse(ctx, t.id);
       ctx.invalidateQueries();
-      return { ok: true, delivered: !failureReason, failureReason, needConfirm: false, hits: agentHits.map((w) => w.word) };
+      const failInfo = classifyFailure(failureReason, failureCategory);
+      return { ok: true, delivered: !failureReason, failureReason,
+        failureCategory: failInfo.category, failureLabel: failInfo.label, failureHint: failInfo.hint,
+        needConfirm: false, hits: agentHits.map((w) => w.word) };
     },
   }),
 
@@ -6749,7 +7187,8 @@ export const Actions = {
       messageId: z.number().int().positive(),
       simulateFailure: z.enum(["none", "blocked", "platform"]).default("none"),
     }),
-    response: z.object({ ok: z.boolean(), delivered: z.boolean(), failureReason: z.string() }),
+    response: z.object({ ok: z.boolean(), delivered: z.boolean(), failureReason: z.string(),
+      failureCategory: z.string(), failureLabel: z.string(), failureHint: z.string() }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
@@ -6775,12 +7214,16 @@ export const Actions = {
       if (conv) await assertNotOccupiedByOther(ctx, conv, authUser.agentName);
       await touchActivity(ctx, authUser.agentName);
       const failureReason = args.simulateFailure === "none" ? "" : FAILURE_REASONS[args.simulateFailure];
+      const failureCategory = args.simulateFailure === "blocked" ? "blocked_content"
+        : args.simulateFailure === "platform" ? "platform_unavailable" : "";
       await db.update(schema.messages).set(failureReason
-        ? { deliveryStatus: "failed", failureReason }
-        : { deliveryStatus: "sent", failureReason: "" })
+        ? { deliveryStatus: "failed", failureReason, failureCategory }
+        : { deliveryStatus: "sent", failureReason: "", failureCategory: "" })
         .where(eq(schema.messages.id, args.messageId));
       ctx.invalidateQueries();
-      return { ok: true, delivered: !failureReason, failureReason };
+      const failInfo = classifyFailure(failureReason, failureCategory);
+      return { ok: true, delivered: !failureReason, failureReason,
+        failureCategory: failInfo.category, failureLabel: failInfo.label, failureHint: failInfo.hint };
     },
   }),
 
@@ -6788,7 +7231,8 @@ export const Actions = {
     description: "按分配策略自动分配对话：轮流分配按最大接待数比例摊、优先分配按名单顺序；排队开启时接满不派单；回头客可优先派给上次客服",
     request: z.object({
       sessionToken: sessionTokenField, conversationId: z.number().int().positive() }),
-    response: z.object({ assigned: z.string(), message: z.string() }),
+    response: z.object({ assigned: z.string(), message: z.string(),
+      assignReason: z.string(), assignDetail: z.string() }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
@@ -6798,7 +7242,8 @@ export const Actions = {
       // v2.7.11：已结束会话不自动分配（此前会静默复活为接待中）
       if (conv.status === "closed") throw new Error("对话已结束，不能自动分配");
       if (conv.status === "active" && conv.assignee) {
-        return { assigned: conv.assignee, message: `对话已由 ${conv.assignee} 接待` };
+        return { assigned: conv.assignee, message: `对话已由 ${conv.assignee} 接待`,
+          assignReason: conv.assignReason, assignDetail: conv.assignDetail };
       }
       const settings = await loadSettings(ctx);
       assertCanAccept(settings);
@@ -6811,7 +7256,8 @@ export const Actions = {
         candidates = candidates.filter((a) => loadOf(a.name) < a.capacity);
       }
       if (candidates.length === 0) {
-        return { assigned: "", message: settings.queueEnabled
+        return { assigned: "", assignReason: "", assignDetail: "",
+          message: settings.queueEnabled
           ? "暂无可分配坐席（在线客服已接满或无人在线），客户排队等待中"
           : "暂无可分配坐席（无人在线），客户等待中" };
       }
@@ -6834,16 +7280,39 @@ export const Actions = {
         const lastIdx = settings.agents.findIndex((a) => a.name === settings.lastAssignedAgent);
         chosen = tied.find((a) => settings.agents.findIndex((x) => x.name === a.name) > lastIdx) ?? tied[0] as (typeof candidates)[number];
       }
+      /* 分配详情（v2.7.13）：把判定依据写成人话落库——策略、候选
+         与排除人数、被选者当前接待量、技能组是否对口。排除口径：
+         停用/忙碌/离线不派，排队开启时接满也不派。 */
+      const excluded = settings.agents.filter((a) => !candidates.includes(a));
+      const excludedText = excluded.length
+        ? `，另有 ${excluded.length} 人未参与（${excluded.map((a) =>
+            `${a.name}${!a.enabled ? "已停用" : a.presence === "busy" ? "忙碌"
+              : a.presence === "offline" ? "离线" : "接待已满"}`).join("、")}）`
+        : "";
+      const loadText = `当前接待 ${loadOf(chosen.name)}/${chosen.capacity}`;
+      const groupText = conv.routingGroup
+        ? `；会话指定技能组「${conv.routingGroup}」，${chosen.name}${chosen.group === conv.routingGroup ? "属于该组" : `属「${chosen.group || "未分组"}」`}`
+        : chosen.group ? `；所属技能组「${chosen.group}」` : "";
+      const assignReason = returning ? "returning_customer"
+        : settings.assignStrategy === "priority" ? "priority" : "round_robin";
+      const assignDetail = returning
+        ? `回头客优先：上次由 ${chosen.name} 接待且当前在线（${loadText}），候选 ${candidates.length} 人${excludedText}${groupText}`
+        : settings.assignStrategy === "priority"
+          ? `优先分配：按名单顺序，${chosen.name} 是第一位可分配客服（在线，${loadText}），候选 ${candidates.length} 人${excludedText}${groupText}`
+          : `轮流分配：${chosen.name} 当前接待比例最低（${loadText}，${Math.round(loadOf(chosen.name) / chosen.capacity * 100)}%），候选 ${candidates.length} 人${excludedText}${groupText}`;
       await db.update(schema.conversations)
-        .set({ status: "active", assignee: chosen.name, unread: 0, handledAt: new Date(), updatedAt: new Date() })
+        .set({ status: "active", assignee: chosen.name, unread: 0, handledAt: new Date(), updatedAt: new Date(),
+          ...assignPatch(assignReason, assignDetail) })
         .where(eq(schema.conversations.id, conv.id));
       await addMessage(ctx, conv.id, "system", `客服 ${chosen.name} 已接入`);
-      await addConversationEvent(ctx, conv.id, "accept", "系统", "", chosen.name, `客服 ${chosen.name} 接入会话`);
+      await addConversationEvent(ctx, conv.id, "accept", "系统", "", chosen.name,
+        `客服 ${chosen.name} 接入会话（${assignDetail}）`);
       /* v2.7.4：轮流分配指针走最小变更——本动作带 conversationId 只
          占会话锁，与管理员保存设置并行时整包回写会覆盖新设置。 */
       await mutateSettings(ctx, (cur) => ({ ...cur, avatarUrls: {}, lastAssignedAgent: chosen.name }));
       ctx.invalidateQueries();
-      return { assigned: chosen.name, message: `已分配给 ${chosen.name}` };
+      return { assigned: chosen.name, message: `已分配给 ${chosen.name}：${assignDetail}`,
+        assignReason, assignDetail };
     },
   }),
 
@@ -6998,6 +7467,21 @@ export const Actions = {
         && args.assignee !== prev.assignee
         && !(patch.status && patch.status !== "closed")) {
         throw new Error("对话已结束，不能直接改派；请先把会话状态改回等待中重新开启");
+      }
+      /* 分配详情（v2.7.13）：接待人变更写清来源；清空接待人同步
+         清详情。同一人不变不动详情（保留原分配依据）。 */
+      if (patch.assignee !== undefined && patch.assignee !== prev.assignee) {
+        if (!patch.assignee) Object.assign(patch, CLEAR_ASSIGN);
+        else if (args.intent === "accept") {
+          Object.assign(patch, assignPatch("self_accept",
+            `${patch.assignee} 主动接入该会话${prev.assignee ? `（原接待 ${prev.assignee}）` : ""}`));
+        } else if (args.intent === "transfer") {
+          Object.assign(patch, assignPatch("transfer",
+            `由 ${authUser.agentName} 转交给 ${patch.assignee}${prev.assignee && prev.assignee !== authUser.agentName ? `（原接待 ${prev.assignee}）` : ""}`));
+        } else {
+          Object.assign(patch, assignPatch("manual_assign",
+            `由 ${authUser.agentName} 手动指派给 ${patch.assignee}${prev.assignee ? `（原接待 ${prev.assignee}）` : ""}`));
+        }
       }
       // 接手时间维护：变为进行中且有接待人时记接手时刻（换人或首次接手时更新，
       // 同一人继续处理保持原时间）；离开进行中或接待人清空时清零
@@ -7588,11 +8072,11 @@ export const Actions = {
 
   getWorkHoursStatus: defineAction({
     description: "当前工作时间状态（访客端公开读取）：是否启用、现在是否工作时间、非工作时间提示语、今日时段与下次工作时间",
-    request: z.object({ sessionToken: sessionTokenField }),
+    request: z.object({ sessionToken: sessionTokenField, locale: z.string().max(20).default("") }),
     response: z.object({ workHours: workHoursOut }),
-    async handler(ctx) {
+    async handler(ctx, args) {
       const s = await loadSettings(ctx);
-      return { workHours: workHoursState(s) };
+      return { workHours: workHoursState(s, new Date(), normalizeVisitorLocale(args.locale)) };
     },
   }),
 
@@ -7959,6 +8443,7 @@ export const Actions = {
       await db.update(schema.conversations).set({
         ...(args.toGroup ? { routingGroup: args.toGroup } : {}),
         assignee: "", status: "waiting", snoozedUntil: null, handledAt: null, updatedAt: new Date(),
+        ...CLEAR_ASSIGN,
       }).where(eq(schema.conversations.id, conv.id));
       const target = args.toGroup && args.toAgent
         ? `${args.toGroup}（指定客服：${args.toAgent}）`
@@ -8001,6 +8486,8 @@ export const Actions = {
       await db.update(schema.conversations).set({
         assignee: authUser.agentName, status: "active", unread: 0,
         snoozedUntil: null, handledAt: now, updatedAt: now,
+        ...assignPatch("transfer_accept",
+          `${authUser.agentName} 接手了 ${record.fromAgent || "公共池"} 的转接${record.reason ? `（转接原因：${record.reason}）` : ""}`),
       }).where(eq(schema.conversations.id, conv.id));
       await addMessage(ctx, conv.id, "system", `${authUser.agentName} 客服已接手`);
       await touchActivity(ctx, authUser.agentName);
@@ -8042,6 +8529,9 @@ export const Actions = {
         assignee: record.fromAgent,
         status: record.fromAgent ? "active" : "waiting",
         snoozedUntil: null, handledAt: record.fromAgent ? now : null, updatedAt: now,
+        ...(record.fromAgent
+          ? assignPatch("transfer_reject", `转接被拒绝，会话回落原客服 ${record.fromAgent} 继续处理`)
+          : CLEAR_ASSIGN),
       }).where(eq(schema.conversations.id, conv.id));
       await addMessage(ctx, conv.id, "system", record.fromAgent
         ? `对方暂时无法接手，已回落至原客服${record.fromAgent}继续处理，请稍候`
@@ -8077,6 +8567,36 @@ export const Actions = {
       const authUser = await requireAuth(ctx, args.sessionToken);
       await touchActivity(ctx, authUser.agentName);
       return { ok: true };
+    },
+  }),
+
+  setDoNotDisturb: defineAction({
+    description: "设置/取消本人免打扰（v2.7.13）：until 传未来 ISO 时间开启（最长 7 天）、传 null 关闭。免打扰只静音本人工作台的来访/新消息横幅与提示音，不改变在线状态、不影响自动分配，也不是真实推送（当前未提供）；到期自动恢复提醒",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      until: z.string().max(40).nullable(),
+    }),
+    response: z.object({ ok: z.boolean(), dndUntil: z.string().nullable() }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      let untilIso: string | null = null;
+      if (args.until !== null) {
+        const until = new Date(args.until);
+        if (Number.isNaN(until.getTime())) throw new Error("免打扰时间不合法，请重新选择");
+        if (until.getTime() <= Date.now()) throw new Error("免打扰截止时间须在未来，请重新选择");
+        if (until.getTime() > Date.now() + 7 * 86400000) {
+          throw new Error("免打扰最长设置 7 天，请缩短后重试");
+        }
+        untilIso = until.toISOString();
+      }
+      await mutateSettings(ctx, (cur) => {
+        const dndByAgent = { ...cur.dndByAgent };
+        if (untilIso) dndByAgent[authUser.agentName] = untilIso;
+        else delete dndByAgent[authUser.agentName];
+        return { ...cur, avatarUrls: {}, dndByAgent };
+      });
+      ctx.invalidateQueries();
+      return { ok: true, dndUntil: untilIso };
     },
   }),
 
@@ -8135,6 +8655,8 @@ export const Actions = {
       await db.update(schema.conversations).set({
         assignee: authUser.agentName, status: "active", unread: 0,
         snoozedUntil: null, handledAt: now, updatedAt: now,
+        ...assignPatch("takeover",
+          `${authUser.agentName} 抢接了 ${conv.assignee} 的会话${args.reason ? `（原因：${args.reason}）` : "（未填原因）"}`),
       }).where(eq(schema.conversations.id, conv.id));
       await addConversationEvent(ctx, conv.id, "takeover", authUser.agentName, conv.assignee, authUser.agentName, detail);
       await addMessage(ctx, conv.id, "system", `已为您转接至 ${authUser.agentName} 客服`);
@@ -9103,9 +9625,12 @@ export const Actions = {
   }),
 
   listTickets: defineAction({
-    description: "列出全部工单（含负责人、处理记录时间线与演示标记，前端默认隐藏演示工单）",
+    description: "列出工单（按最近更新倒序，最多 300 张；total 为工单总数、truncated 明示是否被 300 上限截断，含负责人、处理记录时间线与演示标记，前端默认隐藏演示工单）",
     request: z.object({ sessionToken: sessionTokenField }),
-    response: z.object({ items: z.array(z.object({
+    response: z.object({
+      total: z.number(), truncated: z.boolean(), limit: z.number(),
+      eventsTruncated: z.boolean(),
+      items: z.array(z.object({
       id: z.number(), title: z.string(), description: z.string(), contact: z.string(),
       priority: z.enum(["低", "普通", "高", "紧急"]),
       status: ticketStatusEnum,
@@ -9123,6 +9648,11 @@ export const Actions = {
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
+      /* v2.7.13 截断明示：此前只回最近 300 张且不说明，工单超
+         300 后旧工单在列表/搜索/计数里无声消失。现回 total 总数
+         与 truncated 标记，前端明示「共 N 张，仅显示最近 300 张」。 */
+      const totalRow = rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM tickets`)[0];
+      const total = Number(totalRow?.c ?? 0);
       const rows = await db.select().from(schema.tickets).orderBy(desc(schema.tickets.updatedAt)).limit(300);
       /* v2.7.10：此前取全表最旧 3000 条事件，事件总量超 3000 后
          新工单的时间线永远空白。只查本页工单、取最近 3000 条再
@@ -9133,13 +9663,19 @@ export const Actions = {
           .where(inArray(schema.ticketEvents.ticketId, ticketIds))
           .orderBy(desc(schema.ticketEvents.id)).limit(3000)).reverse()
         : [];
+      const eventsTotal = ticketIds.length
+        ? Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM ticket_events
+            WHERE ticket_id IN (${sql.join(ticketIds.map((id) => sql`${id}`), sql`, `)})`)[0]?.c ?? 0)
+        : 0;
       const byTicket = new Map<number, typeof events>();
       for (const e of events) {
         const arr = byTicket.get(e.ticketId) ?? [];
         arr.push(e);
         byTicket.set(e.ticketId, arr);
       }
-      return { items: rows.map((r) => ({
+      return { total, truncated: total > rows.length, limit: 300,
+        eventsTruncated: eventsTotal > events.length,
+        items: rows.map((r) => ({
         id: r.id, title: r.title, description: r.description, contact: r.contact,
         priority: r.priority, status: r.status, conversationId: r.conversationId, owner: r.owner, source: r.source, isDemo: r.isDemo === 1,
         sla: ticketSlaState(r),
@@ -9508,6 +10044,8 @@ export const Actions = {
           patch.assignee = conv.assignee || authUser.agentName;
           patch.unread = 0;
           patch.snoozedUntil = null;
+          if (!conv.assignee) Object.assign(patch, assignPatch("macro",
+            `${authUser.agentName} 执行宏「${macro.name}」回复并接入该会话`));
         }
       }
       // 2) 追加标签：与现有标签合并去重
@@ -9523,6 +10061,8 @@ export const Actions = {
       // 3) 指派
       if (macro.assignee) {
         patch.assignee = macro.assignee;
+        if (macro.assignee !== conv.assignee) Object.assign(patch, assignPatch("macro",
+          `${authUser.agentName} 执行宏「${macro.name}」指派给 ${macro.assignee}${conv.assignee ? `（原接待 ${conv.assignee}）` : ""}`));
         applied.push(`已指派给 ${macro.assignee}`);
       }
       // 4) 改状态
@@ -9590,7 +10130,7 @@ export const Actions = {
         name: args.name, enabled: args.enabled ? 1 : 0, matchMode: args.matchMode,
         events: JSON.stringify(args.events),
         conditions: JSON.stringify(args.conditions),
-        actions: JSON.stringify(args.actions),
+        actions: JSON.stringify(cleanTriggerActions(args.actions)),
         sortOrder: (maxRow?.sortOrder ?? -1) + 1,
       }).returning({ id: schema.triggerRules.id });
       ctx.invalidateQueries();
@@ -9614,7 +10154,7 @@ export const Actions = {
         name: args.name, enabled: args.enabled ? 1 : 0, matchMode: args.matchMode,
         events: JSON.stringify(args.events),
         conditions: JSON.stringify(args.conditions),
-        actions: JSON.stringify(args.actions),
+        actions: JSON.stringify(cleanTriggerActions(args.actions)),
         updatedAt: new Date(),
       }).where(eq(schema.triggerRules.id, args.id));
       ctx.invalidateQueries();
@@ -10922,7 +11462,12 @@ export const Actions = {
     }),
     response: z.object({
       keyword: z.string(),
+      // total 口径（v2.7.13）：经原文精确校验的命中数。候选窗口
+      // （相关性前 300）未截断时 total 为精确总数（totalIsExact）；
+      // 截断时 total 只是下限（至少这么多），前端须明示。
       total: z.number(),
+      totalIsExact: z.boolean(),
+      returned: z.number(),
       truncated: z.boolean(),
       items: z.array(z.object({
         kind: z.enum(["message", "ticket", "knowledge"]),
@@ -10940,13 +11485,20 @@ export const Actions = {
       const db = rawDb(ctx);
       const { ftsQuery, segments } = parseSearchQuery(args.keyword);
       if (!ftsQuery || !args.kinds.length) {
-        return { keyword: args.keyword, total: 0, truncated: false, items: [] };
+        return { keyword: args.keyword, total: 0, totalIsExact: true,
+          returned: 0, truncated: false, items: [] };
       }
       // 查询前排空索引队列最新一批，保证刚写入的消息/工单/知识立刻可搜；
       // 历史回填的大积压由运行器后台持续排空，不拖慢本次搜索
       try { drainSearchIndexDb(db, 2000, true); }
       catch { /* 索引维护失败不阻断搜索，仍查已有索引 */ }
       const CANDIDATES = 300;
+      // FTS 候选总数（精确校验前）：判断窗口是否截断用它，不再用
+      // 「取满 300」猜（恰好 300 条时此前误报截断、total 口径含糊）
+      const candidateTotal = Number(db.all(sql`
+        SELECT COUNT(*) AS c FROM search_fts
+        WHERE search_fts MATCH ${ftsQuery}
+          AND kind IN (${sql.join(args.kinds.map((k) => sql`${k}`), sql`, `)})`)[0]?.c ?? 0);
       const candidates = db.all(sql`
         SELECT kind, ref_id, conversation_id,
           bm25(search_fts, 0, 0, 0, 5.0, 1.0) AS rank
@@ -11033,11 +11585,15 @@ export const Actions = {
           createdAt: new Date(Number(row.created_at)).toISOString(),
         });
       }
+      const truncated = candidateTotal > CANDIDATES;
+      const page = items.slice(0, args.limit);
       return {
         keyword: args.keyword,
         total: items.length,
-        truncated: candidates.length >= CANDIDATES,
-        items: items.slice(0, args.limit),
+        totalIsExact: !truncated,
+        returned: page.length,
+        truncated,
+        items: page,
       };
     },
   }),
@@ -11318,6 +11874,7 @@ sendImageMessage: defineAction({
       await db.update(schema.conversations).set({
         status: "active", assignee: conv.assignee || agentName, unread: 0, snoozedUntil: null,
         handledAt: conv.handledAt ?? new Date(), updatedAt: new Date(),
+        ...(freshAccept ? assignPatch("self_accept", `${agentName} 发送图片/表情并接入该会话`) : {}),
       }).where(eq(schema.conversations.id, conv.id));
       if (freshAccept) await addConversationEvent(ctx, conv.id, "accept", agentName, "", agentName, `客服 ${agentName} 接入会话`);
       ctx.invalidateQueries();

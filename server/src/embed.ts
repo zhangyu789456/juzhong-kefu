@@ -10,7 +10,7 @@
  *   data-label="在线客服"  胶囊/图标+文字的文案
  *   data-offset-x / data-offset-y  距边距离 px（0–80）
  *   data-visitor-name / data-member-id / data-contact / data-routing
- *   data-language="zh-CN|en"  data-form="1"（先填表单再开聊，默认点开直聊）
+ *   data-language="zh-CN|en|zh-TW|ja|ko|es|fr|de"  data-form="1"（先填表单再开聊，默认点开直聊）
  *   data-presend="预填消息"  data-auto-open="1"（进页自动展开）
  *   data-hide="1"（不显示悬浮按钮，只留 window.juzhong 命令）
  *   data-proactive-delay="30"  停留主动邀请延迟秒（0=关闭，0–600）
@@ -133,6 +133,28 @@ export function embedScript(defaults: EmbedDefaults): string {
     proactiveDelay: clampDelay(ds.proactiveDelay, DEFAULTS.proactiveDelaySec),
     proactiveText: (ds.proactiveText || DEFAULTS.proactiveText || "您好，有什么可以帮您？").slice(0, 60)
   };
+  /* 多语言（v2.8.0）：悬浮层默认文案随 data-language 本地化；
+     商家自填的 label/proactiveText 原样保留，不覆盖。 */
+  var lang = (function (v) {
+    v = String(v || "").toLowerCase().replace(/_/g, "-");
+    if (v.indexOf("zh-tw") === 0 || v.indexOf("zh-hk") === 0 || v.indexOf("zh-mo") === 0 || v.indexOf("hant") >= 0) return "zh-TW";
+    if (v.indexOf("zh") === 0) return "zh-CN";
+    var two = v.slice(0, 2);
+    return ["en", "ja", "ko", "es", "fr", "de"].indexOf(two) >= 0 ? two : "zh-CN";
+  })(cfg.language);
+  var LANG_TEXT = {
+    "zh-CN": { label: "在线客服", open: "打开在线客服", close: "收起在线客服", collapse: "收起", dismiss: "关闭提示", proactive: "您好，有什么可以帮您？" },
+    en: { label: "Chat", open: "Open live chat", close: "Close live chat", collapse: "Close", dismiss: "Dismiss", proactive: "Hi, how can we help?" },
+    "zh-TW": { label: "線上客服", open: "開啟線上客服", close: "收起線上客服", collapse: "收起", dismiss: "關閉提示", proactive: "您好，有什麼可以幫您？" },
+    ja: { label: "チャット", open: "チャットを開く", close: "チャットを閉じる", collapse: "閉じる", dismiss: "閉じる", proactive: "こんにちは。何かお手伝いできますか？" },
+    ko: { label: "상담", open: "상담 열기", close: "상담 닫기", collapse: "닫기", dismiss: "닫기", proactive: "안녕하세요. 무엇을 도와드릴까요?" },
+    es: { label: "Chat", open: "Abrir chat", close: "Cerrar chat", collapse: "Cerrar", dismiss: "Descartar", proactive: "Hola, ¿en qué podemos ayudarle?" },
+    fr: { label: "Chat", open: "Ouvrir le chat", close: "Fermer le chat", collapse: "Fermer", dismiss: "Ignorer", proactive: "Bonjour, comment pouvons-nous vous aider ?" },
+    de: { label: "Chat", open: "Chat öffnen", close: "Chat schließen", collapse: "Schließen", dismiss: "Schließen", proactive: "Hallo, wie können wir helfen?" }
+  };
+  var lt = LANG_TEXT[lang];
+  if (!ds.label && cfg.label === "在线客服") cfg.label = lt.label;
+  if (!ds.proactiveText && cfg.proactiveText === "您好，有什么可以帮您？") cfg.proactiveText = lt.proactive;
   var left = cfg.position === "bottom-left";
   var side = left ? "left" : "right";
 
@@ -181,7 +203,7 @@ export function embedScript(defaults: EmbedDefaults): string {
   var bubble = document.createElement("div");
   bubble.className = "jz-bubble";
   bubble.setAttribute("role", "button");
-  bubble.innerHTML = "<b></b><span></span><button class='jz-bubble-x' aria-label='关闭提示'>×</button>";
+  bubble.innerHTML = "<b></b><span></span><button class='jz-bubble-x' aria-label='" + lt.dismiss + "'>×</button>";
   root.appendChild(bubble);
 
   var iframe = document.createElement("iframe");
@@ -194,7 +216,7 @@ export function embedScript(defaults: EmbedDefaults): string {
   var launcher = document.createElement("button");
   launcher.type = "button";
   launcher.className = "jz-launcher " + (cfg.style === "pill" ? "jz-pill" : cfg.style === "icon-text" ? "jz-icon-text" : "jz-circle");
-  launcher.setAttribute("aria-label", "打开在线客服");
+  launcher.setAttribute("aria-label", lt.open);
   launcher.setAttribute("aria-expanded", "false");
   if (cfg.hide) launcher.style.display = "none";
   var wrap = document.createElement("span");
@@ -212,8 +234,8 @@ export function embedScript(defaults: EmbedDefaults): string {
   root.appendChild(launcher);
   function paintLauncher(open) {
     iconSpan.innerHTML = open ? closeIcon : chatIcon.split("COLOR").join(cfg.color);
-    if (cfg.style !== "circle") labelSpan.textContent = open ? "收起" : cfg.label;
-    launcher.setAttribute("aria-label", open ? "收起在线客服" : "打开在线客服");
+    if (cfg.style !== "circle") labelSpan.textContent = open ? lt.collapse : cfg.label;
+    launcher.setAttribute("aria-label", open ? lt.close : lt.open);
     launcher.setAttribute("aria-expanded", open ? "true" : "false");
   }
   paintLauncher(false);
