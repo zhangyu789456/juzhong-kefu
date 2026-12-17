@@ -2132,11 +2132,14 @@ function chargeAiQuota(ctx: Ctx, feature: string): { charged: boolean; balanceAf
     return { charged: true, balanceAfter };
   });
 }
-function refundAiQuota(ctx: Ctx, feature: string): void {
+function refundAiQuota(ctx: Ctx, feature: string, charged: boolean): void {
   try {
     withSyncTransaction(ctx, (tx) => {
       const acct = ensureAiQuotaAccountTx(tx);
-      if (acct.mode !== "pack") {
+      /* v2.9.0：退回口径认扣费时是否真扣了余额，不认当前模式——
+         模型调用期间管理员切换模式时，旧实现按新模式退回：自备→
+         额度包会白得 1 条，额度包→自备会丢 1 条已扣余额。 */
+      if (!charged) {
         tx.update(schema.aiQuotaAccount).set({
           totalUsed: sql`max(${schema.aiQuotaAccount.totalUsed} - 1, 0)`,
           updatedAt: new Date(),
@@ -2178,7 +2181,7 @@ async function aiComplete<S extends z.ZodType>(
     }
     return result;
   } catch (e) {
-    refundAiQuota(ctx, feature);
+    refundAiQuota(ctx, feature, charge.charged);
     throw e;
   }
 }
@@ -4065,7 +4068,7 @@ async function reflowExpiredSnoozesInner(ctx: Ctx) {
    （occupancyOut 结构定义在 convOut 之前，见上文。） */
 async function agentActivityMap(ctx: Ctx): Promise<Map<string, number>> {
   const db = ctx.db<typeof schema>();
-  const rows = await db.select().from(schema.agentActivity).limit(500);
+  const rows = await db.select().from(schema.agentActivity); // v2.9.0 去 500 截断：改名累积行超限后活跃判定丢人
   return new Map(rows.map((r) => [r.agentName, r.lastActiveAt.getTime()]));
 }
 async function touchActivity(ctx: Ctx, agentName: string): Promise<void> {
@@ -4675,6 +4678,13 @@ function assertCanAccept(s: Settings) {
 const CURRENT_VERSION_DATE = "2026-12-17";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
   {
+    version: "2.9.0", date: "2026-12-17",
+    notes: [
+      "全面审计+售卖闭环复核：无坐席行账号绕过坐席上限/接待容量无限接待已堵（在线满拒绝、容量默认 5）；AI 额度退回认扣费时口径，调用期间切换自备/额度包模式不再白得或丢失额度；标准/专业版误签 seats=0 不变不限坐席；维护到期授权录入明示停更。",
+      "通话只有被叫方能接听/拒绝，接听/拒绝/结束状态条件更新；无坐席/停用坐席上线明示拒绝不再假报在线；接待量/回头客/首次客户判定改 SQL 精确查询去 2000 条截断；支付状态等三只读动作恢复只读登记。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变。",
+    ],
+  },
+  {
     version: "2.8.9", date: "2026-12-17",
     notes: [
       "APP SDK 文档与离线推送回调接口先行：接入文档（docs/APP-SDK与离线推送.md）写明原生 SDK 包未发布、本系统不直连 APNs/FCM，APP 用现有访客接口接入（channel=APP、memberId 绑定），客服/AI 新消息向管理员自备推送服务发 HMAC 签名回调由其转发；未启用/未配置如实标注不发请求，设置「渠道」可配置并真实测试回调。",
@@ -5079,6 +5089,17 @@ async function hostUpdateConfig(ctx: Ctx, s: Settings) {
 /* 模拟发送失败原因（沙箱验证用）：与真实失败同一落库/展示路径 */
 /* 坐席分配校验：离线/停用/接待已满的坐席不再被分配新对话（转接服务端强制）。
    当前接待量 = 该坐席接待中（active）的真实对话数，上限为坐席 capacity。 */
+/* 当前接待量 SQL 精确计数（v2.9.0：旧实现拉最近 2000 条会话内存
+   过滤，会话超 2000 后接待量被低估、容量上限形同虚设）。 */
+async function activeLoadOf(ctx: Ctx, assignee: string, excludeConversationId: number): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select({ n: sql<number>`count(*)` }).from(schema.conversations)
+    .where(and(eq(schema.conversations.status, "active"),
+      eq(schema.conversations.assignee, assignee),
+      ne(schema.conversations.isDemo, 1),
+      ne(schema.conversations.id, excludeConversationId)));
+  return Number(rows[0]?.n ?? 0);
+}
 async function assertAssignable(ctx: Ctx, assignee: string, conversationId: number, selfAccept = false) {
   const s = await loadSettings(ctx);
   const agent = s.agents.find((a) => a.name === assignee);
@@ -5095,14 +5116,21 @@ async function assertAssignable(ctx: Ctx, assignee: string, conversationId: numb
     const account = accounts.find((a) => a.agentName === assignee) ?? accounts[0];
     if (!account) throw new Error("目标客服不存在");
     if (account.enabled !== 1) throw new Error(`坐席 ${assignee} 已停用，不能分配新对话`);
+    /* v2.9.0 售卖闭环：只有账号、没有坐席名单行的客服此前绕过
+       坐席上限与接待容量无限接待（删坐席行即可超授权人数接待）。
+       无坐席行按未占坐席计：在线坐席已满时拒绝新接待，容量按
+       默认 5 计，与有坐席行同口径。 */
+    const onlineSeats = s.agents.filter((a) => a.enabled && a.presence !== "offline").length;
+    if (onlineSeats >= s.seatLimit) {
+      throw new Error(`坐席已满（在线 ${onlineSeats}/${s.seatLimit}），${assignee} 未在坐席名单中占席，不能分配新对话，请管理员先为其添加坐席或释放坐席`);
+    }
+    const load = await activeLoadOf(ctx, assignee, conversationId);
+    if (load >= 5) throw new Error(`坐席 ${assignee} 接待已满（当前接待 ${load}/5），不能分配新对话`);
     return;
   }
   if (!agent.enabled) throw new Error(`坐席 ${assignee} 已停用，不能分配新对话`);
   if (!selfAccept && agent.presence === "offline") throw new Error(`坐席 ${assignee} 当前离线，不能分配新对话`);
-  const db = ctx.db<typeof schema>();
-  const load = (await db.select({ id: schema.conversations.id, assignee: schema.conversations.assignee, status: schema.conversations.status, isDemo: schema.conversations.isDemo })
-    .from(schema.conversations).limit(2000))
-    .filter((c) => c.isDemo !== 1 && c.status === "active" && c.assignee === assignee && c.id !== conversationId).length;
+  const load = await activeLoadOf(ctx, assignee, conversationId);
   if (load >= agent.capacity) throw new Error(`坐席 ${assignee} 接待已满（当前接待 ${load}/${agent.capacity}），不能分配新对话`);
 }
 const FAILURE_REASONS = { blocked: "内容被拦截", platform: "平台账号不可用" } as const;
@@ -5929,12 +5957,16 @@ isFirstTime?: boolean;
 async function isFirstTimeCustomer(ctx: Ctx, conv: ConvRow): Promise<boolean> {
 const db = ctx.db<typeof schema>();
 const key = conv.contact.trim();
-const rows = await db.select({
-id: schema.conversations.id, contact: schema.conversations.contact,
-visitorName: schema.conversations.visitorName, channel: schema.conversations.channel,
-}).from(schema.conversations).limit(2000);
-return!rows.some((r) => r.id < conv.id
-&& (key? r.contact === key: (r.visitorName === conv.visitorName && r.channel === conv.channel)));
+/* v2.9.0：定向 SQL 查更早会话（旧实现拉 2000 条内存比对，会话
+   超 2000 后老客户被误判首次，触发器 customer_type 条件失真）。 */
+const rows = await db.select({ id: schema.conversations.id })
+.from(schema.conversations)
+.where(and(lt(schema.conversations.id, conv.id),
+  key ? eq(schema.conversations.contact, key)
+    : and(eq(schema.conversations.visitorName, conv.visitorName),
+      eq(schema.conversations.channel, conv.channel))))
+.limit(1);
+return rows.length === 0;
 }
 
 async function evalTriggerCondition(ctx: Ctx, conv: ConvRow, c: TriggerCondition, tctx: TriggerContext): Promise<boolean> {
@@ -6751,6 +6783,14 @@ export const Actions = {
       const account = await requireAuth(ctx, args.sessionToken);
       const s = await loadSettings(ctx);
       const seat = s.agents.find((a) => a.name === account.agentName);
+      /* v2.9.0：无坐席行/坐席已停用时旧实现静默无操作却回 ok 在线，
+         客服以为已上线实际永不被派单。明示拒绝，管理员补坐席/启用。 */
+      if (args.presence !== "offline" && !seat) {
+        throw new Error("你尚未被加入坐席名单，无法上线接待，请联系管理员在设置中添加坐席");
+      }
+      if (args.presence !== "offline" && seat && !seat.enabled) {
+        throw new Error("你的坐席已被停用，无法上线接待，请联系管理员启用");
+      }
       if (args.presence !== "offline" && seat && seat.presence === "offline") {
         const onlineSeats = s.agents.filter((a) => a.enabled && a.presence !== "offline").length;
         if (onlineSeats >= s.seatLimit) {
@@ -7600,7 +7640,9 @@ export const Actions = {
       ctx.invalidateQueries();
       return {
         ok: true,
-        message: `授权已生效：${state.tierLabel}，坐席${state.seatsUnlimited ? "不限" : state.seatLimit + " 个"}，维护期至 ${state.maintenanceUntil.slice(0, 10)}`,
+        message: state.status === "maintenance_expired"
+          ? `授权已录入：${state.tierLabel}档位与坐席${state.seatsUnlimited ? "不限" : state.seatLimit + " 个"}生效，但维护期已于 ${state.maintenanceUntil.slice(0, 10)} 到期，在线更新停止，续维护后恢复`
+          : `授权已生效：${state.tierLabel}，坐席${state.seatsUnlimited ? "不限" : state.seatLimit + " 个"}，维护期至 ${state.maintenanceUntil.slice(0, 10)}`,
         licence: state,
       };
     },
@@ -9330,9 +9372,17 @@ export const Actions = {
       }
       const settings = await loadSettings(ctx);
       assertCanAccept(settings);
-      const all = await db.select().from(schema.conversations).limit(2000);
-      const loadOf = (name: string) => all.filter((c) =>
-        c.isDemo !== 1 && c.status === "active" && c.assignee === name && c.id !== conv.id).length;
+      /* v2.9.0：接待量 SQL 分组精确计数（旧实现拉 2000 条会话内存
+         过滤，超限后容量/轮流比例全失真、接满仍派单）。 */
+      const loadRows = await db.select({
+        assignee: schema.conversations.assignee, n: sql<number>`count(*)`,
+      }).from(schema.conversations)
+        .where(and(eq(schema.conversations.status, "active"),
+          ne(schema.conversations.isDemo, 1),
+          ne(schema.conversations.id, conv.id)))
+        .groupBy(schema.conversations.assignee);
+      const loadMap = new Map(loadRows.map((r) => [r.assignee, Number(r.n)]));
+      const loadOf = (name: string) => loadMap.get(name) ?? 0;
       // 可分配：已启用且在线；忙碌/离线/停用不派新对话
       let candidates = settings.agents.filter((a) => a.enabled && a.presence === "online");
       if (settings.queueEnabled) {
@@ -9347,8 +9397,13 @@ export const Actions = {
       let chosen = candidates[0] as (typeof candidates)[number];
       // 回头客优先派给上次接待的客服，他不在可分配名单则照常派给别人
       const lastAgent = settings.returningCustomerFirst
-        ? all.filter((c) => c.id !== conv.id && c.visitorName === conv.visitorName && c.assignee)
-            .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime())[0]?.assignee
+        ? (await db.select({ assignee: schema.conversations.assignee })
+            .from(schema.conversations)
+            .where(and(ne(schema.conversations.id, conv.id),
+              eq(schema.conversations.visitorName, conv.visitorName),
+              ne(schema.conversations.assignee, "")))
+            .orderBy(desc(schema.conversations.updatedAt), desc(schema.conversations.id))
+            .limit(1))[0]?.assignee
         : undefined;
       const returning = lastAgent ? candidates.find((a) => a.name === lastAgent) : undefined;
       if (returning) {
@@ -14921,15 +14976,20 @@ sessionId: z.number().int().positive(),
 response: z.object({ call: callOut}),
 async handler(ctx, args) {
 const call = await getCallRow(ctx, args.sessionId);
-await authorizeCallAccess(ctx, call, args.sessionToken, args.visitorToken);
+const party = await authorizeCallAccess(ctx, call, args.sessionToken, args.visitorToken);
 if (call.status === "accepted") return { call: callToOut(call)};
 if (call.status!== "ringing") throw new Error("通话状态已变化，无法接听");
+/* v2.9.0：只有被叫方能接听——旧实现发起方也能接听自己的通话，
+   响铃即变进行中、时长与记录全失真。 */
+if (party === call.callerRole) throw new Error("发起方不能接听自己的通话，请等待对方接听");
 const db = ctx.db<typeof schema>();
 const updated = await db.update(schema.callSessions)
 .set({ status: "accepted", startedAt: new Date()})
-.where(eq(schema.callSessions.id, args.sessionId)).returning();
+.where(and(eq(schema.callSessions.id, args.sessionId),
+  eq(schema.callSessions.status, "ringing"))).returning();
+if (!updated[0]) throw new Error("通话状态已变化，无法接听");
 ctx.invalidateQueries();
-return { call: callToOut(updated[0]?? call)};
+return { call: callToOut(updated[0])};
 },
 }),
 
@@ -14943,16 +15003,20 @@ sessionId: z.number().int().positive(),
 response: z.object({ call: callOut}),
 async handler(ctx, args) {
 const call = await getCallRow(ctx, args.sessionId);
-await authorizeCallAccess(ctx, call, args.sessionToken, args.visitorToken);
+const party = await authorizeCallAccess(ctx, call, args.sessionToken, args.visitorToken);
 if (call.status === "rejected") return { call: callToOut(call)};
 if (call.status!== "ringing") throw new Error("通话状态已变化，无法拒绝");
+/* v2.9.0：只有被叫方能拒绝；发起方取消响铃走 endCall（记未接通）。 */
+if (party === call.callerRole) throw new Error("发起方不能拒绝自己的通话，取消请挂断");
 const db = ctx.db<typeof schema>();
 const updated = await db.update(schema.callSessions)
 .set({ status: "rejected", endedAt: new Date(), durationSeconds: 0})
-.where(eq(schema.callSessions.id, args.sessionId)).returning();
+.where(and(eq(schema.callSessions.id, args.sessionId),
+  eq(schema.callSessions.status, "ringing"))).returning();
+if (!updated[0]) throw new Error("通话状态已变化，无法拒绝");
 await addMessage(ctx, call.conversationId, "system", "对方未接听");
 ctx.invalidateQueries();
-return { call: callToOut(updated[0]?? call)};
+return { call: callToOut(updated[0])};
 },
 }),
 
@@ -14973,22 +15037,27 @@ return { call: callToOut(call)};
 const db = ctx.db<typeof schema>();
 const now = new Date();
 if (call.status === "ringing") {
+/* v2.9.0：状态条件更新，输给并发接听/拒绝时不覆盖、不重复刷消息 */
 const updated = await db.update(schema.callSessions)
 .set({ status: "missed", endedAt: now, durationSeconds: 0})
-.where(eq(schema.callSessions.id, args.sessionId)).returning();
+.where(and(eq(schema.callSessions.id, args.sessionId),
+  eq(schema.callSessions.status, "ringing"))).returning();
+if (!updated[0]) return { call: callToOut(await getCallRow(ctx, args.sessionId)) };
 await addMessage(ctx, call.conversationId, "system", "对方未接听");
 ctx.invalidateQueries();
-return { call: callToOut(updated[0]?? call)};
+return { call: callToOut(updated[0])};
 }
 const startedMs = (call.startedAt?? call.createdAt).getTime();
 const durationSeconds = Math.max(0, Math.round((now.getTime() - startedMs) / 1000));
 const updated = await db.update(schema.callSessions)
 .set({ status: "ended", endedAt: now, durationSeconds})
-.where(eq(schema.callSessions.id, args.sessionId)).returning();
+.where(and(eq(schema.callSessions.id, args.sessionId),
+  eq(schema.callSessions.status, "accepted"))).returning();
+if (!updated[0]) return { call: callToOut(await getCallRow(ctx, args.sessionId)) };
 await addMessage(ctx, call.conversationId, "system",
 `通话结束，时长 ${Math.floor(durationSeconds / 60)} 分 ${durationSeconds % 60} 秒`);
 ctx.invalidateQueries();
-return { call: callToOut(updated[0]?? call)};
+return { call: callToOut(updated[0])};
 },
 }),
 

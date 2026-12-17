@@ -191,14 +191,18 @@ export function deriveLicenceState(opts: {
     };
   }
   const maintenanceActive = now.getTime() <= Date.parse(p.maintenanceUntil);
-  const unlimited = p.seats === 0;
+  /* v2.9.0：seats=0 只对企业版表示不限；标准/专业版误签 0 时按
+     档位默认坐席生效，不白送不限坐席（签发工具已拦截，此为纵深）。 */
+  const unlimited = p.seats === 0 && p.tier === "enterprise";
+  const effectiveSeats = p.seats === 0 && !unlimited
+    ? (TIER_SEATS[p.tier] ?? TRIAL_SEATS) : p.seats;
   return {
     status: maintenanceActive ? "active" : "maintenance_expired",
     tier: p.tier,
     tierLabel: TIER_LABELS[p.tier] ?? p.tier,
     customer: p.customer,
     licenceId: p.licenceId,
-    seatLimit: unlimited ? SEAT_HARD_CAP : Math.min(p.seats, SEAT_HARD_CAP),
+    seatLimit: unlimited ? SEAT_HARD_CAP : Math.min(effectiveSeats, SEAT_HARD_CAP),
     seatsUnlimited: unlimited,
     domain: p.domain,
     issuedAt: p.issuedAt,

@@ -603,7 +603,8 @@ const READ_ONLY = new Set([
   "listSensitiveWords", "listSensitiveLogs", "listQaSampleRules",
   "listQaQueue", "getQualityReport", "exportQualityReportCsv", "stats",
   "previewKnowledgeImport", "previewKnowledgeFileImport", "demoSummary",
-  "testHttpTool", "listAiFlows", "testMcpServer", // v2.8.1 "getPayStatus", "getPayConfig", "listChatTransfers",
+  "testHttpTool", "listAiFlows", "testMcpServer", // v2.8.1
+  "getPayStatus", "getPayConfig", "listChatTransfers", // v2.9.0 修复：此前被行尾注释吞掉、误走全局写锁
   "listTransactions", "listAfterSales", "listLedger", "exportLedgerCsv",
   "getFundsSummary", "reconcileFunds", // v2.7.5 本地对账只读
   "listCallHistory", "getCallSignals", "getLiveKitToken", "searchAll",

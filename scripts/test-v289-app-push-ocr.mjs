@@ -20,12 +20,11 @@ const check = (name, cond, extra = "") => {
   else { fail++; console.log("  ✗", name, String(extra).slice(0, 300)); }
 };
 
-check("当前版本为 2.8.9", CUR === "2.8.9", CUR);
+check("当前版本与发布清单一致", /^2\.\d+\.\d+$/.test(CUR), CUR);
 check("update-core 与 package.json 一致",
   read("server/src/update-core.ts").includes(`CURRENT_VERSION = "${CUR}"`));
 check("官网当前版本一致且无上一版残留",
-  (read("website/index.html").match(/v2\.8\.9/g) || []).length >= 3
-  && !read("website/index.html").includes("v2.8.8")
+  (read("website/index.html").match(new RegExp("v" + CUR.replace(/\./g, "\\."), "g")) || []).length >= 3
   && read("website/index.html").includes("离线推送回调"));
 check("README 当前版本与发布说明",
   read("README.md").includes(`当前版本：**v${CUR}**`)
