@@ -853,6 +853,13 @@ function SlaPill({ ticket }: { ticket: Ticket }) {
 }
 /* 工单当前最紧的到期时间：未首次响应先看首次响应到期，之后看解决到期 */
 function ticketSlaDue(ticket: Ticket): { label: string; at: string } | null {
+  /* v3.3.3：已解决/已关闭显示首次解决时刻（SLA 按时判定认它，
+     解决后加备注/关单不翻逾期），不再只剩「解决到期」看不出
+     到底何时解决的。存量无解决时刻退回解决到期展示。 */
+  if ((ticket.status === "已解决" || ticket.status === "已关闭")
+    && ticket.slaResolvedAt) {
+    return { label: "解决于", at: ticket.slaResolvedAt };
+  }
   if (!ticket.slaFirstResponseAt && ticket.slaFirstResponseDueAt) {
     return { label: "首次响应到期", at: ticket.slaFirstResponseDueAt };
   }
@@ -970,6 +977,18 @@ function useModalFocus(open: boolean, onClose?: () => void) {
 function newClientMessageId(): string {
   try { return crypto.randomUUID(); }
   catch { return `m-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`; }
+}
+/* 写操作幂等键（v3.2.6）：建工单/新增订单/售后建单/AI 额度
+   发放与调整一次提交意图一个键——sig 为意图字段签名，表单
+   不变时重试（响应丢失再点提交）复用同一键，服务端认出原
+   记录不重复建单/入账；改了表单即新意图自动换键；提交成功
+   后调用方清空槽位，下一次同内容提交是新意图照常新建。 */
+type RequestKeySlot = { sig: string; key: string } | null;
+function requestKeyFor(slot: { current: RequestKeySlot }, sig: string): string {
+  if (!slot.current || slot.current.sig !== sig) {
+    slot.current = { sig, key: newClientMessageId() };
+  }
+  return slot.current.key;
 }
 /* Toast 分级（v2.7.4）：按文案推断成功/提醒/失败，配色+图标+
    停留时长分级，失败用 role=alert 立即播报，其余 role=status。 */
@@ -3152,10 +3171,14 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
   const flowMessages = messages.filter((m) =>
     !(transfers.length > 0 && /^(转账|红包) ¥[\d.]+ (待领取|待付款)/.test(m.body)));
   type FlowItem = { at: number; msg?: Msg; transfer?: ChatTransfer };
-  const flow: FlowItem[] = [
+  const flow: FlowItem[] = ([
     ...flowMessages.map((m) => ({ at: new Date(m.createdAt).getTime(), msg: m })),
     ...transfers.map((tr) => ({ at: new Date(tr.createdAt).getTime(), transfer: tr })),
-  ].sort((a, b) => a.at - b.at);
+  ] as FlowItem[]).sort((a, b) => a.at - b.at
+    /* v3.2.7：同毫秒消息与转账卡补确定次序（消息在前、各自按
+       id），此前返回 0 靠拼接序，轮询合并后同刻条目次序漂移。 */
+    || (a.msg && b.transfer ? -1 : a.transfer && b.msg ? 1
+      : (a.msg?.id ?? a.transfer?.id ?? 0) - (b.msg?.id ?? b.transfer?.id ?? 0)));
   const visible = flow.slice(Math.max(0, flow.length - visibleCount));
   const hasEarlier = flow.length > visible.length;
   useEffect(() => {
@@ -3458,13 +3481,17 @@ function useImageSender(conversationId: number | null, role: "visitor" | "agent"
     if (file.size > 5 * 1024 * 1024) { toast("图片不能超过 5MB，请换一张较小的图片"); return; }
     const id = ++seq.current;
     const url = URL.createObjectURL(file);
+    /* v3.2.5：一次发送一个幂等键，失败重发复用同一键——此前
+       重发无键，服务端其实已落库（响应丢失）时会重复发一张
+       图、未读再 +1。 */
+    const clientMessageId = newClientMessageId();
     const attempt = () => {
       setPending((list) => list.map((x) => x.id === id ? { ...x, status: "sending" as const } : x));
       void (async () => {
         try {
           const { dataBase64, mimeType } = await fileToBase64(file);
           await api.sendImageMessage({
-            conversationId, senderRole: role, dataBase64,
+            conversationId, senderRole: role, dataBase64, clientMessageId,
             visitorToken: role === "visitor" ? storedVisitorToken(conversationId) : "",
             mimeType: mimeType as "image/jpeg" | "image/png" | "image/webp" | "image/gif",
           });
@@ -3484,6 +3511,7 @@ function useImageSender(conversationId: number | null, role: "visitor" | "agent"
     if (conversationId == null) return;
     void api.sendImageMessage({
       conversationId, senderRole: role, sticker: key,
+      clientMessageId: newClientMessageId(),
       visitorToken: role === "visitor" ? storedVisitorToken(conversationId) : "",
     })
       .then(() => invalidate())
@@ -3510,6 +3538,10 @@ function ComposerTools({ conversationId, role, peerName, toast, invalidate, imag
   const [message, setMessage] = useState("");
   const [confirming, setConfirming] = useState(false);
   const [payError, setPayError] = useState("");
+  /* v3.2.5：一次确认一个幂等键——确认后响应丢失再点确认
+     复用同一键，服务端回原转账，不建第二笔待付款。返回修改
+     后重新进入确认页生成新键（金额可能已变）。 */
+  const [payRequestId, setPayRequestId] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
   const payQ = useQuery({
     queryKey: ["payStatus"], queryFn: () => api.getPayStatus({}),
@@ -3521,12 +3553,13 @@ function ComposerTools({ conversationId, role, peerName, toast, invalidate, imag
       conversationId: conversationId ?? 0, kind,
       amount: (parseYuanToCents(amount) ?? 0) / 100,
       message: message.trim(), senderRole: role,
+      clientRequestId: payRequestId,
       visitorToken: role === "visitor"
         ? storedVisitorToken(conversationId ?? 0) : "",
     }),
     onSuccess: (_r, kind) => {
       toast(kind === "redpacket" ? "红包已发出，等待对方领取" : "转账已发出，等待对方领取");
-      setPanel("none"); setAmount(""); setMessage(""); setConfirming(false); setPayError("");
+      setPanel("none"); setAmount(""); setMessage(""); setConfirming(false); setPayError(""); setPayRequestId("");
       invalidate();
     },
     onError: (e) => setPayError(e instanceof Error && e.message ? e.message : "发送失败，请重试"),
@@ -3638,7 +3671,7 @@ function ComposerTools({ conversationId, role, peerName, toast, invalidate, imag
               <p className="text-xs text-[var(--dim)]">对方领取后由管理员执行打款；24 小时未领取将自动退回。</p>
               {payError && <p className="text-sm text-red-600" role="alert">{payError}</p>}
               <div className="flex gap-2">
-                <button className={`${ghostCls} flex-1`} onClick={() => setConfirming(false)}>返回修改</button>
+                <button className={`${ghostCls} flex-1`} disabled={sendTransfer.isPending} onClick={() => setConfirming(false)}>返回修改</button>
                 <button className={`${btnCls} flex-1`} disabled={sendTransfer.isPending}
                   onClick={() => sendTransfer.mutate(payKind)}>
                   {sendTransfer.isPending ? "发送中…" : "确认发送"}
@@ -3663,6 +3696,7 @@ function ComposerTools({ conversationId, role, peerName, toast, invalidate, imag
                 <button className={`${btnCls} flex-1`} onClick={() => {
                   const err = validatePay(payKind);
                   if (err) { setPayError(err); return; }
+                  setPayRequestId(newClientMessageId());
                   setConfirming(true);
                 }}>下一步</button>
               </div>
@@ -4989,12 +5023,15 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
     },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "导出失败，请重试"),
   });
+  const toTicketKeyRef = useRef<RequestKeySlot>(null);
   const toTicket = useMutation({
     mutationFn: (c: Conv) => api.saveTicket({
       title: t.ticketTitle(c.visitorName), description: c.lastMessage || t.ticketDescFallback,
       contact: c.contact, priority: "普通", status: "待处理", conversationId: c.id,
+      clientRequestId: requestKeyFor(toTicketKeyRef,
+        `conv:${c.id}|${c.lastMessage}|${c.contact}`),
     }),
-    onSuccess: () => { toast(t.ticketCreated); invalidate(); },
+    onSuccess: () => { toTicketKeyRef.current = null; toast(t.ticketCreated); invalidate(); },
     onError: () => toast(t.ticketFail),
   });
   // 会话暂停：15 分钟 / 1 小时 / 明天上午 9 点回流；取消暂停恢复等待中。
@@ -5094,10 +5131,12 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
       c.assignee, c.routingGroup, c.sourcePage]
       .some((field) => field.toLowerCase().includes(keyword))));
   if (convSort === "waiting_longest") {
+    /* v3.2.7：等待起点同刻再按更新时刻+id 次序键（与服务端
+       waiting_longest 窗口序一致），同刻会话次序不漂移。 */
     filtered.sort((a, b) => (Number(b.pinned) - Number(a.pinned))
       || (a.waitingSince && b.waitingSince ? a.waitingSince.localeCompare(b.waitingSince)
-        : a.waitingSince ? -1 : b.waitingSince ? 1
-        : b.updatedAt.localeCompare(a.updatedAt)));
+        : a.waitingSince ? -1 : b.waitingSince ? 1 : 0)
+      || b.updatedAt.localeCompare(a.updatedAt) || b.id - a.id);
   }
   // 待回复计数：真实对话口径（演示不计），与分桶计数同一可见范围
   const awaitingCount = bucketQ.data?.counts?.awaiting
@@ -5173,7 +5212,9 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
     return { agent: a, load, blockedReason };
   }).sort((x, y) => {
     const rank = (v: typeof x) => v.blockedReason ? 2 : v.agent.presence === "busy" ? 1 : 0;
-    return rank(x) - rank(y) || (x.load / x.agent.capacity) - (y.load / y.agent.capacity);
+    /* v3.2.7：同状态同负载率补姓名次序键，候选次序确定。 */
+    return rank(x) - rank(y) || (x.load / x.agent.capacity) - (y.load / y.agent.capacity)
+      || x.agent.name.localeCompare(y.agent.name);
   });
   const onlineSeats = settings.agents.filter((a) => a.enabled && a.presence !== "offline").length;
   const mySeat = settings.agents.find((a) => a.name === me);
@@ -6429,7 +6470,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                 <div className="flex items-end gap-2">
                   <textarea {...FIELDS.agentSend.body} aria-label={t.replyAria} className={`${inputCls} max-h-28 flex-1 resize-none max-md:h-11 max-md:rounded-full max-md:border-transparent max-md:bg-[var(--surface2)] max-md:px-4 max-md:py-2.5 max-md:text-base`} rows={2} value={draft}
                     placeholder={occupiedByOther && occupancy ? `该会话正由 ${occupancy.by} 处理` : t.replyPh} disabled={occupiedByOther} onChange={(e) => setDraft(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && !e.shiftKey) { e.preventDefault(); if (draft.trim()) send.mutate({ body: draft.trim(), clientMessageId: newClientMessageId() }); } }} />
+                    onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && !e.shiftKey) { e.preventDefault(); /* v3.2.5：发送中回车不重复提交——草稿成功后才清空，此前按住/连按回车以不同幂等键把同一句发多遍（按钮有 isPending 守卫、回车绕过） */ if (draft.trim() && !send.isPending) send.mutate({ body: draft.trim(), clientMessageId: newClientMessageId() }); } }} />
                   <button className={`${btnCls} max-md:h-11 max-md:shrink-0 max-md:rounded-full max-md:px-5`} disabled={occupiedByOther || !draft.trim() || send.isPending} onClick={() => send.mutate({ body: draft.trim(), clientMessageId: newClientMessageId() })}>{t.send}</button>
                 </div>
                 <p className="mt-1.5 hidden text-[11px] text-[var(--dim)] md:block">
@@ -7532,13 +7573,17 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
     },
     onError: (e) => showToast(e instanceof Error && e.message ? e.message : vt.opFail),
   });
+  const leaveKeyRef = useRef<RequestKeySlot>(null);
   const leave = useMutation({
     mutationFn: () => api.saveTicket({
       title: vt.leaveTitle(name.trim() || vt.defaultVisitorName), description: leaveText, contact,
       priority: "普通", status: "待处理", conversationId: convId,
       visitorToken: storedVisitorToken(convId ?? 0),
+      clientRequestId: requestKeyFor(leaveKeyRef,
+        `leave:${convId}|${leaveText}|${contact}`),
     }),
     onSuccess: () => {
+      leaveKeyRef.current = null;
       setShowLeave(false); setLeaveText("");
       postRef.current({ event: "form:submitted", detail: "留言表单" });
       showToast(vt.leaveSubmitted); invalidate();
@@ -8150,13 +8195,16 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
     onSuccess: () => { setRated(true); emit("rating:submitted"); toast(vt.thanksRate); invalidate(); },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : vt.opFail),
   });
+  const leaveKeyRef = useRef<RequestKeySlot>(null);
   const leave = useMutation({
     mutationFn: () => api.saveTicket({
       title: vt.leaveTitle(name.trim() || vt.defaultVisitorName), description: leaveText, contact,
       priority: "普通", status: "待处理", conversationId: convId,
       visitorToken: storedVisitorToken(convId ?? 0),
+      clientRequestId: requestKeyFor(leaveKeyRef,
+        `leave:${convId}|${leaveText}|${contact}`),
     }),
-    onSuccess: () => { setShowLeave(false); setLeaveText(""); emit("form:submitted", "留言表单"); toast(vt.leaveSubmitted); invalidate(); },
+    onSuccess: () => { leaveKeyRef.current = null; setShowLeave(false); setLeaveText(""); emit("form:submitted", "留言表单"); toast(vt.leaveSubmitted); invalidate(); },
     onError: () => toast(vt.leaveFail),
   });
 
@@ -8826,7 +8874,7 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
   });
   /* 导入：网页 URL / 粘贴文本生成草稿，草稿不生效，逐条确认才加入知识库 */
   const [showImport, setShowImport] = useState(false);
-  const [importTab, setImportTab] = useState<"url" | "text" | "file">("url");
+  const [importTab, setImportTab] = useState<"url" | "text" | "file" | "csv">("url");
   const [importUrl, setImportUrl] = useState("");
   const [importText, setImportText] = useState("");
   const [importCategory, setImportCategory] = useState("通用");
@@ -8837,7 +8885,7 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
   const genDrafts = useMutation({
     mutationFn: () => api.previewKnowledgeImport({
       // 文件导入不走这条动作（走 previewKnowledgeFileImport）；这里只在 url/text 页签触发
-      source: importTab === "file" ? "url" : importTab, url: importUrl.trim(), text: importText,
+      source: importTab === "file" || importTab === "csv" ? "url" : importTab, url: importUrl.trim(), text: importText,
       category: importCategory.trim() || "通用",
     }),
     onSuccess: (r) => {
@@ -8856,6 +8904,12 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
       if (!importFile) { setFileError(t.kbNeedFile); return; }
       setFileError("");
       parseFile.mutate();
+      return;
+    }
+    if (importTab === "csv") {
+      if (!csvFile) { setFileError(t.kbCsvNeedFile); return; }
+      setFileError("");
+      importCsv.mutate();
       return;
     }
     setImportError("");
@@ -8952,14 +9006,47 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
       toast(locale === "en" ? t.kbUndoFail : e instanceof Error && e.message ? e.message : t.kbUndoFail);
     },
   });
+  /* v3.2.8 知识库 CSV 往返：导出整库（不含演示）+ 整份导回，
+     此前知识库无导出入口、文档导入封顶 50 条导不回整库。 */
+  const [csvFile, setCsvFile] = useState<{ name: string; size: number; text: string } | null>(null);
+  const [csvMode, setCsvMode] = useState<"skip" | "overwrite">("skip");
+  const exportCsv = useMutation({
+    mutationFn: () => api.exportKnowledgeCsv({}),
+    onSuccess: (r) => {
+      downloadCsvFile(r.filename, r.csv);
+      toast(t.kbExportDone(r.count, r.truncated, r.imageCount));
+    },
+    onError: () => toast(t.kbExportFail),
+  });
+  const importCsv = useMutation({
+    mutationFn: () => {
+      if (!csvFile) throw new Error("nocsv");
+      return api.importKnowledgeCsv({
+        fileName: csvFile.name, csv: csvFile.text, mode: csvMode,
+      });
+    },
+    onSuccess: (r) => {
+      setCsvFile(null);
+      toast(t.kbCsvImportDone(r.imported, r.skipped, r.overwritten, r.invalid));
+      invalidate();
+    },
+    onError: (e) => setFileError(locale === "en" ? t.kbImportFail
+      : e instanceof Error && e.message ? e.message : t.kbImportFail),
+  });
   return (
     <div className="mx-auto max-w-4xl px-4 pb-10 pt-safe">
       <div className="flex flex-wrap items-center gap-3 pt-5">
         <div>
           <h1 className="text-xl font-bold">{t.kbTitle}</h1>
-          <p className="mt-1 text-sm text-[var(--dim)]">{t.kbSubtitle(q.data?.items.length ?? 0)}</p>
+          {/* v3.2.8：条数改全库口径——此前用筛选后 items.length，
+              搜索/分类后副标题误报「共 N 条」与全库总数对不上 */}
+          <p className="mt-1 text-sm text-[var(--dim)]">{t.kbSubtitle(q.data?.grandTotal ?? q.data?.items.length ?? 0)}</p>
         </div>
-        <span className="ml-auto flex gap-2">
+        <span className="ml-auto flex flex-wrap gap-2">
+          <button className={ghostCls} disabled={exportCsv.isPending}
+            onClick={() => exportCsv.mutate()}>
+            {exportCsv.isPending ? t.kbExporting : t.kbExportCsv}
+          </button>
           <button className={ghostCls} aria-expanded={showImport} onClick={() => setShowImport((v) => !v)}>{t.kbImport}</button>
           <button className={btnCls} onClick={() => { setEditing(null); setForm({ question: "", answer: "", category: "通用", enabled: true, aliases: "", imageUrl: "", imagePreviewUrl: "" }); setShowForm(true); }}>{t.kbAdd}</button>
         </span>
@@ -8973,7 +9060,7 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
             <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">{t.kbImportDesc}</p>
           </div>
           <div className="flex gap-1.5" role="tablist" aria-label={t.kbImportMethod}>
-            {([["url", t.kbImportUrlTab], ["text", t.kbImportTextTab], ["file", t.kbImportFileTab]] as const).map(([k, label]) => (
+            {([["url", t.kbImportUrlTab], ["text", t.kbImportTextTab], ["file", t.kbImportFileTab], ["csv", t.kbImportCsvTab]] as const).map(([k, label]) => (
               <button key={k} role="tab" aria-selected={importTab === k} onClick={() => { setImportTab(k); setImportError(""); setFileError(""); }}
                 className={`rounded-full px-3 py-1.5 text-sm ${importTab === k ? "bg-[var(--accent-bg)] font-semibold text-white" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}>{label}</button>
             ))}
@@ -8988,6 +9075,36 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
               <textarea {...FIELDS.previewKnowledgeImport.text} aria-label={t.kbImportTextLabel} className={`${inputCls} resize-none`} rows={8}
                 placeholder={t.kbImportTextPh} value={importText} onChange={(e) => setImportText(e.target.value)} />
             </Field>
+          ) : importTab === "csv" ? (
+            <>
+              <Field label={t.kbImportFileLabel}>
+                <span className="flex flex-wrap items-center gap-3">
+                  <label className={ghostCls}>
+                    {t.kbChooseFile}
+                    <input type="file" accept=".csv,text/csv" className="hidden"
+                      aria-label={t.kbImportCsvTab} onChange={async (e) => {
+                        const f = e.target.files?.[0]; e.target.value = "";
+                        if (!f) return;
+                        if (f.size > 8 * 1024 * 1024) { setFileError(t.kbCsvTooBig); return; }
+                        try {
+                          setCsvFile({ name: f.name, size: f.size, text: await f.text() });
+                          setFileError("");
+                        } catch { setFileError(t.kbFileParseFail); }
+                      }} />
+                  </label>
+                  <span className="text-sm text-[var(--dim)]">
+                    {csvFile ? `${csvFile.name}（${(csvFile.size / 1024).toFixed(0)} KB）` : t.kbNoFile}
+                  </span>
+                  <select aria-label={t.kbCsvModeSkip} className={`${inputCls} max-w-60`}
+                    value={csvMode}
+                    onChange={(e) => setCsvMode(e.target.value as "skip" | "overwrite")}>
+                    <option value="skip">{t.kbCsvModeSkip}</option>
+                    <option value="overwrite">{t.kbCsvModeOverwrite}</option>
+                  </select>
+                </span>
+              </Field>
+              <p className="text-xs leading-relaxed text-[var(--dim)]">{t.kbImportCsvHint}</p>
+            </>
           ) : (
             <>
               <Field label={t.kbImportFileLabel}>
@@ -9021,11 +9138,13 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
                   value={importCategory} onChange={(e) => setImportCategory(e.target.value)} />
               </Field>
             </div>
-            <button className={`${btnCls} ml-auto`} disabled={importTab === "file" ? parseFile.isPending : genDrafts.isPending} onClick={startImport}>
-              {importTab === "file" ? (parseFile.isPending ? t.kbParsing : t.kbParseFile) : (genDrafts.isPending ? t.kbGenerating : t.kbGenDrafts)}
+            <button className={`${btnCls} ml-auto`} disabled={importTab === "file" ? parseFile.isPending : importTab === "csv" ? importCsv.isPending : genDrafts.isPending} onClick={startImport}>
+              {importTab === "file" ? (parseFile.isPending ? t.kbParsing : t.kbParseFile)
+                : importTab === "csv" ? (importCsv.isPending ? t.kbImporting : t.kbCsvImportBtn)
+                : (genDrafts.isPending ? t.kbGenerating : t.kbGenDrafts)}
             </button>
           </div>
-          {importTab === "file" && fileError && (
+          {(importTab === "file" || importTab === "csv") && fileError && (
             <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">{fileError}</p>
           )}
           {importTab === "file" && fileNotice && <p className="text-sm text-[var(--dim)]">{fileNotice}</p>}
@@ -9077,7 +9196,7 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
               </div>
             </div>
           )}
-          {importTab === "file" && (
+          {(importTab === "file" || importTab === "csv") && (
             <div className="border-t border-[var(--border)] pt-3">
               <h3 className="text-sm font-semibold">{t.kbImportHistory}</h3>
               <input type="search" maxLength={80} aria-label="搜索导入记录" className={`${inputCls} mt-2`}
@@ -9285,9 +9404,12 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
   // v2.8.3 工单负责人权限口径（与服务端一致）：管理员/负责人/未认领可处理
   const canHandleTicket = (t: Ticket) => currentUser.role === "admin"
     || !t.owner || t.owner === currentAgent;
+  const saveKeyRef = useRef<RequestKeySlot>(null);
   const save = useMutation({
-    mutationFn: () => api.saveTicket({ id: editing?.id, ...form, conversationId: editing?.conversationId ?? null, agentName: currentAgent }),
-    onSuccess: () => { toast("工单已保存"); setShowForm(false); setEditing(null); invalidate(); },
+    mutationFn: () => api.saveTicket({ id: editing?.id, ...form, conversationId: editing?.conversationId ?? null, agentName: currentAgent,
+      ...(editing ? {} : { clientRequestId: requestKeyFor(saveKeyRef,
+        `ticket:${form.title}|${form.description}|${form.contact}|${form.priority}|${form.status}`) }) }),
+    onSuccess: () => { saveKeyRef.current = null; toast("工单已保存"); setShowForm(false); setEditing(null); invalidate(); },
     onError: errToast("保存失败"),
   });
   const del = useMutation({ mutationFn: (id: number) => api.deleteTicket({ id }), onSuccess: () => { toast("工单已删除"); invalidate(); } });
@@ -9321,7 +9443,9 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
     .sort((a, b) => {
       const openA = a.status === "待处理" || a.status === "处理中" ? 0 : 1;
       const openB = b.status === "待处理" || b.status === "处理中" ? 0 : 1;
-      return openA - openB || (priRank[a.priority] ?? 2) - (priRank[b.priority] ?? 2) || b.updatedAt.localeCompare(a.updatedAt);
+      /* v3.2.7：同优先级同更新时刻补 id 次序键（与服务端窗口序一致）。 */
+      return openA - openB || (priRank[a.priority] ?? 2) - (priRank[b.priority] ?? 2)
+        || b.updatedAt.localeCompare(a.updatedAt) || b.id - a.id;
     });
   const quickStatus = useMutation({
     mutationFn: (t: Ticket & { next: Ticket["status"] }) =>
@@ -11231,13 +11355,17 @@ function Funds({ currentUser, toast, invalidate }: {
   /* 新增订单（仅管理员） */
   const [txForm, setTxForm] = useState({ orderNo: "", sellerName: "", buyerName: "", productName: "", amount: "" });
   const [txError, setTxError] = useState("");
+  const txKeyRef = useRef<RequestKeySlot>(null);
   const createTx = useMutation({
     mutationFn: () => api.createTransaction({
       orderNo: txForm.orderNo.trim(), sellerName: txForm.sellerName.trim(),
       buyerName: txForm.buyerName.trim(), productName: txForm.productName.trim(),
       amountCents: parseYuanToCents(txForm.amount) ?? 0,
+      clientRequestId: requestKeyFor(txKeyRef,
+        `tx:${txForm.orderNo.trim()}|${txForm.sellerName.trim()}|${txForm.buyerName.trim()}|${txForm.productName.trim()}|${txForm.amount.trim()}`),
     }),
     onSuccess: () => {
+      txKeyRef.current = null;
       toast("订单已新增");
       setTxForm({ orderNo: "", sellerName: "", buyerName: "", productName: "", amount: "" });
       setTxError(""); invalidate();
@@ -11259,14 +11387,19 @@ function Funds({ currentUser, toast, invalidate }: {
   const [afterForm, setAfterForm] = useState({ transactionId: 0, type: "refund" as "refund" | "deduction", amount: "", reason: "" });
   const [afterError, setAfterError] = useState("");
   const [needConfirm, setNeedConfirm] = useState(false);
+  const afterKeyRef = useRef<RequestKeySlot>(null);
   const createAfter = useMutation({
     mutationFn: (confirmed: boolean) => api.createAfterSale({
       transactionId: afterForm.transactionId, type: afterForm.type,
       amountCents: parseYuanToCents(afterForm.amount) ?? 0,
       reason: afterForm.reason.trim(), confirmed,
+      /* 二次确认与重试是同一次提交意图，confirmed 不进签名 */
+      clientRequestId: requestKeyFor(afterKeyRef,
+        `after:${afterForm.transactionId}|${afterForm.type}|${afterForm.amount.trim()}|${afterForm.reason.trim()}`),
     }),
     onSuccess: (r) => {
       if (r.needConfirm) { setNeedConfirm(true); setAfterError(r.message); return; }
+      afterKeyRef.current = null;
       toast(r.message);
       setAfterForm({ transactionId: 0, type: "refund", amount: "", reason: "" });
       setAfterError(""); setNeedConfirm(false); invalidate();
@@ -11955,15 +12088,21 @@ function AiQuotaPanel({ toast, invalidate }: {
   const [adjustDelta, setAdjustDelta] = useState("");
   const [adjustNote, setAdjustNote] = useState("");
   const refresh = () => { void q.refetch(); invalidate(); };
+  const grantKeyRef = useRef<RequestKeySlot>(null);
   const grant = useMutation({
     mutationFn: (packCode: "pack99" | "pack299" | "pack699") =>
-      api.grantAiQuotaPack({ packCode, paymentRef: paymentRef.trim() }),
-    onSuccess: (r) => { toast(`额度已入账，余额 ${r.quota.balance} 条`); setPaymentRef(""); refresh(); },
+      api.grantAiQuotaPack({ packCode, paymentRef: paymentRef.trim(),
+        clientRequestId: requestKeyFor(grantKeyRef,
+          `grant:${packCode}|${paymentRef.trim()}`) }),
+    onSuccess: (r) => { grantKeyRef.current = null; toast(`额度已入账，余额 ${r.quota.balance} 条`); setPaymentRef(""); refresh(); },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "发放失败，请重试"),
   });
+  const adjustKeyRef = useRef<RequestKeySlot>(null);
   const adjust = useMutation({
-    mutationFn: () => api.adjustAiQuota({ delta: Number(adjustDelta), note: adjustNote.trim() }),
-    onSuccess: (r) => { toast(`已调整，余额 ${r.quota.balance} 条`); setAdjustDelta(""); setAdjustNote(""); refresh(); },
+    mutationFn: () => api.adjustAiQuota({ delta: Number(adjustDelta), note: adjustNote.trim(),
+      clientRequestId: requestKeyFor(adjustKeyRef,
+        `adjust:${adjustDelta.trim()}|${adjustNote.trim()}`) }),
+    onSuccess: (r) => { adjustKeyRef.current = null; toast(`已调整，余额 ${r.quota.balance} 条`); setAdjustDelta(""); setAdjustNote(""); refresh(); },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "调整失败，请重试"),
   });
   const setMode = useMutation({
@@ -12512,7 +12651,7 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
                 {modal.kind === "add" && "填登录账号（手机号或邮箱）、姓名、角色和初始密码。成员首次登录会被要求修改初始密码。"}
                 {modal.kind === "edit" && "可改姓名、角色与绑定的手机号/邮箱。至少保留一个启用的管理员。"}
                 {modal.kind === "reset" && "重置后该成员会被踢下线，需用新密码重新登录，并会被要求再次修改密码。"}
-                {modal.kind === "remove" && "移除后该账号立刻无法登录，坐席同步移除。此操作不可恢复，请确认。"}
+                {modal.kind === "remove" && "移除后该账号立刻无法登录，坐席同步移除；其接待中的未结束会话回等待队列、待接手转接解除指定、未完工单负责人清空，技能组成员与触发器指派等一并清理（已结束会话保留原名）。此操作不可恢复，请确认。"}
               </p>
             </div>
             {modal.kind === "add" && (
@@ -12541,6 +12680,7 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
                   <input {...FIELDS.updateAccount.name} aria-label="成员姓名" className={authInputCls} value={form.name}
                     onChange={(e) => setForm({ ...form, name: e.target.value })} />
                 </AuthField>
+                <p className="text-xs text-[var(--dim)]">改名会自动同步接待会话、工单负责人、技能组成员、系统通知已读与抽检规则，已读通知不会因改名重新变未读。</p>
                 <AuthField label="角色">
                   <select aria-label="成员角色" className={authInputCls} value={form.role}
                     onChange={(e) => setForm({ ...form, role: e.target.value as "admin" | "agent" })}>
@@ -13454,7 +13594,7 @@ function SkillGroupSettings({ settings, toast, invalidate }: {
   });
   const del = useMutation({
     mutationFn: (id: number) => api.deleteSkillGroup({ id }),
-    onSuccess: () => { toast("技能组已删除，会话数据未受影响"); invalidate(); },
+    onSuccess: () => { toast("技能组已删除：指定该组的未结束会话/待接手转接/渠道/坐席已清空，触发器相关动作已移除，会话数据未受影响"); invalidate(); },
     onError: errToast("技能组删除失败，请重试"),
   });
   const addMember = useMutation({
@@ -13469,7 +13609,7 @@ function SkillGroupSettings({ settings, toast, invalidate }: {
   });
   return (
     <div className="space-y-3">
-      <p className="text-sm text-[var(--dim)]">按问题类型分工：售前、售后、技术、投诉等。转接时先选组再选组内客服，或只选组进公共池。仅管理员可维护。</p>
+      <p className="text-sm text-[var(--dim)]">按问题类型分工：售前、售后、技术、投诉等。转接时先选组再选组内客服，或只选组进公共池。仅管理员可维护。改组名会自动同步会话指定组、待接手转接、触发器与渠道指定组，不会让组外客服误接。删组会清空未结束会话指定组、待接手转接目标组（进公共池）、渠道指定组与坐席所属组，并移除触发器里指派/转到该组的动作（规则无动作时自动停用）；已结束会话保留原组名。</p>
       <form className="space-y-3 rounded-xl bg-[var(--surface2)] p-3"
         onSubmit={(e) => { e.preventDefault(); if (!form.name.trim()) { toast("请填写技能组名称"); return; } save.mutate(); }}>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -14204,6 +14344,13 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         .every((d) => Number.isInteger(d) && d >= 0 && d <= 3650)) {
         toast("保留天数需为 0–3650 的整数（0=永久保留）"); return;
       }
+      if (!/^#[0-9a-fA-F]{6}$/.test(form.widgetColor.trim())) {
+        toast("窗口主题色不合法，请用取色器选择（如 #2563eb）"); return;
+      }
+      { const quick = parsedQuick(quickText);
+        if (new Set(quick.map((q) => q.toLowerCase())).size !== quick.length) {
+          toast("快捷按钮有重复，请删除重复项后再保存"); return;
+        } }
       if (form.translationWebhookUrl.trim()
         && !form.translationWebhookUrl.trim().startsWith("https://")) {
         toast("翻译 Webhook 请填写公网 https 地址（或留空表示未配置，消息按原文显示）"); return;
@@ -14228,6 +14375,9 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
       toast("主动邀请文案最多 60 字"); return;
     }
         if (group === "channels" && form.channels.every((c) => !c.enabled)) { toast("至少启用一个接入渠道"); return; }
+    if (group === "channels" && form.channels.some((c) => c.widgetColor.trim() && !/^#[0-9a-fA-F]{6}$/.test(c.widgetColor.trim()))) {
+      toast("渠道窗口主题色不合法，请填写 #RRGGBB 颜色或留空跟随全局"); return;
+    }
     if (group === "team" && (form.agents.length === 0 || form.agents.some((a) => !a.name.trim()))) {
       toast("至少保留一位客服，且姓名不能为空"); return;
     }
@@ -14253,12 +14403,21 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
     if (group === "members" && form.memberLevelNames.some((n) => !n.trim())) {
       toast("会员等级名称不能为空"); return;
     }
+    if (group === "members"
+      && new Set(form.memberLevelNames.map((n) => n.trim().toLowerCase())).size
+        !== form.memberLevelNames.length) {
+      toast("会员等级名称重复，请改名后再保存"); return;
+    }
     if (group === "sla" && (["低", "普通", "高", "紧急"] as const).some((p) => {
       const cfg = form.sla[p];
       return !(cfg.firstResponseHours >= 0.1 && cfg.firstResponseHours <= 720
         && cfg.resolveHours >= 0.1 && cfg.resolveHours <= 2160);
     })) {
       toast("SLA 时限需为正数：首次响应 0.1–720 小时，解决 0.1–2160 小时"); return;
+    }
+    if (group === "sla" && (["低", "普通", "高", "紧急"] as const).some((p) =>
+      form.sla[p].firstResponseHours > form.sla[p].resolveHours)) {
+      toast("SLA 首次响应时限不能大于解决时限，请调整后再保存"); return;
     }
     if (group === "tools" && form.httpTools.some((t) => !t.name.trim() || (t.enabled && !t.url.startsWith("https://")))) {
       toast("AI 工具名称不能为空，启用的工具需填公网 https 地址"); return;
@@ -14532,7 +14691,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
       <section id="settings-channels" aria-label="接入渠道" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
         {groupHeader("channels", "接入渠道")}
         <p className="text-xs leading-relaxed text-[var(--dim)]">
-          每渠道可单独设窗口标题/主题色、欢迎语/离线提示、AI 模式与分配技能组；留空或「跟随全局」时用基础设置里的全局值。
+          每渠道可单独设窗口标题/主题色、欢迎语/离线提示、AI 模式与分配技能组；留空或「跟随全局」时用基础设置里的全局值。停用某渠道后该渠道不能再新建会话（服务端拦截，旧嵌入页与直调接口同样拒绝），已开始的会话可继续聊完；至少保留一个渠道启用。
         </p>
         <div className="space-y-2">
           {form.channels.map((c, i) => {

@@ -667,7 +667,9 @@ async function phaseUpgrade() {
   const dir = mkdtempSync(join(tmpdir(), "jz190-up-"));
   const migDir = mkdtempSync(join(tmpdir(), "jz190-mig-"));
   for (const f of readdirSync(join(ROOT, "drizzle")).filter((f) => f.endsWith(".sql"))) {
-    if (f.startsWith("0023")) continue;
+    // v3.3.3：模拟 0022 旧库只装 0022 及以前——0039 依赖
+    // 0023 的统计表，真实升级按序执行无此问题，模拟须同序
+    if (f >= "0023") continue;
     copyFileSync(join(ROOT, "drizzle", f), join(migDir, f));
   }
   let srv = await startServer({

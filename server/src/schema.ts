@@ -262,6 +262,11 @@ export const tickets = sqliteTable("tickets", {
   slaFirstResponseDueAt: integer("sla_first_response_due_at", { mode: "timestamp_ms" }),
   slaResolveDueAt: integer("sla_resolve_due_at", { mode: "timestamp_ms" }),
   slaFirstResponseAt: integer("sla_first_response_at", { mode: "timestamp_ms" }),
+  // 首次进入已解决/已关闭的时刻（迁移 0039）：SLA 是否按时解决只看
+  // 它与解决到期比较，之后加备注/改标题/关单不再把按时解决翻成逾期
+  slaResolvedAt: integer("sla_resolved_at", { mode: "timestamp_ms" }),
+  // 建单幂等键（迁移 0038）：服务端加作用域前缀后存储、部分唯一索引
+  clientRequestId: text("client_request_id").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
@@ -518,6 +523,9 @@ export const chatTransfers = sqliteTable("chat_transfers", {
     .notNull().default("pending"),
   providerRef: text("provider_ref").notNull().default(""),
   failureReason: text("failure_reason").notNull().default(""),
+  // 发送幂等键（迁移 0037）：客户端每次确认发送生成 clientRequestId，
+  // 同会话同发送方内唯一（部分索引，空串=旧客户端不去重）
+  clientRequestId: text("client_request_id").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
   claimedAt: integer("claimed_at", { mode: "timestamp_ms" }),
 });
@@ -534,6 +542,8 @@ export const transactions = sqliteTable("transactions", {
   amountCents: integer("amount_cents").notNull(),
   status: text("status", { enum: ["paid", "refunded", "partially_refunded", "deducted"] })
     .notNull().default("paid"),
+  // 建单幂等键（迁移 0038）：服务端加作用域前缀后存储、部分唯一索引
+  clientRequestId: text("client_request_id").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 
@@ -553,6 +563,8 @@ export const afterSales = sqliteTable("after_sales", {
   voucherNo: text("voucher_no").notNull().default(""),
   providerRef: text("provider_ref").notNull().default(""),
   failureReason: text("failure_reason").notNull().default(""),
+  // 建单幂等键（迁移 0038）：服务端加作用域前缀后存储、部分唯一索引
+  clientRequestId: text("client_request_id").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
@@ -812,5 +824,8 @@ export const aiQuotaLedger = sqliteTable("ai_quota_ledger", {
   operator: text("operator").notNull().default(""),
   note: text("note").notNull().default(""),
   refKey: text("ref_key").notNull().default(""),
+  // 发放/调整幂等键（迁移 0038）：与付款凭证 refKey 分开存，
+  // 服务端加作用域前缀后存储、部分唯一索引
+  clientRequestId: text("client_request_id").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });

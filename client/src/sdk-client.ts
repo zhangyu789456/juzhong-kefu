@@ -37,6 +37,7 @@ const LONG_ACTIONS = new Set([
   "visitorSend", "suggestReply", "polishReply", "getAiInsights",
   "previewKnowledgeImport", "previewKnowledgeFileImport",
   "confirmKnowledgeFileImport", "undoKnowledgeImport",
+  "exportKnowledgeCsv", "importKnowledgeCsv", // v3.2.8 整库导出/导回批量落库
   "executeMacro", "batchUpdateConversations", "testHttpTool",
   "checkUpdate", "applyUpdate", "runQaSampling",
   "exportLedgerCsv", "exportQualityReportCsv", "reconcileFunds",
