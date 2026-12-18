@@ -12011,7 +12011,7 @@ function AccountSecurity({ settings, currentUser, toast, invalidate }: {
     onError: (e) => setTwoFactorNotice(e instanceof Error && e.message ? e.message : "双重认证暂不可用"),
   });
   const submitEdit = () => {
-    if (op === "phone" && !/^1[3-9]\d{9}$/.test(phoneValue.trim())) { setError("请输入正确的 11 位手机号"); return; }
+    if (op === "phone" && !/^(?:\+86|0086|86)?1[3-9]\d{9}$/.test(phoneValue.replace(/[\s\-().]/g, ""))) { setError("请输入正确的 11 位手机号"); return; }
     if (op === "email" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailValue.trim())) { setError("请输入正确的邮箱地址"); return; }
     if (op === "password") {
       if (newPassword.length < 8) { setError("新密码至少 8 位，请重新输入"); return; }
@@ -12087,7 +12087,7 @@ function AccountSecurity({ settings, currentUser, toast, invalidate }: {
                   <AuthField label="新手机号">
                     <input {...FIELDS.changeAccountPhone.phone} aria-label="新手机号" inputMode="tel"
                       autoComplete="tel" className={authInputCls} value={phoneValue}
-                      onChange={(e) => setPhoneValue(e.target.value)} placeholder="11 位手机号" />
+                      onChange={(e) => setPhoneValue(e.target.value)} placeholder="手机号，可带 +86" />
                   </AuthField>
                 )}
                 {op === "email" && (
@@ -12238,7 +12238,7 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
     setModalError("");
     if (!modal) return;
     if (modal.kind === "add") {
-      if (!/^1[3-9]\d{9}$/.test(form.account.trim()) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.account.trim())) {
+      if (!/^(?:\+86|0086|86)?1[3-9]\d{9}$/.test(form.account.replace(/[\s\-().]/g, "")) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.account.trim())) {
         setModalError("登录账号请填手机号或邮箱"); return;
       }
       if (!form.name.trim()) { setModalError("请填写姓名"); return; }
@@ -12292,7 +12292,7 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
           默认管理员 admin 的默认密码尚未修改。请用 admin 登录后立即修改默认密码，避免他人冒用。
         </p>
       )}
-      <input aria-label="搜索成员" maxLength={80} className={`${authInputCls} max-w-sm`} placeholder="搜索姓名 / 登录账号 / 手机号 / 邮箱"
+      <input aria-label="搜索成员" maxLength={80} className={`${authInputCls} max-w-sm`} placeholder="搜索姓名 / 登录账号 / 手机号（可带 +86）/ 邮箱"
         value={search} onChange={(e) => setSearch(e.target.value)} />
       {accountsQ.isLoading ? (
         <p className="py-6 text-center text-sm text-[var(--dim)]">正在加载成员…</p>
@@ -12446,7 +12446,7 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
                   </select>
                 </AuthField>
                 <AuthField label="绑定手机号">
-                  <input {...FIELDS.updateAccount.phone} aria-label="绑定手机号" inputMode="tel" className={authInputCls} placeholder="11 位手机号，可留空"
+                  <input {...FIELDS.updateAccount.phone} aria-label="绑定手机号" inputMode="tel" className={authInputCls} placeholder="手机号，可带 +86，可留空"
                     value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} />
                 </AuthField>
                 <AuthField label="绑定邮箱">

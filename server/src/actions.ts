@@ -962,8 +962,8 @@ mustChangePassword: 1,
 enabled: 1,
 agentName: s.agents[0]?.name?? "管理员",
 // 沿用旧版账号安全里已绑定的手机号/邮箱（若有），不让用户重新绑定
-phone: s.accountPhone,
-email: s.accountEmail,
+phone: normalizePhoneTarget(s.accountPhone) || s.accountPhone.trim(),
+email: s.accountEmail.trim().toLowerCase(),
 });
 if (!envPw) {
   const dataDir = resolve(process.env.DATA_DIR || "./data");
@@ -981,11 +981,17 @@ defaultAdminEnsured = true;
 async function findAccountByLogin(ctx: Ctx, login: string): Promise<AccountRow | null> {
 const db = ctx.db<typeof schema>();
 const value = login.trim();
-const lower = value.toLowerCase();
+const lower = normalizeAccountTarget(value).toLowerCase();
+const phone = normalizePhoneTarget(value);
 /* v1.8.0：按用户名/手机/邮箱走索引查（0022 迁移补了 phone/email 索引），
-   不再把账号表拉 500 行到内存里逐个比对。 */
+   不再把账号表拉 500 行到内存里逐个比对。
+   v3.1.8：手机号任一写法（+86/分隔）归一后匹配，存量 phone/
+   username 异写法行 SQL 侧归一兼容；邮箱大小写不敏感不变。 */
 const rows = await db.select().from(schema.accounts).where(
-sql`lower(${schema.accounts.username}) = ${lower} OR ${schema.accounts.phone} = ${value} OR lower(${schema.accounts.email}) = ${lower}`).limit(1);
+sql`lower(${schema.accounts.username}) = ${lower} OR lower(${schema.accounts.email}) = ${lower}
+  ${phone ? sql`OR ${schema.accounts.phone} = ${phone}
+    OR ${contactKeySql(sql`${schema.accounts.phone}`)} = ${phone}
+    OR ${contactKeySql(sql`${schema.accounts.username}`)} = ${phone}` : sql``}`).limit(1);
 return rows[0] ?? null;
 }
 /* v3.1.5：成员姓名是接待身份（会话接待人/工单负责人/坐席/技能组
@@ -1620,14 +1626,45 @@ async function findOrCreateQuickLoginAccount(
 
 /* ---- 验证码：真实生成存库（哈希）、10 分钟过期、最多试 5 次；
 发送走设置里配置的短信/邮箱 HTTP 服务，未配置明确报错不假装成功 ---- */
-function isPhoneTarget(v: string): boolean { return /^1[3-9]\d{9}$/.test(v);}
-function isEmailTarget(v: string): boolean { return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);}
+/* v3.1.8：登录标识手机号写法统一（与 v3.1.7 联系方式同口径）——
+   +86/0086 前缀与空格/连字符/括号/点分隔只是写法。此前成员以
+   13800138000 建号后用 +86 138-0013-8000 密码登录认不出人、
+   注册/建号/绑手机直接报格式错，验证码按原文 target 记频控与
+   校验，邮箱换大小写即可绕过 60 秒/每小时发送上限刷短信邮箱、
+   发码与验码大小写不一致又误判失效。归一后：手机号存 11 位
+   纯号码、邮箱存小写，登录/注册/发码/验码/找回/建号/绑定/
+   成员搜索全部同口径；存量异写法行查询侧归一兼容。 */
+function normalizePhoneTarget(v: string): string {
+  const compact = v.trim().replace(/[\s\-().]/g, "");
+  const m = compact.match(/^(?:\+86|0086|86)?(1[3-9]\d{9})$/);
+  return m?.[1] ?? "";
+}
+function isPhoneTarget(v: string): boolean { return Boolean(normalizePhoneTarget(v)); }
+function isEmailTarget(v: string): boolean { return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v.trim()); }
+/* 登录标识规范写法：手机号→11 位纯号码，邮箱→小写，其余（用户名）原样 trim。 */
+function normalizeAccountTarget(v: string): string {
+  const t = v.trim();
+  const phone = normalizePhoneTarget(t);
+  if (phone) return phone;
+  if (isEmailTarget(t)) return t.toLowerCase();
+  return t;
+}
+/* 验证码 target 匹配：规范写法命中，或存量异写法行归一后命中。 */
+function verificationTargetCond(target: string) {
+  const norm = normalizeAccountTarget(target);
+  const phone = normalizePhoneTarget(target);
+  return phone
+    ? sql`(lower(${schema.verificationCodes.target}) = ${norm}
+        OR ${contactKeySql(sql`${schema.verificationCodes.target}`)} = ${phone})`
+    : sql`lower(${schema.verificationCodes.target}) = ${norm}`;
+}
 function verifyChannelConfigured(s: Settings, target: string): boolean {
 if (isPhoneTarget(target)) return Boolean(s.verifySmsUrl.trim());
 if (s.verifyEmailProvider === "resend") return Boolean(s.verifyEmailToken && s.verifyEmailFrom.trim());
 return Boolean(s.verifyEmailUrl.trim());
 }
-async function deliverVerificationCode(s: Settings, target: string, code: string, purpose: string): Promise<void> {
+async function deliverVerificationCode(s: Settings, rawTarget: string, code: string, purpose: string): Promise<void> {
+const target = normalizeAccountTarget(rawTarget);
 const text = `您的验证码是 ${code}，${CODE_TTL_MINUTES} 分钟内有效，请勿泄露。`;
 const post = async (url: string, headers: Record<string, string>, body: unknown) => {
 let parsed: URL;
@@ -1672,7 +1709,7 @@ const db = ctx.db<typeof schema>();
 /* v2.9.3：用途/未消费过滤下推 SQL——此前取最近 20 条再过滤，
    其他用途或已消费的码占满窗口时有效码被误判失效。 */
 const rows = await db.select().from(schema.verificationCodes)
-.where(and(eq(schema.verificationCodes.target, target),
+.where(and(verificationTargetCond(target),
   eq(schema.verificationCodes.purpose, purpose),
   isNull(schema.verificationCodes.consumedAt)))
 .orderBy(desc(schema.verificationCodes.id)).limit(1);
@@ -4951,6 +4988,13 @@ function assertCanAccept(s: Settings) {
 const CURRENT_VERSION_DATE = "2026-12-18";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
   {
+    version: "3.1.8", date: "2026-12-18",
+    notes: [
+      "登录标识手机号写法统一：成员以纯号码建号后用 +86/分隔写法也能密码登录，注册、管理员建号、绑定/修改手机号均接受 +86 写法并归一存 11 位纯号码，邮箱归一小写，成员搜索按任一写法命中",
+      "验证码频控与校验同口径：此前邮箱换大小写可绕过发送频控、发码与验码写法不一致误判失效，现发码/验码/找回密码按归一标识记频控与比对，存量异写法记录自动兼容",
+    ],
+  },
+  {
     version: "3.1.7", date: "2026-12-18",
     notes: [
       "联系方式手机号写法统一：13800138000 与 +86 138-0013-8000 视为同一客户，客户列表/画像/时间线/累计对话/自定义字段值合并统计，按任一写法搜索都能查到，存量字段值与黑名单异写法自动兼容",
@@ -6950,7 +6994,7 @@ export const Actions = {
       if (!account || account.enabled !== 1) {
         await burnPasswordHashTime(args.password);
         // 不存在账号也走同样的失败计数/锁定节奏，防靠锁定差异枚举
-        const key = args.account.trim().toLowerCase();
+        const key = normalizeAccountTarget(args.account).toLowerCase();
         const now = Date.now();
         const rec = unknownLoginFails.get(key);
         if (rec && rec.lockedUntil > now) {
@@ -6991,7 +7035,7 @@ export const Actions = {
       if (!(await loadSettings(ctx)).allowOpenRegistration) {
         throw new Error("本站未开放自助注册，请联系管理员在成员管理中为你开通账号");
       }
-      const target = args.account.trim();
+      const target = normalizeAccountTarget(args.account);
       if (!isPhoneTarget(target) && !isEmailTarget(target)) {
         throw new Error("注册账号请填手机号或邮箱");
       }
@@ -7038,7 +7082,7 @@ export const Actions = {
     response: z.object({ ok: z.boolean(), configured: z.boolean(), message: z.string() }),
     async handler(ctx, args) {
       await ensureDefaultAdmin(ctx);
-      const target = args.target.trim();
+      const target = normalizeAccountTarget(args.target);
       if (!isPhoneTarget(target) && !isEmailTarget(target)) {
         throw new Error("请填写正确的手机号或邮箱");
       }
@@ -7061,7 +7105,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       // 频控按 target 全部 purpose 合计，防换 purpose 绕过 60 秒/每小时上限刷短信
       const recentAll = await db.select().from(schema.verificationCodes)
-        .where(eq(schema.verificationCodes.target, target)).orderBy(desc(schema.verificationCodes.id)).limit(30);
+        .where(verificationTargetCond(target)).orderBy(desc(schema.verificationCodes.id)).limit(30);
       const recent = recentAll.filter((r) => r.purpose === args.purpose);
       const last = recentAll[0];
       if (last && Date.now() - last.createdAt.getTime() < 60000) {
@@ -7330,9 +7374,15 @@ export const Actions = {
          不带 search 旧口径兼容（全量返回）。 */
       const kw = args.search.toLowerCase();
       const provider = kw === "微信" ? "wechat" : kw === "qq" ? "qq" : "";
+      /* v3.1.8：成员搜索手机号任一写法命中——此前搜 +86/分隔写法
+         查不到以纯号码建号的成员（与客户搜索 v3.1.7 同口径）。 */
+      const digitNeedle = args.search.replace(/\D/g, "")
+        .replace(/^(?:0086|86)(?=1[3-9]\d{9}$)/, "");
       const cond = args.search ? sql`(instr(lower(${schema.accounts.name}), ${kw}) > 0
         OR instr(lower(${schema.accounts.username}), ${kw}) > 0
         OR instr(${schema.accounts.phone}, ${args.search}) > 0
+        ${digitNeedle.length >= 4 ? sql`OR instr(${contactKeySql(sql`${schema.accounts.phone}`)}, ${digitNeedle}) > 0
+          OR instr(${contactKeySql(sql`${schema.accounts.username}`)}, ${digitNeedle}) > 0` : sql``}
         OR instr(lower(${schema.accounts.email}), ${kw}) > 0
         ${provider ? sql`OR ${schema.accounts.authProvider} = ${provider}` : sql``})` : undefined;
       const rows = await db.select().from(schema.accounts)
@@ -7376,7 +7426,7 @@ export const Actions = {
     response: z.object({ ok: z.boolean(), user: accountOut }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken, { admin: true });
-      const target = args.account.trim();
+      const target = normalizeAccountTarget(args.account);
       if (!isPhoneTarget(target) && !isEmailTarget(target)) {
         throw new Error("登录账号请填手机号或邮箱");
       }
@@ -7425,12 +7475,14 @@ export const Actions = {
       const target = (await db.select().from(schema.accounts)
         .where(eq(schema.accounts.id, args.id)).limit(1))[0];
       if (!target) throw new Error("成员不存在");
-      if (args.phone && !isPhoneTarget(args.phone)) throw new Error("请输入正确的 11 位手机号");
-      if (args.email && !isEmailTarget(args.email)) throw new Error("请输入正确的邮箱地址");
+      const boundPhone = args.phone ? normalizePhoneTarget(args.phone) : "";
+      if (args.phone && !boundPhone) throw new Error("请输入正确的 11 位手机号");
+      const boundEmail = args.email.trim().toLowerCase();
+      if (args.email && !isEmailTarget(boundEmail)) throw new Error("请输入正确的邮箱地址");
       if (await accountNameTaken(ctx, args.name, args.id)) {
         throw new Error("该姓名已被使用，请换一个姓名或加区分");
       }
-      for (const value of [args.phone, args.email]) {
+      for (const value of [boundPhone, boundEmail]) {
         if (value && (await db.select({ id: schema.accounts.id })
           .from(schema.accounts).where(and(ne(schema.accounts.id, args.id),
             or(sql`lower(${schema.accounts.username}) = ${value.toLowerCase()}`,
@@ -7473,7 +7525,7 @@ export const Actions = {
       await db.update(schema.accounts).set({
         name: newName,
         agentName: renaming ? newName : target.agentName, role: args.role,
-        phone: args.phone, email: args.email, updatedAt: new Date(),
+        phone: boundPhone, email: boundEmail, updatedAt: new Date(),
       }).where(eq(schema.accounts.id, args.id));
       if (renaming && oldNames.length) {
         await db.update(schema.conversations).set({ assignee: newName })
@@ -8235,7 +8287,7 @@ export const Actions = {
     request: z.object({
       sessionToken: sessionTokenField,
       currentPassword: z.string().min(1).max(100),
-      phone: z.string().trim().regex(/^1[3-9]\d{9}$/, "请输入正确的 11 位手机号"),
+      phone: z.string().trim().min(1).max(20),
     }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
@@ -8243,10 +8295,12 @@ export const Actions = {
       if (!(await verifyAccountPasswordHash(args.currentPassword, authUser.passwordHash))) {
         throw new Error("密码错误，请重试");
       }
-      const clash = await findAccountByLogin(ctx, args.phone);
+      const phone = normalizePhoneTarget(args.phone);
+      if (!phone) throw new Error("请输入正确的 11 位手机号");
+      const clash = await findAccountByLogin(ctx, phone);
       if (clash && clash.id !== authUser.id) throw new Error("该手机号已被其他账号使用");
       const db = ctx.db<typeof schema>();
-      await db.update(schema.accounts).set({ phone: args.phone, updatedAt: new Date() })
+      await db.update(schema.accounts).set({ phone, updatedAt: new Date() })
         .where(eq(schema.accounts.id, authUser.id));
       ctx.invalidateQueries();
       return { ok: true };
@@ -8269,7 +8323,7 @@ export const Actions = {
       const clash = await findAccountByLogin(ctx, args.email);
       if (clash && clash.id !== authUser.id) throw new Error("该邮箱已被其他账号使用");
       const db = ctx.db<typeof schema>();
-      await db.update(schema.accounts).set({ email: args.email, updatedAt: new Date() })
+      await db.update(schema.accounts).set({ email: args.email.trim().toLowerCase(), updatedAt: new Date() })
         .where(eq(schema.accounts.id, authUser.id));
       ctx.invalidateQueries();
       return { ok: true };
