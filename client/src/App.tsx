@@ -4980,7 +4980,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const filtered = bucketQ.data ? [...bucketRows] : bucketRows.filter((c) =>
     (showDemo || !c.isDemo) && channelMatches(channelFilter, c.channel) &&
     (!awaitingOnly || c.awaitingReply) &&
-    (!tagFilter || splitTags(c.tags).includes(tagFilter)) &&
+    (!tagFilter || splitTags(c.tags).some((t) => t.toLowerCase() === tagFilter.toLowerCase())) &&
     (!keyword || [c.visitorName, c.lastMessage, c.searchText, c.tags, c.contact, c.channel,
       c.assignee, c.routingGroup, c.sourcePage]
       .some((field) => field.toLowerCase().includes(keyword))));
@@ -5000,7 +5000,15 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const tagChips = (bucketQ.data?.counts?.tags
     ? Object.entries(bucketQ.data.counts.tags)
     : [...visibleConversations.reduce((map, c) => {
-      for (const tag of splitTags(c.tags)) map.set(tag, (map.get(tag) ?? 0) + 1);
+      /* v3.1.3：兜底计数与服务端同口径，VIP/vip 合并一枚 chips */
+      const seen = new Set<string>();
+      for (const tag of splitTags(c.tags)) {
+        const key = tag.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const display = [...map.keys()].find((k) => k.toLowerCase() === key) ?? tag;
+        map.set(display, (map.get(display) ?? 0) + 1);
+      }
       return map;
     }, new Map<string, number>()).entries()])
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));

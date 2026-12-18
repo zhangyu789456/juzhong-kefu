@@ -2517,6 +2517,40 @@ async function aggregateCustomers(ctx: Ctx) {
 function splitTagList(tags: string): string[] {
   return tags.split(/[,，、\s]+/).map((x) => x.trim()).filter(Boolean);
 }
+/* v3.1.3：标签身份大小写不敏感（VIP 与 vip 是同一标签，与触发器
+   标签条件 v3.1.2 同口径）——去重保留先出现写法作展示。此前批量/
+   宏/触发器打标与手工改标签可叠出 VIP+vip 两份，标签 chips 分成
+   两枚、筛选/导出/抽检按一种写法漏掉另一种写法的会话。 */
+function dedupeTagList(tags: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const t of tags) {
+    const key = t.trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(t.trim());
+  }
+  return out;
+}
+/* v3.1.4：知识库分类身份大小写不敏感（Shipping 与 shipping 同一
+   分类，与标签 v3.1.3 同口径）——写入时归一到已有分类的先出现
+   写法（excludeId 为正在编辑的条目本身，独占分类时可改大小写
+   写法），存量已分裂的分类由 listKnowledge 筛选/页签合并兜底。
+   此前分类页签分成两枚、点一枚漏掉另一写法的条目。 */
+async function canonicalKnowledgeCategory(
+  ctx: Ctx, category: string, excludeId?: number,
+): Promise<string> {
+  const wanted = category.trim() || "通用";
+  const db = ctx.db<typeof schema>();
+  const conds = [
+    sql`lower(${schema.knowledge.category}) = ${wanted.toLowerCase()}`,
+    ...(excludeId ? [ne(schema.knowledge.id, excludeId)] : []),
+  ];
+  const row = (await db.select({ category: schema.knowledge.category })
+    .from(schema.knowledge).where(and(...conds))
+    .orderBy(asc(schema.knowledge.id)).limit(1))[0];
+  return row?.category ?? wanted;
+}
 
 /* 访客意图自动打标（v2.6.0）：原创关键词规则（中文子串 + 常见英文词
    按词边界匹配），访客消息命中即给会话合并加「意图:<类目>」标签。
@@ -2571,7 +2605,7 @@ async function applyIntentTags(ctx: Ctx, conv: ConvRow, body: string, s: Setting
 function customerSummary(key: string, list: CustomerConvRow[], s: Settings) {
   const latest = list[0] as CustomerConvRow;
   const rated = list.filter((c) => c.satisfaction != null);
-  const tags = [...new Set(list.flatMap((c) => splitTagList(c.tags)))];
+  const tags = dedupeTagList(list.flatMap((c) => splitTagList(c.tags)));
   return {
     customerKey: key,
     name: latest.visitorName,
@@ -4777,6 +4811,20 @@ function assertCanAccept(s: Settings) {
 const CURRENT_VERSION_DATE = "2026-12-18";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
   {
+    version: "3.1.4", date: "2026-12-18",
+    notes: [
+      "知识库分类大小写统一：Shipping 与 shipping 视为同一分类，分类页签合并一枚、按任一写法筛选不漏条目，新建/导入/采纳时自动归一到已有分类写法",
+      "敏感词与技能组名大小写统一：Refund/refund 不能重复建词（停用一枚不再被另一写法继续命中），Sales/sales 不能重复建技能组（转接/自动分配不再分不清指哪个组）",
+    ],
+  },
+  {
+    version: "3.1.3", date: "2026-12-18",
+    notes: [
+      "标签身份大小写统一：VIP 与 vip 视为同一标签，工作台标签筛选/计数、对话导出按标签、质检按标签抽检均大小写不敏感，不再按一种写法漏掉另一种写法的会话",
+      "手工改标签、批量打标签、宏与触发器打标签去重改大小写不敏感（保留先出现写法），同一会话不再叠出 VIP+vip 两份、标签 chips 不再分成两枚",
+    ],
+  },
+  {
     version: "3.1.2", date: "2026-12-18",
     notes: [
       "日期筛选纯日期按本地日界解析：质检报表/对话导出/售后账本等选结束日含全天、开始日自本地零点起，不再漏掉结束日当天数据",
@@ -6290,7 +6338,7 @@ await addMessage(ctx, fresh.id, "ai", replyBody, undefined, `触发器：${ruleN
 return { ok: true, detail: `已自动回复：${replyBody.slice(0, 60)}`};
 }
 case "add_tags": {
-const merged = [...new Set([...splitConvTags(fresh.tags),...a.tags])];
+const merged = dedupeTagList([...splitConvTags(fresh.tags), ...a.tags]);
 await db.update(schema.conversations).set({ tags: merged.join(","), updatedAt: new Date()})
 .where(eq(schema.conversations.id, fresh.id));
 return { ok: true, detail: `已打标签：${a.tags.join("、")}`};
@@ -8487,7 +8535,7 @@ export const Actions = {
             AND recalled_at IS NULL), 0))`}
         END`;
       if (args.tag) {
-        fullConds.push(sql`instr(',' || replace(replace(replace(replace(replace(${cv.tags}, '，', ','), '、', ','), ' ', ''), char(9), ','), char(10), ',') || ',', ${`,${args.tag.replace(/\s+/g, "")},`}) > 0`);
+        fullConds.push(sql`instr(',' || lower(replace(replace(replace(replace(replace(${cv.tags}, '，', ','), '、', ','), ' ', ''), char(9), ','), char(10), ',')) || ',', ${`,${args.tag.replace(/\s+/g, "").toLowerCase()},`}) > 0`);
       }
       /* v3.0.6 搜索/渠道/演示条件（fullConds 同时供 total 与
          分桶计数复用，口径一致）：渠道「微信」涵盖公众号/小程序
@@ -8552,7 +8600,7 @@ export const Actions = {
         if (args.bucket === "waiting" && r.status !== "waiting") return false;
         if (args.bucket === "snoozed" && r.status !== "snoozed") return false;
         if (args.bucket === "closed" && r.status !== "closed") return false;
-        if (args.tag && !r.tags.split(/[,，、\s]+/).map((x) => x.trim()).includes(args.tag)) return false;
+        if (args.tag && !r.tags.split(/[,，、\s]+/).map((x) => x.trim().toLowerCase()).includes(args.tag.trim().toLowerCase())) return false;
         if (args.starredOnly && r.starred !== 1) return false;
         if (!args.includeDemo && r.isDemo === 1) return false;
         if (args.channel !== "all" && !(args.channel === "微信"
@@ -8675,12 +8723,17 @@ export const Actions = {
       const demoTotal = Number(rawDb(ctx).all(sql`
         SELECT COUNT(*) AS c FROM conversations WHERE is_demo = 1`)[0]?.c ?? 0);
       const tagCounts: Record<string, number> = {};
+      const tagDisplay = new Map<string, string>();
       for (const r of rawDb(ctx).all(sql`
         SELECT tags FROM conversations
-        ${args.includeDemo ? sql`` : sql`WHERE is_demo = 0`}`)) {
-        for (const t of String(r.tags ?? "").split(/[,，、\s]+/)
-          .map((x) => x.trim()).filter(Boolean)) {
-          tagCounts[t] = (tagCounts[t] ?? 0) + 1;
+        ${args.includeDemo ? sql`` : sql`WHERE is_demo = 0`}
+        ORDER BY id`)) {
+        for (const t of dedupeTagList(String(r.tags ?? "")
+          .split(/[,，、\s]+/))) {
+          const key = t.toLowerCase();
+          if (!tagDisplay.has(key)) tagDisplay.set(key, t);
+          const display = tagDisplay.get(key) as string;
+          tagCounts[display] = (tagCounts[display] ?? 0) + 1;
         }
       }
       return {
@@ -10176,7 +10229,7 @@ export const Actions = {
         patch.snoozedUntil = null;
       }
       if (args.assignee !== undefined) patch.assignee = args.assignee;
-      if (args.tags !== undefined) patch.tags = args.tags;
+      if (args.tags !== undefined) patch.tags = dedupeTagList(splitTagList(args.tags)).join(",");
       if (args.note !== undefined) patch.note = args.note;
       if (args.satisfaction) patch.satisfaction = args.satisfaction;
       if (args.satisfactionComment !== undefined) patch.satisfactionComment = args.satisfactionComment;
@@ -11050,7 +11103,7 @@ export const Actions = {
             await runCloseAi(ctx, id);
             succeeded.push(id);
           } else {
-            const merged = [...new Set([...splitTagList(conv.tags), ...addTags])];
+            const merged = dedupeTagList([...splitTagList(conv.tags), ...addTags]);
             const next = merged.join(",");
             if (next.length > 200) {
               failed.push({ id, reason: "标签总长度超过 200 字" });
@@ -11111,8 +11164,10 @@ export const Actions = {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       await requirePro(ctx, "skillGroups"); // 授权档位拦截（标准版置灰的服务端对应）
       const db = ctx.db<typeof schema>();
+      /* v3.1.4：组名身份大小写不敏感——Sales/sales 两组并存时
+         转接/渠道分配/触发器按名引用分不清指哪个组。 */
       const dup = (await db.select({ id: schema.skillGroups.id }).from(schema.skillGroups)
-        .where(eq(schema.skillGroups.name, args.name)).limit(1))[0];
+        .where(sql`lower(${schema.skillGroups.name}) = ${args.name.toLowerCase()}`).limit(1))[0];
       if (dup) throw new Error(`技能组「${args.name}」已存在`);
       const inserted = await db.insert(schema.skillGroups).values({
         name: args.name, description: args.description, questionTypes: args.questionTypes,
@@ -11142,8 +11197,11 @@ export const Actions = {
         .where(eq(schema.skillGroups.id, args.id)))[0];
       if (!existing) throw new Error("技能组不存在");
       if (args.name !== existing.name) {
+        /* v3.1.4：改名查重大小写不敏感且排除自身，纯改大小写
+           写法（Sales→sales）放行、改成他组的大小写变体拦截。 */
         const dup = (await db.select({ id: schema.skillGroups.id }).from(schema.skillGroups)
-          .where(eq(schema.skillGroups.name, args.name)).limit(1))[0];
+          .where(and(sql`lower(${schema.skillGroups.name}) = ${args.name.toLowerCase()}`,
+            ne(schema.skillGroups.id, args.id))).limit(1))[0];
         if (dup) throw new Error(`技能组「${args.name}」已存在`);
       }
       await db.update(schema.skillGroups).set({
@@ -12031,7 +12089,9 @@ export const Actions = {
          页签不消失；grandTotal 区分空库与无匹配。不带参旧
          口径兼容（全量返回，v3.0.0 去截断不变）。 */
       const conds = [
-        ...(args.category ? [eq(schema.knowledge.category, args.category)] : []),
+        /* v3.1.4：分类筛选大小写不敏感，存量 Shipping/shipping
+           分裂条目按任一写法全命中。 */
+        ...(args.category ? [sql`lower(${schema.knowledge.category}) = ${args.category.toLowerCase()}`] : []),
         /* v3.1.0：lower+小写针，英文问答搜大写不再漏检 */
         ...(args.search ? [sql`(instr(lower(${schema.knowledge.question}), ${args.search.toLowerCase()}) > 0
           OR instr(lower(${schema.knowledge.answer}), ${args.search.toLowerCase()}) > 0
@@ -12044,7 +12104,16 @@ export const Actions = {
       const total = rows.length;
       const catRows = rawDb(ctx).all(sql`SELECT category, COUNT(*) AS n
         FROM knowledge GROUP BY category ORDER BY MIN(id)`);
-      const categories = catRows.map((r) => String(r.category));
+      /* v3.1.4：分类页签按大小写不敏感合并一枚（保留先出现
+         写法），grandTotal 仍为全库条数。 */
+      const categories: string[] = [];
+      const seenCat = new Set<string>();
+      for (const r of catRows) {
+        const c = String(r.category);
+        if (seenCat.has(c.toLowerCase())) continue;
+        seenCat.add(c.toLowerCase());
+        categories.push(c);
+      }
       const grandTotal = catRows.reduce((a, r) => a + Number(r.n ?? 0), 0);
       const items = [];
       for (const r of rows) {
@@ -12084,12 +12153,13 @@ export const Actions = {
       const aliases = args.aliases
         ? [...new Set(args.aliases.map((a) => a.trim()).filter(Boolean))].slice(0, 5)
         : undefined;
+      const category = await canonicalKnowledgeCategory(ctx, args.category, args.id);
       if (args.id) {
         const existing = (await db.select().from(schema.knowledge).where(eq(schema.knowledge.id, args.id)))[0];
         // 改过内容的模板问答视为用户自己的，不再算演示数据；仅启停不改变标记
-        const adopted = existing && (existing.question !== args.question || existing.answer !== args.answer || existing.category !== args.category);
+        const adopted = existing && (existing.question !== args.question || existing.answer !== args.answer || existing.category !== category);
         await db.update(schema.knowledge).set({
-          question: args.question, answer: args.answer, category: args.category,
+          question: args.question, answer: args.answer, category,
           enabled: args.enabled ? 1 : 0, updatedAt: new Date(),
           ...(aliases !== undefined ? { aliases: JSON.stringify(aliases) } : {}),
           ...(args.imageUrl !== undefined ? { imageUrl: args.imageUrl } : {}),
@@ -12099,7 +12169,7 @@ export const Actions = {
         return { id: args.id };
       }
       const inserted = await db.insert(schema.knowledge).values({
-        question: args.question, answer: args.answer, category: args.category, enabled: args.enabled ? 1 : 0,
+        question: args.question, answer: args.answer, category, enabled: args.enabled ? 1 : 0,
         aliases: JSON.stringify(aliases ?? []),
         imageUrl: args.imageUrl ?? "",
       }).returning({ id: schema.knowledge.id });
@@ -12247,16 +12317,20 @@ export const Actions = {
       const details: { knowledgeId: number; action: "import" | "overwrite"; beforeJson: string; afterJson: string }[] = [];
       for (const item of args.items) {
         if (item.action === "skip") { skipped++; continue; }
+        const itemCategory = await canonicalKnowledgeCategory(
+          ctx, item.category,
+          item.action === "overwrite" && item.duplicateOfId
+            ? item.duplicateOfId : undefined);
         if (item.action === "overwrite" && item.duplicateOfId) {
           const existing = (await db.select().from(schema.knowledge).where(eq(schema.knowledge.id, item.duplicateOfId)))[0];
           if (existing) {
             await db.update(schema.knowledge).set({
-              question: item.question, answer: item.answer, category: item.category,
+              question: item.question, answer: item.answer, category: itemCategory,
               updatedAt: new Date(), isDemo: 0,
             }).where(eq(schema.knowledge.id, item.duplicateOfId));
             details.push({
               knowledgeId: existing.id, action: "overwrite", beforeJson: snap(existing),
-              afterJson: snap({ question: item.question, answer: item.answer, category: item.category, enabled: existing.enabled, isDemo: 0 }),
+              afterJson: snap({ question: item.question, answer: item.answer, category: itemCategory, enabled: existing.enabled, isDemo: 0 }),
             });
             overwritten++;
             continue;
@@ -12264,11 +12338,11 @@ export const Actions = {
           // 目标条目已被删：退化为新增，不丢数据
         }
         const inserted = await db.insert(schema.knowledge).values({
-          question: item.question, answer: item.answer, category: item.category, enabled: 1,
+          question: item.question, answer: item.answer, category: itemCategory, enabled: 1,
         }).returning({ id: schema.knowledge.id });
         details.push({
           knowledgeId: inserted[0]?.id ?? 0, action: "import", beforeJson: "",
-          afterJson: snap({ question: item.question, answer: item.answer, category: item.category, enabled: 1, isDemo: 0 }),
+          afterJson: snap({ question: item.question, answer: item.answer, category: itemCategory, enabled: 1, isDemo: 0 }),
         });
         imported++;
       }
@@ -12535,7 +12609,8 @@ export const Actions = {
         if (dup) throw new Error(`知识库已有相同问法「${dup.question}」，请改用「加为问法」或换个问题说法`);
         const inserted = await db.insert(schema.knowledge).values({
           question, answer: args.answer,
-          category: args.category || "通用", enabled: 1, aliases: "[]",
+          category: await canonicalKnowledgeCategory(ctx, args.category || "通用"),
+          enabled: 1, aliases: "[]",
         }).returning({ id: schema.knowledge.id });
         const knowledgeId = inserted[0]?.id ?? 0;
         await db.update(schema.unmatchedQuestions)
@@ -12862,7 +12937,8 @@ export const Actions = {
       }
       const question = (args.question || row.question).trim();
       const answer = (args.answer || row.answer).trim();
-      const category = (args.category || row.category || "通用").trim();
+      const category = await canonicalKnowledgeCategory(
+        ctx, (args.category || row.category || "通用").trim());
       if (!question || !answer) throw new Error("问题和答案不能为空");
       const kb = await db.select().from(schema.knowledge) /* v2.9.1 去 500 截断：去重/查重漏检靠后条目会重复入库存量 */;
       const dup = kb.find((k) => normalizeQuestion(k.question) === normalizeQuestion(question)
@@ -12953,7 +13029,7 @@ export const Actions = {
           ? sql`AND channel IN ('微信', '公众号', '小程序')`
           : args.channel ? sql`AND channel = ${args.channel}` : sql``}
         ${args.assignee ? sql`AND assignee = ${args.assignee}` : sql``}
-        ${args.tag ? sql`AND instr(',' || replace(replace(replace(replace(replace(tags, '，', ','), '、', ','), ' ', ''), char(9), ','), char(10), ',') || ',', ${`,${args.tag.replace(/\s+/g, "")},`}) > 0` : sql``}
+        ${args.tag ? sql`AND instr(',' || lower(replace(replace(replace(replace(replace(tags, '，', ','), '、', ','), ' ', ''), char(9), ','), char(10), ',')) || ',', ${`,${args.tag.replace(/\s+/g, "").toLowerCase()},`}) > 0` : sql``}
         ${args.keyword ? sql`AND (instr(lower(visitor_name), ${args.keyword.toLowerCase()}) > 0
           OR instr(lower(contact), ${args.keyword.toLowerCase()}) > 0
           OR instr(lower(member_id), ${args.keyword.toLowerCase()}) > 0
@@ -13717,10 +13793,10 @@ export const Actions = {
       // 2) 追加标签：与现有标签合并去重
       const newTags = macro.addTags.split(/[,，、\s]+/).map((x) => x.trim()).filter(Boolean);
       if (newTags.length) {
-        const merged = [...new Set([
+        const merged = dedupeTagList([
           ...conv.tags.split(/[,，、\s]+/).map((x) => x.trim()).filter(Boolean),
           ...newTags,
-        ])];
+        ]);
         patch.tags = merged.join(",");
         applied.push(`已追加标签：${newTags.join("、")}`);
       }
@@ -14350,9 +14426,13 @@ export const Actions = {
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
+      /* v3.1.4：敏感词身份大小写不敏感——命中检测本就 lower
+         匹配，Refund/refund 两枚并存时停用一枚另一枚仍命中，
+         管理员误以为已停用。查重排除自身，纯改大小写放行。 */
       const dup = (await db.select().from(schema.sensitiveWords)
-        .where(eq(schema.sensitiveWords.word, args.word)))[0];
-      if (dup && dup.id !== args.id) throw new Error(`敏感词「${args.word}」已存在`);
+        .where(sql`lower(${schema.sensitiveWords.word}) = ${args.word.toLowerCase()}`))
+        .find((r) => r.id !== args.id);
+      if (dup) throw new Error(`敏感词「${args.word}」已存在`);
       if (args.id) {
         const row = (await db.select().from(schema.sensitiveWords)
           .where(eq(schema.sensitiveWords.id, args.id)))[0];
@@ -14581,7 +14661,8 @@ export const Actions = {
       let matched = 0;
       let skipped = 0;
       const tagOf = (c: (typeof convs)[number], tag: string) =>
-        c.tags.split(/[,，、\s]+/).map((x) => x.trim()).includes(tag);
+        c.tags.split(/[,，、\s]+/).map((x) => x.trim().toLowerCase())
+          .includes(tag.trim().toLowerCase());
       for (const rule of rules) {
         for (const c of convs) {
           if (sampled.includes(c.id)) continue;
