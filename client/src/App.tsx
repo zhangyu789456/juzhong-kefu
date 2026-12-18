@@ -6968,9 +6968,12 @@ function WorkHoursEditor({ form, setForm }: {
 function PresenceRecords({ currentUser }: { currentUser: CurrentUser }) {
   const { locale } = useLocale();
   const [agent, setAgent] = useState("");
+  /* v3.0.9：关键词搜索传参服务端——已移除/改名坐席不在下方
+     按钮里，其上下线历史靠搜索定位。 */
+  const [presenceSearch, setPresenceSearch] = useState("");
   const q = useQuery({
-    queryKey: ["presenceEvents", agent],
-    queryFn: () => api.listPresenceEvents({ agentName: agent, limit: 100 }),
+    queryKey: ["presenceEvents", agent, presenceSearch.trim()],
+    queryFn: () => api.listPresenceEvents({ agentName: agent, search: presenceSearch.trim(), limit: 100 }),
     enabled: currentUser.role === "admin",
     refetchInterval: 30000,
   });
@@ -7007,11 +7010,14 @@ function PresenceRecords({ currentUser }: { currentUser: CurrentUser }) {
           </button>
         ))}
       </div>
+      <input type="search" maxLength={80} aria-label="搜索上下线记录" className={inputCls}
+        placeholder="搜索坐席名 / 来源（login/manual/logout/forced/settings），含已移除坐席"
+        value={presenceSearch} onChange={(e) => setPresenceSearch(e.target.value)} />
       {q.data?.truncated && (
-        <p className="text-xs text-amber-600">共 {q.data.total} 条上下线记录，仅显示最近 {q.data.limit} 条，更早记录在此不可见（今日在岗时长为全量统计）。</p>
+        <p className="text-xs text-amber-600">当前筛选共 {q.data.total} 条上下线记录，仅显示最近 {q.data.limit} 条，更早记录可用上方搜索定位（今日在岗时长为全量统计）。</p>
       )}
       {(q.data?.items.length ?? 0) === 0
-        ? <Empty text="暂无上下线记录。坐席登录、手动切换状态、退出或被强制下线时会自动记录。" />
+        ? <Empty text={(presenceSearch.trim() || agent) && (q.data?.grandTotal ?? 0) > 0 ? "没有符合条件的上下线记录，换个坐席或关键词试试。" : "暂无上下线记录。坐席登录、手动切换状态、退出或被强制下线时会自动记录。"} />
         : (
           <ul className="divide-y divide-[var(--border)]">
             {q.data?.items.map((e) => (
@@ -9153,9 +9159,11 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
   const priRank: Record<string, number> = { 紧急: 0, 高: 1, 普通: 2, 低: 3 };
   const demoCount = q.data?.demoTotal
     ?? (q.data?.items ?? []).filter((t) => t.isDemo).length;
+  /* v3.0.9：搜索只走服务端——此前前端再用未 trim、大小写敏感
+     的 includes 二次过滤，服务端 lower 匹配到的工单（如搜大写
+     英文/带空格）会被前端误杀、误报没有符合筛选的工单。 */
   const items = (q.data?.items ?? [])
-    .filter((t) => (showDemo || !t.isDemo) && (filter === "全部" || t.status === filter) &&
-      (!search || t.title.includes(search) || t.description.includes(search) || t.contact.includes(search) || t.owner.includes(search)))
+    .filter((t) => (showDemo || !t.isDemo) && (filter === "全部" || t.status === filter))
     .sort((a, b) => {
       const openA = a.status === "待处理" || a.status === "处理中" ? 0 : 1;
       const openB = b.status === "待处理" || b.status === "处理中" ? 0 : 1;
@@ -11007,6 +11015,9 @@ function Funds({ currentUser, toast, invalidate }: {
   const [txStatus, setTxStatus] = useState("");
   const [txSearch, setTxSearch] = useState("");
   const [afterStatus, setAfterStatus] = useState("");
+  /* v3.0.9：售后/账本关键词搜索传参服务端（订单号/凭证号核账） */
+  const [afterSearch, setAfterSearch] = useState("");
+  const [fundsLedgerSearch, setFundsLedgerSearch] = useState("");
   /* 无筛选订单供售后下拉/订单信息关联（可退优先窗口）；列表展示走
      带筛选查询，避免筛选把下拉与售后单的订单信息一并滤掉。 */
   const txQ = useQuery({ queryKey: ["transactions"], queryFn: () => api.listTransactions({}), refetchInterval: 10000 });
@@ -11021,19 +11032,21 @@ function Funds({ currentUser, toast, invalidate }: {
     refetchInterval: 10000,
   });
   const afterQ = useQuery({
-    queryKey: ["afterSales", afterStatus],
+    queryKey: ["afterSales", afterStatus, afterSearch.trim()],
     queryFn: () => api.listAfterSales({
       ...(afterStatus ? { status: afterStatus as AfterSale["status"] } : {}),
+      search: afterSearch.trim(),
     }),
     refetchInterval: 10000,
   });
   /* v3.0.1：账本筛选下推服务端——此前拉无筛选 1000 窗口再前端
      过滤，窗口被其他状态/类型占满时筛选误报暂无记录（导出却有）。 */
   const ledgerQ = useQuery({
-    queryKey: ["ledger", ledgerStatus, ledgerType],
+    queryKey: ["ledger", ledgerStatus, ledgerType, fundsLedgerSearch.trim()],
     queryFn: () => api.listLedger({
       ...(ledgerStatus ? { status: ledgerStatus as LedgerItem["status"] } : {}),
       ...(ledgerType ? { refType: ledgerType as LedgerItem["refType"] } : {}),
+      search: fundsLedgerSearch.trim(),
     }),
     refetchInterval: 10000,
   });
@@ -11136,6 +11149,8 @@ function Funds({ currentUser, toast, invalidate }: {
     mutationFn: () => api.exportLedgerCsv({
       ...(ledgerStatus ? { status: ledgerStatus as LedgerItem["status"] } : {}),
       ...(ledgerType ? { refType: ledgerType as LedgerItem["refType"] } : {}),
+      /* v3.0.9：导出与列表同搜索口径，核账文件与界面一致 */
+      search: fundsLedgerSearch.trim(),
     }),
     onSuccess: (r) => {
       const blob = new Blob([r.csv], { type: "text/csv;charset=utf-8" });
@@ -11398,10 +11413,13 @@ function Funds({ currentUser, toast, invalidate }: {
               <option value="completed">已完成</option>
               <option value="failed">失败</option>
             </select>
-            <span className="text-xs text-[var(--dim)]">按状态筛选走服务端全量匹配，不受下方窗口限制。</span>
+            <input type="search" maxLength={80} aria-label="搜索售后单" className={`${inputCls} min-w-52 flex-1`}
+              placeholder="搜索订单号 / 商品 / 买卖方 / 原因 / 凭证号 / 渠道交易号"
+              value={afterSearch} onChange={(e) => setAfterSearch(e.target.value)} />
+            <span className="text-xs text-[var(--dim)]">状态与搜索走服务端全量匹配，不受下方窗口限制。</span>
           </div>
           {afterQ.data?.truncated && (
-            <p className="text-xs text-amber-600">当前筛选共 {afterQ.data.total} 张售后单，待处理/处理中优先显示 {afterQ.data.limit} 张，可用上方状态筛选定位更早售后单（资金汇总为全量口径）。</p>
+            <p className="text-xs text-amber-600">当前筛选共 {afterQ.data.total} 张售后单，待处理/处理中优先显示 {afterQ.data.limit} 张，可用上方状态/关键词搜索定位更早售后单（资金汇总为全量口径）。</p>
           )}
           {txQ.data?.truncated && (
             <p className="text-xs text-amber-600">订单下拉含已支付/部分退款优先的 {txQ.data.limit} 笔订单（共 {txQ.data.total} 笔），更早的已退款/已扣款订单暂不能在此选单建售后。</p>
@@ -11464,7 +11482,7 @@ function Funds({ currentUser, toast, invalidate }: {
             {afterQ.isLoading ? loadingText("售后单")
               : afterQ.isError ? errorText("售后单", () => void afterQ.refetch())
               : afterSales.length === 0
-                ? <Empty image={emptyTicketPng} imageAlt="小聚工单空状态" text={afterStatus ? "没有该状态的售后单，换个状态筛选试试。" : "暂无售后单。订单出现退款或扣款需求时，可在上方提交。"} />
+                ? <Empty image={emptyTicketPng} imageAlt="小聚工单空状态" text={(afterStatus || afterSearch.trim()) && (afterQ.data?.grandTotal ?? 0) > 0 ? "没有符合条件的售后单，换个状态或关键词试试。" : "暂无售后单。订单出现退款或扣款需求时，可在上方提交。"} />
                 : (
                   <ul>
                     {afterSales.map((item, i) => {
@@ -11538,7 +11556,7 @@ function Funds({ currentUser, toast, invalidate }: {
       {tab === "ledger" && (
         <section aria-label="资金账本" className="mt-4 space-y-4">
           {ledgerQ.data?.truncated && (
-            <p className="text-xs text-amber-600">当前筛选共 {ledgerQ.data.total} 条账本记录，待处理/处理中优先显示 {ledgerQ.data.limit} 条，更早的已完成记录在此不可见，可用下方导出取全量（资金汇总为全量口径）。</p>
+            <p className="text-xs text-amber-600">当前筛选共 {ledgerQ.data.total} 条账本记录，待处理/处理中优先显示 {ledgerQ.data.limit} 条，更早的已完成记录可用上方关键词搜索定位，导出与当前筛选同口径（资金汇总为全量口径）。</p>
           )}
           <div className="flex flex-wrap items-center gap-2">
             <select aria-label="账本状态筛选" className={`${inputCls} w-auto`} value={ledgerStatus}
@@ -11557,6 +11575,9 @@ function Funds({ currentUser, toast, invalidate }: {
               <option value="refund">退款</option>
               <option value="deduction">扣款</option>
             </select>
+            <input type="search" maxLength={80} aria-label="搜索资金账本" className={`${inputCls} min-w-52 flex-1`}
+              placeholder="搜索原因 / 操作人 / 账本号 / 关联号"
+              value={fundsLedgerSearch} onChange={(e) => setFundsLedgerSearch(e.target.value)} />
             {isAdmin
               ? <button className={`${btnCls} ml-auto`} disabled={exportCsv.isPending} onClick={() => exportCsv.mutate()}>
                   {exportCsv.isPending ? "导出中…" : "导出 CSV"}
@@ -11567,7 +11588,7 @@ function Funds({ currentUser, toast, invalidate }: {
             {ledgerQ.isLoading ? loadingText("资金账本")
               : ledgerQ.isError ? errorText("资金账本", () => void ledgerQ.refetch())
               : visibleLedger.length === 0
-                ? <Empty image={emptyStatsPng} imageAlt="小聚数据空状态" text="暂无资金变动。转账、红包、退款与扣款都会在这里留账。" />
+                ? <Empty image={emptyStatsPng} imageAlt="小聚数据空状态" text={(ledgerStatus || ledgerType || fundsLedgerSearch.trim()) && (ledgerQ.data?.grandTotal ?? 0) > 0 ? "没有符合条件的账本记录，换个筛选或关键词试试。" : "暂无资金变动。转账、红包、退款与扣款都会在这里留账。"} />
                 : (
                   <ul>
                     {visibleLedger.map((item, i) => {

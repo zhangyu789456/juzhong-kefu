@@ -4777,6 +4777,13 @@ function assertCanAccept(s: Settings) {
 const CURRENT_VERSION_DATE = "2026-12-18";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
   {
+    version: "3.0.9", date: "2026-12-18",
+    notes: [
+      "售后单与资金账本加关键词搜索（服务端全量匹配，可按订单号/商品/凭证号/渠道交易号核账），账本导出与列表同口径，靠后已完成记录可定位",
+      "坐席上下线记录加关键词搜索，已移除/改名坐席的历史记录可定位核查；工单搜索去掉前端大小写二次过滤，搜大写关键词不再误报无工单",
+    ],
+  },
+  {
     version: "3.0.8", date: "2026-12-18",
     notes: [
       "质检队列、触发器执行日志、知识库导入记录与 AI 额度流水加关键词搜索（服务端全量匹配），靠后记录与已删规则日志、付款凭证核账可定位，不再只看窗口",
@@ -10814,14 +10821,17 @@ export const Actions = {
   }),
 
   listPresenceEvents: defineAction({
-    description: "坐席上下线记录（管理员）：最近状态变化明细（登录/手动/退出/强制/设置调整）与每位坐席今日在线时长汇总",
+    description: "坐席上下线记录（管理员）：最近状态变化明细（登录/手动/退出/强制/设置调整）与每位坐席今日在线时长汇总，可按 search 搜坐席名/来源服务端全量匹配（已移除坐席历史可定位），total 为筛选口径、grandTotal 为全量",
     request: z.object({
       sessionToken: sessionTokenField,
       agentName: z.string().trim().max(30).default(""),
+      search: z.string().trim().max(80).default(""),
       limit: z.number().int().min(1).max(500).default(100),
     }),
     response: z.object({
       total: z.number(), truncated: z.boolean(), limit: z.number(),
+      /* v3.0.9：全量条数区分空与搜索无匹配 */
+      grandTotal: z.number().default(0),
       items: z.array(z.object({
         id: z.number(), agentName: z.string(),
         presence: z.enum(["online", "busy", "offline"]),
@@ -10838,16 +10848,24 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const s = await loadSettings(ctx);
       /* v2.9.8：回 total/truncated/limit——此前只回最近 limit 条，
-         界面无从知道更早上下线记录被截断。 */
+         界面无从知道更早上下线记录被截断。
+         v3.0.9：search 下推 SQL——此前只能按现存坐席按钮筛选，
+         已移除/改名坐席的上下线历史无从定位核查。summary 今日
+         在岗口径不变（现存坐席全局统计，搜索不缩水）。 */
+      const kw = args.search.toLowerCase().replace(/[\\%_]/g, (c) => `\\${c}`);
+      const conds = [
+        ...(args.agentName
+          ? [eq(schema.presenceEvents.agentName, args.agentName)] : []),
+        ...(kw ? [sql`(lower(${schema.presenceEvents.agentName}) LIKE ${`%${kw}%`} ESCAPE '\\'
+          OR lower(${schema.presenceEvents.source}) LIKE ${`%${kw}%`} ESCAPE '\\')`] : []),
+      ];
+      const where = conds.length ? and(...conds) : sql`1 = 1`;
       const total = Number((await db.select({ n: sql<number>`count(*)` })
-        .from(schema.presenceEvents)
-        .where(args.agentName
-          ? eq(schema.presenceEvents.agentName, args.agentName)
-          : sql`1 = 1`))[0]?.n ?? 0);
+        .from(schema.presenceEvents).where(where))[0]?.n ?? 0);
+      const grandTotal = Number((await db.select({ n: sql<number>`count(*)` })
+        .from(schema.presenceEvents))[0]?.n ?? 0);
       const rows = await db.select().from(schema.presenceEvents)
-        .where(args.agentName
-          ? eq(schema.presenceEvents.agentName, args.agentName)
-          : sql`1 = 1`)
+        .where(where)
         .orderBy(desc(schema.presenceEvents.id)).limit(args.limit);
       // 今日在线时长：以工作时间时区（未启用用 Asia/Shanghai）的今日零点为界，
       // online/busy 视为在岗，区间累加；当前仍在岗的算到现在。
@@ -10898,7 +10916,7 @@ export const Actions = {
         };
       });
       return {
-        total, truncated: total > rows.length, limit: args.limit,
+        total, truncated: total > rows.length, limit: args.limit, grandTotal,
         items: rows.map((r) => ({
           id: r.id, agentName: r.agentName, presence: r.presence,
           source: r.source, createdAt: r.createdAt.toISOString(),
@@ -16725,24 +16743,39 @@ return { afterSale: afterSaleToOut(updated) };
 }),
 
 listAfterSales: defineAction({
-description: "查询售后单（管理员与普通客服均可只读查看，可按状态、订单与创建时间筛选，from/to 为 ISO 时间）",
+description: "查询售后单（管理员与普通客服均可只读查看，可按状态、订单与创建时间筛选，from/to 为 ISO 时间；可按 search 搜原因/操作人/凭证号/渠道交易号及关联订单号/商品/买卖方服务端全量匹配，total 为筛选口径、grandTotal 为全量）",
 request: z.object({
 sessionToken: sessionTokenField,
 status: z.enum(["pending", "processing", "completed", "failed"]).optional(),
 transactionId: z.number().int().positive().optional(),
+search: z.string().trim().max(80).default(""),
 from: z.string().max(40).default(""),
 to: z.string().max(40).default(""),
 }),
-response: z.object({ items: z.array(afterSaleOut), total: z.number().default(0), truncated: z.boolean().default(false), limit: z.number().default(500)}),
+response: z.object({ items: z.array(afterSaleOut), total: z.number().default(0), truncated: z.boolean().default(false), limit: z.number().default(500), grandTotal: z.number().default(0)}),
 async handler(ctx, args) {
 await requireAuth(ctx, args.sessionToken);
 const fromMs = parseTimeFilter(args.from, "开始");
 const toMs = parseTimeFilter(args.to, "结束");
 const db = ctx.db<typeof schema>();
+/* v3.0.9：search 下推 SQL——此前只能按状态筛，售后超 500 张后
+   靠后已完成单按订单号/凭证号核账无从定位。关联订单字段走
+   EXISTS 子查询，订单已删（无此行）时本单字段仍可搜。 */
+const kw = args.search.toLowerCase().replace(/[\\%_]/g, (c) => `\\${c}`);
 const conds = [
 ...(args.status ? [eq(schema.afterSales.status, args.status)] : []),
 ...(args.transactionId
 ? [eq(schema.afterSales.transactionId, args.transactionId)] : []),
+...(kw ? [sql`(lower(${schema.afterSales.reason}) LIKE ${`%${kw}%`} ESCAPE '\\'
+OR lower(${schema.afterSales.operator}) LIKE ${`%${kw}%`} ESCAPE '\\'
+OR lower(${schema.afterSales.voucherNo}) LIKE ${`%${kw}%`} ESCAPE '\\'
+OR lower(${schema.afterSales.providerRef}) LIKE ${`%${kw}%`} ESCAPE '\\'
+OR lower(${schema.afterSales.failureReason}) LIKE ${`%${kw}%`} ESCAPE '\\'
+OR EXISTS (SELECT 1 FROM transactions t WHERE t.id = ${schema.afterSales.transactionId}
+AND (lower(t.order_no) LIKE ${`%${kw}%`} ESCAPE '\\'
+OR lower(t.product_name) LIKE ${`%${kw}%`} ESCAPE '\\'
+OR lower(t.seller_name) LIKE ${`%${kw}%`} ESCAPE '\\'
+OR lower(t.buyer_name) LIKE ${`%${kw}%`} ESCAPE '\\')))`] : []),
 ...(fromMs != null ? [sql`${schema.afterSales.createdAt} >= ${fromMs}`] : []),
 ...(toMs != null ? [sql`${schema.afterSales.createdAt} <= ${toMs}`] : []),
 ];
@@ -16754,28 +16787,37 @@ const items = await db.select().from(schema.afterSales)
 desc(schema.afterSales.id)).limit(500);
 const total = Number((await db.select({ n: sql<number>`COUNT(*)` }).from(schema.afterSales)
 .where(conds.length ? and(...conds) : undefined))[0]?.n ?? 0);
-return { items: items.map(afterSaleToOut), total, truncated: total > items.length, limit: 500};
+const grandTotal = Number((await db.select({ n: sql<number>`COUNT(*)` }).from(schema.afterSales))[0]?.n ?? 0);
+return { items: items.map(afterSaleToOut), total, truncated: total > items.length, limit: 500, grandTotal};
 },
 }),
 
 listLedger: defineAction({
-description: "查询资金账本（管理员与普通客服均可只读查看，可按状态、类型与创建时间筛选，from/to 为 ISO 时间）",
+description: "查询资金账本（管理员与普通客服均可只读查看，可按状态、类型与创建时间筛选，from/to 为 ISO 时间；可按 search 搜原因/操作人/账本号/关联号服务端全量匹配，total 为筛选口径、grandTotal 为全量）",
 request: z.object({
 sessionToken: sessionTokenField,
 status: z.enum(["pending", "processing", "completed", "failed"]).optional(),
 refType: z.enum(["transfer", "redpacket", "refund", "deduction"]).optional(),
+search: z.string().trim().max(80).default(""),
 from: z.string().max(40).default(""),
 to: z.string().max(40).default(""),
 }),
-response: z.object({ items: z.array(ledgerOut), total: z.number().default(0), truncated: z.boolean().default(false), limit: z.number().default(1000)}),
+response: z.object({ items: z.array(ledgerOut), total: z.number().default(0), truncated: z.boolean().default(false), limit: z.number().default(1000), grandTotal: z.number().default(0)}),
 async handler(ctx, args) {
 await requireAuth(ctx, args.sessionToken);
 const fromMs = parseTimeFilter(args.from, "开始");
 const toMs = parseTimeFilter(args.to, "结束");
 const db = ctx.db<typeof schema>();
+/* v3.0.9：search 下推 SQL——此前只能按状态/类型筛，账本超
+   1000 条后靠后已完成记录按原因/操作人/关联号核账无从定位。 */
+const kw = args.search.toLowerCase().replace(/[\\%_]/g, (c) => `\\${c}`);
 const conds = [
 ...(args.status ? [eq(schema.ledger.status, args.status)] : []),
 ...(args.refType ? [eq(schema.ledger.refType, args.refType)] : []),
+...(kw ? [sql`(lower(${schema.ledger.reason}) LIKE ${`%${kw}%`} ESCAPE '\\'
+OR lower(${schema.ledger.operator}) LIKE ${`%${kw}%`} ESCAPE '\\'
+OR CAST(${schema.ledger.id} AS TEXT) LIKE ${`%${kw}%`} ESCAPE '\\'
+OR CAST(${schema.ledger.refId} AS TEXT) LIKE ${`%${kw}%`} ESCAPE '\\')`] : []),
 ...(fromMs != null ? [sql`${schema.ledger.createdAt} >= ${fromMs}`] : []),
 ...(toMs != null ? [sql`${schema.ledger.createdAt} <= ${toMs}`] : []),
 ];
@@ -16787,16 +16829,18 @@ const items = await db.select().from(schema.ledger)
 desc(schema.ledger.id)).limit(1000);
 const total = Number((await db.select({ n: sql<number>`COUNT(*)` }).from(schema.ledger)
 .where(conds.length ? and(...conds) : undefined))[0]?.n ?? 0);
-return { items: items.map(ledgerToOut), total, truncated: total > items.length, limit: 1000};
+const grandTotal = Number((await db.select({ n: sql<number>`COUNT(*)` }).from(schema.ledger))[0]?.n ?? 0);
+return { items: items.map(ledgerToOut), total, truncated: total > items.length, limit: 1000, grandTotal};
 },
 }),
 
 exportLedgerCsv: defineAction({
-description: "管理员导出资金账本 CSV 文本（可按状态、类型与创建时间筛选；筛选下推 SQL，上限 20000 条，超出时 truncated=true 明示）",
+description: "管理员导出资金账本 CSV 文本（可按状态、类型、创建时间与 search 关键词筛选，与账本列表同口径；筛选下推 SQL，上限 20000 条，超出时 truncated=true 明示）",
 request: z.object({
 sessionToken: sessionTokenField,
 status: z.enum(["pending", "processing", "completed", "failed"]).optional(),
 refType: z.enum(["transfer", "redpacket", "refund", "deduction"]).optional(),
+search: z.string().trim().max(80).default(""),
 from: z.string().max(40).default(""),
 to: z.string().max(40).default(""),
 }),
@@ -16810,12 +16854,16 @@ await requirePro(ctx, "funds");
 const fromMs = parseTimeFilter(args.from, "开始");
 const toMs = parseTimeFilter(args.to, "结束");
 const LIMIT = 20000;
+/* v3.0.9：导出与列表同 search 口径——此前列表搜到、导出却
+   导全量，核账文件与界面对不上。 */
+const kw = args.search.toLowerCase().replace(/[\\%_]/g, (c) => `\\${c}`);
 const rows = rawDb(ctx).all(sql`
 SELECT id, ref_type, ref_id, direction, amount_cents, reason, operator,
 status, created_at FROM ledger
 WHERE 1 = 1
 ${args.status ? sql`AND status = ${args.status}` : sql``}
 ${args.refType ? sql`AND ref_type = ${args.refType}` : sql``}
+${kw ? sql`AND (lower(reason) LIKE ${`%${kw}%`} ESCAPE '\\' OR lower(operator) LIKE ${`%${kw}%`} ESCAPE '\\' OR CAST(id AS TEXT) LIKE ${`%${kw}%`} ESCAPE '\\' OR CAST(ref_id AS TEXT) LIKE ${`%${kw}%`} ESCAPE '\\')` : sql``}
 ${fromMs != null ? sql`AND created_at >= ${fromMs}` : sql``}
 ${toMs != null ? sql`AND created_at <= ${toMs}` : sql``}
 ORDER BY id ASC LIMIT ${LIMIT + 1}`);
