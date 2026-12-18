@@ -106,7 +106,33 @@ function stickerImg(imageUrl: string): string | null {
   if (!imageUrl.startsWith("sticker:")) return null;
   return STICKERS.find((x) => x.key === imageUrl.slice(8))?.img ?? null;
 }
-function yuan(cents: number): string { return `¥${(cents / 100).toFixed(2)}`; }
+/* 金额精确口径（v3.2.4）：金额一律整数分存储/计算，显示按整数分
+   拼字符串，不走 (cents/100).toFixed(2) 浮点；输入按十进制字符串
+   精确解析成整数分，不走 Number(text)*100。此前 Number() 把
+   「1e2」「0x10」当 100/16 元、极小金额（如 0.000000001）取整成
+   0 分仍建 ¥0.00 转账/红包与账本、大额订单分币浮点差 1 分；
+   全角数字、千分位与 ¥ 前缀（从发票/账单复制粘贴）又被误拒。
+   现只认十进制写法（可带 ¥/￥ 前缀、千分位、全角数字/小数点/
+   逗号，最多两位小数），科学计数/十六进制/正负号一律报格式错；
+   单笔上限 ¥100 亿（整数分安全范围内，服务端同口径拦截）。 */
+const MAX_AMOUNT_CENTS = 1_000_000_000_000;
+function centsText(cents: number): string {
+  const sign = cents < 0 ? "-" : "";
+  const abs = Math.abs(Math.round(cents));
+  return `${sign}${Math.floor(abs / 100)}.${String(abs % 100).padStart(2, "0")}`;
+}
+function yuan(cents: number): string { return `¥${centsText(cents)}`; }
+function parseYuanToCents(text: string): number | null {
+  const folded = text.trim()
+    .replace(/[０-９．，]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
+    .replace(/^￥\s*/, "¥").replace(/^¥\s*/, "");
+  if (!/^(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{0,2})?|\.\d{1,2})$/.test(folded)) return null;
+  const [intPart = "0", fracPart = ""] = folded.replace(/,/g, "").split(".");
+  const cents = BigInt(intPart || "0") * 100n
+    + BigInt((fracPart + "00").slice(0, 2));
+  return cents > BigInt(MAX_AMOUNT_CENTS) ? null : Number(cents);
+}
+const AMOUNT_FORMAT_ERROR = "金额格式不正确或超过单笔上限 ¥100 亿：请填如 12.34（最多两位小数，可带 ¥ 与千分位）";
 type CurrentUser = NonNullable<ApiResponse<typeof api, "getSession">["user"]>;
 
 /* 状态徽章走令牌「浅底+深字」双通道：旧实底白字在琥珀/灰/绿底上仅 2.2-3.3:1，
@@ -2858,7 +2884,7 @@ function LinkPreviewCard({ url }: { url: string }) {
 type MessageCard = NonNullable<Msg["card"]>;
 function cardMoneyText(cents: number | null | undefined, currency: string): string {
   if (cents == null) return "";
-  return currency === "CNY" ? yuan(cents) : `${currency} ${(cents / 100).toFixed(2)}`;
+  return currency === "CNY" ? yuan(cents) : `${currency} ${centsText(cents)}`;
 }
 function MessageCardView({ card, own }: { card: MessageCard; own: boolean }) {
   const isProduct = card.type === "product";
@@ -3493,7 +3519,8 @@ function ComposerTools({ conversationId, role, peerName, toast, invalidate, imag
   const sendTransfer = useMutation({
     mutationFn: (kind: "transfer" | "redpacket") => api.createChatTransfer({
       conversationId: conversationId ?? 0, kind,
-      amount: Number(amount), message: message.trim(), senderRole: role,
+      amount: (parseYuanToCents(amount) ?? 0) / 100,
+      message: message.trim(), senderRole: role,
       visitorToken: role === "visitor"
         ? storedVisitorToken(conversationId ?? 0) : "",
     }),
@@ -3508,11 +3535,12 @@ function ComposerTools({ conversationId, role, peerName, toast, invalidate, imag
     setPanel(kind); setConfirming(false); setPayError("");
   };
   const validatePay = (kind: "transfer" | "redpacket"): string => {
-    const value = Number(amount);
-    if (!amount.trim() || !Number.isFinite(value) || value <= 0) return "请输入大于 0 的金额";
-    if (Math.abs(value * 100 - Math.round(value * 100)) > 1e-6) return "金额最多保留两位小数";
-    if (kind === "redpacket" && value > 200) return "红包单笔上限 200 元，请调整金额";
-    if (kind === "transfer" && value > 5000) return "转账单笔上限 5000 元，请调整金额";
+    if (!amount.trim()) return "请输入大于 0 的金额";
+    const cents = parseYuanToCents(amount);
+    if (cents == null) return AMOUNT_FORMAT_ERROR;
+    if (cents <= 0) return "请输入大于 0 的金额";
+    if (kind === "redpacket" && cents > 20000) return "红包单笔上限 200 元，请调整金额";
+    if (kind === "transfer" && cents > 500000) return "转账单笔上限 5000 元，请调整金额";
     return "";
   };
   const toolBtn = "flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl px-2 py-1.5 text-[11px] text-[var(--dim)] transition-colors hover:bg-[var(--surface2)] hover:text-[var(--accent)] disabled:opacity-45 md:min-h-9 md:flex-row md:gap-1 md:px-2.5 md:text-xs";
@@ -3604,7 +3632,7 @@ function ComposerTools({ conversationId, role, peerName, toast, invalidate, imag
             <div className="mt-2 space-y-2">
               <p className="text-sm leading-relaxed">
                 确认向 <strong>{peerName}</strong> {payKind === "redpacket" ? "发红包" : "转账"}{" "}
-                <strong className="num">¥{Number(amount).toFixed(2)}</strong>
+                <strong className="num">{yuan(parseYuanToCents(amount) ?? 0)}</strong>
                 {message.trim() ? <>，留言「{message.trim()}」</> : null}？
               </p>
               <p className="text-xs text-[var(--dim)]">对方领取后由管理员执行打款；24 小时未领取将自动退回。</p>
@@ -11207,7 +11235,7 @@ function Funds({ currentUser, toast, invalidate }: {
     mutationFn: () => api.createTransaction({
       orderNo: txForm.orderNo.trim(), sellerName: txForm.sellerName.trim(),
       buyerName: txForm.buyerName.trim(), productName: txForm.productName.trim(),
-      amountCents: Math.round(Number(txForm.amount) * 100),
+      amountCents: parseYuanToCents(txForm.amount) ?? 0,
     }),
     onSuccess: () => {
       toast("订单已新增");
@@ -11220,9 +11248,10 @@ function Funds({ currentUser, toast, invalidate }: {
     if (!txForm.sellerName.trim()) { setTxError("请填写出售方"); return; }
     if (!txForm.buyerName.trim()) { setTxError("请填写购买方"); return; }
     if (!txForm.productName.trim()) { setTxError("请填写商品"); return; }
-    const value = Number(txForm.amount);
-    if (!txForm.amount.trim() || !Number.isFinite(value) || value <= 0) { setTxError("请输入大于 0 的订单金额"); return; }
-    if (Math.abs(value * 100 - Math.round(value * 100)) > 1e-6) { setTxError("金额最多保留两位小数"); return; }
+    if (!txForm.amount.trim()) { setTxError("请输入大于 0 的订单金额"); return; }
+    const txCents = parseYuanToCents(txForm.amount);
+    if (txCents == null) { setTxError(AMOUNT_FORMAT_ERROR); return; }
+    if (txCents <= 0) { setTxError("请输入大于 0 的订单金额"); return; }
     setTxError(""); createTx.mutate();
   };
 
@@ -11233,7 +11262,7 @@ function Funds({ currentUser, toast, invalidate }: {
   const createAfter = useMutation({
     mutationFn: (confirmed: boolean) => api.createAfterSale({
       transactionId: afterForm.transactionId, type: afterForm.type,
-      amountCents: Math.round(Number(afterForm.amount) * 100),
+      amountCents: parseYuanToCents(afterForm.amount) ?? 0,
       reason: afterForm.reason.trim(), confirmed,
     }),
     onSuccess: (r) => {
@@ -11246,13 +11275,14 @@ function Funds({ currentUser, toast, invalidate }: {
   });
   const submitAfter = (confirmed = false) => {
     if (!afterForm.transactionId) { setAfterError("请选择订单"); return; }
-    const value = Number(afterForm.amount);
-    if (!afterForm.amount.trim() || !Number.isFinite(value) || value <= 0) { setAfterError("请输入大于 0 的金额"); return; }
-    if (Math.abs(value * 100 - Math.round(value * 100)) > 1e-6) { setAfterError("金额最多保留两位小数"); return; }
+    if (!afterForm.amount.trim()) { setAfterError("请输入大于 0 的金额"); return; }
+    const afterCents = parseYuanToCents(afterForm.amount);
+    if (afterCents == null) { setAfterError(AMOUNT_FORMAT_ERROR); return; }
+    if (afterCents <= 0) { setAfterError("请输入大于 0 的金额"); return; }
     if (!afterForm.reason.trim()) { setAfterError("请填写售后原因"); return; }
-    if (value > 1000 && !confirmed) {
+    if (afterCents > 100000 && !confirmed) {
       setNeedConfirm(true);
-      setAfterError(`单笔${afterForm.type === "refund" ? "退款" : "扣款"} ¥${value.toFixed(2)} 超过 1000 元，请二次确认后提交`);
+      setAfterError(`单笔${afterForm.type === "refund" ? "退款" : "扣款"} ${yuan(afterCents)} 超过 1000 元，请二次确认后提交`);
       return;
     }
     setAfterError(""); createAfter.mutate(confirmed);
@@ -11583,7 +11613,7 @@ function Funds({ currentUser, toast, invalidate }: {
                     onChange={(e) => { setAfterForm({ ...afterForm, amount: e.target.value }); setNeedConfirm(false); }} placeholder="0.00" />
                   {selectedTx && (
                     <button className={`${ghostCls} shrink-0`}
-                      onClick={() => setAfterForm({ ...afterForm, amount: (selectedTx.amountCents / 100).toFixed(2) })}>
+                      onClick={() => setAfterForm({ ...afterForm, amount: centsText(selectedTx.amountCents) })}>
                       全额
                     </button>
                   )}
@@ -11610,7 +11640,7 @@ function Funds({ currentUser, toast, invalidate }: {
                 </button>
               )}
             </div>
-            <p className="mt-2 text-xs text-[var(--dim)]">单笔超过 1000 元需二次确认；金额不得超过订单剩余可退/可扣金额。</p>
+            <p className="mt-2 text-xs text-[var(--dim)]">单笔超过 1000 元需二次确认；金额不得超过订单剩余可退/可扣金额。金额按元填、最多两位小数，可带 ¥ 与千分位（如 ¥1,234.56），全角数字同样识别。</p>
           </div>
           <div className="overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
             {afterQ.isLoading ? loadingText("售后单")

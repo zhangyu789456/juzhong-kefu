@@ -1996,10 +1996,21 @@ function normalizeCard(card: MessageCard): MessageCard {
   }
   return card;
 }
+/* 金额精确口径（v3.2.4）：整数分拼字符串显示/发渠道/导出，
+   不走 (cents/100).toFixed(2) 浮点（大额分币会差 1 分）；
+   单笔金额上限 ¥100 亿（1e12 分，JS 安全整数与 SQLite 整数
+   范围内、汇总不溢出），订单/售后建单服务端同口径拦截，
+   前端 parseYuanToCents 同上限。 */
+const MAX_AMOUNT_CENTS = 1_000_000_000_000;
+function centsText(cents: number): string {
+  const sign = cents < 0 ? "-" : "";
+  const abs = Math.abs(Math.round(cents));
+  return `${sign}${Math.floor(abs / 100)}.${String(abs % 100).padStart(2, "0")}`;
+}
 function cardMoney(cents: number | null, currency: string): string {
   if (cents == null) return "";
   const sym = currency === "CNY" ? "¥" : `${currency} `;
-  return `${sym}${(cents / 100).toFixed(2)}`;
+  return `${sym}${centsText(cents)}`;
 }
 /* 卡片文本摘要：落 body，旧客户端/列表/搜索/AI 历史都读得懂 */
 function cardSummary(card: MessageCard): string {
@@ -5065,6 +5076,13 @@ function assertCanAccept(s: Settings) {
 const CURRENT_VERSION_DATE = "2026-12-18";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
   {
+    version: "3.2.4", date: "2026-12-18",
+    notes: [
+      "金额精确口径：转账/红包、订单、售后金额改十进制字符串精确解析成整数分，不再走浮点乘 100——此前「1e2」「0x10」会被当成 100/16 元，极小金额（如 0.000000001 元）取整成 0 分仍建 ¥0.00 待付款记录与 0 分账本，大额订单分币浮点差 1 分；现只认十进制写法（科学计数/十六进制/正负号报格式错），服务端拦截 0 分转账，订单/售后单笔上限 ¥100 亿",
+      "金额粘贴友好与显示精确：金额可带 ¥/￥ 前缀、千分位与全角数字/小数点（从发票/账单复制粘贴不再误拒）；金额显示、账本导出与支付宝打款金额改整数分拼字符串，大额不差分。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
     version: "3.2.3", date: "2026-12-18",
     notes: [
       "话术导入导出往返一致：导出的 CSV 再导回不再拆坏——此前导入先逐行拆再按竖线/制表拆，内容含换行的话术被拆成两条假话术、含竖线或制表符错位截断，以 = + - @ 开头的标题/内容导回还带着防公式注入的单引号变成重复话术。现带表头 CSV 按记录级解析（引号内换行/逗号/竖线/制表/双引号原样保留）并还原防注入单引号，导出什么样导回什么样",
@@ -5909,7 +5927,7 @@ function refKeySql(col: ReturnType<typeof sql>) {
   return sql`replace(replace(replace(replace(replace(replace(lower(trim(${foldWidthSql(col)}, ${TRIM_CHARS_SQL})), ' ', ''), char(9), ''), char(10), ''), char(11), ''), char(12), ''), char(13), '')`;
 }
 function yuanText(cents: number): string {
-  return `¥${(cents / 100).toFixed(2)}`;
+  return `¥${centsText(cents)}`;
 }
 
 /* 账本：所有资金动作都写。refType 与金额以分计。
@@ -6020,7 +6038,7 @@ async function alipayPayout(pay: PayConfig, args: {
     version: "1.0",
     biz_content: JSON.stringify({
       out_biz_no: args.outBizNo,
-      trans_amount: (args.amountCents / 100).toFixed(2),
+      trans_amount: centsText(args.amountCents),
       product_code: "TRANS_ACCOUNT_NO_PWD",
       biz_scene: "DIRECT_TRANSFER",
       order_title: args.remark.slice(0, 64) || "聚众客服打款",
@@ -16744,13 +16762,13 @@ return { items: rows.map((r) => callToOut(r.call)), total,
 
 /* ---- 聊天内转账与红包 ---- */
 createChatTransfer: defineAction({
-description: "聊天内发转账/红包（amount 为元，红包单笔上限 200 元、转账单笔上限 5000 元）：支付渠道未配置时直接报错且不建任何记录；已配置时建待付款记录（awaiting_payment），管理员确认收款后才可领取，杜绝只打款不收款",
+description: "聊天内发转账/红包（amount 为元、至少 0.01 元且最多两位小数，红包单笔上限 200 元、转账单笔上限 5000 元）：支付渠道未配置时直接报错且不建任何记录；已配置时建待付款记录（awaiting_payment），管理员确认收款后才可领取，杜绝只打款不收款",
 request: z.object({
 sessionToken: sessionTokenField,
 visitorToken: visitorTokenField,
 conversationId: z.number().int().positive(),
 kind: z.enum(["transfer", "redpacket"]),
-amount: z.number().positive(),
+amount: z.number().finite().positive(),
 message: z.string().trim().max(100).default(""),
 senderRole: z.enum(["visitor", "agent"]).optional(),
 }),
@@ -16780,6 +16798,12 @@ if (!payConfigured(pay)) throw new Error(PAY_NOT_CONFIGURED);
 const amountCents = Math.round(args.amount * 100);
 if (Math.abs(args.amount * 100 - amountCents) > 1e-6) {
 throw new Error("金额最多保留两位小数");
+}
+/* v3.2.4：极小金额（如 0.000000001 元）浮点容差内取整成
+   0 分，此前照常建 ¥0.00 待付款转账/红包+0 分账本+聊天
+   消息，资金待办与对账多一笔假记录。金额至少 1 分。 */
+if (amountCents < 1) {
+throw new Error("金额至少 0.01 元");
 }
 const limitCents = args.kind === "redpacket"? 20000: 500000;
 if (amountCents > limitCents) {
@@ -17147,14 +17171,14 @@ return { items: items.map(transactionToOut), total, truncated: total > items.len
 }),
 
 createTransaction: defineAction({
-description: "管理员新增订单/交易记录（出售方、购买方、商品、金额必填，amountCents 为整数分；订单号可空自动生成）",
+description: "管理员新增订单/交易记录（出售方、购买方、商品、金额必填，amountCents 为整数分、单笔上限 ¥100 亿；订单号可空自动生成）",
 request: z.object({
 sessionToken: sessionTokenField,
 orderNo: z.string().trim().max(64).default(""),
 sellerName: z.string().trim().min(1, "出售方不能为空").max(60),
 buyerName: z.string().trim().min(1, "购买方不能为空").max(60),
 productName: z.string().trim().min(1, "商品不能为空").max(120),
-amountCents: z.number().int().positive("金额必须大于 0"),
+amountCents: z.number().int().positive("金额必须大于 0").max(MAX_AMOUNT_CENTS, "单笔金额超过上限 ¥100 亿"),
 status: z.enum(["paid", "refunded", "partially_refunded", "deducted"]).default("paid"),
 }),
 response: z.object({ transaction: transactionOut}),
@@ -17182,12 +17206,12 @@ return { transaction: transactionToOut(row) };
 }),
 
 createAfterSale: defineAction({
-description: "创建售后单（退款/扣款，reason 必填，amountCents 为整数分；管理员与普通客服均可提交申请，执行打款/凭证确认仅管理员）：金额不得超过订单剩余可退/可扣金额，单笔超过 1000 元需 confirmed=true 二次确认；建单 pending 并写账本待处理记录",
+description: "创建售后单（退款/扣款，reason 必填，amountCents 为整数分、单笔上限 ¥100 亿；管理员与普通客服均可提交申请，执行打款/凭证确认仅管理员）：金额不得超过订单剩余可退/可扣金额，单笔超过 1000 元需 confirmed=true 二次确认；建单 pending 并写账本待处理记录",
 request: z.object({
 sessionToken: sessionTokenField,
 transactionId: z.number().int().positive(),
 type: z.enum(["refund", "deduction"]),
-amountCents: z.number().int().positive("金额必须大于 0"),
+amountCents: z.number().int().positive("金额必须大于 0").max(MAX_AMOUNT_CENTS, "单笔金额超过上限 ¥100 亿"),
 reason: z.string().trim().min(1, "售后原因不能为空").max(300),
 confirmed: z.boolean().default(false),
 }),
@@ -17494,7 +17518,7 @@ lines.push([
 String(r.id), typeLabel[String(r.ref_type)] ?? String(r.ref_type),
 String(r.ref_id),
 r.direction === "in" ? "入账" : "出账",
-(Number(r.amount_cents) / 100).toFixed(2),
+centsText(Number(r.amount_cents)),
 csvCell(String(r.reason)), csvCell(String(r.operator)),
 statusLabel[String(r.status)] ?? String(r.status),
 new Date(Number(r.created_at)).toISOString(),
