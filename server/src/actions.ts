@@ -1755,13 +1755,17 @@ const convOut = z.object({
   // 重点字段（v2.8.4）：手机号/邮箱/订单号，对话列表一行看清；
   // 来源=客户字段值（自动识别/人工填写）优先，联系方式兜底识别
   keyFields: z.object({ phone: z.string(), email: z.string(), orderNo: z.string() }),
+  /* v3.0.7：该客户累计对话次数（服务端 SQL 精确统计，详情下发；
+     列表行与访客模式为 0，旧客户端忽略）。此前档案栏只数 200
+     条窗口内同名会话，老客户次数少报。 */
+  customerConversationCount: z.number().default(0),
   lastMessage: z.string(), lastMessageSourceRef: z.string(), searchText: z.string(), createdAt: z.string(), updatedAt: z.string(),
 });
 type ConvRow = typeof schema.conversations.$inferSelect;
 type AwaitingInfo = { awaitingReply: boolean; waitingSinceMs: number | null };
 type KeyFields = { phone: string; email: string; orderNo: string };
 const EMPTY_KEY_FIELDS: KeyFields = { phone: "", email: "", orderNo: "" };
-function convToOut(r: ConvRow, lastMessage = "", openings: string[] = [], searchText = "", lastMessageSourceRef = "", occupancy: Occupancy | null = null, awaiting: AwaitingInfo = { awaitingReply: false, waitingSinceMs: null }, keyFields: KeyFields = EMPTY_KEY_FIELDS): z.infer<typeof convOut> {
+function convToOut(r: ConvRow, lastMessage = "", openings: string[] = [], searchText = "", lastMessageSourceRef = "", occupancy: Occupancy | null = null, awaiting: AwaitingInfo = { awaitingReply: false, waitingSinceMs: null }, keyFields: KeyFields = EMPTY_KEY_FIELDS, customerConversationCount = 0): z.infer<typeof convOut> {
   return {
     id: r.id, visitorName: r.visitorName, contact: r.contact, channel: r.channel,
     status: r.status, priority: r.priority,
@@ -1789,7 +1793,7 @@ function convToOut(r: ConvRow, lastMessage = "", openings: string[] = [], search
       ? new Date(awaiting.waitingSinceMs).toISOString() : null,
     waitingSeconds: awaiting.awaitingReply && awaiting.waitingSinceMs != null
       ? Math.max(0, Math.floor((Date.now() - awaiting.waitingSinceMs) / 1000)) : 0,
-    keyFields,
+    keyFields, customerConversationCount,
     lastMessage, lastMessageSourceRef, searchText,
     createdAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString(),
   };
@@ -2278,15 +2282,18 @@ const systemNoticeOut = z.object({
   audience: z.enum(["all", "admin"]), createdBy: z.string(),
   isRead: z.boolean(), createdAt: z.string(), expiresAt: z.string().nullable(),
 });
-async function listSystemNoticesFor(ctx: Ctx, authUser: AccountRow) {
+async function listSystemNoticesFor(ctx: Ctx, authUser: AccountRow, kind = "") {
   const s = await loadSettings(ctx);
   await ensureAccountDerivedNotices(ctx, s);
   const db = ctx.db<typeof schema>();
   const now = Date.now();
   /* v2.9.3：过期/受众过滤下推 SQL——此前取最近 100 条再过滤，
      已过期或仅管理员通知占满窗口时普通客服的有效通知消失。 */
+  /* v3.0.3：kind 下推 SQL——管理员下线人工通知此前从未读优先
+     100 条窗口前端过滤，已读人工通知被未读派生通知挤出后无从下线。 */
   const visible = await db.select().from(schema.systemNotices)
     .where(and(eq(schema.systemNotices.isActive, 1),
+      ...(kind ? [eq(schema.systemNotices.kind, kind)] : []),
       or(isNull(schema.systemNotices.expiresAt),
         gt(schema.systemNotices.expiresAt, new Date(now))),
       ...(authUser.role === "admin" ? []
@@ -2310,12 +2317,13 @@ async function listSystemNoticesFor(ctx: Ctx, authUser: AccountRow) {
   /* v2.9.5：未读数/总数 SQL 精确统计——此前只数最近 100 条窗口，
      未读超 100 时角标少报、更早未读无声消失。 */
   const audCond = authUser.role === "admin" ? sql`` : sql`AND audience = 'all'`;
+  const kindCond = kind ? sql`AND kind = ${kind}` : sql``;
   const cnt = rawDb(ctx).all(sql`SELECT COUNT(*) AS total,
       SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM system_notice_reads r
         WHERE r.notice_id = system_notices.id AND r.agent_name = ${authUser.agentName})
         THEN 1 ELSE 0 END) AS unread
     FROM system_notices
-    WHERE is_active = 1 AND (expires_at IS NULL OR expires_at > ${now}) ${audCond}`)[0];
+    WHERE is_active = 1 AND (expires_at IS NULL OR expires_at > ${now}) ${audCond} ${kindCond}`)[0];
   const total = Number(cnt?.total ?? items.length);
   return { items, unreadCount: Number(cnt?.unread ?? 0),
     total, truncated: total > items.length, limit: 100 };
@@ -4769,6 +4777,49 @@ function assertCanAccept(s: Settings) {
 const CURRENT_VERSION_DATE = "2026-12-18";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
   {
+    version: "3.0.8", date: "2026-12-18",
+    notes: [
+      "质检队列、触发器执行日志、知识库导入记录与 AI 额度流水加关键词搜索（服务端全量匹配），靠后记录与已删规则日志、付款凭证核账可定位，不再只看窗口",
+      "设置页坐席接待量改服务端精确计数，会话超过 200 条窗口不再少报接满状态；AI 额度流水截断提示按实际显示条数明示",
+    ],
+  },
+  {
+    version: "3.0.7", date: "2026-12-18",
+    notes: [
+      "全局来电提醒改服务端一次查询全部响铃中的访客来电，靠后或被搜索筛选掉的会话来电也能弹窗，不再只扫列表前 12 条",
+      "顶栏等待/AI/暂停计数与客户档案累计对话次数改服务端精确统计，会话超过 200 条窗口不再少报",
+    ],
+  },
+  {
+    version: "3.0.6", date: "2026-12-18",
+    notes: [
+      "工作台对话搜索/渠道筛选/演示开关改服务端全量匹配，更早会话按关键词或渠道可定位，演示会话不再占 200 条窗口挤掉真实会话",
+      "分桶/待回复/演示/标签计数改服务端精确统计，不再只数窗口内会话少报",
+    ],
+  },
+  {
+    version: "3.0.5", date: "2026-12-18",
+    notes: [
+      "访客监控搜索/未对话筛选/停留排序改服务端全量匹配并回窗口截断标记，在线访客再多也不必每轮询整表下发前端过滤，在线与未对话计数保持全局口径",
+      "访客黑名单与敏感词库加关键词搜索（服务端全量匹配），靠后拦截记录与敏感词可定位解除/停用，空库与无匹配靠全量条数区分",
+    ],
+  },
+  {
+    version: "3.0.4", date: "2026-12-18",
+    notes: [
+      "知识库搜索/分类筛选改服务端全量匹配（问题/答案/分类/别名问法），分类页签由服务端全量下发，条目再多也不必整库拉回浏览器过滤",
+      "成员搜索改服务端全量匹配（姓名/账号/手机/邮箱/微信 QQ 来源），成员总数与默认管理员未改密警告保持全局口径，搜索不藏警告",
+      "客户列表回 truncated/limit 明示 200 条窗口截断，与其他列表口径一致",
+    ],
+  },
+  {
+    version: "3.0.3", date: "2026-12-18",
+    notes: [
+      "人工系统通知下线列表改按类型服务端筛选，更早已读人工通知不再被未读派生通知挤出 100 条窗口无从下线",
+      "成员操作记录与敏感词命中日志加关键词搜索（服务端全量匹配），敏感词命中日志接通质检中心界面，超窗记录可定位核查",
+    ],
+  },
+  {
     version: "3.0.2", date: "2026-12-18",
     notes: [
       "资金页订单搜索/状态筛选与售后状态筛选接通服务端，更早已退款订单、已完成售后单不再因 500 条窗口查不到",
@@ -6995,24 +7046,46 @@ export const Actions = {
   }),
 
   listAccounts: defineAction({
-    description: "成员列表（管理员）：账号、角色、启停、在线状态与坐席占用",
-    request: z.object({ sessionToken: sessionTokenField }),
+    description: "成员列表（管理员）：账号、角色、启停、在线状态与坐席占用；可按 search 关键词服务端筛选（姓名/登录账号/手机号/邮箱/微信 QQ 来源），total 为筛选口径、memberCount 与 defaultAdminPending 为全局口径",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      search: z.string().trim().max(80).default(""),
+    }),
     response: z.object({
       items: z.array(accountOut.extend({
         presence: z.enum(["online", "busy", "offline", "none"]),
         loggedIn: z.boolean(), locked: z.boolean(),
       })),
+      total: z.number(), memberCount: z.number(),
+      defaultAdminPending: z.boolean(),
       onlineSeats: z.number(), seatLimit: z.number(),
     }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
-      /* v2.8.3：成员列表不设 500 截断（超限成员此前无声消失、
-         改删无从下手）；会话只查未过期行判在线。 */
-      const rows = await db.select().from(schema.accounts).orderBy(asc(schema.accounts.id));
+      /* v3.0.4：搜索下推 SQL——此前全量成员拉回浏览器前端过滤，
+         成员多时每次打开成员页都整表下发。total=筛选口径；
+         memberCount/defaultAdminPending 全局精确，搜索后成员
+         总数不缩水、默认管理员未改密警告不被搜索藏掉。
+         不带 search 旧口径兼容（全量返回）。 */
+      const kw = args.search.toLowerCase();
+      const provider = kw === "微信" ? "wechat" : kw === "qq" ? "qq" : "";
+      const cond = args.search ? sql`(instr(lower(${schema.accounts.name}), ${kw}) > 0
+        OR instr(lower(${schema.accounts.username}), ${kw}) > 0
+        OR instr(${schema.accounts.phone}, ${args.search}) > 0
+        OR instr(lower(${schema.accounts.email}), ${kw}) > 0
+        ${provider ? sql`OR ${schema.accounts.authProvider} = ${provider}` : sql``})` : undefined;
+      const rows = await db.select().from(schema.accounts)
+        .where(cond).orderBy(asc(schema.accounts.id));
+      const agg = rawDb(ctx).all(sql`SELECT COUNT(*) AS total,
+          SUM(CASE WHEN username = 'admin' AND must_change_password = 1
+            THEN 1 ELSE 0 END) AS pending
+        FROM accounts`)[0];
       const now = Date.now();
-      const sessionRows = await db.select({ accountId: schema.sessions.accountId })
-        .from(schema.sessions).where(gt(schema.sessions.expiresAt, new Date(now)));
+      const sessionRows = rows.length ? await db.select({ accountId: schema.sessions.accountId })
+        .from(schema.sessions).where(and(
+          inArray(schema.sessions.accountId, rows.map((r) => r.id)),
+          gt(schema.sessions.expiresAt, new Date(now)))) : [];
       const loggedInIds = new Set(sessionRows.map((x) => x.accountId));
       const s = await loadSettings(ctx);
       return {
@@ -7022,6 +7095,9 @@ export const Actions = {
           loggedIn: loggedInIds.has(a.id),
           locked: Boolean(a.lockedUntil && a.lockedUntil.getTime() > now),
         })),
+        total: rows.length,
+        memberCount: Number(agg?.total ?? rows.length),
+        defaultAdminPending: Number(agg?.pending ?? 0) > 0,
         onlineSeats: s.agents.filter((a) => a.enabled && a.presence !== "offline").length,
         seatLimit: s.seatLimit,
       };
@@ -7347,7 +7423,10 @@ export const Actions = {
 
   listAccountEvents: defineAction({
     description: "成员操作记录（管理员）：添加/修改/切换角色/重置密码/停用启用/移除/强制下线，最新在前",
-    request: z.object({ sessionToken: sessionTokenField }),
+    request: z.object({
+      sessionToken: sessionTokenField,
+      search: z.string().trim().max(80).default(""),
+    }),
     response: z.object({
       total: z.number(), truncated: z.boolean(), limit: z.number(),
       items: z.array(z.object({
@@ -7358,8 +7437,15 @@ export const Actions = {
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
-      const total = Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM account_events`)[0]?.c ?? 0);
-      const rows = await db.select().from(schema.accountEvents)
+      /* v3.0.3：关键词搜索下推 SQL（操作人/对象/动作/详情）——此前
+         只回最近 100 条，更早成员操作记录无从定位核查。 */
+      const cond = args.search ? sql`(instr(${schema.accountEvents.actor}, ${args.search}) > 0
+        OR instr(${schema.accountEvents.target}, ${args.search}) > 0
+        OR instr(${schema.accountEvents.action}, ${args.search}) > 0
+        OR instr(${schema.accountEvents.detail}, ${args.search}) > 0)` : undefined;
+      const total = Number((await db.select({ n: sql<number>`count(*)` })
+        .from(schema.accountEvents).where(cond))[0]?.n ?? 0);
+      const rows = await db.select().from(schema.accountEvents).where(cond)
         .orderBy(desc(schema.accountEvents.id)).limit(100);
       return { total, truncated: total > rows.length, limit: 100, items: rows.map((r) => ({
         id: r.id, actor: r.actor, target: r.target, action: r.action,
@@ -8260,6 +8346,12 @@ export const Actions = {
       // 在前），默认 recent 按最近更新。旧客户端不传行为不变。
       awaitingOnly: z.boolean().default(false),
       sort: z.enum(["recent", "waiting_longest"]).default("recent"),
+      /* v3.0.6：搜索/渠道/演示开关下推 SQL——此前只在 200 条
+         窗口内前端过滤，更早会话按关键词/渠道查不到、演示会话
+         占窗挤掉真实会话。不带参旧口径兼容（全渠道、含演示）。 */
+      search: z.string().trim().max(100).default(""),
+      channel: z.string().trim().max(60).default("all"),
+      includeDemo: z.boolean().default(true),
     }),
     response: z.object({
       conversations: z.array(convOut),
@@ -8272,7 +8364,23 @@ export const Actions = {
       counts: z.object({
         waiting: z.number(), unread: z.number(),
         activeLoads: z.record(z.string(), z.number()),
-      }).default({ waiting: 0, unread: 0, activeLoads: {} }),
+        /* v3.0.6：分桶/待回复/演示/标签计数按搜索+渠道+演示
+           开关口径 SQL 精确统计，不再只数 200 条窗口。 */
+        buckets: z.object({ mine: z.number(), waiting: z.number(),
+          all: z.number(), snoozed: z.number(), closed: z.number() })
+          .default({ mine: 0, waiting: 0, all: 0, snoozed: 0, closed: 0 }),
+        awaiting: z.number().default(0),
+        /* v3.0.7：非演示各状态全局精确计数（顶栏等待/AI/暂停数），
+           此前顶栏只数 200 条窗口，会话多时少报。 */
+        statuses: z.object({ bot: z.number(), waiting: z.number(),
+          active: z.number(), snoozed: z.number(), closed: z.number() })
+          .default({ bot: 0, waiting: 0, active: 0, snoozed: 0, closed: 0 }),
+        demoTotal: z.number().default(0),
+        tags: z.record(z.string(), z.number()).default({}),
+      }).default({ waiting: 0, unread: 0, activeLoads: {},
+        buckets: { mine: 0, waiting: 0, all: 0, snoozed: 0, closed: 0 },
+        awaiting: 0, statuses: { bot: 0, waiting: 0, active: 0, snoozed: 0, closed: 0 },
+        demoTotal: 0, tags: {} }),
     }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken);
@@ -8332,6 +8440,28 @@ export const Actions = {
       if (args.tag) {
         fullConds.push(sql`instr(',' || replace(replace(replace(replace(replace(${cv.tags}, '，', ','), '、', ','), ' ', ''), char(9), ','), char(10), ',') || ',', ${`,${args.tag.replace(/\s+/g, "")},`}) > 0`);
       }
+      /* v3.0.6 搜索/渠道/演示条件（fullConds 同时供 total 与
+         分桶计数复用，口径一致）：渠道「微信」涵盖公众号/小程序
+         （与前端 channelMatches 同口径）；搜索匹配访客名/联系
+         方式/渠道/标签/会员标识或任一未撤回消息正文（此前前端
+         只搜窗口内最近约 4000 字）。 */
+      const searchNeedle = args.search.toLowerCase();
+      const channelCond = args.channel === "all" ? null
+        : args.channel === "微信"
+          ? sql`${cv.channel} IN ('微信', '公众号', '小程序')`
+          : eq(cv.channel, args.channel);
+      const searchCond = !searchNeedle ? null : sql`(
+        instr(lower(${cv.visitorName}), ${searchNeedle}) > 0
+        OR instr(lower(${cv.contact}), ${searchNeedle}) > 0
+        OR instr(lower(${cv.channel}), ${searchNeedle}) > 0
+        OR instr(lower(${cv.tags}), ${searchNeedle}) > 0
+        OR instr(lower(${cv.memberId}), ${searchNeedle}) > 0
+        OR EXISTS (SELECT 1 FROM messages WHERE conversation_id = ${cv.id}
+          AND recalled_at IS NULL AND instr(lower(body), ${searchNeedle}) > 0))`;
+      const demoCond = args.includeDemo ? null : eq(cv.isDemo, 0);
+      if (channelCond) fullConds.push(channelCond);
+      if (searchCond) fullConds.push(searchCond);
+      if (demoCond) fullConds.push(demoCond);
       const changed = incremental
         ? await db.select().from(schema.conversations)
           .where(sql`${schema.conversations.updatedAt} >= ${args.sinceUpdatedAt}`)
@@ -8351,6 +8481,16 @@ export const Actions = {
       // 增量模式靠 removedIds 通知移出筛选，待回复判定要对变更行现算
       const changedAwaiting = incremental && args.awaitingOnly
         ? await awaitingInfoMap(ctx, changed) : null;
+      /* v3.0.6 增量模式搜索判定：变更行消息正文命中集合一次
+         SQL 查出，供 matches 判移出筛选（removedIds 口径不变）。 */
+      const changedSearchHit = incremental && searchNeedle && changed.length
+        ? new Set(rawDb(ctx).all(sql`
+            SELECT DISTINCT conversation_id AS id FROM messages
+            WHERE conversation_id IN (${sql.join(changed.map((r) => sql`${r.id}`), sql`, `)})
+              AND recalled_at IS NULL
+              AND instr(lower(body), ${searchNeedle}) > 0`)
+            .map((r) => Number(r.id)))
+        : null;
       const matches = (r: ConvRow) => {
         if (args.awaitingOnly && changedAwaiting
           && !changedAwaiting.get(r.id)?.awaitingReply) return false;
@@ -8360,6 +8500,15 @@ export const Actions = {
         if (args.bucket === "closed" && r.status !== "closed") return false;
         if (args.tag && !r.tags.split(/[,，、\s]+/).map((x) => x.trim()).includes(args.tag)) return false;
         if (args.starredOnly && r.starred !== 1) return false;
+        if (!args.includeDemo && r.isDemo === 1) return false;
+        if (args.channel !== "all" && !(args.channel === "微信"
+          ? ["微信", "公众号", "小程序"].includes(r.channel)
+          : r.channel === args.channel)) return false;
+        /* 全量模式已由 SQL searchCond 过滤（含消息正文），此处
+           只判增量变更行，否则仅消息命中的会话会被二次滤掉。 */
+        if (incremental && searchNeedle && !changedSearchHit?.has(r.id)
+          && ![r.visitorName, r.contact, r.channel, r.tags, r.memberId]
+            .some((f) => f.toLowerCase().includes(searchNeedle))) return false;
         return true;
       };
       const rows = changed.filter(matches).slice(0, 200);
@@ -8440,6 +8589,10 @@ export const Actions = {
       const countRow = rawDb(ctx).all(sql`
         SELECT
           SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END) AS waiting,
+          SUM(CASE WHEN status = 'bot' THEN 1 ELSE 0 END) AS bot,
+          SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active,
+          SUM(CASE WHEN status = 'snoozed' THEN 1 ELSE 0 END) AS snoozed,
+          SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END) AS closed,
           COALESCE(SUM(unread), 0) AS unread
         FROM conversations WHERE is_demo = 0`)[0];
       const activeLoads: Record<string, number> = {};
@@ -8447,6 +8600,34 @@ export const Actions = {
         SELECT assignee, COUNT(*) AS c FROM conversations
         WHERE is_demo = 0 AND status = 'active' AND assignee <> ''
         GROUP BY assignee`)) activeLoads[String(r.assignee)] = Number(r.c ?? 0);
+      /* v3.0.6 分桶等计数：只叠搜索/渠道/演示开关（与此前前端
+         searchedVisible 同口径，不叠 bucket/tag/starred/awaiting），
+         SQL 精确统计不受窗口截断。标签计数同演示开关口径全量
+         聚合（标签串拆分在 JS，只取 tags 列）。 */
+      const scopeConds = [channelCond, searchCond, demoCond]
+        .filter((c) => c !== null);
+      const scopeWhere = scopeConds.length
+        ? sql`WHERE ${sql.join(scopeConds, sql` AND `)}` : sql``;
+      const bucketRow = rawDb(ctx).all(sql`
+        SELECT COUNT(*) AS all_c,
+          SUM(CASE WHEN assignee = ${authUser.agentName}
+            AND status <> 'closed' THEN 1 ELSE 0 END) AS mine_c,
+          SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END) AS waiting_c,
+          SUM(CASE WHEN status = 'snoozed' THEN 1 ELSE 0 END) AS snoozed_c,
+          SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END) AS closed_c,
+          SUM(CASE WHEN is_demo = 0 AND ${awaitingCond} THEN 1 ELSE 0 END) AS awaiting_c
+        FROM conversations ${scopeWhere}`)[0];
+      const demoTotal = Number(rawDb(ctx).all(sql`
+        SELECT COUNT(*) AS c FROM conversations WHERE is_demo = 1`)[0]?.c ?? 0);
+      const tagCounts: Record<string, number> = {};
+      for (const r of rawDb(ctx).all(sql`
+        SELECT tags FROM conversations
+        ${args.includeDemo ? sql`` : sql`WHERE is_demo = 0`}`)) {
+        for (const t of String(r.tags ?? "").split(/[,，、\s]+/)
+          .map((x) => x.trim()).filter(Boolean)) {
+          tagCounts[t] = (tagCounts[t] ?? 0) + 1;
+        }
+      }
       return {
         conversations: sortedRows.map((r) => convToOut(r, last.get(r.id) ?? "", [s.welcome, s.offlineMessage, ...Object.values(s.welcomeByLocale), ...Object.values(s.offlineByLocale)], args.includeSearchText ? (searchParts.get(r.id) ?? []).join(" ") : "", lastSource.get(r.id) ?? "", occupancyOf(r, s, activity), awaitingMap.get(r.id), keyFieldsMap.get(customerKeyOf(r)) ?? EMPTY_KEY_FIELDS)),
         removedIds,
@@ -8456,6 +8637,23 @@ export const Actions = {
           waiting: Number(countRow?.waiting ?? 0),
           unread: Number(countRow?.unread ?? 0),
           activeLoads,
+          buckets: {
+            mine: Number(bucketRow?.mine_c ?? 0),
+            waiting: Number(bucketRow?.waiting_c ?? 0),
+            all: Number(bucketRow?.all_c ?? 0),
+            snoozed: Number(bucketRow?.snoozed_c ?? 0),
+            closed: Number(bucketRow?.closed_c ?? 0),
+          },
+          awaiting: Number(bucketRow?.awaiting_c ?? 0),
+          statuses: {
+            bot: Number(countRow?.bot ?? 0),
+            waiting: Number(countRow?.waiting ?? 0),
+            active: Number(countRow?.active ?? 0),
+            snoozed: Number(countRow?.snoozed ?? 0),
+            closed: Number(countRow?.closed ?? 0),
+          },
+          demoTotal,
+          tags: tagCounts,
         },
       };
     },
@@ -8533,8 +8731,15 @@ export const Actions = {
         : (await awaitingInfoMap(ctx, [row])).get(row.id);
       const convKeyFields = visitorMode ? EMPTY_KEY_FIELDS
         : (await keyFieldsByConversation(ctx, [row])).get(customerKeyOf(row)) ?? EMPTY_KEY_FIELDS;
+      /* v3.0.7：累计对话次数 SQL 精确统计（同档案栏旧口径：非
+         演示、同访客名、有联系方式时再同联系方式），访客模式不下发。 */
+      const customerConversationCount = visitorMode ? 0 : Number(rawDb(ctx).all(sql`
+        SELECT COUNT(*) AS c FROM conversations
+        WHERE is_demo = 0 AND visitor_name = ${row.visitorName}
+        ${row.contact ? sql`AND contact = ${row.contact}` : sql``}`)[0]?.c ?? 0);
       const conv = convToOut(row, lastBody, [s.welcome, s.offlineMessage, ...Object.values(s.welcomeByLocale), ...Object.values(s.offlineByLocale)], "", lastSource,
-        visitorMode ? null : occupancyOf(row, s, activity), convAwaiting, convKeyFields);
+        visitorMode ? null : occupancyOf(row, s, activity), convAwaiting, convKeyFields,
+        customerConversationCount);
       if (visitorMode) {
         // 访客只看自己的对话：内部备注/标签/转人工摘要/AI 摘要/联系方式不下发
         conv.note = ""; conv.tags = ""; conv.contact = ""; conv.memberId = "";
@@ -8918,9 +9123,18 @@ export const Actions = {
   }),
 
   listVisitors: defineAction({
-    description: "客服查看实时在线访客：先清理 3 分钟无心跳的离线访客（记离开事件后删行）与过期邀请，返回在线列表与停留时长、是否已发起对话、待回应邀请",
-    request: z.object({ sessionToken: sessionTokenField }),
-    response: z.object({ visitors: z.array(visitorOut), onlineCount: z.number(), unchattedCount: z.number() }),
+    description: "客服查看实时在线访客：先清理 3 分钟无心跳的离线访客（记离开事件后删行）与过期邀请，返回在线列表与停留时长、是否已发起对话、待回应邀请；可按 search（访客名/页面标题/网址）与 filter（全部/未对话）服务端筛选、sort 停留最久或最近到访排序，total 为筛选口径、onlineCount/unchattedCount 为全局口径，传 limit 时回 truncated 明示窗口截断",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      search: z.string().trim().max(80).default(""),
+      filter: z.enum(["all", "unchatted"]).default("all"),
+      sort: z.enum(["recent", "stay"]).default("recent"),
+      limit: z.number().int().min(1).max(500).optional(),
+    }),
+    response: z.object({
+      visitors: z.array(visitorOut), onlineCount: z.number(), unchattedCount: z.number(),
+      total: z.number(), truncated: z.boolean(), limit: z.number(),
+    }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
       await requirePro(ctx, "visitorMonitor"); // 授权档位拦截（标准版置灰的服务端对应）
@@ -8928,9 +9142,32 @@ export const Actions = {
       const now = Date.now();
       await pruneOfflineVisitors(ctx, now);
       await expireStaleInvites(ctx, now);
-      /* v2.9.3 去 200 截断：在线访客超 200 后靠后访客不可见/不可邀约，
-         onlineCount 也少报；邀请只取每人最新一条，不被历史邀请占满。 */
-      const rows = await db.select().from(schema.visitorSessions).orderBy(desc(schema.visitorSessions.firstSeenAt));
+      /* v3.0.5：搜索/未对话筛选/排序下推 SQL——此前全量在线访客
+         每轮询整表下发、前端过滤排序，在线越多监控页越卡。界面
+         传 limit 窗口并按 truncated 明示，靠后访客靠搜索/筛选
+         定位邀约；不带 limit 旧口径兼容（全量返回，v2.9.3 去
+         截断不变）。onlineCount/unchattedCount 全局 SQL 精确，
+         搜索/筛选不缩水。邀请只取每人最新一条。 */
+      const kw = args.search.toLowerCase();
+      const conds = [
+        ...(args.filter === "unchatted"
+          ? [isNull(schema.visitorSessions.conversationId)] : []),
+        ...(kw ? [sql`(instr(lower(${schema.visitorSessions.visitorName}), ${kw}) > 0
+          OR instr(lower(${schema.visitorSessions.currentTitle}), ${kw}) > 0
+          OR instr(lower(${schema.visitorSessions.currentUrl}), ${kw}) > 0)`] : []),
+      ];
+      const where = conds.length ? and(...conds) : undefined;
+      const total = Number((await db.select({ n: sql<number>`count(*)` })
+        .from(schema.visitorSessions).where(where))[0]?.n ?? 0);
+      const agg = rawDb(ctx).all(sql`SELECT COUNT(*) AS online,
+          SUM(CASE WHEN conversation_id IS NULL THEN 1 ELSE 0 END) AS unchatted
+        FROM visitor_sessions`)[0];
+      const order = args.sort === "stay"
+        ? [asc(schema.visitorSessions.pageEnteredAt), asc(schema.visitorSessions.firstSeenAt)]
+        : [desc(schema.visitorSessions.firstSeenAt)];
+      const baseQuery = db.select().from(schema.visitorSessions)
+        .where(where).orderBy(...order);
+      const rows = args.limit ? await baseQuery.limit(args.limit) : await baseQuery;
       const visitorIds = rows.map((r) => r.visitorId);
       const invites = visitorIds.length ? await db.select().from(schema.visitorInvites)
         .where(and(inArray(schema.visitorInvites.visitorId, visitorIds),
@@ -8951,7 +9188,13 @@ export const Actions = {
           lastInvite: last ? { status: last.status, agentName: last.agentName, createdAt: last.createdAt.toISOString() } : null,
         };
       });
-      return { visitors, onlineCount: visitors.length, unchattedCount: visitors.filter((v) => !v.hasConversation).length };
+      return {
+        visitors,
+        onlineCount: Number(agg?.online ?? total),
+        unchattedCount: Number(agg?.unchatted ?? 0),
+        total, truncated: total > visitors.length,
+        limit: args.limit ?? total,
+      };
     },
   }),
 
@@ -10001,10 +10244,15 @@ export const Actions = {
   }),
 
   listBlocklist: defineAction({
-    description: "列出访客黑名单（防骚扰，仅管理员）：按会员标识/联系方式/访客名拦截的记录，含原因、操作人、到期时间；已过期的不返回",
-    request: z.object({ sessionToken: sessionTokenField }),
+    description: "列出访客黑名单（防骚扰，仅管理员）：按会员标识/联系方式/访客名拦截的记录，含原因、操作人、到期时间；已过期的不返回；可按 search 关键词（访客名/拦截标识/原因/操作人）服务端筛选，total 为筛选口径、grandTotal 为有效拦截全量，传 limit 时回 truncated 明示窗口截断",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      search: z.string().trim().max(80).default(""),
+      limit: z.number().int().min(1).max(1000).optional(),
+    }),
     response: z.object({
       total: z.number(), truncated: z.boolean(), limit: z.number(),
+      grandTotal: z.number(),
       items: z.array(z.object({
         id: z.number(), keyType: z.enum(["member", "contact", "name"]),
         blockKey: z.string(), displayName: z.string(), reason: z.string(),
@@ -10014,16 +10262,29 @@ export const Actions = {
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
-      /* v2.9.2 过期过滤下推 SQL；v3.0.0 去 500 截断全量返回——
-         此前有效拦截超 500 后靠后记录不可见、无法解除（拦截却
-         一直生效）。total/truncated/limit 保留旧口径兼容。 */
+      /* v2.9.2 过期过滤下推 SQL；v3.0.5 搜索下推 SQL——此前
+         黑名单无搜索、全量下发靠肉眼找，拦截多时靠后记录难
+         定位解除。界面传 limit 窗口并按 truncated 明示，靠后
+         记录靠搜索定位；不带 limit 旧口径兼容（v3.0.0 全量
+         返回不变）。grandTotal 区分空名单与无匹配。 */
       const now = new Date();
-      const rows = await db.select().from(schema.visitorBlocklist)
-        .where(or(sql`${schema.visitorBlocklist.expiresAt} IS NULL`,
-          gt(schema.visitorBlocklist.expiresAt, now)))
-        .orderBy(desc(schema.visitorBlocklist.id));
+      const valid = or(sql`${schema.visitorBlocklist.expiresAt} IS NULL`,
+        gt(schema.visitorBlocklist.expiresAt, now));
+      const kw = args.search.toLowerCase();
+      const cond = kw ? and(valid, sql`(instr(lower(${schema.visitorBlocklist.displayName}), ${kw}) > 0
+        OR instr(lower(${schema.visitorBlocklist.blockKey}), ${kw}) > 0
+        OR instr(lower(${schema.visitorBlocklist.reason}), ${kw}) > 0
+        OR instr(lower(${schema.visitorBlocklist.createdBy}), ${kw}) > 0)`) : valid;
+      const grandTotal = Number((await db.select({ n: sql<number>`count(*)` })
+        .from(schema.visitorBlocklist).where(valid))[0]?.n ?? 0);
+      const total = kw ? Number((await db.select({ n: sql<number>`count(*)` })
+        .from(schema.visitorBlocklist).where(cond))[0]?.n ?? 0) : grandTotal;
+      const baseQuery = db.select().from(schema.visitorBlocklist)
+        .where(cond).orderBy(desc(schema.visitorBlocklist.id));
+      const rows = args.limit ? await baseQuery.limit(args.limit) : await baseQuery;
       return {
-        total: rows.length, truncated: false, limit: 500,
+        total, truncated: total > rows.length,
+        limit: args.limit ?? 500, grandTotal,
         items: rows.map((r) => ({
           id: r.id, keyType: r.keyType, blockKey: r.blockKey,
           displayName: r.displayName, reason: r.reason, createdBy: r.createdBy,
@@ -10401,6 +10662,9 @@ export const Actions = {
     }),
     response: z.object({
       items: z.array(customerSummaryOut), total: z.number(),
+      /* v3.0.4：与其它列表同口径回 truncated/limit——此前只有
+         total，界面靠 total>已显示条数自行推断截断。 */
+      truncated: z.boolean(), limit: z.number(),
       proFeatures: z.boolean(),
     }),
     async handler(ctx, args) {
@@ -10444,6 +10708,7 @@ export const Actions = {
       items.sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt));
       return {
         items: items.slice(0, args.limit), total: items.length,
+        truncated: items.length > args.limit, limit: args.limit,
         proFeatures: s.licence.proFeatures,
       };
     },
@@ -11399,14 +11664,17 @@ export const Actions = {
      已读记服务端跨设备。audience=admin 的通知普通客服不下发。 */
   listSystemNotices: defineAction({
     description: "列出系统通知（管理员发布 + 账号/授权/AI 额度状态自动派生），含本人已读状态与未读数；仅管理员可见的通知不下发普通客服",
-    request: z.object({ sessionToken: sessionTokenField }),
+    request: z.object({
+      sessionToken: sessionTokenField,
+      kind: z.enum(["", "manual", "derived"]).default(""),
+    }),
     response: z.object({
       items: z.array(systemNoticeOut), unreadCount: z.number(),
       total: z.number(), truncated: z.boolean(), limit: z.number(),
     }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken);
-      return listSystemNoticesFor(ctx, authUser);
+      return listSystemNoticesFor(ctx, authUser, args.kind);
     },
   }),
 
@@ -11523,11 +11791,15 @@ export const Actions = {
   /* AI 额度（v2.8.5）：99 元/1 万条、299 元/3.5 万条、699 元/9 万条；
      自备模型不扣费只计量，发放额度包后按真实模型调用扣减。 */
   getAiQuota: defineAction({
-    description: "AI 额度余额与额度包口径（99 元/1 万条、299 元/3.5 万条、699 元/9 万条）；管理员另看最近 50 条流水（发放/扣减/退回/调整）",
-    request: z.object({ sessionToken: sessionTokenField }),
+    description: "AI 额度余额与额度包口径（99 元/1 万条、299 元/3.5 万条、699 元/9 万条）；管理员另看最近 50 条流水（发放/扣减/退回/调整），可按 search 搜备注/操作人/类型/功能/额度包/付款凭证号服务端全量匹配核账（凭证号只参与匹配不回读）",
+    request: z.object({ sessionToken: sessionTokenField,
+      search: z.string().trim().max(80).default("") }),
     response: z.object({
       quota: aiQuotaOutSchema,
       ledgerTotal: z.number(), ledgerTruncated: z.boolean(), ledgerLimit: z.number(),
+      /* v3.0.8：ledgerTotal 为搜索筛选口径，ledgerGrandTotal 为
+         全量流水数，区分无流水与搜索无匹配。 */
+      ledgerGrandTotal: z.number().default(0),
       ledger: z.array(z.object({
         id: z.number(), delta: z.number(), balanceAfter: z.number(),
         kind: z.string(), feature: z.string(), packCode: z.string(),
@@ -11539,14 +11811,28 @@ export const Actions = {
       const authUser = await requireAuth(ctx, args.sessionToken);
       const quota = aiQuotaOut(await getAiQuotaAccount(ctx));
       if (authUser.role !== "admin") {
-        return { quota, ledger: [], ledgerTotal: 0, ledgerTruncated: false, ledgerLimit: 50 };
+        return { quota, ledger: [], ledgerTotal: 0, ledgerTruncated: false, ledgerLimit: 50, ledgerGrandTotal: 0 };
       }
       const db = ctx.db<typeof schema>();
-      const ledgerTotal = Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM ai_quota_ledger`)[0]?.c ?? 0);
-      const rows = await db.select().from(schema.aiQuotaLedger)
-        .orderBy(desc(schema.aiQuotaLedger.id)).limit(50);
+      /* v3.0.8：流水搜索下推 SQL——此前只回最近 50 条，靠后
+         发放/调整流水与付款凭证核账无从定位（界面还只显示 10 条）。 */
+      const needle = args.search.toLowerCase();
+      const lq = schema.aiQuotaLedger;
+      const searchCond = !needle ? undefined : sql`(
+        instr(lower(${lq.note}), ${needle}) > 0
+        OR instr(lower(${lq.operator}), ${needle}) > 0
+        OR instr(lower(${lq.kind}), ${needle}) > 0
+        OR instr(lower(${lq.feature}), ${needle}) > 0
+        OR instr(lower(${lq.packCode}), ${needle}) > 0
+        OR instr(lower(${lq.refKey}), ${needle}) > 0)`;
+      const ledgerGrandTotal = Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM ai_quota_ledger`)[0]?.c ?? 0);
+      const ledgerTotal = Number((await db.select({ n: sql<number>`count(*)` })
+        .from(lq).where(searchCond))[0]?.n ?? 0);
+      const rows = await db.select().from(lq).where(searchCond)
+        .orderBy(desc(lq.id)).limit(50);
       return {
         quota, ledgerTotal, ledgerTruncated: ledgerTotal > rows.length, ledgerLimit: 50,
+        ledgerGrandTotal,
         ledger: rows.map((r) => ({
           id: r.id, delta: r.delta, balanceAfter: r.balanceAfter,
           kind: r.kind, feature: r.feature, packCode: r.packCode,
@@ -11650,11 +11936,16 @@ export const Actions = {
   }),
 
   listKnowledge: defineAction({
-    description: "列出知识库问答",
-    request: z.object({ sessionToken: sessionTokenField }),
+    description: "列出知识库问答；可按 search 关键词（问题/答案/分类/别名问法）与 category 分类服务端筛选，total 为筛选口径、grandTotal 为全库条数、categories 为全量分类名单",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      search: z.string().trim().max(100).default(""),
+      category: z.string().trim().max(40).default(""),
+    }),
     response: z.object({
       // v3.0.0 去截断全量返回（total/truncated/limit 保留兼容）
       total: z.number(), truncated: z.boolean(), limit: z.number(),
+      grandTotal: z.number(), categories: z.array(z.string()),
       items: z.array(z.object({
       id: z.number(), question: z.string(), answer: z.string(), category: z.string(),
       aliases: z.array(z.string()),
@@ -11666,10 +11957,26 @@ export const Actions = {
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
-      /* v3.0.0 去 500 截断：此前只回最近更新 500 条，更早条目
-         搜索/分类查不到、无法编辑停用删除，AI 却仍在检索作答。 */
-      const rows = await db.select().from(schema.knowledge).orderBy(desc(schema.knowledge.updatedAt));
+      /* v3.0.4：搜索/分类下推 SQL——此前整库拉回浏览器前端
+         过滤，知识库越大打开越慢且每条答案全文下发。total=
+         筛选口径；categories 全量 distinct 下发，筛选后分类
+         页签不消失；grandTotal 区分空库与无匹配。不带参旧
+         口径兼容（全量返回，v3.0.0 去截断不变）。 */
+      const conds = [
+        ...(args.category ? [eq(schema.knowledge.category, args.category)] : []),
+        ...(args.search ? [sql`(instr(${schema.knowledge.question}, ${args.search}) > 0
+          OR instr(${schema.knowledge.answer}, ${args.search}) > 0
+          OR instr(${schema.knowledge.category}, ${args.search}) > 0
+          OR instr(${schema.knowledge.aliases}, ${args.search}) > 0)`] : []),
+      ];
+      const rows = await db.select().from(schema.knowledge)
+        .where(conds.length ? and(...conds) : undefined)
+        .orderBy(desc(schema.knowledge.updatedAt));
       const total = rows.length;
+      const catRows = rawDb(ctx).all(sql`SELECT category, COUNT(*) AS n
+        FROM knowledge GROUP BY category ORDER BY MIN(id)`);
+      const categories = catRows.map((r) => String(r.category));
+      const grandTotal = catRows.reduce((a, r) => a + Number(r.n ?? 0), 0);
       const items = [];
       for (const r of rows) {
         let imagePreviewUrl = "";
@@ -11681,7 +11988,7 @@ export const Actions = {
         }
         items.push({ id: r.id, question: r.question, answer: r.answer, category: r.category, aliases: parseAliases(r.aliases), imageUrl: r.imageUrl, imagePreviewUrl, enabled: r.enabled === 1, hits: r.hits, isDemo: r.isDemo === 1 });
       }
-      return { items, total, truncated: false, limit: 500 };
+      return { items, total, truncated: false, limit: 500, grandTotal, categories };
     },
   }),
 
@@ -11912,10 +12219,13 @@ export const Actions = {
   }),
 
   listKnowledgeImports: defineAction({
-    description: "查看知识库文档导入记录（文件名、条目数、新增/跳过/覆盖数、操作人、时间，及是否可整批撤销/撤销结果）",
-    request: z.object({ sessionToken: sessionTokenField }),
+    description: "查看知识库文档导入记录（文件名、条目数、新增/跳过/覆盖数、操作人、时间，及是否可整批撤销/撤销结果），可按 search 搜文件名/操作人/撤销人服务端全量匹配",
+    request: z.object({ sessionToken: sessionTokenField,
+      search: z.string().trim().max(80).default("") }),
     response: z.object({
       total: z.number(), truncated: z.boolean(), limit: z.number(),
+      /* v3.0.8：total 为搜索筛选口径，grandTotal 为全量批次数。 */
+      grandTotal: z.number().default(0),
       items: z.array(z.object({
       id: z.number(), fileName: z.string(), totalEntries: z.number(),
       imported: z.number(), skipped: z.number(), overwritten: z.number(),
@@ -11927,15 +12237,25 @@ export const Actions = {
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
-      const total = Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM knowledge_imports`)[0]?.c ?? 0);
+      /* v3.0.8：搜索下推 SQL——此前只有可撤销优先 50 批窗口，
+         可撤销批次本身超 50 后靠后批次按文件名也定位不到撤销。 */
+      const needle = args.search.toLowerCase();
+      const ki = schema.knowledgeImports;
+      const searchCond = !needle ? undefined : sql`(
+        instr(lower(${ki.fileName}), ${needle}) > 0
+        OR instr(lower(${ki.operator}), ${needle}) > 0
+        OR instr(lower(${ki.undoneBy}), ${needle}) > 0)`;
+      const grandTotal = Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM knowledge_imports`)[0]?.c ?? 0);
+      const total = Number((await db.select({ n: sql<number>`count(*)` })
+        .from(ki).where(searchCond))[0]?.n ?? 0);
       /* v2.9.8 可撤销优先窗口：此前纯按最新取 50，已撤销/旧版
          无快照批次刷满后更早可撤销批次被挤出、界面无从撤销。 */
-      const rows = await db.select().from(schema.knowledgeImports)
+      const rows = await db.select().from(ki).where(searchCond)
         .orderBy(sql`CASE WHEN detail_saved = 1 AND undone_at IS NULL
             AND imported_count + overwritten_count > 0 THEN 0 ELSE 1 END`,
-          desc(schema.knowledgeImports.id)).limit(50);
+          desc(ki.id)).limit(50);
       return {
-        total, truncated: total > rows.length, limit: 50,
+        total, truncated: total > rows.length, limit: 50, grandTotal,
         items: rows.map((r) => ({
           id: r.id, fileName: r.fileName, totalEntries: r.totalEntries,
           imported: r.importedCount, skipped: r.skippedCount, overwritten: r.overwrittenCount,
@@ -13473,12 +13793,13 @@ export const Actions = {
   }),
 
   listTriggerLogs: defineAction({
-    description: "查看触发器执行日志（全员可读）：按规则/会话/结果筛选，最新在前",
+    description: "查看触发器执行日志（全员可读）：按规则/会话/结果筛选，search 搜规则名/命中条件/动作明细/事件/会话号服务端全量匹配（已删规则的日志也能定位），最新在前",
     request: z.object({
       sessionToken: sessionTokenField,
       ruleId: z.number().int().positive().optional(),
       conversationId: z.number().int().positive().optional(),
       status: z.enum(["success", "partial", "failed"]).optional(),
+      search: z.string().trim().max(80).default(""),
       limit: z.number().int().min(1).max(500).default(100),
     }),
     response: z.object({
@@ -13490,11 +13811,21 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       /* v2.9.3：筛选下推 SQL——此前取最近 500 条再过滤，其他规则/
          会话日志占满窗口时按规则查日志为空。 */
+      const needle = args.search.toLowerCase();
+      const tl = schema.triggerLogs;
       const conds = [
-        ...(args.ruleId ? [eq(schema.triggerLogs.ruleId, args.ruleId)] : []),
+        ...(args.ruleId ? [eq(tl.ruleId, args.ruleId)] : []),
         ...(args.conversationId
-          ? [eq(schema.triggerLogs.conversationId, args.conversationId)] : []),
-        ...(args.status ? [eq(schema.triggerLogs.status, args.status)] : []),
+          ? [eq(tl.conversationId, args.conversationId)] : []),
+        ...(args.status ? [eq(tl.status, args.status)] : []),
+        /* v3.0.8：关键词下推 SQL——此前规则下拉只有现存规则，
+           已删规则日志与按会话号/失败明细查日志都无从定位。 */
+        ...(!needle ? [] : [sql`(
+          instr(lower(${tl.ruleName}), ${needle}) > 0
+          OR instr(lower(${tl.matchedConditions}), ${needle}) > 0
+          OR instr(lower(${tl.actions}), ${needle}) > 0
+          OR instr(lower(${tl.event}), ${needle}) > 0
+          OR instr(cast(${tl.conversationId} as text), ${needle}) > 0)`]),
       ];
       const total = Number((await db.select({ n: sql<number>`count(*)` })
         .from(schema.triggerLogs)
@@ -13885,10 +14216,15 @@ export const Actions = {
   /* ---- 智能质检全量：敏感词库 / 抽检 / 质检队列与复核 / 服务评分报表 ---- */
 
   listSensitiveWords: defineAction({
-    description: "管理员读取敏感词库（词、分类、启用状态），按 id 升序",
-    request: z.object({ sessionToken: sessionTokenField }),
+    description: "管理员读取敏感词库（词、分类、启用状态），按 id 升序；可按 search 关键词（敏感词/分类/添加人）服务端筛选，total 为筛选口径、grandTotal 为词库全量，传 limit 时回 truncated 明示窗口截断",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      search: z.string().trim().max(80).default(""),
+      limit: z.number().int().min(1).max(1000).optional(),
+    }),
     response: z.object({
       total: z.number(), truncated: z.boolean(), limit: z.number(),
+      grandTotal: z.number(),
       words: z.array(z.object({
         id: z.number(), word: z.string(), category: z.string(), enabled: z.boolean(),
         createdBy: z.string(), createdAt: z.string(),
@@ -13897,12 +14233,25 @@ export const Actions = {
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
-      /* v2.9.9 去 1000 截断：此前按 id 升序只回前 1000 个，靠后
-         新增敏感词在词库里不可见、无法停用/删除（检测却已生效）。 */
-      const rows = await db.select().from(schema.sensitiveWords)
-        .orderBy(asc(schema.sensitiveWords.id));
+      /* v3.0.5 搜索下推 SQL——此前词库无搜索、全量下发靠肉眼
+         找，词多时靠后敏感词难定位停用/删除。界面传 limit
+         窗口并按 truncated 明示，靠后词靠搜索定位；不带 limit
+         旧口径兼容（v2.9.9 全量返回不变）。grandTotal 区分
+         空词库与无匹配。 */
+      const kw = args.search.toLowerCase();
+      const cond = kw ? sql`(instr(lower(${schema.sensitiveWords.word}), ${kw}) > 0
+        OR instr(lower(${schema.sensitiveWords.category}), ${kw}) > 0
+        OR instr(lower(${schema.sensitiveWords.createdBy}), ${kw}) > 0)` : undefined;
+      const grandTotal = Number((await db.select({ n: sql<number>`count(*)` })
+        .from(schema.sensitiveWords))[0]?.n ?? 0);
+      const total = kw ? Number((await db.select({ n: sql<number>`count(*)` })
+        .from(schema.sensitiveWords).where(cond))[0]?.n ?? 0) : grandTotal;
+      const baseQuery = db.select().from(schema.sensitiveWords)
+        .where(cond).orderBy(asc(schema.sensitiveWords.id));
+      const rows = args.limit ? await baseQuery.limit(args.limit) : await baseQuery;
       return {
-        total: rows.length, truncated: false, limit: 1000,
+        total, truncated: total > rows.length,
+        limit: args.limit ?? 1000, grandTotal,
         words: rows.map((r) => ({
           id: r.id, word: r.word, category: r.category, enabled: r.enabled === 1,
           createdBy: r.createdBy, createdAt: r.createdAt.toISOString(),
@@ -13983,6 +14332,7 @@ export const Actions = {
     request: z.object({
       sessionToken: sessionTokenField,
       conversationId: z.number().int().positive().optional(),
+      search: z.string().trim().max(80).default(""),
       from: z.string().max(40).default(""), to: z.string().max(40).default(""),
     }),
     response: z.object({
@@ -14002,6 +14352,10 @@ export const Actions = {
       const conds = [
         ...(args.conversationId
           ? [eq(schema.sensitiveLogs.conversationId, args.conversationId)] : []),
+        /* v3.0.3：关键词搜索（命中词/操作人）下推 SQL，配合质检中心
+           命中日志界面——此前接口无前端入口、超 500 条靠后日志查不到。 */
+        ...(args.search ? [sql`(instr(${schema.sensitiveLogs.word}, ${args.search}) > 0
+          OR instr(${schema.sensitiveLogs.operator}, ${args.search}) > 0)`] : []),
         ...(fromMs != null
           ? [sql`${schema.sensitiveLogs.createdAt} >= ${fromMs}`] : []),
         ...(toMs != null
@@ -14227,6 +14581,9 @@ export const Actions = {
       status: z.enum(["pending_review", "reviewed", "all"]).default("all"),
       agent: z.string().trim().max(30).default(""),
       group: z.string().trim().max(30).default(""),
+      /* v3.0.8：关键词搜访客/接待人/技能组/标签/敏感词/抽检
+         规则/复核人评语/会话号，服务端全量匹配。 */
+      search: z.string().trim().max(80).default(""),
       from: z.string().max(40).default(""), to: z.string().max(40).default(""),
     }),
     response: z.object({
@@ -14253,6 +14610,7 @@ export const Actions = {
       await requirePro(ctx, "aiQa"); // 授权档位拦截（标准版置灰的服务端对应）
       const fromMs = parseTimeFilter(args.from, "开始");
       const toMs = parseTimeFilter(args.to, "结束");
+      const searchNeedle = args.search.toLowerCase();
       const db = rawDb(ctx);
       // 计数：预聚合全量（非演示），与筛选无关（旧口径 counts 为全量）
       const countRows = queryQualityAgg(db, {});
@@ -14274,6 +14632,16 @@ export const Actions = {
           ${args.status !== "all" ? sql`AND q.review_status = ${args.status}` : sql``}
           ${args.agent ? sql`AND c.assignee = ${args.agent}` : sql``}
           ${args.group ? sql`AND c.routing_group = ${args.group}` : sql``}
+          ${searchNeedle ? sql`AND (instr(lower(c.visitor_name), ${searchNeedle}) > 0
+            OR instr(lower(c.assignee), ${searchNeedle}) > 0
+            OR instr(lower(c.routing_group), ${searchNeedle}) > 0
+            OR instr(lower(c.tags), ${searchNeedle}) > 0
+            OR instr(lower(q.sensitive_hits), ${searchNeedle}) > 0
+            OR instr(lower(q.sample_rule), ${searchNeedle}) > 0
+            OR instr(lower(q.sampled_by), ${searchNeedle}) > 0
+            OR instr(lower(q.reviewer), ${searchNeedle}) > 0
+            OR instr(lower(q.review_comment), ${searchNeedle}) > 0
+            OR instr(cast(q.conversation_id as text), ${searchNeedle}) > 0)` : sql``}
           ${fromMs != null ? sql`AND q.created_at >= ${fromMs}` : sql``}
           ${toMs != null ? sql`AND q.created_at <= ${toMs}` : sql``}
         /* v2.9.7 待复核优先：status=all 时已复核刷满 500 后
@@ -14287,6 +14655,16 @@ export const Actions = {
           ${args.status !== "all" ? sql`AND q.review_status = ${args.status}` : sql``}
           ${args.agent ? sql`AND c.assignee = ${args.agent}` : sql``}
           ${args.group ? sql`AND c.routing_group = ${args.group}` : sql``}
+          ${searchNeedle ? sql`AND (instr(lower(c.visitor_name), ${searchNeedle}) > 0
+            OR instr(lower(c.assignee), ${searchNeedle}) > 0
+            OR instr(lower(c.routing_group), ${searchNeedle}) > 0
+            OR instr(lower(c.tags), ${searchNeedle}) > 0
+            OR instr(lower(q.sensitive_hits), ${searchNeedle}) > 0
+            OR instr(lower(q.sample_rule), ${searchNeedle}) > 0
+            OR instr(lower(q.sampled_by), ${searchNeedle}) > 0
+            OR instr(lower(q.reviewer), ${searchNeedle}) > 0
+            OR instr(lower(q.review_comment), ${searchNeedle}) > 0
+            OR instr(cast(q.conversation_id as text), ${searchNeedle}) > 0)` : sql``}
           ${fromMs != null ? sql`AND q.created_at >= ${fromMs}` : sql``}
           ${toMs != null ? sql`AND q.created_at <= ${toMs}` : sql``}`)[0]?.c ?? rows.length);
       const agents = db.all(sql`
@@ -15710,6 +16088,37 @@ const rows = await db.select().from(schema.callSessions)
 .orderBy(sql`case when ${schema.callSessions.status} in ('ringing', 'accepted') then 0 else 1 end`,
 desc(schema.callSessions.id)).limit(LIMIT);
 return { items: rows.map(callToOut), total, truncated: total > rows.length, limit: LIMIT};
+},
+}),
+
+listRingingCalls: defineAction({
+description: "全局访客来电列表（客服登录）：全部非演示、未关闭会话中响铃中的访客来电，最早响铃在前，最多 20 条，total/truncated 明示。供工作台全局来电弹窗轮询，不受会话列表窗口/筛选影响",
+request: z.object({ sessionToken: sessionTokenField }),
+response: z.object({ items: z.array(callOut),
+total: z.number().default(0), truncated: z.boolean().default(false),
+limit: z.number().default(20)}),
+async handler(ctx, args) {
+await requireAuth(ctx, args.sessionToken);
+const db = ctx.db<typeof schema>();
+/* v3.0.7：全局来电服务端一次查询——此前前端只扫会话列表前
+   12 条逐个查通话记录，靠后/被搜索筛选掉的会话来电不弹窗，
+   且每 4 秒发 12 个请求。演示/已关闭会话来电不提醒。 */
+const cond = and(eq(schema.callSessions.status, "ringing"),
+  eq(schema.callSessions.callerRole, "visitor"),
+  eq(schema.conversations.isDemo, 0),
+  ne(schema.conversations.status, "closed"));
+const total = Number((await db.select({ n: sql<number>`count(*)` })
+.from(schema.callSessions)
+.innerJoin(schema.conversations,
+  eq(schema.callSessions.conversationId, schema.conversations.id))
+.where(cond))[0]?.n ?? 0);
+const rows = await db.select({ call: schema.callSessions })
+.from(schema.callSessions)
+.innerJoin(schema.conversations,
+  eq(schema.callSessions.conversationId, schema.conversations.id))
+.where(cond).orderBy(asc(schema.callSessions.id)).limit(20);
+return { items: rows.map((r) => callToOut(r.call)), total,
+  truncated: total > rows.length, limit: 20 };
 },
 }),
 

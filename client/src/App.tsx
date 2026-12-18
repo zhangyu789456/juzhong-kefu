@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { actionFields, fileToBase64 } from "./sdk-client";
 import avatar1 from "./assets/avatar-1.jpg";
 import avatar2 from "./assets/avatar-2.jpg";
@@ -2428,7 +2428,9 @@ function AccountStatusCard({ currentUser, toast, invalidate, go }: {
      不在此下线（下线后同状态当天不重复生成，口径见服务端）。 */
   const noticesQ = useQuery({
     queryKey: ["systemNotices", "admin-manage"],
-    queryFn: () => api.listSystemNotices({}),
+    /* v3.0.3：按人工类型服务端筛选——此前从未读优先窗口前端过滤，
+       更早已读人工通知被挤出后无从下线。 */
+    queryFn: () => api.listSystemNotices({ kind: "manual" }),
     enabled: showPublish && currentUser.role === "admin",
   });
   const deactivate = useMutation({
@@ -2490,7 +2492,7 @@ function AccountStatusCard({ currentUser, toast, invalidate, go }: {
               onClick={() => publish.mutate()}>{publish.isPending ? "发布中…" : "发布"}</button>
           </div>
           {noticesQ.data?.truncated && (
-            <p className="text-xs text-amber-600">系统通知共 {noticesQ.data.total} 条，未读优先显示 {noticesQ.data.limit} 条，更早已读人工通知可能不在下方列表。</p>
+            <p className="text-xs text-amber-600">生效中的人工通知共 {noticesQ.data.total} 条，仅显示最近 {noticesQ.data.limit} 条，更早人工通知不在下方列表。</p>
           )}
           {manualNotices.length > 0 && (
             <div className="border-t border-[var(--border)] pt-2">
@@ -4504,29 +4506,26 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
     onSuccess: (r) => { toast(r.ok ? "打款完成" : r.message); invalidate(); },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "打款失败，请重试"),
   });
-  /* 全局来电检测：扫描最近真实会话的响铃中通话（当前会话由 CallManager 直接弹），
-     其他会话来电先弹全局提示，接听时切到该会话再接通 */
+  /* 全局来电检测（v3.0.7）：服务端一次查询全部响铃中的访客来电
+     （当前会话由 CallManager 直接弹），其他会话来电弹全局提示，
+     接听时切到该会话再接通。此前只扫列表前 12 条逐个查，靠后/
+     被筛选掉的会话来电不弹窗。 */
   useEffect(() => {
     let stopped = false;
     const tick = async () => {
-      const candidates = conversations.filter((c) => !c.isDemo && c.status !== "closed" && c.id !== selected).slice(0, 12);
-      for (const candidate of candidates) {
-        try {
-          const { items } = await api.listCallHistory({ conversationId: candidate.id });
-          const ringing = items.find((x) => x.status === "ringing" && x.callerRole === "visitor");
-          if (ringing && !stopped) {
-            setIncomingElsewhere((prev) => prev?.call.id === ringing.id ? prev : { convId: candidate.id, call: ringing });
-            return;
-          }
-        } catch { /* 单个会话查询失败不影响其余检测 */ }
-      }
-      if (!stopped) setIncomingElsewhere(null);
+      try {
+        const { items } = await api.listRingingCalls({});
+        if (stopped) return;
+        const ringing = items.find((x) => x.conversationId !== selected);
+        setIncomingElsewhere((prev) => !ringing ? null
+          : prev?.call.id === ringing.id ? prev
+          : { convId: ringing.conversationId, call: ringing });
+      } catch { /* 查询失败本轮跳过，下轮重试 */ }
     };
     void tick();
     const timer = setInterval(() => void tick(), 4000);
     return () => { stopped = true; clearInterval(timer); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conversations.length, selected]);
+  }, [selected]);
   /* 桌面三栏宽度：会话列表可拖宽（240–420px，localStorage 持久化，刷新保持）；
      客户档案栏可收起（选择持久化）。无保存偏好时按窗口宽默认：≥1400px 展开档案栏
      （1440 三栏），更窄默认收起（1280 时聊天区不再被挤到 480px 以下）。
@@ -4734,14 +4733,6 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
     queryFn: () => api.stats({ range: "all", timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai" }),
     refetchInterval: 10000,
   });
-  // 分桶列表：bucket + tag 走服务端筛选，渠道/关键词/演示开关在前端叠加（与计数同口径）
-  const bucketQ = useQuery({
-    queryKey: ["conversations", bucket, tagFilter, starredOnly, awaitingOnly, convSort],
-    queryFn: () => listConversationsSync({ bucket, tag: tagFilter, starredOnly, awaitingOnly, sort: convSort }),
-    refetchInterval: messagePollInterval(pageVisible, true),
-    refetchIntervalInBackground: true,
-  });
-  useRefetchOnVisible(pageVisible, () => { if (!bucketQ.isFetching) void bucketQ.refetch(); });
   /* v1.9.0 全文检索：搜索框输入后防抖 350ms 查服务端 FTS 索引（跨全部
      会话消息/工单/知识库，不再只过滤已加载对话的最近约 4000 字）；
      列表本地过滤照常叠加，两者互不替代。 */
@@ -4750,6 +4741,16 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
     const timer = setTimeout(() => setDebouncedSearch(search.trim()), 350);
     return () => clearTimeout(timer);
   }, [search]);
+  /* v3.0.6：分桶+标签+星标+待回复+搜索（防抖）+渠道+演示开关
+     全部服务端筛选——此前搜索/渠道/演示只在 200 条窗口前端
+     过滤，更早会话查不到、演示占窗。 */
+  const bucketQ = useQuery({
+    queryKey: ["conversations", bucket, tagFilter, starredOnly, awaitingOnly, convSort, debouncedSearch, channelFilter, showDemo],
+    queryFn: () => listConversationsSync({ bucket, tag: tagFilter, starredOnly, awaitingOnly, sort: convSort, search: debouncedSearch, channel: channelFilter, includeDemo: showDemo }),
+    refetchInterval: messagePollInterval(pageVisible, true),
+    refetchIntervalInBackground: true,
+  });
+  useRefetchOnVisible(pageVisible, () => { if (!bucketQ.isFetching) void bucketQ.refetch(); });
   const globalSearchQ = useQuery({
     queryKey: ["globalSearch", debouncedSearch],
     queryFn: () => api.searchAll({ keyword: debouncedSearch, limit: 20 }),
@@ -4946,7 +4947,9 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
 
   // 对话列表默认隐藏演示数据（可开关显示）；筛选计数只统计当前可见行
   //（演示开关 + 搜索都算在内），点哪个筛选，计数就等于列表里看到的行数
-  const demoCount = conversations.filter((c) => c.isDemo).length;
+  /* v3.0.6 演示/分桶/待回复/标签计数用服务端精确值，窗口外不漏 */
+  const demoCount = bucketQ.data?.counts?.demoTotal
+    ?? conversations.filter((c) => c.isDemo).length;
   const visibleConversations = conversations.filter((c) => showDemo || !c.isDemo);
   const keyword = search.trim().toLowerCase();
   const searchedVisible = visibleConversations.filter((c) =>
@@ -4961,7 +4964,9 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const bucketRows = bucketQ.data?.conversations
     ?? conversations.filter((c) => inBucket(c, bucket) && (!starredOnly || c.starred)
       && (!awaitingOnly || c.awaitingReply));
-  const filtered = bucketRows.filter((c) =>
+  /* 服务端已按搜索/渠道/演示/标签/待回复筛选，行直接展示；
+     仅分桶数据未返回的兜底全量行才本地叠加同一规则防闪空。 */
+  const filtered = bucketQ.data ? [...bucketRows] : bucketRows.filter((c) =>
     (showDemo || !c.isDemo) && channelMatches(channelFilter, c.channel) &&
     (!awaitingOnly || c.awaitingReply) &&
     (!tagFilter || splitTags(c.tags).includes(tagFilter)) &&
@@ -4974,14 +4979,18 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
         : b.updatedAt.localeCompare(a.updatedAt)));
   }
   // 待回复计数：真实对话口径（演示不计），与分桶计数同一可见范围
-  const awaitingCount = searchedVisible.filter((c) => c.awaitingReply).length;
+  const awaitingCount = bucketQ.data?.counts?.awaiting
+    ?? searchedVisible.filter((c) => c.awaitingReply).length;
   // 每个桶的真实计数：当前可见范围（演示开关 + 渠道 + 关键词）内按桶规则计数
-  const bucketCount = (b: ConvBucket) => searchedVisible.filter((c) => inBucket(c, b)).length;
+  const bucketCount = (b: ConvBucket) => bucketQ.data?.counts?.buckets?.[b]
+    ?? searchedVisible.filter((c) => inBucket(c, b)).length;
   // 标签 chips：从当前可见会话的标签自动汇总（带计数），点选按 tag 筛选，再点取消
-  const tagChips = [...visibleConversations.reduce((map, c) => {
-    for (const tag of splitTags(c.tags)) map.set(tag, (map.get(tag) ?? 0) + 1);
-    return map;
-  }, new Map<string, number>()).entries()]
+  const tagChips = (bucketQ.data?.counts?.tags
+    ? Object.entries(bucketQ.data.counts.tags)
+    : [...visibleConversations.reduce((map, c) => {
+      for (const tag of splitTags(c.tags)) map.set(tag, (map.get(tag) ?? 0) + 1);
+      return map;
+    }, new Map<string, number>()).entries()])
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   const canBatch = (c: Conv) => currentUser.role === "admin" || c.assignee === currentUser.agentName;
   const batch = useMutation({
@@ -5007,7 +5016,9 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
     setBatchConfirmClose(false); setBatchResult("");
   };
   // 顶栏待接入/AI 计数与侧栏、底栏角标同一口径：只算真实对话，不含演示数据
-  const counts = (s: string) => conversations.filter((c) => !c.isDemo && c.status === s).length;
+  /* v3.0.7：顶栏状态计数用服务端全局精确值，窗口外不漏 */
+  const counts = (s: string) => bucketQ.data?.counts?.statuses?.[s as "bot" | "waiting" | "active" | "snoozed" | "closed"]
+    ?? conversations.filter((c) => !c.isDemo && c.status === s).length;
   // 手机与桌面同一组分桶：我的 / 等待中 / 全部 / 已暂停 / 已关闭（均带真实计数）
   const filterTabs: [ConvBucket, string][] = [
     ["mine", `我的 ${bucketCount("mine")}`],
@@ -5039,8 +5050,12 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const mySeat = settings.agents.find((a) => a.name === me);
   const mySeatOffline = !mySeat || mySeat.presence === "offline";
   const seatsFullNow = onlineSeats >= settings.seatLimit;
-  const customerConvCount = (c: Conv) => conversations.filter((x) =>
-    !x.isDemo && x.visitorName === c.visitorName && (c.contact ? x.contact === c.contact : true)).length;
+  /* v3.0.7：累计对话次数用详情下发的服务端精确值，列表兜底行
+     （无详情）才按窗口估算 */
+  const customerConvCount = (c: Conv) => c.customerConversationCount > 0
+    ? c.customerConversationCount
+    : conversations.filter((x) =>
+      !x.isDemo && x.visitorName === c.visitorName && (c.contact ? x.contact === c.contact : true)).length;
   const accountBlocked = settings.accountStatus === "expired" || settings.accountStatus === "seatsFull";
   /* 账号/授权状态横幅（v2.7.13）：合并真实授权状态（档位/试用
      剩余/维护到期/域名不符/授权无效）+ 账号状态 + 在线坐席用量。
@@ -5415,7 +5430,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
             </div>
             {bucketQ.data?.sync?.truncated && (
               <p role="status" className="text-[11px] leading-relaxed text-amber-600 num">
-                当前筛选共 {bucketQ.data.total} 个会话，列表待接入/接待中优先显示 {bucketQ.data.limit} 个，更早已关闭会话在此不可见（切「已关闭」分桶可看）。
+                当前筛选共 {bucketQ.data.total} 个会话，列表待接入/接待中优先显示 {bucketQ.data.limit} 个，更早会话可用搜索/渠道/分桶缩小范围定位。
               </p>
             )}
             {/* 待回复筛选 + 等待时长排序 + 免打扰（v2.7.13 效率包） */}
@@ -6545,23 +6560,42 @@ function BlocklistSettings({ currentUser, toast, invalidate }: {
   currentUser: CurrentUser; toast: (t: string) => void; invalidate: () => void;
 }) {
   const { locale } = useLocale();
-  const q = useQuery({ queryKey: ["blocklist"], queryFn: () => api.listBlocklist({}) });
+  const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(search.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+  /* v3.0.5：搜索传参服务端全量匹配、窗口 200 条——此前无搜索
+     全量下发靠肉眼找，靠后拦截记录难定位解除。 */
+  const q = useQuery({
+    queryKey: ["blocklist", debouncedSearch],
+    queryFn: () => api.listBlocklist({ search: debouncedSearch, limit: 200 }),
+  });
   const unblock = useMutation({
     mutationFn: (id: number) => api.unblockVisitor({ id }),
     onSuccess: () => { toast("已解除拦截，该访客可重新咨询"); invalidate(); },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "解除失败，请重试"),
   });
   const typeLabel = { member: "会员标识", contact: "联系方式", name: "访客名" } as const;
-  if (q.isLoading) return <SkeletonRows rows={3} label="正在加载黑名单…" />;
-  if (q.isError) return <ErrorState text="黑名单加载失败，请检查网络后重试。" onRetry={() => void q.refetch()} />;
   const items = q.data?.items ?? [];
-  if (items.length === 0) {
-    return <Empty text="黑名单是空的。在工作台客户档案里点「拉黑该访客」即可拦截骚扰访客，被拦截者不能再发起咨询。" />;
-  }
   return (
     <>
+    <input type="search" maxLength={80} aria-label="搜索黑名单" className={`${inputCls} mt-1`}
+      placeholder="搜索访客名、拦截标识、原因或操作人（服务端全量匹配）"
+      value={search} onChange={(e) => setSearch(e.target.value)} />
+    {q.isLoading ? (
+      <SkeletonRows rows={3} label="正在加载黑名单…" />
+    ) : q.isError ? (
+      <ErrorState text="黑名单加载失败，请检查网络后重试。" onRetry={() => void q.refetch()} />
+    ) : items.length === 0 ? (
+      <Empty text={(q.data?.grandTotal ?? 0) > 0
+        ? "没有符合条件的拦截记录，换个关键词试试。"
+        : "黑名单是空的。在工作台客户档案里点「拉黑该访客」即可拦截骚扰访客，被拦截者不能再发起咨询。"} />
+    ) : (
+    <>
     {q.data?.truncated && (
-      <p className="py-2 text-xs text-amber-600">共 {q.data.total} 条有效拦截，仅显示最近 {q.data.limit} 条，靠后的拦截在此不可见（拦截判定不受此限）。</p>
+      <p className="py-2 text-xs text-amber-600">符合条件共 {q.data.total} 条有效拦截，仅显示最近 {q.data.limit} 条，请搜索缩小范围定位解除（拦截判定不受此限）。</p>
     )}
     <ul className="divide-y divide-[var(--border)]">
       {items.map((item) => (
@@ -6584,6 +6618,8 @@ function BlocklistSettings({ currentUser, toast, invalidate }: {
         </li>
       ))}
     </ul>
+    </>
+    )}
     </>
   );
 }
@@ -8587,9 +8623,21 @@ function AiFlows({ toast, invalidate }: { toast: (t: string) => void; invalidate
 
 function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalidate: () => void }) {
   const { t, locale } = useLocale();
-  const q = useQuery({ queryKey: ["knowledge"], queryFn: () => api.listKnowledge({}) });
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(search.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [search]);
   const [cat, setCat] = useState("全部");
+  /* v3.0.4：搜索/分类传参服务端全量匹配——此前整库拉回前端
+     过滤，知识库越大越慢；分类页签用服务端全量 categories。 */
+  const q = useQuery({
+    queryKey: ["knowledge", debouncedSearch, cat],
+    queryFn: () => api.listKnowledge({
+      search: debouncedSearch, ...(cat !== "全部" ? { category: cat } : {}),
+    }),
+  });
   const [editing, setEditing] = useState<Kb | null>(null);
   const [form, setForm] = useState({ question: "", answer: "", category: "通用", enabled: true, aliases: "", imageUrl: "", imagePreviewUrl: "" });
   const [showForm, setShowForm] = useState(false);
@@ -8604,10 +8652,8 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
     mutationFn: (id: number) => api.deleteKnowledge({ id }),
     onSuccess: () => { toast(t.kbDeletedToast); invalidate(); },
   });
-  const categories = ["全部", ...new Set((q.data?.items ?? []).map((k) => k.category))];
-  const items = (q.data?.items ?? []).filter((k) =>
-    (cat === "全部" || k.category === cat) &&
-    (!search || k.question.includes(search) || k.answer.includes(search) || k.category.includes(search)));
+  const categories = ["全部", ...(q.data?.categories ?? [])];
+  const items = q.data?.items ?? [];
   const toggle = useMutation({
     mutationFn: (k: Kb) => api.saveKnowledge({ id: k.id, question: k.question, answer: k.answer, category: k.category, enabled: !k.enabled }),
     onSuccess: (_r, k) => { toast(k.enabled ? t.kbDisabledToast : t.kbEnabledToast); invalidate(); },
@@ -8674,9 +8720,12 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
   const [fileNotice, setFileNotice] = useState("");
   const [fileError, setFileError] = useState("");
   const [fileSource, setFileSource] = useState("");
+  /* v3.0.8：导入记录关键词搜索传参服务端——此前只有可撤销
+     优先 50 批窗口，靠后批次按文件名定位不到撤销入口。 */
+  const [importHistorySearch, setImportHistorySearch] = useState("");
   const historyQ = useQuery({
-    queryKey: ["knowledge-imports"],
-    queryFn: () => api.listKnowledgeImports({}),
+    queryKey: ["knowledge-imports", importHistorySearch.trim()],
+    queryFn: () => api.listKnowledgeImports({ search: importHistorySearch.trim() }),
     enabled: showImport,
   });
   const readFileAsBase64 = async (f: File): Promise<string> =>
@@ -8871,17 +8920,20 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
           {importTab === "file" && (
             <div className="border-t border-[var(--border)] pt-3">
               <h3 className="text-sm font-semibold">{t.kbImportHistory}</h3>
+              <input type="search" maxLength={80} aria-label="搜索导入记录" className={`${inputCls} mt-2`}
+                placeholder="搜文件名或操作人（服务端全量匹配）"
+                value={importHistorySearch} onChange={(e) => setImportHistorySearch(e.target.value)} />
               {historyQ.isLoading
                 ? <p className="mt-2 text-sm text-[var(--dim)]">{t.kbHistoryLoading}</p>
                 : historyQ.isError
                 ? <p role="alert" className="mt-2 text-sm text-red-700 dark:text-red-300">{t.kbUndoFail}</p>
                 : (historyQ.data?.items.length ?? 0) === 0
-                ? <p className="mt-2 text-sm text-[var(--dim)]">{t.kbImportHistoryEmpty}</p>
+                ? <p className="mt-2 text-sm text-[var(--dim)]">{importHistorySearch.trim() && (historyQ.data?.grandTotal ?? 0) > 0 ? "没有符合搜索的导入记录，换个文件名或操作人试试。" : t.kbImportHistoryEmpty}</p>
                 : (
                   <>
                   <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">{t.kbUndoImportHint}</p>
                   {historyQ.data?.truncated && (
-                    <p className="mt-1 text-xs text-amber-600">共 {historyQ.data.total} 批导入记录，可撤销批次优先显示 {historyQ.data.limit} 批，其余更早批次在此不可见。</p>
+                    <p className="mt-1 text-xs text-amber-600">当前筛选共 {historyQ.data.total} 批导入记录，可撤销批次优先显示 {historyQ.data.limit} 批，其余更早批次在此不可见，可用上方搜索定位。</p>
                   )}
                   <ul className="mt-2 space-y-2">
                     {historyQ.data!.items.map((h) => (
@@ -8949,7 +9001,7 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
           )}
         </section>
       )}
-      <input aria-label={t.kbSearchAria} className={`${inputCls} mt-4`} placeholder={t.kbSearchPh} value={search} onChange={(e) => setSearch(e.target.value)} />
+      <input aria-label={t.kbSearchAria} maxLength={100} className={`${inputCls} mt-4`} placeholder={t.kbSearchPh} value={search} onChange={(e) => setSearch(e.target.value)} />
       {categories.length > 1 && (
         <div className="mt-3 flex flex-wrap gap-1.5" role="tablist" aria-label={t.kbCategoryFilter}>
           {categories.map((c) => (
@@ -9011,8 +9063,8 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
           ? <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)]"><ErrorState text="知识库加载失败，请检查网络后重试。" onRetry={() => void q.refetch()} /></div>
           : items.length === 0
           ? <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
-              <Empty image={emptyKnowledgeImg} imageAlt="在图书馆查阅书籍" text={(q.data?.items.length ?? 0) === 0 ? t.kbEmpty : t.kbNoMatch}
-                action={(q.data?.items.length ?? 0) === 0 ? <StarterButton toast={toast} invalidate={invalidate} /> : undefined} />
+              <Empty image={emptyKnowledgeImg} imageAlt="在图书馆查阅书籍" text={(q.data?.grandTotal ?? 0) === 0 ? t.kbEmpty : t.kbNoMatch}
+                action={(q.data?.grandTotal ?? 0) === 0 ? <StarterButton toast={toast} invalidate={invalidate} /> : undefined} />
             </div>
           : items.map((k) => (
             <article key={k.id} className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
@@ -9459,7 +9511,7 @@ function Customers({ settings, open, toast, invalidate }: {
         )}
         {listQ.data && (
           <span role="status" className="ml-auto text-xs text-[var(--dim)] num">
-            共 {listQ.data.total} 位客户{listQ.data.total > rows.length ? `（已显示前 ${rows.length} 位，请搜索缩小范围）` : ""}
+            共 {listQ.data.total} 位客户{listQ.data.truncated ? `（已显示前 ${listQ.data.limit} 位，请搜索缩小范围）` : ""}
           </span>
         )}
       </div>
@@ -9679,12 +9731,23 @@ function VisitorMonitor({ toast, invalidate, openConversation }: {
   const pageVisible = usePageVisible();
   const [filter, setFilter] = useState<"all" | "unchatted">("all");
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(search.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [search]);
   const [sort, setSort] = useState<"stay" | "recent">("stay");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedSnap, setSelectedSnap] = useState<VisitorItem | null>(null);
   const historyRef = useModalFocus(selectedSnap !== null, () => { setSelectedId(null); setSelectedSnap(null); });
+  /* v3.0.5：搜索/未对话筛选/排序传参服务端全量匹配，窗口 200
+     条——此前全量在线访客每轮询整表下发前端过滤排序。在线与
+     未对话计数为服务端全局口径，搜索不缩水。 */
   const visitorsQ = useQuery({
-    queryKey: ["visitors"], queryFn: () => api.listVisitors({}),
+    queryKey: ["visitors", filter, debouncedSearch, sort],
+    queryFn: () => api.listVisitors({
+      search: debouncedSearch, filter, sort, limit: 200,
+    }),
     refetchInterval: messagePollInterval(pageVisible, true),
     refetchIntervalInBackground: true,
   });
@@ -9692,15 +9755,7 @@ function VisitorMonitor({ toast, invalidate, openConversation }: {
   const visitors = visitorsQ.data?.visitors ?? [];
   const onlineCount = visitorsQ.data?.onlineCount ?? visitors.length;
   const unchattedCount = visitorsQ.data?.unchattedCount ?? visitors.filter((v) => !v.hasConversation).length;
-  const shown = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return visitors
-      .filter((v) => (filter === "unchatted" ? !v.hasConversation : true))
-      .filter((v) => !q || v.name.toLowerCase().includes(q) || v.currentTitle.toLowerCase().includes(q) || v.currentUrl.toLowerCase().includes(q))
-      .sort((a, b) => sort === "stay"
-        ? b.staySeconds - a.staySeconds
-        : new Date(b.firstSeenAt).getTime() - new Date(a.firstSeenAt).getTime());
-  }, [visitors, filter, search, sort]);
+  const shown = visitors;
   const invite = useMutation({
     mutationFn: (visitorId: string) => api.inviteVisitor({ visitorId }),
     onSuccess: (r) => {
@@ -9737,7 +9792,7 @@ function VisitorMonitor({ toast, invalidate, openConversation }: {
               className={`rounded-full px-2.5 py-1 text-xs ${filter === k ? "bg-[var(--accent-bg)] font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}>{label}</button>
           ))}
         </div>
-        <input aria-label={t.vmSearchPh} className={`${inputCls} w-56 max-md:w-full`} value={search}
+        <input aria-label={t.vmSearchPh} maxLength={80} className={`${inputCls} w-56 max-md:w-full`} value={search}
           onChange={(e) => setSearch(e.target.value)} placeholder={t.vmSearchPh} />
         <select aria-label={t.vmSortStay} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-2 text-sm"
           value={sort} onChange={(e) => setSort(e.target.value as "stay" | "recent")}>
@@ -9745,6 +9800,11 @@ function VisitorMonitor({ toast, invalidate, openConversation }: {
           <option value="recent">{t.vmSortRecent}</option>
         </select>
       </div>
+      {visitorsQ.data?.truncated && (
+        <p role="status" className="mt-3 text-xs text-amber-600">
+          符合条件共 {visitorsQ.data.total} 位在线访客，仅显示前 {visitorsQ.data.limit} 位，请搜索或切换筛选缩小范围。
+        </p>
+      )}
       {visitorsQ.isError ? (
         <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)]">
           <ErrorState text={t.vmLoadFail} onRetry={() => void visitorsQ.refetch()} />
@@ -9755,7 +9815,10 @@ function VisitorMonitor({ toast, invalidate, openConversation }: {
         </div>
       ) : shown.length === 0 ? (
         <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)]">
-          <Empty image={mascotMainImg} imageAlt="小聚" text={t.vmEmpty} />
+          <Empty image={mascotMainImg} imageAlt="小聚"
+            text={onlineCount > 0
+              ? "没有符合条件的在线访客，换个关键词或切换筛选试试。"
+              : t.vmEmpty} />
         </div>
       ) : (
         <div className="mt-4 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
@@ -10196,9 +10259,12 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
   const [qStatus, setQStatus] = useState<"all" | "pending_review" | "reviewed">("pending_review");
   const [qAgent, setQAgent] = useState("");
   const [qGroup, setQGroup] = useState("");
+  /* v3.0.8：质检队列关键词搜索传参服务端——此前只能按状态/
+     客服/技能组筛，靠后待复核按访客/敏感词/会话号无从定位。 */
+  const [qSearch, setQSearch] = useState("");
   const queueQ = useQuery({
-    queryKey: ["qaQueue", qStatus, qAgent, qGroup],
-    queryFn: () => api.listQaQueue({ status: qStatus, agent: qAgent, group: qGroup }),
+    queryKey: ["qaQueue", qStatus, qAgent, qGroup, qSearch.trim()],
+    queryFn: () => api.listQaQueue({ status: qStatus, agent: qAgent, group: qGroup, search: qSearch.trim() }),
     refetchInterval: 10000,
   });
   const queue = queueQ.data?.items ?? [];
@@ -10309,7 +10375,18 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
   const distMax = rep ? Math.max(1, ...([1, 2, 3, 4, 5] as const).map((s) => rep.overall.distribution[s])) : 1;
 
   /* ---------- 敏感词库 ---------- */
-  const wordsQ = useQuery({ queryKey: ["sensitiveWords"], queryFn: () => api.listSensitiveWords({}) });
+  const [wordSearch, setWordSearch] = useState("");
+  const [debouncedWordSearch, setDebouncedWordSearch] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedWordSearch(wordSearch.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [wordSearch]);
+  /* v3.0.5：搜索传参服务端全量匹配、窗口 500 个——此前无搜索
+     全量下发靠肉眼找，靠后敏感词难定位停用/删除。 */
+  const wordsQ = useQuery({
+    queryKey: ["sensitiveWords", debouncedWordSearch],
+    queryFn: () => api.listSensitiveWords({ search: debouncedWordSearch, limit: 500 }),
+  });
   const words = wordsQ.data?.words ?? [];
   const [newWord, setNewWord] = useState("");
   const [newCategory, setNewCategory] = useState("违规");
@@ -10328,6 +10405,18 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
     onSuccess: () => { toast("敏感词已删除"); void wordsQ.refetch(); },
     onError: () => toast("删除失败"),
   });
+  /* v3.0.3：敏感词命中日志接通界面——服务端 listSensitiveLogs 此前
+     无前端入口，管理员只能看到报表计数、查不到命中明细。 */
+  const [logSearch, setLogSearch] = useState("");
+  const logsQ = useQuery({
+    queryKey: ["sensitiveLogs", logSearch.trim()],
+    queryFn: () => api.listSensitiveLogs({ search: logSearch.trim() }),
+    enabled: tab === "words",
+  });
+  const sensitiveActionLabel: Record<string, string> = {
+    flagged: "访客命中标红", warned: "客服发送前提醒",
+    confirmed_send: "客服确认坚持发送", masked: "已打码发送",
+  };
 
   if (!isAdmin) {
     return (
@@ -10417,6 +10506,9 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
               <h2 className="font-semibold">质检队列</h2>
               <span className="text-sm text-[var(--dim)]">共 {counts.total} 条 · 待复核 {counts.pending} · 已复核 {counts.reviewed}</span>
               <span className="ml-auto flex flex-wrap gap-2">
+                <input type="search" maxLength={80} aria-label="搜索质检队列" className={inputCls}
+                  placeholder="搜访客/敏感词/标签/会话号（服务端全量匹配）"
+                  value={qSearch} onChange={(e) => setQSearch(e.target.value)} />
                 <select className={inputCls} aria-label="复核状态" value={qStatus}
                   onChange={(e) => setQStatus(e.target.value as typeof qStatus)}>
                   <option value="pending_review">待复核</option>
@@ -10436,7 +10528,7 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
             </div>
             {queueQ.data?.truncated && (
               <p role="status" className="mt-2 text-xs text-amber-600 num">
-                当前筛选共 {queueQ.data.total} 条，列表待复核优先显示 {queueQ.data.limit} 条，更早已复核记录在此不可见（可按客服/技能组缩小范围）。
+                当前筛选共 {queueQ.data.total} 条，列表待复核优先显示 {queueQ.data.limit} 条，更早已复核记录在此不可见（可按上方搜索/客服/技能组缩小范围）。
               </p>
             )}
             {queueQ.isLoading ? (
@@ -10444,7 +10536,7 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
             ) : queueQ.isError ? (
               <p className="py-8 text-center text-sm text-[var(--dim)]">加载失败。<button className="font-medium text-[var(--accent)] underline" onClick={() => void queueQ.refetch()}>重试</button></p>
             ) : queue.length === 0 ? (
-              <Empty text="暂无质检记录。会话关闭后自动生成质检，或用上方规则抽检进行中会话。" />
+              <Empty text={qSearch.trim() ? "没有符合搜索的质检记录，换个关键词试试。" : "暂无质检记录。会话关闭后自动生成质检，或用上方规则抽检进行中会话。"} />
             ) : (
               <ul className="mt-3 space-y-2">
                 {queue.map((item) => (
@@ -10648,8 +10740,11 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
           <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
             <h2 className="font-semibold">敏感词库</h2>
             <p className="mt-1 text-sm text-[var(--dim)]">规则匹配，不依赖大模型；客服发送前命中会弹提醒，访客消息命中在客服侧标红并记日志。</p>
+            <input type="search" maxLength={80} aria-label="搜索敏感词" className={`${inputCls} mt-3`}
+              placeholder="搜索敏感词、分类或添加人（服务端全量匹配）"
+              value={wordSearch} onChange={(e) => setWordSearch(e.target.value)} />
             {wordsQ.data?.truncated && (
-              <p className="mt-1 text-xs text-amber-600">共 {wordsQ.data.total} 个敏感词，仅显示前 {wordsQ.data.limit} 个，靠后的词在此不可见（命中检测不受此限）。</p>
+              <p className="mt-1 text-xs text-amber-600">符合条件共 {wordsQ.data.total} 个敏感词，仅显示前 {wordsQ.data.limit} 个，请搜索缩小范围定位停用/删除（命中检测不受此限）。</p>
             )}
             <div className="mt-3 flex flex-wrap items-end gap-2">
               <Field label="敏感词"><input {...FIELDS.saveSensitiveWord.word} className={inputCls} value={newWord} onChange={(e) => setNewWord(e.target.value)}
@@ -10661,7 +10756,9 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
             {wordsQ.isLoading ? (
               <p className="py-8 text-center text-sm text-[var(--dim)]">正在加载敏感词库…</p>
             ) : words.length === 0 ? (
-              <Empty text="敏感词库为空，命中检测将回落内置词表。" />
+              <Empty text={(wordsQ.data?.grandTotal ?? 0) > 0
+                ? "没有符合条件的敏感词，换个关键词试试。"
+                : "敏感词库为空，命中检测将回落内置词表。"} />
             ) : (
               <ul className="mt-3 grid gap-2 sm:grid-cols-2">
                 {words.map((w) => (
@@ -10675,6 +10772,37 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
                       </button>
                       <ConfirmDelete label="删除" onConfirm={() => deleteWord.mutate(w.id)} />
                     </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+          <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+            <h2 className="font-semibold">命中日志</h2>
+            <p className="mt-1 text-sm text-[var(--dim)]">访客/客服消息命中敏感词的明细（命中词、处理方式、操作人、所属会话），最新在前。</p>
+            <input aria-label="搜索命中日志" className={`${inputCls} mt-3`} maxLength={80}
+              placeholder="搜索命中词或操作人（服务端全量匹配）"
+              value={logSearch} onChange={(e) => setLogSearch(e.target.value)} />
+            {logsQ.data?.truncated && (
+              <p className="mt-1 text-xs text-amber-600">符合条件共 {logsQ.data.total} 条命中日志，仅显示最近 {logsQ.data.limit} 条，请搜索缩小范围。</p>
+            )}
+            {logsQ.isLoading ? (
+              <p className="py-8 text-center text-sm text-[var(--dim)]">正在加载命中日志…</p>
+            ) : logsQ.isError ? (
+              <ErrorState text="命中日志加载失败，请重试。" onRetry={() => void logsQ.refetch()} />
+            ) : (logsQ.data?.logs.length ?? 0) === 0 ? (
+              <Empty text={logSearch.trim() ? "没有符合条件的命中日志，换个关键词试试。" : "暂无敏感词命中日志。"} />
+            ) : (
+              <ul className="mt-3 divide-y divide-[var(--border)]">
+                {(logsQ.data?.logs ?? []).map((l) => (
+                  <li key={l.id} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 py-2.5 text-sm">
+                    <span className="font-medium text-[var(--danger)]">{l.word}</span>
+                    <Pill tone="gray">{l.sender === "visitor" ? "访客" : "客服"}</Pill>
+                    <span className="min-w-0 flex-1 text-[var(--dim)]">
+                      {sensitiveActionLabel[l.action] ?? l.action}
+                      {l.operator ? ` · 操作人 ${l.operator}` : ""} · 会话 #{l.conversationId}
+                    </span>
+                    <span className="shrink-0 text-xs text-[var(--dim)] num">{fmtTime(l.createdAt)}</span>
                   </li>
                 ))}
               </ul>
@@ -11633,7 +11761,11 @@ function LicencePanel({ settings, toast, invalidate }: {
 function AiQuotaPanel({ toast, invalidate }: {
   toast: (t: string) => void; invalidate: () => void;
 }) {
-  const q = useQuery({ queryKey: ["aiQuota"], queryFn: () => api.getAiQuota({}) });
+  /* v3.0.8：额度流水关键词搜索传参服务端核账——此前只回最近
+     50 条、界面只显示 10 条，靠后发放/付款凭证无从定位。 */
+  const [ledgerSearch, setLedgerSearch] = useState("");
+  const q = useQuery({ queryKey: ["aiQuota", ledgerSearch.trim()],
+    queryFn: () => api.getAiQuota({ search: ledgerSearch.trim() }) });
   const [paymentRef, setPaymentRef] = useState("");
   const [adjustDelta, setAdjustDelta] = useState("");
   const [adjustNote, setAdjustNote] = useState("");
@@ -11704,8 +11836,14 @@ function AiQuotaPanel({ toast, invalidate }: {
               disabled={!Number(adjustDelta) || !adjustNote.trim() || adjust.isPending}
               onClick={() => adjust.mutate()}>调整余额</button>
           </div>
-          {q.data?.ledgerTruncated && (
-            <p className="text-xs text-amber-600">共 {q.data.ledgerTotal} 条额度流水，仅显示最近 {q.data.ledgerLimit} 条中的前 10 条，更早流水在此不可见（余额为全量口径）。</p>
+          <input type="search" maxLength={80} aria-label="搜索额度流水" className={inputCls}
+            placeholder="搜额度流水：备注/操作人/付款凭证号（服务端全量匹配）"
+            value={ledgerSearch} onChange={(e) => setLedgerSearch(e.target.value)} />
+          {q.data && q.data.ledgerTotal > Math.min(10, q.data.ledger.length) && (
+            <p className="text-xs text-amber-600">当前筛选共 {q.data.ledgerTotal} 条额度流水，仅显示最近 {Math.min(10, q.data.ledger.length)} 条，更早流水在此不可见，可用上方搜索定位（余额为全量口径）。</p>
+          )}
+          {q.data && q.data.ledger.length === 0 && ledgerSearch.trim() && q.data.ledgerGrandTotal > 0 && (
+            <p className="text-xs text-[var(--dim)]">没有符合搜索的额度流水，换个备注、操作人或付款凭证号试试。</p>
           )}
           {(q.data?.ledger.length ?? 0) > 0 && (
             <ul className="space-y-1 text-[13px] text-[var(--dim)]" aria-label="AI 额度流水">
@@ -11940,9 +12078,23 @@ const PRESENCE_LABEL: Record<AccountItem["presence"], string> = {
 function AccountManagement({ settings, currentUser, toast, invalidate }: {
   settings: Settings; currentUser: CurrentUser; toast: (t: string) => void; invalidate: () => void;
 }) {
-  const accountsQ = useQuery({ queryKey: ["accounts"], queryFn: () => api.listAccounts({}) });
-  const eventsQ = useQuery({ queryKey: ["accountEvents"], queryFn: () => api.listAccountEvents({}) });
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(search.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+  /* v3.0.4：成员搜索传参服务端——此前全量成员拉回前端过滤；
+     成员总数/默认管理员警告用服务端全局口径，搜索不藏警告。 */
+  const accountsQ = useQuery({
+    queryKey: ["accounts", debouncedSearch],
+    queryFn: () => api.listAccounts({ search: debouncedSearch }),
+  });
+  const [eventSearch, setEventSearch] = useState("");
+  const eventsQ = useQuery({
+    queryKey: ["accountEvents", eventSearch.trim()],
+    queryFn: () => api.listAccountEvents({ search: eventSearch.trim() }),
+  });
   const [modal, setModal] = useState<
     | { kind: "add" } | { kind: "edit"; item: AccountItem }
     | { kind: "reset"; item: AccountItem } | { kind: "remove"; item: AccountItem } | null
@@ -11951,10 +12103,8 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
   const [modalError, setModalError] = useState("");
   const memberModalRef = useModalFocus(modal !== null, () => setModal(null));
   const items = accountsQ.data?.items ?? [];
-  const keyword = search.trim().toLowerCase();
-  const visible = items.filter((a) => !keyword
-    || [a.name, a.username, a.phone, a.email, a.authProvider === "wechat" ? "微信" : a.authProvider === "qq" ? "QQ" : ""].some((f) => f.toLowerCase().includes(keyword)));
-  const defaultAdminPending = items.some((a) => a.username === "admin" && a.mustChangePassword);
+  const visible = items;
+  const defaultAdminPending = accountsQ.data?.defaultAdminPending ?? false;
   const openModal = (next: typeof modal) => {
     setModal(next); setModalError("");
     if (next?.kind === "add") setForm({ account: "", name: "", role: "agent", password: randomPassword(), phone: "", email: "" });
@@ -12046,7 +12196,7 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
           管理员可添加成员、切换角色、重置密码、停用或移除成员；普通客服只能接待对话、处理工单、看自己的数据。
           {accountsQ.data && (
             <span className="mt-0.5 block">
-              成员 {items.length} 人 · 坐席已用 <span className="font-semibold text-[var(--text)] num">
+              成员 {accountsQ.data.memberCount} 人{debouncedSearch ? `（搜索匹配 ${accountsQ.data.total} 人）` : ""} · 坐席已用 <span className="font-semibold text-[var(--text)] num">
                 {accountsQ.data.onlineSeats}/{accountsQ.data.seatLimit}</span>
               {accountsQ.data.onlineSeats >= accountsQ.data.seatLimit
                 ? "，坐席已满，可强制下线不在岗成员腾位" : ""}
@@ -12060,7 +12210,7 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
           默认管理员 admin 的默认密码尚未修改。请用 admin 登录后立即修改默认密码，避免他人冒用。
         </p>
       )}
-      <input aria-label="搜索成员" className={`${authInputCls} max-w-sm`} placeholder="搜索姓名 / 登录账号 / 手机号"
+      <input aria-label="搜索成员" maxLength={80} className={`${authInputCls} max-w-sm`} placeholder="搜索姓名 / 登录账号 / 手机号 / 邮箱"
         value={search} onChange={(e) => setSearch(e.target.value)} />
       {accountsQ.isLoading ? (
         <p className="py-6 text-center text-sm text-[var(--dim)]">正在加载成员…</p>
@@ -12136,13 +12286,16 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
 
       <div>
         <h3 className="text-sm font-bold">操作记录</h3>
+        <input aria-label="搜索操作记录" className={`${inputCls} mt-2`} maxLength={80}
+          placeholder="搜索操作人、对象、动作或详情（服务端全量匹配）"
+          value={eventSearch} onChange={(e) => setEventSearch(e.target.value)} />
         {eventsQ.data?.truncated && (
-          <p className="mt-1 text-xs text-amber-600">共 {eventsQ.data.total} 条操作记录，仅显示最近 {eventsQ.data.limit} 条，更早记录在此不可见。</p>
+          <p className="mt-1 text-xs text-amber-600">符合条件共 {eventsQ.data.total} 条操作记录，仅显示最近 {eventsQ.data.limit} 条，请搜索缩小范围。</p>
         )}
         {eventsQ.isLoading ? (
           <p className="mt-2 text-sm text-[var(--dim)]">正在加载操作记录…</p>
         ) : (eventsQ.data?.items.length ?? 0) === 0 ? (
-          <p className="mt-2 text-sm text-[var(--dim)]">暂无成员操作记录，添加/重置/停用等操作会记在这里。</p>
+          <p className="mt-2 text-sm text-[var(--dim)]">{eventSearch.trim() ? "没有符合条件的操作记录，换个关键词试试。" : "暂无成员操作记录，添加/重置/停用等操作会记在这里。"}</p>
         ) : (
           <ul className="mt-2 divide-y divide-[var(--border)] rounded-2xl border border-[var(--border)]">
             {(eventsQ.data?.items ?? []).map((e) => (
@@ -12666,11 +12819,15 @@ function TriggerSettings({ settings, isAdmin, toast, invalidate }: {
   };
   const [logRuleId, setLogRuleId] = useState<number | "">("");
   const [logStatus, setLogStatus] = useState<"" | "success" | "partial" | "failed">("");
+  /* v3.0.8：执行日志关键词搜索传参服务端——规则下拉只有现存
+     规则，已删规则日志与按会话号/失败明细查日志此前无从定位。 */
+  const [logSearch, setLogSearch] = useState("");
   const logsQ = useQuery({
-    queryKey: ["triggerLogs", logRuleId, logStatus],
+    queryKey: ["triggerLogs", logRuleId, logStatus, logSearch.trim()],
     queryFn: () => api.listTriggerLogs({
       ...(logRuleId === "" ? {} : { ruleId: logRuleId }),
       ...(logStatus === "" ? {} : { status: logStatus }),
+      search: logSearch.trim(),
       limit: 100,
     }),
   });
@@ -13015,6 +13172,9 @@ function TriggerSettings({ settings, isAdmin, toast, invalidate }: {
       <div className="space-y-2 border-t border-[var(--border)] pt-3">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-sm font-medium">执行日志</span>
+          <input type="search" maxLength={80} aria-label="搜索执行日志" className={inputCls}
+            placeholder="搜规则名/会话号/命中与动作明细（服务端全量匹配）"
+            value={logSearch} onChange={(e) => setLogSearch(e.target.value)} />
           <select aria-label="按规则筛选日志" className={inputCls} value={logRuleId}
             onChange={(e) => setLogRuleId(e.target.value === "" ? "" : Number(e.target.value))}>
             <option value="">全部规则</option>
@@ -13030,7 +13190,7 @@ function TriggerSettings({ settings, isAdmin, toast, invalidate }: {
           {isAdmin && <ConfirmDelete label="清空日志" onConfirm={() => clearLogs.mutate()} />}
         </div>
         {logsQ.data?.truncated && (
-          <p className="text-xs text-amber-600">共 {logsQ.data.total} 条执行日志，仅显示最新 {logsQ.data.limit} 条，更早的日志在此不可见（可按规则/结果筛选）。</p>
+          <p className="text-xs text-amber-600">当前筛选共 {logsQ.data.total} 条执行日志，仅显示最新 {logsQ.data.limit} 条，更早的日志在此不可见（可按上方搜索/规则/结果缩小范围）。</p>
         )}
         {logsQ.isLoading ? (
           <p className="py-4 text-center text-sm text-[var(--dim)]">正在加载执行日志…</p>
@@ -13624,8 +13784,12 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
   const phrasesQ = useQuery({ queryKey: ["phrases"], queryFn: () => api.listPhrases({}) });
   // 坐席当前接待量：接待中（active）的真实对话按接待客服计数
   const seatConvsQ = useQuery({ queryKey: ["conversations"], queryFn: () => listConversationsSync({}) });
-  const seatLoad = (name: string) => (seatConvsQ.data?.conversations ?? [])
-    .filter((c) => !c.isDemo && c.status === "active" && c.assignee === name).length;
+  /* v3.0.8：用服务端精确接待量 counts.activeLoads——此前只数
+     200 条窗口，靠后接待中会话漏算、设置页误报未接满（工作台
+     转接候选 v2.9.7 已改精确口径，设置页漏改）。 */
+  const seatLoad = (name: string) => seatConvsQ.data?.counts?.activeLoads?.[name]
+    ?? (seatConvsQ.data?.conversations ?? [])
+      .filter((c) => !c.isDemo && c.status === "active" && c.assignee === name).length;
   const allPhrases = phrasesQ.data?.items ?? [];
   const [phraseScopeFilter, setPhraseScopeFilter] = useState<PhraseScopeFilter>("all");
   const [phraseQuery, setPhraseQuery] = useState("");

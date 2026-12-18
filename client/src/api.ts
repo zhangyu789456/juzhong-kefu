@@ -117,17 +117,23 @@ function capCache<K, V>(map: Map<K, V>, max: number) {
 export async function listConversationsSync(
   args: { bucket?: "mine" | "waiting" | "all" | "snoozed" | "closed"; tag?: string;
     starredOnly?: boolean; awaitingOnly?: boolean;
-    sort?: "recent" | "waiting_longest" } = {},
+    sort?: "recent" | "waiting_longest";
+    /* v3.0.6 搜索/渠道/演示开关服务端筛选，缓存键含三参 */
+    search?: string; channel?: string; includeDemo?: boolean } = {},
 ): Promise<ConvListResult> {
   const bucket = args.bucket ?? "all";
   const tag = args.tag ?? "";
   const sort = args.sort ?? "recent";
-  const key = `${storedSessionToken()}|${bucket}|${tag}|${args.starredOnly ? "starred" : ""}|${args.awaitingOnly ? "awaiting" : ""}|${sort}`;
+  const search = args.search ?? "";
+  const channel = args.channel ?? "all";
+  const includeDemo = args.includeDemo ?? true;
+  const key = `${storedSessionToken()}|${bucket}|${tag}|${args.starredOnly ? "starred" : ""}|${args.awaitingOnly ? "awaiting" : ""}|${sort}|${search}|${channel}|${includeDemo ? "demo" : ""}`;
   let cache = listCaches.get(key);
   const full = !cache || Date.now() - cache.lastFull > FULL_REFRESH_MS;
   const res = await api.listConversations({
     bucket, tag, starredOnly: args.starredOnly ?? false,
     awaitingOnly: args.awaitingOnly ?? false, sort,
+    search, channel, includeDemo,
     sinceUpdatedAt: full ? 0 : (cache?.since ?? 0),
     includeSearchText: full,
   });

@@ -30,8 +30,8 @@ check("功能路径无旧截断（字段定义/引导流程/技能组/抽检）"
   && !actionsSrc.includes("qaSampleRules.id)).limit(100)")
   && !actionsSrc.includes("aiQuality).limit(2000)"));
 check("列表截断界面明示（黑名单/敏感词/抽检规则）",
-  read("client/src/App.tsx").includes("靠后的拦截在此不可见")
-  && read("client/src/App.tsx").includes("靠后的词在此不可见")
+  read("client/src/App.tsx").includes("请搜索缩小范围定位解除")
+  && read("client/src/App.tsx").includes("请搜索缩小范围定位停用/删除")
   && read("client/src/App.tsx").includes("靠后的规则在此不可见"));
 
 const dataDir = mkdtempSync(join(tmpdir(), "juzhong-v292-"));
