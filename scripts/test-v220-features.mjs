@@ -152,7 +152,7 @@ try {
     sessionToken: admin, conversationId: v2.id,
   });
   check("字段值按客户聚合（同客户另一会话可见）",
-    filled.customerKey === "member:M-2201"
+    filled.customerKey === "member:m-2201"
     && filled.values[String(company.id)] === "示例科技"
     && filled.values[String(level.id)] === "A级"
     && filled.values[String(amount.id)] === "120000",
@@ -181,7 +181,7 @@ try {
     sessionToken: admin, fieldId: level.id, fieldValue: "A级",
   });
   check("按单选字段筛选客户",
-    byField.total === 1 && byField.items[0].customerKey === "member:M-2201");
+    byField.total === 1 && byField.items[0].customerKey === "member:m-2201");
   const byNumber = await action("listCustomers", {
     sessionToken: admin, fieldId: amount.id, fieldValue: "120000",
   });
@@ -206,7 +206,7 @@ try {
     contact: "13800002222", conversationId: v1.id,
   });
   const profile = await action("getCustomerProfile", {
-    sessionToken: admin, customerKey: "member:M-2201",
+    sessionToken: admin, customerKey: "member:m-2201",
   });
   check("画像汇总会话/工单/满意度/标签",
     profile.customer?.conversationCount === 2
@@ -465,14 +465,14 @@ try {
     seedDb.close();
     const afterDemo = await action("listCustomers", { sessionToken: admin, search: "张三" });
     check("演示会话占满上限时真实客户仍在列表",
-      afterDemo.total === 1 && afterDemo.items[0].customerKey === "member:M-2201",
+      afterDemo.total === 1 && afterDemo.items[0].customerKey === "member:m-2201",
       JSON.stringify(afterDemo.total));
     const defsCount = await action("listCustomerFieldDefs", { sessionToken: admin });
     check("字段已填客户数超过 5000 不封顶",
       (defsCount.items.find((d) => d.id === company.id)?.valueCount ?? 0) >= 6001,
       JSON.stringify(defsCount.items.find((d) => d.id === company.id)));
     const profile2 = await action("getCustomerProfile", {
-      sessionToken: admin, customerKey: "member:M-2201",
+      sessionToken: admin, customerKey: "member:m-2201",
     });
     check("工单量大时画像仍查到客户关联工单",
       profile2.tickets.some((t) => t.id === ticket.id) && profile2.ticketCount >= 1);

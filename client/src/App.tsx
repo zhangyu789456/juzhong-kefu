@@ -360,8 +360,18 @@ const MEMBER_BADGE_CLS = [
   "bg-amber-400/25 text-amber-800 dark:text-amber-200",
   "bg-violet-500/20 text-violet-700 dark:text-violet-300",
 ];
+/* v3.1.6：会员等级按访客名大小写不敏感读（与服务端同口径，
+   存量等级键可能是任一写法，同名异写法取较高等级） */
+function memberLevelOf(settings: Settings, name: string): number {
+  const want = name.trim().toLowerCase();
+  let level = 0;
+  for (const [k, v] of Object.entries(settings.memberLevels)) {
+    if (k.trim().toLowerCase() === want) level = Math.max(level, v);
+  }
+  return level;
+}
 function MemberBadge({ settings, name, memberId }: { settings: Settings; name: string; memberId?: string }) {
-  const level = settings.memberLevels[name] ?? 0;
+  const level = memberLevelOf(settings, name);
   if (level === 0 && !memberId) return null;
   const label = settings.memberLevelNames[level] ?? "普通";
   return (
@@ -5050,10 +5060,10 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
 
   const me = currentUser.agentName;
   const memberLevelName = (c: Conv) =>
-    settings.memberLevelNames[settings.memberLevels[c.visitorName] ?? 0] ?? settings.memberLevelNames[0] ?? "普通";
+    settings.memberLevelNames[memberLevelOf(settings, c.visitorName)] ?? settings.memberLevelNames[0] ?? "普通";
   const memberLevel = (c: Conv) => c.memberId
     ? `会员 ${c.memberId} · ${memberLevelName(c)}`
-    : (settings.memberLevels[c.visitorName] ?? 0) > 0 ? `会员·${memberLevelName(c)}` : memberLevelName(c);
+    : memberLevelOf(settings, c.visitorName) > 0 ? `会员·${memberLevelName(c)}` : memberLevelName(c);
   // 坐席分配候选：按在线状态与当前接待量排序，离线/停用/接满不可选
   /* v2.9.7：接待量用服务端精确计数，窗口外接待不再漏算致误判未接满 */
   const seatLoadOf = (name: string) => bucketQ.data?.counts?.activeLoads?.[name]
@@ -5254,7 +5264,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
       </div>
       <Field label="会员等级">
         <select aria-label={`${conv.visitorName}会员等级`} className={inputCls}
-          value={settings.memberLevels[conv.visitorName] ?? 0}
+          value={memberLevelOf(settings, conv.visitorName)}
           onChange={(e) => setMember.mutate({ name: conv.visitorName, level: Number(e.target.value) })}>
           {settings.memberLevelNames.map((name, i) => <option key={i} value={i}>{name}</option>)}
         </select>
@@ -9524,7 +9534,7 @@ function Customers({ settings, open, toast, invalidate }: {
       <div className="pt-5">
         <h1 className="text-xl font-bold">{t.navCustomers}</h1>
         <p className="mt-1 text-sm text-[var(--dim)]">
-          按会员标识 / 联系方式聚合客户（都没有时按访客名，同名可能合并）。点「详情画像」看历史会话、工单、满意度与标签。
+          按会员标识 / 联系方式聚合客户（手机号 +86 与分隔写法视为同一号码；都没有时按访客名，同名可能合并）。点「详情画像」看历史会话、工单、满意度与标签。
         </p>
       </div>
       <input type="search" maxLength={80} aria-label={t.custSearchAria} className={`${inputCls} mt-4`} placeholder="搜索姓名、联系方式、会员标识、标签或字段值"
@@ -9604,7 +9614,7 @@ function Customers({ settings, open, toast, invalidate }: {
             <label className="flex shrink-0 items-center gap-1.5 text-xs text-[var(--dim)]">
               会员等级
               <select aria-label={`${r.name}会员等级`} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm text-[var(--text)]"
-                value={settings.memberLevels[r.name] ?? 0}
+                value={memberLevelOf(settings, r.name)}
                 onChange={(e) => setMember.mutate({ name: r.name, level: Number(e.target.value) })}>
                 {settings.memberLevelNames.map((name, i) => <option key={i} value={i}>{name}</option>)}
               </select>

@@ -988,6 +988,43 @@ const rows = await db.select().from(schema.accounts).where(
 sql`lower(${schema.accounts.username}) = ${lower} OR ${schema.accounts.phone} = ${value} OR lower(${schema.accounts.email}) = ${lower}`).limit(1);
 return rows[0] ?? null;
 }
+/* v3.1.5：成员姓名是接待身份（会话接待人/工单负责人/坐席/技能组
+   成员/个人话术都按姓名引用），身份判定大小写不敏感——Alice 与
+   alice 并存时转接/指派/占用分不清指谁。此前查重裸 eq，两种写法
+   可各建一个成员。name 与 agentName 任一命中即占用。 */
+async function accountNameTaken(ctx: Ctx, name: string, excludeId?: number): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const lower = name.trim().toLowerCase();
+  const conds = [sql`(lower(${schema.accounts.name}) = ${lower}
+    OR lower(${schema.accounts.agentName}) = ${lower})`,
+    ...(excludeId ? [ne(schema.accounts.id, excludeId)] : [])];
+  return (await db.select({ id: schema.accounts.id }).from(schema.accounts)
+    .where(and(...conds)).limit(1)).length > 0;
+}
+/* 坐席名单里已有同名（大小写不敏感）但写法不同：新建成员若放行，
+   账号姓名与坐席姓名对不上、登录占席与自动分配认错人，须拒绝并
+   提示按坐席原写法建号（完全同名则按既有口径关联原坐席）。 */
+function seatNameVariant(agents: { name: string }[], name: string): string {
+  const hit = agents.find((a) => a.name.toLowerCase() === name.trim().toLowerCase()
+    && a.name !== name.trim());
+  return hit?.name ?? "";
+}
+/* 引用客服姓名时归一到坐席/账号的已有写法（大小写不敏感命中），
+   查无此人原样返回交由后续校验报错。 */
+async function canonicalAgentName(ctx: Ctx, name: string): Promise<string> {
+  const wanted = name.trim();
+  if (!wanted) return wanted;
+  const seat = (await loadSettings(ctx)).agents
+    .find((a) => a.name.toLowerCase() === wanted.toLowerCase());
+  if (seat) return seat.name;
+  const db = ctx.db<typeof schema>();
+  const lower = wanted.toLowerCase();
+  const row = (await db.select({
+    agentName: schema.accounts.agentName, name: schema.accounts.name,
+  }).from(schema.accounts).where(sql`lower(${schema.accounts.agentName}) = ${lower}
+    OR lower(${schema.accounts.name}) = ${lower}`).limit(1))[0];
+  return row?.agentName || row?.name || wanted;
+}
 async function createSession(ctx: Ctx, accountId: number, remember: boolean): Promise<string> {
 const db = ctx.db<typeof schema>();
 const token = randomToken();
@@ -1333,7 +1370,7 @@ if (prev.presence !== presence) await recordPresence(ctx, agentName, presence, s
 已有同名坐席则直接关联（老团队成员开账号即接上原坐席）。 */
 async function ensureSeatForAccount(ctx: Ctx, name: string, accountLabel: string) {
 const s = await loadSettings(ctx);
-if (s.agents.some((a) => a.name === name) || s.agents.length >= 50) return;
+if (s.agents.some((a) => a.name.toLowerCase() === name.toLowerCase()) || s.agents.length >= 50) return;
 await persistSettings(ctx, {
 ...s, avatarUrls: {},
 agents: [...s.agents, {
@@ -1537,10 +1574,9 @@ async function findOrCreateQuickLoginAccount(
   const cleanNickname = profile.nickname.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 30);
   const baseName = cleanNickname || `${label}用户`;
   const s = await loadSettings(ctx);
-  const seatNames = new Set(s.agents.map((a) => a.name));
-  const nameTaken = async (n: string) => seatNames.has(n)
-    || (await db.select({ id: schema.accounts.id }).from(schema.accounts)
-      .where(eq(schema.accounts.name, n)).limit(1)).length > 0;
+  const seatNames = new Set(s.agents.map((a) => a.name.toLowerCase()));
+  const nameTaken = async (n: string) => seatNames.has(n.toLowerCase())
+    || await accountNameTaken(ctx, n);
   let name = baseName;
   if (await nameTaken(name)) name = `${baseName.slice(0, 26)}·${label}`;
   for (let i = 2; await nameTaken(name); i++) {
@@ -2403,10 +2439,50 @@ async function resolveQuote(ctx: Ctx, conversationId: number, quotedId: number) 
     quotedSender: target.sender,
   };
 }
-/* 黑名单键归一化：去首尾空白、联系方式/会员标识小写，避免大小写绕过 */
+/* 黑名单键归一化：去首尾空白、全部小写，避免大小写绕过。
+   v3.1.6：按访客名拦截此前不小写，拉黑 Alice 后改名 alice
+   即可重新发起咨询（与客户身份/成员姓名大小写口径不一致）。 */
+/* v3.1.7：联系方式是大陆手机号时按号码本身认人——+86/0086
+   前缀与空格/连字符/括号/点分隔只是写法（自动识别 v2.8.4 本就
+   同口径），此前 13800138000 与 +86 138-0013-8000 被聚合为
+   两个客户、字段值/时间线/累计对话各记一份，拉黑后换写法即可
+   绕过。非手机号联系方式（邮箱等）仍只 trim+小写，不动原文。 */
+function normalizeContactKey(value: string): string {
+  const raw = value.trim().toLowerCase();
+  const compact = raw.replace(/[\s\-().]/g, "");
+  const m = compact.match(/^(?:\+86|0086|86)?(1[3-9]\d{9})$/);
+  return m?.[1] ?? raw;
+}
+/* normalizeContactKey 的 SQL 版（存量行写法任意，查询侧归一）：
+   去分隔符后认 0086/86 前缀的 11 位大陆手机号，其余回原文小写。 */
+function contactKeySql(col: ReturnType<typeof sql>) {
+  const stripped = sql`replace(replace(replace(replace(replace(replace(replace(lower(trim(${col})), ' ', ''), char(9), ''), '-', ''), '+', ''), '(', ''), ')', ''), '.', '')`;
+  const isMobile = (expr: ReturnType<typeof sql>) => sql`length(${expr}) = 11
+    AND substr(${expr}, 1, 1) = '1' AND substr(${expr}, 2, 1) BETWEEN '3' AND '9'
+    AND ${expr} NOT GLOB '*[^0-9]*'`;
+  return sql`(CASE
+    WHEN length(${stripped}) = 15 AND substr(${stripped}, 1, 4) = '0086'
+      AND ${isMobile(sql`substr(${stripped}, 5)`)} THEN substr(${stripped}, 5)
+    WHEN length(${stripped}) = 13 AND substr(${stripped}, 1, 2) = '86'
+      AND ${isMobile(sql`substr(${stripped}, 3)`)} THEN substr(${stripped}, 3)
+    WHEN ${isMobile(stripped)} THEN ${stripped}
+    ELSE lower(trim(${col})) END)`;
+}
+/* 存量 customer_key 任意写法归一到规范键的 SQL 版（字段值兼容读/
+   清理共用，与 canonicalCustomerKey 同口径）。 */
+function canonicalCustomerKeySql(col: ReturnType<typeof sql>) {
+  return sql`(CASE
+    WHEN lower(trim(${col})) LIKE 'member:%'
+      THEN 'member:' || lower(trim(substr(trim(${col}), 8)))
+    WHEN lower(trim(${col})) LIKE 'contact:%'
+      THEN 'contact:' || ${contactKeySql(sql`substr(trim(${col}), 9)`)}
+    WHEN lower(trim(${col})) LIKE 'name:%'
+      THEN 'name:' || lower(trim(substr(trim(${col}), 6)))
+    ELSE lower(trim(${col})) END)`;
+}
 function blockKeyOf(keyType: "member" | "contact" | "name", value: string): string {
-  const v = value.trim();
-  return keyType === "name" ? v : v.toLowerCase();
+  return keyType === "contact"
+    ? normalizeContactKey(value) : value.trim().toLowerCase();
 }
 async function findActiveBlock(ctx: Ctx, keys: { memberId?: string; contact?: string; visitorName?: string }) {
   const db = ctx.db<typeof schema>();
@@ -2415,11 +2491,21 @@ async function findActiveBlock(ctx: Ctx, keys: { memberId?: string; contact?: st
   if (keys.contact?.trim()) candidates.push(["contact", blockKeyOf("contact", keys.contact)]);
   if (keys.visitorName?.trim()) candidates.push(["name", blockKeyOf("name", keys.visitorName)]);
   if (!candidates.length) return null;
+  /* v3.1.6：存量按名拦截行是原始大小写写法，按 lower 匹配兼容，
+     否则升级后旧黑名单对异写法访客失效。 */
+  /* v3.1.7：存量按联系方式拦截行可能是 +86/分隔写法，SQL 侧
+     归一后匹配，否则升级后旧黑名单对异写法访客失效。 */
   const rows = await db.select().from(schema.visitorBlocklist)
-    .where(inArray(schema.visitorBlocklist.blockKey, candidates.map((c) => c[1])));
+    .where(or(
+      sql`lower(${schema.visitorBlocklist.blockKey}) IN (${sql.join(
+        candidates.map((c) => sql`${c[1]}`), sql`, `)})`,
+      ...candidates.filter(([t]) => t === "contact").map(([, k]) =>
+        sql`${contactKeySql(sql`${schema.visitorBlocklist.blockKey}`)} = ${k}`),
+    ));
   const now = Date.now();
   for (const row of rows) {
-    if (!candidates.some(([t, k]) => t === row.keyType && k === row.blockKey)) continue;
+    if (!candidates.some(([t, k]) => t === row.keyType
+      && k === blockKeyOf(t, row.blockKey))) continue;
     if (row.expiresAt && row.expiresAt.getTime() <= now) {
       await db.delete(schema.visitorBlocklist).where(eq(schema.visitorBlocklist.id, row.id));
       continue;
@@ -2439,10 +2525,36 @@ async function assertVisitorNotBlocked(ctx: Ctx, keys: { memberId?: string; cont
    （同名访客会合并，与黑名单按名拦截同一 caveat，界面明示）。
    字段定义/填写/按字段筛选为专业版；客户列表与画像全档位可读，
    存量字段值在标准版只读展示，不扣数据。 */
+/* v3.1.6：客户身份大小写不敏感（会员标识/访客名与联系方式、
+   黑名单同口径）——此前 memberId 写 VIP316 与 vip316、访客名
+   Alice 与 alice 被聚合为两个客户，客户列表/画像/累计对话/
+   自定义字段值/会员等级各记一份，同一客户回访查不到历史。 */
 function customerKeyOf(c: { memberId: string; contact: string; visitorName: string }): string {
-  if (c.memberId.trim()) return `member:${c.memberId.trim()}`;
-  if (c.contact.trim()) return `contact:${c.contact.trim().toLowerCase()}`;
-  return `name:${c.visitorName.trim()}`;
+  if (c.memberId.trim()) return `member:${c.memberId.trim().toLowerCase()}`;
+  if (c.contact.trim()) return `contact:${normalizeContactKey(c.contact)}`;
+  return `name:${c.visitorName.trim().toLowerCase()}`;
+}
+/* 外部传入的 customerKey 归一到规范写法（旧客户端/存量链接
+   可能带原始大小写），未知前缀原样返回交调用方判不存在。 */
+function canonicalCustomerKey(key: string): string {
+  const sep = key.indexOf(":");
+  if (sep <= 0) return key;
+  const kind = key.slice(0, sep);
+  if (kind !== "member" && kind !== "contact" && kind !== "name") return key;
+  const value = key.slice(sep + 1);
+  return kind === "contact"
+    ? `contact:${normalizeContactKey(value)}`
+    : `${kind}:${value.trim().toLowerCase()}`;
+}
+/* 会员等级按访客名大小写不敏感读（存量键可能是任一写法；
+   同名异写法并存时取较高等级，不让已授等级被异写法遮住）。 */
+function memberLevelOf(levels: Record<string, number>, name: string): number {
+  const want = name.trim().toLowerCase();
+  let level = 0;
+  for (const [k, v] of Object.entries(levels)) {
+    if (k.trim().toLowerCase() === want) level = Math.max(level, v);
+  }
+  return level;
 }
 type CustomerFieldDefRow = typeof schema.customerFieldDefs.$inferSelect;
 const customerFieldDefOut = z.object({
@@ -2551,6 +2663,24 @@ async function canonicalKnowledgeCategory(
     .orderBy(asc(schema.knowledge.id)).limit(1))[0];
   return row?.category ?? wanted;
 }
+/* v3.1.5：技能组引用大小写不敏感（组名身份 v3.1.4 已统一，但
+   转接 toGroup/触发器动作/渠道与访客 routingGroup/坐席 group
+   仍裸 eq 匹配——组是 Sales、引用写 sales 时转接报组不存在、
+   触发器保存被拒、自动分配查不到组回退全员派单）。引用一律
+   经此归一到组名已有写法再落库。 */
+async function canonicalSkillGroup(
+  ctx: Ctx, name: string,
+): Promise<{ id: number; name: string } | null> {
+  const wanted = name.trim();
+  if (!wanted) return null;
+  const db = ctx.db<typeof schema>();
+  const row = (await db.select({
+    id: schema.skillGroups.id, name: schema.skillGroups.name,
+  }).from(schema.skillGroups)
+    .where(sql`lower(${schema.skillGroups.name}) = ${wanted.toLowerCase()}`)
+    .orderBy(asc(schema.skillGroups.id)).limit(1))[0];
+  return row ?? null;
+}
 
 /* 访客意图自动打标（v2.6.0）：原创关键词规则（中文子串 + 常见英文词
    按词边界匹配），访客消息命中即给会话合并加「意图:<类目>」标签。
@@ -2612,7 +2742,7 @@ function customerSummary(key: string, list: CustomerConvRow[], s: Settings) {
     contact: list.find((c) => c.contact)?.contact ?? "",
     memberId: list.find((c) => c.memberId)?.memberId ?? "",
     channel: latest.channel,
-    memberLevel: s.memberLevels[latest.visitorName] ?? 0,
+    memberLevel: memberLevelOf(s.memberLevels, latest.visitorName),
     tags,
     conversationCount: list.length,
     openCount: list.filter((c) => c.status !== "closed").length,
@@ -2644,15 +2774,25 @@ async function fieldValuesByCustomer(ctx: Ctx, keys: string[]) {
   const db = ctx.db<typeof schema>();
   const v = schema.customerFieldValues;
   const map = new Map<string, Record<string, string>>();
-  for (let i = 0; i < keys.length; i += 400) {
+  const canonKeys = [...new Set(keys.map(canonicalCustomerKey))];
+  for (let i = 0; i < canonKeys.length; i += 400) {
+    /* v3.1.6：存量字段值键可能是原始大小写（member:VIP316），
+       按 lower 匹配并归一回规范键；同客户同字段多写法并存时
+       以最近更新的一份为准（updatedAt 升序后写覆盖）。
+       v3.1.7：contact 键存量可能是 +86/分隔手机号写法，
+       canonicalCustomerKeySql 一并归一兼容。 */
+    const chunk = canonKeys.slice(i, i + 400);
     const rows = await db.select({
       customerKey: v.customerKey, fieldId: v.fieldId, value: v.value,
     }).from(v)
-      .where(and(inArray(v.customerKey, keys.slice(i, i + 400)), ne(v.value, "")));
+      .where(and(sql`${canonicalCustomerKeySql(sql`${v.customerKey}`)} IN (${sql.join(
+        chunk.map((k) => sql`${k}`), sql`, `)})`, ne(v.value, "")))
+      .orderBy(asc(v.updatedAt), asc(v.id));
     for (const r of rows) {
-      const rec = map.get(r.customerKey) ?? {};
+      const key = canonicalCustomerKey(r.customerKey);
+      const rec = map.get(key) ?? {};
       rec[String(r.fieldId)] = r.value;
-      map.set(r.customerKey, rec);
+      map.set(key, rec);
     }
   }
   return map;
@@ -2725,7 +2865,7 @@ async function applyDetectedCustomerFields(
     }).onConflictDoNothing().returning({ id: schema.customerFieldValues.id });
     if (!inserted.length) {
       const row = (await db.select().from(schema.customerFieldValues)
-        .where(and(eq(schema.customerFieldValues.customerKey, key),
+        .where(and(sql`${canonicalCustomerKeySql(sql`${schema.customerFieldValues.customerKey}`)} = ${key}`,
           eq(schema.customerFieldValues.fieldId, def.id))))[0];
       if (row && !row.value.trim()) {
         await db.update(schema.customerFieldValues).set({
@@ -2793,18 +2933,18 @@ async function resolveCustomerKey(
     if (conv.isDemo === 1) throw new Error("演示对话不能填写客户字段");
     return customerKeyOf(conv);
   }
-  const key = (args.customerKey ?? "").trim();
+  const key = canonicalCustomerKey((args.customerKey ?? "").trim());
   if (!key) throw new Error("缺少客户标识");
   const sep = key.indexOf(":");
   const kind = sep > 0 ? key.slice(0, sep) : "";
   const value = sep > 0 ? key.slice(sep + 1) : "";
   if (!value) throw new Error("客户不存在");
   const cond = kind === "member"
-    ? sql`trim(${c.memberId}) = ${value}`
+    ? sql`lower(trim(${c.memberId})) = ${value}`
     : kind === "contact"
-      ? sql`lower(trim(${c.contact})) = ${value} AND trim(${c.memberId}) = ''`
+      ? sql`${contactKeySql(sql`${c.contact}`)} = ${value} AND trim(${c.memberId}) = ''`
       : kind === "name"
-        ? sql`trim(${c.visitorName}) = ${value} AND trim(${c.memberId}) = '' AND trim(${c.contact}) = ''`
+        ? sql`lower(trim(${c.visitorName})) = ${value} AND trim(${c.memberId}) = '' AND trim(${c.contact}) = ''`
         : null;
   if (!cond) throw new Error("客户不存在");
   const conv = (await db.select(cols).from(c)
@@ -4811,6 +4951,27 @@ function assertCanAccept(s: Settings) {
 const CURRENT_VERSION_DATE = "2026-12-18";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
   {
+    version: "3.1.7", date: "2026-12-18",
+    notes: [
+      "联系方式手机号写法统一：13800138000 与 +86 138-0013-8000 视为同一客户，客户列表/画像/时间线/累计对话/自定义字段值合并统计，按任一写法搜索都能查到，存量字段值与黑名单异写法自动兼容",
+      "黑名单与首次客户判定同口径：拉黑后换手机号写法不能绕过重新咨询，老客户换写法回访不再被误判首次客户重复触发欢迎/优惠规则；按重点字段导出不再漏掉会员标识大写的客户",
+    ],
+  },
+  {
+    version: "3.1.6", date: "2026-12-18",
+    notes: [
+      "客户身份大小写统一：会员标识/访客名写 VIP316 与 vip316、Alice 与 alice 视为同一客户，客户列表/画像/时间线/累计对话合并统计，自定义字段值与会员等级不再各记一份、回访查不到历史",
+      "黑名单按访客名拦截大小写统一：拉黑 Alice 后改名 alice 不能绕过重新咨询，存量黑名单与字段值异写法自动兼容",
+    ],
+  },
+  {
+    version: "3.1.5", date: "2026-12-18",
+    notes: [
+      "成员/坐席姓名大小写统一：Alice 与 alice 视为同一位客服，不能重复建成员或坐席（接待人/工单负责人/技能组成员按姓名引用不再分不清指谁），纯改自身姓名大小写写法放行并同步全部归属",
+      "技能组引用大小写统一：转接、触发器指派/转组、自动分配按组派单引用 sales 也能命中 Sales 组并归一到组名写法，不再报组不存在或回退全员派单",
+    ],
+  },
+  {
     version: "3.1.4", date: "2026-12-18",
     notes: [
       "知识库分类大小写统一：Shipping 与 shipping 视为同一分类，分类页签合并一枚、按任一写法筛选不漏条目，新建/导入/采纳时自动归一到已有分类写法",
@@ -5405,7 +5566,8 @@ async function activeLoadOf(ctx: Ctx, assignee: string, excludeConversationId: n
 }
 async function assertAssignable(ctx: Ctx, assignee: string, conversationId: number, selfAccept = false) {
   const s = await loadSettings(ctx);
-  const agent = s.agents.find((a) => a.name === assignee);
+  const agent = s.agents.find(
+    (a) => a.name.toLowerCase() === assignee.trim().toLowerCase());
   if (!agent) {
     // 坐席名单里没有时再查登录账号（成员/账号任一处能找到才算存在）；
     // 两处都查无此人直接抛错，绝不静默放过（转接给不存在的客服不得建单）。
@@ -5414,9 +5576,10 @@ async function assertAssignable(ctx: Ctx, assignee: string, conversationId: numb
       agentName: schema.accounts.agentName, name: schema.accounts.name,
       enabled: schema.accounts.enabled,
     }).from(schema.accounts)
-      .where(or(eq(schema.accounts.agentName, assignee),
-        eq(schema.accounts.name, assignee))).limit(5);
-    const account = accounts.find((a) => a.agentName === assignee) ?? accounts[0];
+      .where(sql`lower(${schema.accounts.agentName}) = ${assignee.trim().toLowerCase()}
+        OR lower(${schema.accounts.name}) = ${assignee.trim().toLowerCase()}`).limit(5);
+    const account = accounts.find(
+      (a) => a.agentName.toLowerCase() === assignee.trim().toLowerCase()) ?? accounts[0];
     if (!account) throw new Error("目标客服不存在");
     if (account.enabled !== 1) throw new Error(`坐席 ${assignee} 已停用，不能分配新对话`);
     /* v2.9.0 售卖闭环：只有账号、没有坐席名单行的客服此前绕过
@@ -5427,13 +5590,13 @@ async function assertAssignable(ctx: Ctx, assignee: string, conversationId: numb
     if (onlineSeats >= s.seatLimit) {
       throw new Error(`坐席已满（在线 ${onlineSeats}/${s.seatLimit}），${assignee} 未在坐席名单中占席，不能分配新对话，请管理员先为其添加坐席或释放坐席`);
     }
-    const load = await activeLoadOf(ctx, assignee, conversationId);
+    const load = await activeLoadOf(ctx, account.agentName || assignee, conversationId);
     if (load >= 5) throw new Error(`坐席 ${assignee} 接待已满（当前接待 ${load}/5），不能分配新对话`);
     return;
   }
   if (!agent.enabled) throw new Error(`坐席 ${assignee} 已停用，不能分配新对话`);
   if (!selfAccept && agent.presence === "offline") throw new Error(`坐席 ${assignee} 当前离线，不能分配新对话`);
-  const load = await activeLoadOf(ctx, assignee, conversationId);
+  const load = await activeLoadOf(ctx, agent.name, conversationId);
   if (load >= agent.capacity) throw new Error(`坐席 ${assignee} 接待已满（当前接待 ${load}/${agent.capacity}），不能分配新对话`);
 }
 const FAILURE_REASONS = { blocked: "内容被拦截", platform: "平台账号不可用" } as const;
@@ -5496,19 +5659,19 @@ function transferToOut(r: TransferRow): z.infer<typeof transferOut> {
 async function assertCanHandleTransfer(ctx: Ctx, authUser: AccountRow, record: TransferRow) {
   if (authUser.role === "admin") return;
   if (record.toAgent) {
-    if (record.toAgent !== authUser.agentName) {
+    if (record.toAgent.toLowerCase() !== authUser.agentName.toLowerCase()) {
       throw new Error(`该转接已指定由 ${record.toAgent} 接手`);
     }
     return;
   }
   if (record.toGroup) {
     const db = ctx.db<typeof schema>();
-    const group = (await db.select().from(schema.skillGroups)
-      .where(eq(schema.skillGroups.name, record.toGroup)))[0];
+    const group = await canonicalSkillGroup(ctx, record.toGroup);
     if (!group) return;
     const members = await db.select().from(schema.groupMembers)
       .where(eq(schema.groupMembers.groupId, group.id)); /* v2.9.2 去 200 截断：靠后组员此前被误拒接手转接 */
-    if (members.length > 0 && !members.some((m) => m.agentName === authUser.agentName)) {
+    if (members.length > 0 && !members.some(
+      (m) => m.agentName.toLowerCase() === authUser.agentName.toLowerCase())) {
       throw new Error(`该转接面向「${record.toGroup}」，只有组内客服可以接手`);
     }
   }
@@ -6268,17 +6431,19 @@ isFirstTime?: boolean;
 }
 
 /* 首次会话：该客户（有联系方式按联系方式，否则按访客名+渠道）在本会话之前
-没有其他会话。id 自增，id 更小即更早创建。 */
+没有其他会话。id 自增，id 更小即更早创建。v3.1.7：联系方式按
+手机号归一、访客名大小写不敏感——此前异写法老客户被误判首次，
+触发器 customer_type 条件失真（欢迎/优惠重复发）。 */
 async function isFirstTimeCustomer(ctx: Ctx, conv: ConvRow): Promise<boolean> {
 const db = ctx.db<typeof schema>();
-const key = conv.contact.trim();
+const key = normalizeContactKey(conv.contact);
 /* v2.9.0：定向 SQL 查更早会话（旧实现拉 2000 条内存比对，会话
    超 2000 后老客户被误判首次，触发器 customer_type 条件失真）。 */
 const rows = await db.select({ id: schema.conversations.id })
 .from(schema.conversations)
 .where(and(lt(schema.conversations.id, conv.id),
-  key ? eq(schema.conversations.contact, key)
-    : and(eq(schema.conversations.visitorName, conv.visitorName),
+  key ? sql`${contactKeySql(sql`${schema.conversations.contact}`)} = ${key}`
+    : and(sql`lower(trim(${schema.conversations.visitorName})) = ${conv.visitorName.trim().toLowerCase()}`,
       eq(schema.conversations.channel, conv.channel))))
 .limit(1);
 return rows.length === 0;
@@ -6345,26 +6510,25 @@ return { ok: true, detail: `已打标签：${a.tags.join("、")}`};
 }
 case "assign_agent": {
 if (fresh.status === "closed") throw new Error("对话已结束，不能指派");
-await assertAssignable(ctx, a.agent, fresh.id);
+const agentName = await canonicalAgentName(ctx, a.agent);
+await assertAssignable(ctx, agentName, fresh.id);
 await db.update(schema.conversations).set({
-assignee: a.agent, status: "active", unread: 0, snoozedUntil: null, updatedAt: new Date(),
-...assignPatch("trigger", `触发器「${ruleName}」自动指派给 ${a.agent}`),
+assignee: agentName, status: "active", unread: 0, snoozedUntil: null, updatedAt: new Date(),
+...assignPatch("trigger", `触发器「${ruleName}」自动指派给 ${agentName}`),
 }).where(eq(schema.conversations.id, fresh.id));
-await addMessage(ctx, fresh.id, "system", `客服 ${a.agent} 已接入`);
-return { ok: true, detail: `已指派给 ${a.agent}`};
+await addMessage(ctx, fresh.id, "system", `客服 ${agentName} 已接入`);
+return { ok: true, detail: `已指派给 ${agentName}`};
 }
 case "assign_group": {
-const group = (await db.select({ id: schema.skillGroups.id}).from(schema.skillGroups)
-.where(eq(schema.skillGroups.name, a.group)).limit(1))[0];
+const group = await canonicalSkillGroup(ctx, a.group);
 if (!group) throw new Error(`技能组「${a.group}」不存在`);
-await db.update(schema.conversations).set({ routingGroup: a.group, updatedAt: new Date()})
+await db.update(schema.conversations).set({ routingGroup: group.name, updatedAt: new Date()})
 .where(eq(schema.conversations.id, fresh.id));
-return { ok: true, detail: `已指派给技能组 ${a.group}`};
+return { ok: true, detail: `已指派给技能组 ${group.name}`};
 }
 case "transfer_group": {
 if (fresh.status === "closed") throw new Error("对话已结束，不能转组");
-const group = (await db.select({ id: schema.skillGroups.id}).from(schema.skillGroups)
-.where(eq(schema.skillGroups.name, a.group)).limit(1))[0];
+const group = await canonicalSkillGroup(ctx, a.group);
 if (!group) throw new Error(`技能组「${a.group}」不存在`);
 const pending = (await db.select({ id: schema.transferRecords.id}).from(schema.transferRecords)
 .where(and(eq(schema.transferRecords.conversationId, fresh.id),
@@ -6376,7 +6540,7 @@ const lastVisitor = (await db.select().from(schema.messages)
 const generated = await generateHandoffSummary(ctx, fresh, `触发器「${ruleName}」自动转组`);
 const inserted = await db.insert(schema.transferRecords).values({
 conversationId: fresh.id, fromAgent: fresh.assignee || "触发器",
-toGroup: a.group, toAgent: "",
+toGroup: group.name, toAgent: "",
 reason: `触发器「${ruleName}」自动转组`,
 summary: lastVisitor? lastVisitor.body.slice(0, 500): generated.summary.demand.slice(0, 500),
 todo: generated.summary.todo.slice(0, 500), status: "pending",
@@ -6384,14 +6548,14 @@ handoffSummary: JSON.stringify(generated.summary),
 handoffSummarySource: generated.source,
 }).returning({ id: schema.transferRecords.id});
 await db.update(schema.conversations).set({
-routingGroup: a.group, assignee: "", status: "waiting",
+routingGroup: group.name, assignee: "", status: "waiting",
 snoozedUntil: null, handledAt: null, updatedAt: new Date(), ...CLEAR_ASSIGN,
 handoffSummary: JSON.stringify(generated.summary),
 handoffSummarySource: generated.source,
 handoffSummaryConfirmedBy: "", handoffSummaryConfirmedAt: null,
 }).where(eq(schema.conversations.id, fresh.id));
-await addMessage(ctx, fresh.id, "system", `已为您转接至${a.group}，请稍候`);
-return { ok: true, detail: `已转组至 ${a.group}（转接记录 ${inserted[0]?.id?? ""} 待接手）`};
+await addMessage(ctx, fresh.id, "system", `已为您转接至${group.name}，请稍候`);
+return { ok: true, detail: `已转组至 ${group.name}（转接记录 ${inserted[0]?.id?? ""} 待接手）`};
 }
 case "create_ticket": {
 const s = await loadSettings(ctx);
@@ -6557,26 +6721,27 @@ waitMinutes, waitingSinceMs: since.getTime(),
 async function assertTriggerTargets(ctx: Ctx, actions: TriggerAction[]): Promise<void> {
 const db = ctx.db<typeof schema>();
 const s = await loadSettings(ctx);
-const agentNames = new Set<string>(s.agents.map((a) => a.name));
+const agentNames = new Set<string>(s.agents.map((a) => a.name.toLowerCase()));
 const wantedAgents = [...new Set(actions
   .filter((a) => a.type === "assign_agent").map((a) => a.agent))];
 if (wantedAgents.length) {
   for (const a of await db.select({
     agentName: schema.accounts.agentName, name: schema.accounts.name,
-  }).from(schema.accounts).where(or(
-    inArray(schema.accounts.agentName, wantedAgents),
-    inArray(schema.accounts.name, wantedAgents)))) {
-    if (a.agentName) agentNames.add(a.agentName);
-    if (a.name) agentNames.add(a.name);
+  }).from(schema.accounts).where(sql`lower(${schema.accounts.agentName})
+      IN (${sql.join(wantedAgents.map((n) => sql`${n.toLowerCase()}`), sql`, `)})
+    OR lower(${schema.accounts.name})
+      IN (${sql.join(wantedAgents.map((n) => sql`${n.toLowerCase()}`), sql`, `)})`)) {
+    if (a.agentName) agentNames.add(a.agentName.toLowerCase());
+    if (a.name) agentNames.add(a.name.toLowerCase());
   }
 }
 const groups = new Set((await db.select({ name: schema.skillGroups.name})
-.from(schema.skillGroups)).map((g) => g.name)); /* v2.9.2 去 200 截断：靠后技能组此前保存触发器时被误报不存在 */
+.from(schema.skillGroups)).map((g) => g.name.toLowerCase())); /* v2.9.2 去 200 截断：靠后技能组此前保存触发器时被误报不存在 */
 for (const a of actions) {
-if (a.type === "assign_agent" &&!agentNames.has(a.agent)) {
+if (a.type === "assign_agent" &&!agentNames.has(a.agent.toLowerCase())) {
 throw new Error(`指派目标客服「${a.agent}」不存在`);
 }
-if ((a.type === "assign_group" || a.type === "transfer_group") &&!groups.has(a.group)) {
+if ((a.type === "assign_group" || a.type === "transfer_group") &&!groups.has(a.group.toLowerCase())) {
 throw new Error(`技能组「${a.group}」不存在`);
 }
 }
@@ -6834,11 +6999,12 @@ export const Actions = {
       const existing = await findAccountByLogin(ctx, target);
       if (existing) throw new Error("该手机号/邮箱已注册，请直接登录或找回密码");
       const db = ctx.db<typeof schema>();
-      const sameName = (await db.select({ id: schema.accounts.id })
-        .from(schema.accounts)
-        .where(eq(schema.accounts.name, args.name.trim())).limit(1)).length > 0;
-      if (sameName) throw new Error("该姓名已被使用，请换一个姓名或加区分（如小王2）");
+      if (await accountNameTaken(ctx, args.name)) {
+        throw new Error("该姓名已被使用，请换一个姓名或加区分（如小王2）");
+      }
       const s = await loadSettings(ctx);
+      const variant = seatNameVariant(s.agents, args.name);
+      if (variant) throw new Error(`坐席名单已有「${variant}」，姓名大小写不同视为同一人，请按原写法填写或换一个姓名`);
       // 发送服务已配置时注册必须验码；未配置时用密码开通并在界面明示
       if (verifyChannelConfigured(s, target)) {
         if (!args.code) throw new Error("请先获取并填写验证码");
@@ -7216,10 +7382,11 @@ export const Actions = {
       }
       if (await findAccountByLogin(ctx, target)) throw new Error("该登录账号已存在");
       const db = ctx.db<typeof schema>();
-      const sameName = (await db.select({ id: schema.accounts.id })
-        .from(schema.accounts)
-        .where(eq(schema.accounts.name, args.name.trim())).limit(1)).length > 0;
-      if (sameName) throw new Error("该姓名已被使用，请换一个姓名或加区分（如小王2）");
+      if (await accountNameTaken(ctx, args.name)) {
+        throw new Error("该姓名已被使用，请换一个姓名或加区分（如小王2）");
+      }
+      const variant = seatNameVariant((await loadSettings(ctx)).agents, args.name);
+      if (variant) throw new Error(`坐席名单已有「${variant}」，姓名大小写不同视为同一人，请按原写法填写或换一个姓名`);
       const inserted = await db.insert(schema.accounts).values({
         username: target,
         name: args.name.trim(),
@@ -7260,9 +7427,7 @@ export const Actions = {
       if (!target) throw new Error("成员不存在");
       if (args.phone && !isPhoneTarget(args.phone)) throw new Error("请输入正确的 11 位手机号");
       if (args.email && !isEmailTarget(args.email)) throw new Error("请输入正确的邮箱地址");
-      if ((await db.select({ id: schema.accounts.id }).from(schema.accounts)
-        .where(and(eq(schema.accounts.name, args.name.trim()),
-          ne(schema.accounts.id, args.id))).limit(1)).length > 0) {
+      if (await accountNameTaken(ctx, args.name, args.id)) {
         throw new Error("该姓名已被使用，请换一个姓名或加区分");
       }
       for (const value of [args.phone, args.email]) {
@@ -7295,13 +7460,12 @@ export const Actions = {
         .filter((n) => n && n !== newName))];
       const renaming = newName !== target.name;
       if (renaming && oldNames.length) {
-        const clashAccount = (await db.select({ id: schema.accounts.id })
-          .from(schema.accounts).where(and(ne(schema.accounts.id, args.id),
-            eq(schema.accounts.agentName, newName))).limit(1)).length > 0;
+        const clashAccount = await accountNameTaken(ctx, newName, args.id);
         const curSettings = await loadSettings(ctx);
+        const oldLowers = new Set(oldNames.map((n) => n.toLowerCase()));
         const clashSeat = curSettings.agents.some(
-          (a) => a.name === newName && a.name !== target.agentName
-            && !oldNames.includes(a.name));
+          (a) => a.name.toLowerCase() === newName.toLowerCase()
+            && !oldLowers.has(a.name.toLowerCase()));
         if (clashAccount || clashSeat) {
           throw new Error("该姓名已被其他客服使用，请换一个姓名或加区分");
         }
@@ -7905,6 +8069,18 @@ export const Actions = {
           ...t, hasAuth: false,
           authValue: t.authValue || prev.mcpServers.find((x) => x.id === t.id)?.authValue || "",
         })) };
+      /* v3.1.5：坐席姓名是接待身份，名单内大小写不敏感不得重复——
+         此前设置页可加两个同名/Alice+alice 坐席，在线计数、自动
+         分配、强制离线按姓名匹配全部分不清指谁。存量已重复时保存
+         设置会被拦下并指明重名，先改名/移除其一即可。 */
+      const seatSeen = new Set<string>();
+      for (const a of merged.agents) {
+        const key = a.name.trim().toLowerCase();
+        if (seatSeen.has(key)) {
+          throw new Error(`坐席姓名「${a.name}」重复（大小写不同视为同一人），请改名或移除重复坐席后再保存`);
+        }
+        seatSeen.add(key);
+      }
       // 坐席不是账号数：账号可开很多个不受限；坐席 = 同一时间能在线接待的人数。
       // 在线（在线/忙碌）人数超过坐席上限时明确拒绝上线（坐席已满），切到离线不占坐席。
       const onlineSeats = merged.agents.filter((a) => a.enabled && a.presence !== "offline").length;
@@ -8419,9 +8595,15 @@ export const Actions = {
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
       const s = await loadSettings(ctx);
+      /* v3.1.6：等级键大小写不敏感——写入前清掉同名异写法旧键，
+         否则 Alice 授金卡、alice 回访读不到，且清等级清不掉异写法。 */
       const memberLevels = { ...s.memberLevels };
-      if (args.level === 0) delete memberLevels[args.name];
-      else memberLevels[args.name] = args.level;
+      for (const k of Object.keys(memberLevels)) {
+        if (k.trim().toLowerCase() === args.name.trim().toLowerCase()) {
+          delete memberLevels[k];
+        }
+      }
+      if (args.level > 0) memberLevels[args.name] = args.level;
       await persistSettings(ctx, { ...s, avatarUrls: {}, memberLevels });
       ctx.invalidateQueries();
       return { ok: true };
@@ -8843,8 +9025,8 @@ export const Actions = {
          演示、同访客名、有联系方式时再同联系方式），访客模式不下发。 */
       const customerConversationCount = visitorMode ? 0 : Number(rawDb(ctx).all(sql`
         SELECT COUNT(*) AS c FROM conversations
-        WHERE is_demo = 0 AND visitor_name = ${row.visitorName}
-        ${row.contact ? sql`AND contact = ${row.contact}` : sql``}`)[0]?.c ?? 0);
+        WHERE is_demo = 0 AND lower(trim(visitor_name)) = ${row.visitorName.trim().toLowerCase()}
+        ${row.contact ? sql`AND ${contactKeySql(sql`contact`)} = ${normalizeContactKey(row.contact)}` : sql``}`)[0]?.c ?? 0);
       const conv = convToOut(row, lastBody, [s.welcome, s.offlineMessage, ...Object.values(s.welcomeByLocale), ...Object.values(s.offlineByLocale)], "", lastSource,
         visitorMode ? null : occupancyOf(row, s, activity), convAwaiting, convKeyFields,
         customerConversationCount);
@@ -10012,22 +10194,23 @@ export const Actions = {
          不再影响派单。 */
       let groupNote = "";
       if (conv.routingGroup && settings.licence.proFeatures) {
-        const group = (await db.select({ id: schema.skillGroups.id })
-          .from(schema.skillGroups)
-          .where(eq(schema.skillGroups.name, conv.routingGroup)).limit(1))[0];
+        const group = await canonicalSkillGroup(ctx, conv.routingGroup);
         const memberNames = new Set<string>();
         if (group) {
           for (const m of await db.select({ agentName: schema.groupMembers.agentName })
             .from(schema.groupMembers)
             .where(eq(schema.groupMembers.groupId, group.id))) {
-            memberNames.add(m.agentName);
+            memberNames.add(m.agentName.toLowerCase());
           }
         }
         for (const a of settings.agents) {
-          if (a.group === conv.routingGroup) memberNames.add(a.name);
+          if (a.group.toLowerCase() === conv.routingGroup.toLowerCase()) {
+            memberNames.add(a.name.toLowerCase());
+          }
         }
         if (memberNames.size > 0) {
-          const inGroup = candidates.filter((a) => memberNames.has(a.name));
+          const inGroup = candidates.filter(
+            (a) => memberNames.has(a.name.toLowerCase()));
           if (inGroup.length === 0) {
             return { assigned: "", assignReason: "", assignDetail: "",
               message: `会话指定技能组「${conv.routingGroup}」，组内暂无可分配客服（无人在线或已接满），客户等待组内客服接入` };
@@ -10077,7 +10260,7 @@ export const Actions = {
         : "";
       const loadText = `当前接待 ${loadOf(chosen.name)}/${chosen.capacity}`;
       const groupText = groupNote || (conv.routingGroup
-        ? `；会话指定技能组「${conv.routingGroup}」，${chosen.name}${chosen.group === conv.routingGroup ? "属于该组" : `属「${chosen.group || "未分组"}」`}`
+        ? `；会话指定技能组「${conv.routingGroup}」，${chosen.name}${chosen.group.toLowerCase() === conv.routingGroup.toLowerCase() ? "属于该组" : `属「${chosen.group || "未分组"}」`}`
         : chosen.group ? `；所属技能组「${chosen.group}」` : "");
       const assignReason = returning ? "returning_customer"
         : settings.assignStrategy === "priority" ? "priority" : "round_robin";
@@ -10178,6 +10361,9 @@ export const Actions = {
       }
       // 接入身份以登录账号为准：不能替别人接入
       if (args.intent === "accept") args = { ...args, assignee: authUser.agentName };
+      else if (args.assignee) {
+        args = { ...args, assignee: await canonicalAgentName(ctx, args.assignee) };
+      }
       if (args.intent === "accept") {
         const existing = (await db.select().from(schema.conversations)
           .where(eq(schema.conversations.id, args.id)))[0];
@@ -10209,7 +10395,7 @@ export const Actions = {
          （指派给自己按自接端口径，离线自接不拦、容量仍拦）。 */
       if (!args.intent && args.assignee) {
         await assertAssignable(ctx, args.assignee, args.id,
-          args.assignee === authUser.agentName);
+          args.assignee.toLowerCase() === authUser.agentName.toLowerCase());
       }
       const patch: Partial<ConvRow> = { updatedAt: new Date() };
       if (args.status) patch.status = args.status;
@@ -10430,7 +10616,9 @@ export const Actions = {
       for (const [keyType, blockKey] of keys) {
         const existing = (await db.select().from(schema.visitorBlocklist)
           .where(and(eq(schema.visitorBlocklist.keyType, keyType),
-            eq(schema.visitorBlocklist.blockKey, blockKey))))[0];
+            keyType === "contact"
+              ? sql`${contactKeySql(sql`${schema.visitorBlocklist.blockKey}`)} = ${blockKey}`
+              : sql`lower(${schema.visitorBlocklist.blockKey}) = ${blockKey}`)))[0];
         const values = {
           keyType, blockKey, displayName: conv.visitorName,
           reason: args.reason, createdBy: authUser.agentName, expiresAt,
@@ -10734,10 +10922,21 @@ export const Actions = {
         return { def, value };
       });
       for (const { def, value } of normalized) {
-        const existing = (await db.select({ id: schema.customerFieldValues.id })
-          .from(schema.customerFieldValues)
-          .where(and(eq(schema.customerFieldValues.customerKey, key),
-            eq(schema.customerFieldValues.fieldId, def.id))))[0];
+        /* v3.1.6：同客户同字段的存量异写法行一并处理——清空删全部
+           写法、保存只留规范键一行，避免旧值在下次读取时复活。 */
+        const rows = await db.select({
+          id: schema.customerFieldValues.id,
+          customerKey: schema.customerFieldValues.customerKey,
+        }).from(schema.customerFieldValues)
+          .where(and(sql`${canonicalCustomerKeySql(sql`${schema.customerFieldValues.customerKey}`)} = ${key}`,
+            eq(schema.customerFieldValues.fieldId, def.id)));
+        const existing = rows.find((r) => r.customerKey === key) ?? rows[0];
+        const legacyIds = rows.filter((r) => r.id !== existing?.id)
+          .map((r) => r.id);
+        if (legacyIds.length) {
+          await db.delete(schema.customerFieldValues)
+            .where(inArray(schema.customerFieldValues.id, legacyIds));
+        }
         if (!value) {
           if (existing) {
             await db.delete(schema.customerFieldValues)
@@ -10745,7 +10944,8 @@ export const Actions = {
           }
         } else if (existing) {
           await db.update(schema.customerFieldValues).set({
-            value, updatedBy: authUser.agentName, updatedAt: new Date(),
+            customerKey: key, value,
+            updatedBy: authUser.agentName, updatedAt: new Date(),
           }).where(eq(schema.customerFieldValues.id, existing.id));
         } else {
           await db.insert(schema.customerFieldValues).values({
@@ -10803,9 +11003,15 @@ export const Actions = {
       }
       if (args.search) {
         const q = args.search.toLowerCase();
+        /* v3.1.7：按手机号任一写法搜索（+86/分隔/纯号码）都命中
+           同一客户，此前存 +86 写法时搜纯号码查不到。 */
+        const phoneNeedle = normalizeContactKey(args.search)
+          .replace(/[\s\-+().]/g, "");
         items = items.filter((it) =>
           it.name.toLowerCase().includes(q)
           || it.contact.toLowerCase().includes(q)
+          || (/^\d{4,}$/.test(phoneNeedle)
+            && normalizeContactKey(it.contact).includes(phoneNeedle))
           || it.memberId.toLowerCase().includes(q)
           || it.tags.some((t) => t.toLowerCase().includes(q))
           // 按字段值搜索等价于按字段筛选，同样是专业版口径：
@@ -10851,19 +11057,22 @@ export const Actions = {
       await requireAuth(ctx, args.sessionToken);
       const s = await loadSettings(ctx);
       const byKey = await aggregateCustomers(ctx);
-      const list = byKey.get(args.customerKey);
+      const customerKey = canonicalCustomerKey(args.customerKey);
+      const list = byKey.get(customerKey);
       if (!list?.length) {
         return { customer: null, conversations: [], tickets: [], ticketCount: 0, openTicketCount: 0,
           conversationsTruncated: false, ticketsTruncated: false };
       }
       const db = ctx.db<typeof schema>();
-      const summary = customerSummary(args.customerKey, list, s);
+      const summary = customerSummary(customerKey, list, s);
       // 关联工单定向查询（旧实现读最近 1000 张工单在内存过滤，
       // 工单量大时该客户的旧工单静默漏查、计数也随之少报）
       const tk = schema.tickets;
       const ticketCond = and(ne(tk.isDemo, 1), or(
         inArray(tk.conversationId, list.map((c) => c.id)),
-        ...(summary.contact ? [eq(tk.contact, summary.contact)] : []),
+        ...(summary.contact
+          ? [sql`${contactKeySql(sql`${tk.contact}`)} = ${normalizeContactKey(summary.contact)}`]
+          : []),
       ));
       const tickets = await db.select({
         id: tk.id, title: tk.title, status: tk.status,
@@ -10878,8 +11087,8 @@ export const Actions = {
         total: sql<number>`count(*)`,
         open: sql<number>`sum(case when ${tk.status} not in ('已关闭', '已解决') then 1 else 0 end)`,
       }).from(tk).where(ticketCond);
-      const values = (await fieldValuesByCustomer(ctx, [args.customerKey]))
-        .get(args.customerKey) ?? {};
+      const values = (await fieldValuesByCustomer(ctx, [customerKey]))
+        .get(customerKey) ?? {};
       return {
         customer: { ...summary, fieldValues: values },
         /* v2.9.9 进行中优先：list 按最近更新倒序，近期已关闭刷满
@@ -11245,11 +11454,12 @@ export const Actions = {
       const group = (await db.select({ id: schema.skillGroups.id, name: schema.skillGroups.name })
         .from(schema.skillGroups).where(eq(schema.skillGroups.id, args.groupId)))[0];
       if (!group) throw new Error("技能组不存在");
+      const agentName = await canonicalAgentName(ctx, args.agentName);
       const dup = (await db.select({ id: schema.groupMembers.id }).from(schema.groupMembers)
         .where(and(eq(schema.groupMembers.groupId, args.groupId),
-          eq(schema.groupMembers.agentName, args.agentName))).limit(1))[0];
-      if (dup) throw new Error(`${args.agentName} 已在「${group.name}」中`);
-      await db.insert(schema.groupMembers).values({ groupId: args.groupId, agentName: args.agentName });
+          sql`lower(${schema.groupMembers.agentName}) = ${agentName.toLowerCase()}`)).limit(1))[0];
+      if (dup) throw new Error(`${agentName} 已在「${group.name}」中`);
+      await db.insert(schema.groupMembers).values({ groupId: args.groupId, agentName });
       ctx.invalidateQueries();
       return { item: await loadSkillGroupOut(ctx, args.groupId) };
     },
@@ -11272,7 +11482,7 @@ export const Actions = {
       if (!group) throw new Error("技能组不存在");
       await db.delete(schema.groupMembers)
         .where(and(eq(schema.groupMembers.groupId, args.groupId),
-          eq(schema.groupMembers.agentName, args.agentName)));
+          sql`lower(${schema.groupMembers.agentName}) = ${args.agentName.toLowerCase()}`));
       ctx.invalidateQueries();
       return { item: await loadSkillGroupOut(ctx, args.groupId) };
     },
@@ -11311,13 +11521,16 @@ export const Actions = {
       if (pending) throw new Error("该会话已有待接手的转接记录，请等待接手或拒绝后再转接");
       // 目标技能组必须真实存在（skill_groups 表中能找到），不存在直接报错：
       // 不建转接记录、不改会话状态、不向访客发系统消息
+      let toGroup = args.toGroup;
       if (args.toGroup) {
-        const group = (await db.select({ id: schema.skillGroups.id }).from(schema.skillGroups)
-          .where(eq(schema.skillGroups.name, args.toGroup)).limit(1))[0];
+        const group = await canonicalSkillGroup(ctx, args.toGroup);
         if (!group) throw new Error("目标技能组不存在");
+        toGroup = group.name;
       }
+      const toAgent = args.toAgent
+        ? await canonicalAgentName(ctx, args.toAgent) : "";
       // 指定目标客服时沿用坐席分配校验：客服不存在/离线/停用/接待已满不转过去
-      if (args.toAgent) await assertAssignable(ctx, args.toAgent, conv.id);
+      if (toAgent) await assertAssignable(ctx, toAgent, conv.id);
       const fromAgent = conv.assignee || authUser.agentName;
       // 交接摘要自动生成（v2.8.1）：随转接记录与会话各存一份，
       // 接手客服一屏看全、可编辑确认，上下文不丢
@@ -11326,7 +11539,7 @@ export const Actions = {
       const todoText = args.todo || generated.summary.todo.slice(0, 500);
       const inserted = await db.insert(schema.transferRecords).values({
         conversationId: conv.id, fromAgent,
-        toGroup: args.toGroup, toAgent: args.toAgent,
+        toGroup, toAgent,
         reason: args.reason, summary: summaryText, todo: todoText,
         handoffSummary: JSON.stringify(generated.summary),
         handoffSummarySource: generated.source,
@@ -11335,16 +11548,16 @@ export const Actions = {
       const recordId = inserted[0]?.id;
       if (!recordId) throw new Error("创建转接记录失败");
       await db.update(schema.conversations).set({
-        ...(args.toGroup ? { routingGroup: args.toGroup } : {}),
+        ...(toGroup ? { routingGroup: toGroup } : {}),
         assignee: "", status: "waiting", snoozedUntil: null, handledAt: null, updatedAt: new Date(),
         handoffSummary: JSON.stringify(generated.summary),
         handoffSummarySource: generated.source,
         handoffSummaryConfirmedBy: "", handoffSummaryConfirmedAt: null,
         ...CLEAR_ASSIGN,
       }).where(eq(schema.conversations.id, conv.id));
-      const target = args.toGroup && args.toAgent
-        ? `${args.toGroup}（指定客服：${args.toAgent}）`
-        : args.toGroup || `客服${args.toAgent}`;
+      const target = toGroup && toAgent
+        ? `${toGroup}（指定客服：${toAgent}）`
+        : toGroup || `客服${toAgent}`;
       await addMessage(ctx, conv.id, "system",
         `已为您转接至${target}，原因：${args.reason}，请稍候`);
       const record = (await db.select().from(schema.transferRecords)
@@ -12990,14 +13203,18 @@ export const Actions = {
       const defs = await listFieldDefs(ctx);
       const idsOf = (kind: DetectedKind) => defs
         .filter((d) => classifyFieldDef(d.name) === kind).map((d) => d.id);
-      const customerKeyExpr = sql`CASE WHEN trim(member_id) <> '' THEN 'member:' || trim(member_id)
-        WHEN trim(contact) <> '' THEN 'contact:' || lower(trim(contact))
-        ELSE 'name:' || trim(visitor_name) END`;
+      /* v3.1.7：导出重点字段条件的客户键与 customerKeyOf 同口径
+         （member/name 小写、contact 手机号归一）——此前 member/name
+         不小写，会员标识大写时字段值 EXISTS 永不命中、按重点字段
+         导出漏掉该客户；存量字段值键异写法由 canonical 式兼容。 */
+      const customerKeyExpr = sql`CASE WHEN trim(member_id) <> '' THEN 'member:' || lower(trim(member_id))
+        WHEN trim(contact) <> '' THEN 'contact:' || ${contactKeySql(sql`contact`)}
+        ELSE 'name:' || lower(trim(visitor_name)) END`;
       const fieldExists = (kind: DetectedKind) => {
         const ids = idsOf(kind);
         const byField = ids.length
           ? sql`EXISTS (SELECT 1 FROM customer_field_values v
-              WHERE v.customer_key = (${customerKeyExpr})
+              WHERE ${canonicalCustomerKeySql(sql`v.customer_key`)} = (${customerKeyExpr})
               AND v.field_id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})
               AND trim(v.value) <> '')`
           : sql`0`;
@@ -14040,16 +14257,21 @@ export const Actions = {
       /* v2.9.6：去会话/工单 500 截断（此前靠后会话的工单整段漏查），
          total 精确统计、只回最近 200 条并明示截断。工单事件仍取最近
          3000 条参与排序，不影响最近 200 条的正确性。 */
+      /* v3.1.6：时间线标识大小写不敏感——联系方式/会员标识
+         异写法回访的会话与工单不再漏查。 */
+      const needle = key.trim().toLowerCase();
+      /* v3.1.7：时间线按手机号任一写法查全（+86/分隔/纯号码）。 */
+      const contactNeedle = normalizeContactKey(key);
       const convs = await db.select().from(schema.conversations)
-        .where(or(eq(schema.conversations.contact, key),
-          eq(schema.conversations.memberId, key)))
+        .where(or(sql`${contactKeySql(sql`${schema.conversations.contact}`)} = ${contactNeedle}`,
+          sql`lower(trim(${schema.conversations.memberId})) = ${needle}`))
         .orderBy(desc(schema.conversations.id));
       const convIds = new Set(convs.map((c) => c.id));
       const tickets = await db.select().from(schema.tickets)
         .where(convIds.size
-          ? or(eq(schema.tickets.contact, key),
+          ? or(sql`${contactKeySql(sql`${schema.tickets.contact}`)} = ${contactNeedle}`,
             inArray(schema.tickets.conversationId, [...convIds]))
-          : eq(schema.tickets.contact, key))
+          : sql`${contactKeySql(sql`${schema.tickets.contact}`)} = ${contactNeedle}`)
         .orderBy(desc(schema.tickets.id));
       const ticketIds = new Set(tickets.map((t) => t.id));
       const ticketEventTotal = ticketIds.size
@@ -15193,8 +15415,11 @@ export const Actions = {
       };
 
       const memberSettings = await loadSettings(ctx);
-      const memberNames = Object.entries(memberSettings.memberLevels)
-        .filter(([, lv]) => lv > 0).map(([name]) => name);
+      /* v3.1.6：存量等级键同名异写法只计一位会员，会话按
+         lower(visitor_name) 匹配，异写法回访不再漏计会员对话。 */
+      const memberNames = [...new Set(Object.entries(memberSettings.memberLevels)
+        .filter(([, lv]) => lv > 0)
+        .map(([name]) => name.trim().toLowerCase()))];
       // 会员对话 = 带会员 ID 的对话（预聚合）+ 会员名单访客的无 ID 对话
       // （按访客名索引查事实表，避免与前者重复计数；名单通常很小）
       let memberNameConvs = 0;
@@ -15202,7 +15427,7 @@ export const Actions = {
         const row = db.all(sql`
           SELECT COUNT(*) AS c FROM stats_conv_facts
           WHERE is_demo = 0 AND has_member_id = 0
-            AND visitor_name IN (${sql.join(memberNames.map((n) => sql`${n}`), sql`, `)})
+            AND lower(trim(visitor_name)) IN (${sql.join(memberNames.map((n) => sql`${n}`), sql`, `)})
             ${ownOnly ? sql`AND assignee = ${authUser.agentName}` : sql``}
             ${rangeStartUtc == null ? sql`` : sql`AND bucket >= ${rangeStartUtc}`}`)[0];
         memberNameConvs = Number(row?.c ?? 0);
@@ -15217,7 +15442,8 @@ export const Actions = {
           level, name,
           count: level === 0
             ? Number(distinctRow?.c ?? 0) - memberNames.length
-            : Object.values(memberSettings.memberLevels).filter((lv) => lv === level).length,
+            : memberNames.filter((n) => memberLevelOf(
+              memberSettings.memberLevels, n) === level).length,
         })),
         memberConvs,
         memberConvRate: cur.total ? Math.round((memberConvs / cur.total) * 1000) / 10 : 0,
