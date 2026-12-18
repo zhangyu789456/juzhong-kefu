@@ -617,6 +617,13 @@ function phraseMatchesQuery(phrase: Phrase, query: string): boolean {
   return pinyinInitials(`${phrase.title}${phrase.category}`).includes(q)
     || pinyinInitials(phrase.body).includes(q);
 }
+/* v3.1.0：配置列表（宏/触发器/流程/技能组/抽检规则）服务端全量
+   返回，本地关键词匹配即可全量定位；trim+大小写不敏感同其它搜索。 */
+function configSearchHit(query: string, ...fields: (string | string[])[]): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  return fields.flat().some((f) => f.toLowerCase().includes(q));
+}
 function filterPhrases(items: Phrase[], scope: PhraseScopeFilter, query: string): Phrase[] {
   return filterPhrasesByScope(items, scope).filter((p) => phraseMatchesQuery(p, query));
 }
@@ -8546,6 +8553,9 @@ function AiFlows({ toast, invalidate }: { toast: (t: string) => void; invalidate
     onError: () => toast("删除引导流程失败"),
   });
   const items = q.data?.items ?? [];
+  const [flowSearch, setFlowSearch] = useState("");
+  const visibleFlows = items.filter((f) => configSearchHit(flowSearch,
+    f.name, f.triggerKeywords, f.steps.flatMap((s) => [s.title, s.body])));
   return (
     <section aria-label="AI 引导流程" className="mt-4 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
       <div className="flex flex-wrap items-center gap-2">
@@ -8594,11 +8604,18 @@ function AiFlows({ toast, invalidate }: { toast: (t: string) => void; invalidate
           </div>
         </form>
       )}
+      {items.length > 0 && (
+        <input type="search" maxLength={80} aria-label="搜索引导流程" className={inputCls}
+          placeholder="搜索流程名 / 触发关键词 / 步骤（全量匹配）"
+          value={flowSearch} onChange={(e) => setFlowSearch(e.target.value)} />
+      )}
       {q.isLoading
         ? <p className="text-sm text-[var(--dim)]">正在加载引导流程…</p>
         : items.length === 0
         ? <p className="text-sm text-[var(--dim)]">暂无引导流程。新增后，访客问到触发关键词时 AI 会按编号步骤回复。</p>
-        : items.map((f) => (
+        : visibleFlows.length === 0
+        ? <p className="text-sm text-[var(--dim)]">没有符合搜索的引导流程，换个关键词试试。</p>
+        : visibleFlows.map((f) => (
           <article key={f.id} className="rounded-xl border border-[var(--border)] p-3">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="font-medium">{f.name}</h3>
@@ -8805,11 +8822,6 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
           <button className={btnCls} onClick={() => { setEditing(null); setForm({ question: "", answer: "", category: "通用", enabled: true, aliases: "", imageUrl: "", imagePreviewUrl: "" }); setShowForm(true); }}>{t.kbAdd}</button>
         </span>
       </div>
-      {q.data?.truncated && (
-        <p role="status" className="mt-3 rounded-xl bg-amber-500/10 px-3 py-2 text-sm leading-relaxed text-amber-800 dark:text-amber-200">
-          知识库共 {q.data.total} 条，列表仅显示最近更新的 {q.data.limit} 条；上方搜索与分类只在已显示范围内。AI 检索不受此限，全部启用条目都参与匹配。
-        </p>
-      )}
       <KnowledgeLoop kbItems={q.data?.items ?? []} toast={toast} invalidate={invalidate} />
       <AiFlows toast={toast} invalidate={invalidate} />
       {showImport && (
@@ -10291,6 +10303,9 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
     : [...new Set((agentsQ.data?.items ?? []).map((x) => x.assignee).filter(Boolean))].sort();
   const rulesQ = useQuery({ queryKey: ["qaSampleRules"], queryFn: () => api.listQaSampleRules({}) });
   const rules = rulesQ.data?.rules ?? [];
+  const [ruleSearch, setRuleSearch] = useState("");
+  const visibleRules = rules.filter((r) => configSearchHit(ruleSearch,
+    r.name, r.agentName, r.tag, r.createdBy));
   const [ruleName, setRuleName] = useState("");
   const [ruleType, setRuleType] = useState<QaRule["type"]>("random");
   const [ruleRatio, setRuleRatio] = useState(10);
@@ -10457,14 +10472,18 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
           <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
             <h2 className="font-semibold">抽检规则</h2>
             <p className="mt-1 text-sm text-[var(--dim)]">只针对进行中会话（未关闭），命中会话进入质检队列；已在队列的不重复抽检。</p>
-            {rulesQ.data?.truncated && (
-              <p className="mt-1 text-xs text-amber-600">共 {rulesQ.data.total} 条抽检规则，仅显示前 {rulesQ.data.limit} 条，靠后的规则在此不可见（执行抽检不受此限）。</p>
+            {rules.length > 0 && (
+              <input type="search" maxLength={80} aria-label="搜索抽检规则" className={`${inputCls} mt-2`}
+                placeholder="搜索规则名 / 指定客服 / 标签（全量匹配）"
+                value={ruleSearch} onChange={(e) => setRuleSearch(e.target.value)} />
             )}
             {rules.length === 0 ? (
               <p className="mt-3 text-sm text-[var(--dim)]">暂无抽检规则。先建一条规则，例如随机抽检 10%。</p>
+            ) : visibleRules.length === 0 ? (
+              <p className="mt-3 text-sm text-[var(--dim)]">没有符合搜索的抽检规则，换个关键词试试。</p>
             ) : (
               <ul className="mt-3 space-y-2">
-                {rules.map((r) => (
+                {visibleRules.map((r) => (
                   <li key={r.id} className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] px-3 py-2 text-sm">
                     <span className="font-medium">{r.name}</span>
                     <Pill tone="blue">{r.type === "random" ? `随机 ${r.ratio}%` : r.type === "agent" ? `指定客服 ${r.agentName}` : `指定标签 ${r.tag}`}</Pill>
@@ -12651,6 +12670,9 @@ function MacroSettings({ settings, toast, invalidate }: {
 }) {
   const q = useQuery({ queryKey: ["macros"], queryFn: () => api.listMacros({}) });
   const items = q.data?.items ?? [];
+  const [macroSearch, setMacroSearch] = useState("");
+  const visibleMacros = items.filter((m) => configSearchHit(macroSearch,
+    m.name, m.replyBody, m.addTags, m.assignee));
   const [editingId, setEditingId] = useState<number | null>(null);
   const [form, setForm] = useState({ name: "", replyBody: "", addTags: "", assignee: "", setStatus: "" });
   const resetForm = () => {
@@ -12673,11 +12695,6 @@ function MacroSettings({ settings, toast, invalidate }: {
   return (
     <div className="space-y-3">
       <p className="text-sm text-[var(--dim)]">宏是「一键多步操作」：执行时依次发送回复、追加标签、指派客服、改状态，留空的步骤不执行。仅管理员可维护，全员可在工作台执行。</p>
-      {q.data?.truncated && (
-        <p role="status" className="mt-3 rounded-xl bg-amber-500/10 px-3 py-2 text-sm leading-relaxed text-amber-800 dark:text-amber-200">
-          宏共 {q.data.total} 个，列表仅显示前 {q.data.limit} 个，靠后的宏在此不可见、也不能在工作台执行，请删掉不用的宏后刷新。
-        </p>
-      )}
       <form className="space-y-3 rounded-xl bg-[var(--surface2)] p-3"
         onSubmit={(e) => { e.preventDefault(); if (!form.name.trim()) { toast("请填写宏名称"); return; } save.mutate(); }}>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -12719,15 +12736,24 @@ function MacroSettings({ settings, toast, invalidate }: {
           </button>
         </div>
       </form>
+      {items.length > 0 && (
+        <input type="search" maxLength={80} aria-label="搜索宏" className={inputCls}
+          placeholder="搜索宏名 / 回复内容 / 标签 / 指派客服（全量匹配）"
+          value={macroSearch} onChange={(e) => setMacroSearch(e.target.value)} />
+      )}
       {q.isLoading ? (
         <p className="py-4 text-center text-sm text-[var(--dim)]">正在加载宏…</p>
       ) : items.length === 0 ? (
         <p className="rounded-xl border border-dashed border-[var(--border)] px-4 py-6 text-center text-sm text-[var(--dim)]">
           暂无宏。在上方新建第一个宏，工作台会话操作区会出现「宏」下拉一键执行。
         </p>
+      ) : visibleMacros.length === 0 ? (
+        <p className="rounded-xl border border-dashed border-[var(--border)] px-4 py-6 text-center text-sm text-[var(--dim)]">
+          没有符合搜索的宏，换个关键词试试。
+        </p>
       ) : (
         <ul className="space-y-1.5">
-          {items.map((m) => (
+          {visibleMacros.map((m) => (
             <li key={m.id} className="flex flex-wrap items-center gap-2 rounded-lg bg-[var(--surface2)] px-3 py-2 text-sm">
               <span className="font-medium">{m.name}</span>
               {m.replyBody && <span className="min-w-0 max-w-full truncate text-[var(--dim)] max-sm:basis-full">回复：{m.replyBody}</span>}
@@ -12822,6 +12848,11 @@ function TriggerSettings({ settings, isAdmin, toast, invalidate }: {
   const rulesQ = useQuery({ queryKey: ["triggerRules"], queryFn: () => api.listTriggerRules({}) });
   const groupsQ = useQuery({ queryKey: ["skillGroups"], queryFn: () => api.listSkillGroups({}) });
   const rules = rulesQ.data?.items ?? [];
+  const [ruleSearch, setRuleSearch] = useState("");
+  /* 保留原始下标：上移/下移禁用判定按全量顺序，不受搜索影响 */
+  const visibleRules = rules.map((r, idx) => ({ r, idx })).filter(({ r }) =>
+    configSearchHit(ruleSearch, r.name,
+      r.conditions.map(triggerCondLabel), r.actions.map(triggerActionLabel)));
   const groups = groupsQ.data?.items ?? [];
   const [editingId, setEditingId] = useState<number | null>(null);
   const [form, setForm] = useState<{
@@ -13148,15 +13179,24 @@ function TriggerSettings({ settings, isAdmin, toast, invalidate }: {
       ) : (
         <p className="text-sm text-[var(--dim)]">触发器规则仅管理员可维护，普通客服可查看规则与执行日志。</p>
       )}
+      {rules.length > 0 && (
+        <input type="search" maxLength={80} aria-label="搜索触发器规则" className={inputCls}
+          placeholder="搜索规则名 / 条件 / 动作（全量匹配，执行顺序不变）"
+          value={ruleSearch} onChange={(e) => setRuleSearch(e.target.value)} />
+      )}
       {rulesQ.isLoading ? (
         <p className="py-4 text-center text-sm text-[var(--dim)]">正在加载触发器规则…</p>
       ) : rules.length === 0 ? (
         <p className="rounded-xl border border-dashed border-[var(--border)] px-4 py-6 text-center text-sm text-[var(--dim)]">
           暂无触发器规则。{isAdmin ? "在上方新建第一条规则，例如：访客消息含「退款」时自动回复并打标签。" : ""}
         </p>
+      ) : visibleRules.length === 0 ? (
+        <p className="rounded-xl border border-dashed border-[var(--border)] px-4 py-6 text-center text-sm text-[var(--dim)]">
+          没有符合搜索的触发器规则，换个关键词试试。
+        </p>
       ) : (
         <ul className="space-y-1.5">
-          {rules.map((r, idx) => (
+          {visibleRules.map(({ r, idx }) => (
             <li key={r.id} className="space-y-1 rounded-lg bg-[var(--surface2)] px-3 py-2 text-sm">
               <span className="flex flex-wrap items-center gap-2">
                 <span className="font-medium">{r.name}</span>
@@ -13251,6 +13291,9 @@ function SkillGroupSettings({ settings, toast, invalidate }: {
 }) {
   const q = useQuery({ queryKey: ["skillGroups"], queryFn: () => api.listSkillGroups({}) });
   const items = q.data?.items ?? [];
+  const [groupSearch, setGroupSearch] = useState("");
+  const visibleGroups = items.filter((g) => configSearchHit(groupSearch,
+    g.name, g.questionTypes, g.description, g.members));
   const [editingId, setEditingId] = useState<number | null>(null);
   const [form, setForm] = useState({ name: "", questionTypes: "", description: "" });
   const [memberPick, setMemberPick] = useState<Record<number, string>>({});
@@ -13308,15 +13351,24 @@ function SkillGroupSettings({ settings, toast, invalidate }: {
           </button>
         </div>
       </form>
+      {items.length > 0 && (
+        <input type="search" maxLength={80} aria-label="搜索技能组" className={inputCls}
+          placeholder="搜索组名 / 问题类型 / 说明 / 成员（全量匹配）"
+          value={groupSearch} onChange={(e) => setGroupSearch(e.target.value)} />
+      )}
       {q.isLoading ? (
         <p className="py-4 text-center text-sm text-[var(--dim)]">正在加载技能组…</p>
       ) : items.length === 0 ? (
         <p className="rounded-xl border border-dashed border-[var(--border)] px-4 py-6 text-center text-sm text-[var(--dim)]">
           暂无技能组。在上方新建第一个组（如售前组、售后组），再把客服加入组内，转接时即可按组选人。
         </p>
+      ) : visibleGroups.length === 0 ? (
+        <p className="rounded-xl border border-dashed border-[var(--border)] px-4 py-6 text-center text-sm text-[var(--dim)]">
+          没有符合搜索的技能组，换个关键词试试。
+        </p>
       ) : (
         <ul className="space-y-2">
-          {items.map((g) => {
+          {visibleGroups.map((g) => {
             const candidates = settings.agents.filter((a) => !g.members.includes(a.name));
             const pick = memberPick[g.id] ?? "";
             return (
@@ -14720,11 +14772,6 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
       <section id="settings-phrases" aria-label="快捷话术管理" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
         {groupHeader("phrases", "快捷话术", false)}
         <p className="text-xs text-[var(--dim)]">团队话术全员可见，个人话术仅你（{currentUser.agentName}）可见；话术添加/编辑即时保存，不用点分组保存。</p>
-        {phrasesQ.data?.truncated && (
-          <p role="status" className="rounded-xl bg-amber-500/10 px-3 py-2 text-sm leading-relaxed text-amber-800 dark:text-amber-200">
-            可见话术共 {phrasesQ.data.total} 条，列表仅显示团队/个人各最新 300 条；搜索只在已显示范围内，更早的话术请删掉不用的后刷新查看。
-          </p>
-        )}
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-[130px_100px_170px_1fr_auto]">
           <input {...FIELDS.savePhrase.title} aria-label="话术标题" className={inputCls} placeholder="标题" value={phraseForm.title} onChange={(e) => setPhraseForm({ ...phraseForm, title: e.target.value })} />
           <input {...FIELDS.savePhrase.category} aria-label="话术分类" className={inputCls} placeholder="分类" value={phraseForm.category} onChange={(e) => setPhraseForm({ ...phraseForm, category: e.target.value })} />

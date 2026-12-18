@@ -4777,6 +4777,13 @@ function assertCanAccept(s: Settings) {
 const CURRENT_VERSION_DATE = "2026-12-18";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
   {
+    version: "3.1.0", date: "2026-12-18",
+    notes: [
+      "知识库/未匹配问题/FAQ 候选/成员操作记录/敏感词命中日志搜索改大小写不敏感，搜大写英文不再误报无结果；客户文本字段筛选同口径",
+      "宏/触发器规则/AI 引导流程/技能组/质检抽检规则列表加关键词搜索（全量列表本地匹配），配置再多也能定位编辑/停用/删除；清理已去截断列表的过期截断提示",
+    ],
+  },
+  {
     version: "3.0.9", date: "2026-12-18",
     notes: [
       "售后单与资金账本加关键词搜索（服务端全量匹配，可按订单号/商品/凭证号/渠道交易号核账），账本导出与列表同口径，靠后已完成记录可定位",
@@ -7446,10 +7453,13 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       /* v3.0.3：关键词搜索下推 SQL（操作人/对象/动作/详情）——此前
          只回最近 100 条，更早成员操作记录无从定位核查。 */
-      const cond = args.search ? sql`(instr(${schema.accountEvents.actor}, ${args.search}) > 0
-        OR instr(${schema.accountEvents.target}, ${args.search}) > 0
-        OR instr(${schema.accountEvents.action}, ${args.search}) > 0
-        OR instr(${schema.accountEvents.detail}, ${args.search}) > 0)` : undefined;
+      /* v3.1.0：lower+小写针——此前 instr 大小写敏感，搜大写
+         英文操作人/动作查不到（与其它搜索口径不一致）。 */
+      const needle = args.search.toLowerCase();
+      const cond = needle ? sql`(instr(lower(${schema.accountEvents.actor}), ${needle}) > 0
+        OR instr(lower(${schema.accountEvents.target}), ${needle}) > 0
+        OR instr(lower(${schema.accountEvents.action}), ${needle}) > 0
+        OR instr(lower(${schema.accountEvents.detail}), ${needle}) > 0)` : undefined;
       const total = Number((await db.select({ n: sql<number>`count(*)` })
         .from(schema.accountEvents).where(cond))[0]?.n ?? 0);
       const rows = await db.select().from(schema.accountEvents).where(cond)
@@ -10694,7 +10704,9 @@ export const Actions = {
             ? normalizeFieldValue(def, args.fieldValue) : args.fieldValue;
           items = items.filter((it) => {
             const v = it.fieldValues[String(args.fieldId)] ?? "";
-            return def.type === "text" ? v.includes(want) : v === want;
+            /* v3.1.0：文本字段筛选大小写不敏感（同关键词搜索口径） */
+            return def.type === "text"
+              ? v.toLowerCase().includes(want.toLowerCase()) : v === want;
           });
         }
       }
@@ -11982,10 +11994,11 @@ export const Actions = {
          口径兼容（全量返回，v3.0.0 去截断不变）。 */
       const conds = [
         ...(args.category ? [eq(schema.knowledge.category, args.category)] : []),
-        ...(args.search ? [sql`(instr(${schema.knowledge.question}, ${args.search}) > 0
-          OR instr(${schema.knowledge.answer}, ${args.search}) > 0
-          OR instr(${schema.knowledge.category}, ${args.search}) > 0
-          OR instr(${schema.knowledge.aliases}, ${args.search}) > 0)`] : []),
+        /* v3.1.0：lower+小写针，英文问答搜大写不再漏检 */
+        ...(args.search ? [sql`(instr(lower(${schema.knowledge.question}), ${args.search.toLowerCase()}) > 0
+          OR instr(lower(${schema.knowledge.answer}), ${args.search.toLowerCase()}) > 0
+          OR instr(lower(${schema.knowledge.category}), ${args.search.toLowerCase()}) > 0
+          OR instr(lower(${schema.knowledge.aliases}), ${args.search.toLowerCase()}) > 0)`] : []),
       ];
       const rows = await db.select().from(schema.knowledge)
         .where(conds.length ? and(...conds) : undefined)
@@ -12403,8 +12416,9 @@ export const Actions = {
       const conds = [
         ...(args.status === "all" ? []
           : [eq(schema.unmatchedQuestions.status, args.status)]),
+        /* v3.1.0：lower+小写针，英文未匹配问题搜大写不再漏检 */
         ...(args.search
-          ? [sql`instr(${schema.unmatchedQuestions.question}, ${args.search}) > 0`]
+          ? [sql`instr(lower(${schema.unmatchedQuestions.question}), ${args.search.toLowerCase()}) > 0`]
           : []),
       ];
       const total = Number((await db.select({ n: sql<number>`count(*)` })
@@ -12740,9 +12754,10 @@ export const Actions = {
       const conds = [
         ...(args.status === "all" ? []
           : [eq(schema.faqCandidates.status, args.status)]),
-        ...(args.search ? [sql`(instr(${schema.faqCandidates.question}, ${args.search}) > 0
-          OR instr(${schema.faqCandidates.answer}, ${args.search}) > 0
-          OR instr(${schema.faqCandidates.category}, ${args.search}) > 0)`] : []),
+        /* v3.1.0：lower+小写针，英文候选搜大写不再漏检 */
+        ...(args.search ? [sql`(instr(lower(${schema.faqCandidates.question}), ${args.search.toLowerCase()}) > 0
+          OR instr(lower(${schema.faqCandidates.answer}), ${args.search.toLowerCase()}) > 0
+          OR instr(lower(${schema.faqCandidates.category}), ${args.search.toLowerCase()}) > 0)`] : []),
       ];
       const cond = conds.length ? and(...conds) : undefined;
       const total = Number((await db.select({ n: sql<number>`count(*)` })
@@ -14372,8 +14387,9 @@ export const Actions = {
           ? [eq(schema.sensitiveLogs.conversationId, args.conversationId)] : []),
         /* v3.0.3：关键词搜索（命中词/操作人）下推 SQL，配合质检中心
            命中日志界面——此前接口无前端入口、超 500 条靠后日志查不到。 */
-        ...(args.search ? [sql`(instr(${schema.sensitiveLogs.word}, ${args.search}) > 0
-          OR instr(${schema.sensitiveLogs.operator}, ${args.search}) > 0)`] : []),
+        /* v3.1.0：lower+小写针，英文命中词/操作人搜大写不再漏检 */
+        ...(args.search ? [sql`(instr(lower(${schema.sensitiveLogs.word}), ${args.search.toLowerCase()}) > 0
+          OR instr(lower(${schema.sensitiveLogs.operator}), ${args.search.toLowerCase()}) > 0)`] : []),
         ...(fromMs != null
           ? [sql`${schema.sensitiveLogs.createdAt} >= ${fromMs}`] : []),
         ...(toMs != null
