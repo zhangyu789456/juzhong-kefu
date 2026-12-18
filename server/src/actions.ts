@@ -4777,6 +4777,22 @@ function assertCanAccept(s: Settings) {
 const CURRENT_VERSION_DATE = "2026-12-18";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
   {
+    version: "3.1.2", date: "2026-12-18",
+    notes: [
+      "日期筛选纯日期按本地日界解析：质检报表/对话导出/售后账本等选结束日含全天、开始日自本地零点起，不再漏掉结束日当天数据",
+      "工作台对话搜索补接待客服/技能组/来源页面（与导出关键词同口径），搜客服名可定位其会话",
+      "触发器客户标签条件改大小写不敏感，规则填 vip 也能命中 VIP 标签会话",
+    ],
+  },
+  {
+    version: "3.1.1", date: "2026-12-18",
+    notes: [
+      "对话导出渠道「微信」涵盖公众号/小程序（与工作台列表筛选同口径），关键词补渠道/接待客服并大小写不敏感；导出表单接通接待客服筛选（服务端已有、界面此前未传）",
+      "触发器来源页面条件改大小写不敏感，规则填 /Pricing 也能命中 /pricing 来源，不再静默失效",
+      "会话占用一览与客户自定义字段定义列表加关键词搜索（全量列表本地匹配），占用多/字段多时可定位处理人、编辑或停用字段",
+    ],
+  },
+  {
     version: "3.1.0", date: "2026-12-18",
     notes: [
       "知识库/未匹配问题/FAQ 候选/成员操作记录/敏感词命中日志搜索改大小写不敏感，搜大写英文不再误报无结果；客户文本字段筛选同口径",
@@ -5939,9 +5955,20 @@ function refreshTransactionStatusTx(tx: AppTx, transactionId: number) {
       .where(eq(schema.transactions.id, transactionId)).run();
   }
 }
-/* 时间筛选入参（ISO 字符串）解析；非法值明确报错，不静默忽略 */
+/* 时间筛选入参解析；非法值明确报错，不静默忽略。
+   v3.1.2：纯日期（YYYY-MM-DD，界面 date 输入框口径）按本地日界
+   解析——结束日含全天、开始日自本地零点起。此前 Date.parse 纯
+   日期按 UTC 零点，质检报表/导出选结束日当天的数据整天被漏掉，
+   开始日还多算前一晚数小时。带时刻的 ISO 入参口径不变。 */
 function parseTimeFilter(value: string, label: string): number | null {
   if (!value) return null;
+  const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+  if (day) {
+    const d = new Date(Number(day[1]), Number(day[2]) - 1, Number(day[3]));
+    if (d.getFullYear() !== Number(day[1]) || d.getMonth() !== Number(day[2]) - 1
+      || d.getDate() !== Number(day[3])) throw new Error(`${label}时间格式不正确`);
+    return label === "结束" ? d.getTime() + 86400000 - 1 : d.getTime();
+  }
   const t = Date.parse(value);
   if (Number.isNaN(t)) throw new Error(`${label}时间格式不正确`);
   return t;
@@ -6219,8 +6246,10 @@ return c.keywords.some((k) => body.includes(k.toLowerCase()));
 case "channel":
 return (c.channels as string[]).includes(conv.channel);
 case "tag": {
-const tags = splitConvTags(conv.tags);
-return c.tags.some((t) => tags.includes(t));
+/* v3.1.2：标签条件大小写不敏感（与 keyword/source_page 同口径）
+   ——此前规则填 vip、会话标签 VIP 时永不命中，自动化静默失效。 */
+const tags = splitConvTags(conv.tags).map((t) => t.toLowerCase());
+return c.tags.some((t) => tags.includes(t.trim().toLowerCase()));
 }
 case "customer_type": {
 if (tctx.isFirstTime === undefined) tctx.isFirstTime = await isFirstTimeCustomer(ctx, conv);
@@ -6231,7 +6260,10 @@ return (tctx.waitMinutes?? 0) >= c.minutes;
 case "status":
 return (c.statuses as string[]).includes(conv.status);
 case "source_page":
-return conv.sourcePage.includes(c.contains);
+/* v3.1.1：来源页面条件大小写不敏感（与 keyword 条件同口径）——
+   此前 contains 大小写敏感，规则填 /Pricing、访客来源 /pricing
+   时永不命中，专业版触发器静默失效。 */
+return conv.sourcePage.toLowerCase().includes(c.contains.trim().toLowerCase());
 }
 }
 
@@ -8473,6 +8505,11 @@ export const Actions = {
         OR instr(lower(${cv.channel}), ${searchNeedle}) > 0
         OR instr(lower(${cv.tags}), ${searchNeedle}) > 0
         OR instr(lower(${cv.memberId}), ${searchNeedle}) > 0
+        /* v3.1.2：补接待客服/技能组/来源页面——此前工作台搜客服
+           名查不到其会话（导出关键词却能搜到，口径不一致）。 */
+        OR instr(lower(${cv.assignee}), ${searchNeedle}) > 0
+        OR instr(lower(${cv.routingGroup}), ${searchNeedle}) > 0
+        OR instr(lower(${cv.sourcePage}), ${searchNeedle}) > 0
         OR EXISTS (SELECT 1 FROM messages WHERE conversation_id = ${cv.id}
           AND recalled_at IS NULL AND instr(lower(body), ${searchNeedle}) > 0))`;
       const demoCond = args.includeDemo ? null : eq(cv.isDemo, 0);
@@ -8524,7 +8561,8 @@ export const Actions = {
         /* 全量模式已由 SQL searchCond 过滤（含消息正文），此处
            只判增量变更行，否则仅消息命中的会话会被二次滤掉。 */
         if (incremental && searchNeedle && !changedSearchHit?.has(r.id)
-          && ![r.visitorName, r.contact, r.channel, r.tags, r.memberId]
+          && ![r.visitorName, r.contact, r.channel, r.tags, r.memberId,
+            r.assignee, r.routingGroup, r.sourcePage]
             .some((f) => f.toLowerCase().includes(searchNeedle))) return false;
         return true;
       };
@@ -12848,7 +12886,7 @@ export const Actions = {
 
 
   exportConversationsCsv: defineAction({
-    description: "管理员按条件导出对话 CSV（状态/渠道/标签/接待客服/关键词/创建时间范围/重点字段有无，默认不含演示对话；筛选下推 SQL，上限 5000 条，超出 truncated=true 明示）",
+    description: "管理员按条件导出对话 CSV（状态/渠道/标签/接待客服/关键词/创建时间范围/重点字段有无，默认不含演示对话；渠道「微信」涵盖公众号/小程序，关键词大小写不敏感匹配访客/联系方式/会员标识/标签/渠道/接待客服；筛选下推 SQL，上限 5000 条，超出 truncated=true 明示）",
     request: z.object({
       sessionToken: sessionTokenField,
       status: statusEnum.optional(),
@@ -12898,7 +12936,10 @@ export const Actions = {
         : args.keyField
           ? sql`AND ${fieldExists(args.keyField)}`
           : sql``;
-      const like = (v: string) => `%${v.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+      /* v3.1.1：导出渠道「微信」涵盖公众号/小程序（与工作台列表
+         筛选同口径，此前导出只能选单个公众号/小程序、存量微信
+         渠道会话无从按渠道导出）；关键词改 lower+instr 并补
+         渠道/接待客服，与列表搜索口径一致。 */
       const LIMIT = 5000;
       const rows = rawDb(ctx).all(sql`
         SELECT id, visitor_name, contact, member_id, channel, status, assignee,
@@ -12908,13 +12949,17 @@ export const Actions = {
         FROM conversations WHERE 1 = 1
         ${args.includeDemo ? sql`` : sql`AND is_demo <> 1`}
         ${args.status ? sql`AND status = ${args.status}` : sql``}
-        ${args.channel ? sql`AND channel = ${args.channel}` : sql``}
+        ${args.channel === "微信"
+          ? sql`AND channel IN ('微信', '公众号', '小程序')`
+          : args.channel ? sql`AND channel = ${args.channel}` : sql``}
         ${args.assignee ? sql`AND assignee = ${args.assignee}` : sql``}
         ${args.tag ? sql`AND instr(',' || replace(replace(replace(replace(replace(tags, '，', ','), '、', ','), ' ', ''), char(9), ','), char(10), ',') || ',', ${`,${args.tag.replace(/\s+/g, "")},`}) > 0` : sql``}
-        ${args.keyword ? sql`AND (visitor_name LIKE ${like(args.keyword)} ESCAPE '\\'
-          OR contact LIKE ${like(args.keyword)} ESCAPE '\\'
-          OR member_id LIKE ${like(args.keyword)} ESCAPE '\\'
-          OR tags LIKE ${like(args.keyword)} ESCAPE '\\')` : sql``}
+        ${args.keyword ? sql`AND (instr(lower(visitor_name), ${args.keyword.toLowerCase()}) > 0
+          OR instr(lower(contact), ${args.keyword.toLowerCase()}) > 0
+          OR instr(lower(member_id), ${args.keyword.toLowerCase()}) > 0
+          OR instr(lower(tags), ${args.keyword.toLowerCase()}) > 0
+          OR instr(lower(channel), ${args.keyword.toLowerCase()}) > 0
+          OR instr(lower(assignee), ${args.keyword.toLowerCase()}) > 0)` : sql``}
         ${fromMs != null ? sql`AND created_at >= ${fromMs}` : sql``}
         ${toMs != null ? sql`AND created_at <= ${toMs}` : sql``}
         ${keyFieldCond}

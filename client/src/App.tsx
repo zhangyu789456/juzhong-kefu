@@ -4468,7 +4468,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const [batchResult, setBatchResult] = useState("");
   // 按条件导出（v2.8.4，管理员）：状态/渠道/标签/关键词/日期/重点字段
   const [exportForm, setExportForm] = useState({
-    status: "", channel: "", tag: "", keyword: "", from: "", to: "", keyField: "",
+    status: "", channel: "", tag: "", keyword: "", from: "", to: "", keyField: "", assignee: "",
   });
   const [quote, setQuote] = useState<QuoteTarget | null>(null);
   useEffect(() => { setQuote(null); }, [selected]);
@@ -4865,6 +4865,9 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
         ? exportForm.status as "bot" | "waiting" | "active" | "closed" | "snoozed"
         : undefined,
       channel: exportForm.channel, tag: exportForm.tag.trim(),
+      /* v3.1.1：接通服务端已有 assignee 筛选——此前导出表单
+         无接待客服项，管理员无法只导出某位客服的对话。 */
+      assignee: exportForm.assignee,
       keyword: exportForm.keyword.trim(),
       keyField: exportForm.keyField as "" | "phone" | "email" | "orderNo" | "any",
       from: exportForm.from, to: exportForm.to ? `${exportForm.to}T23:59:59` : "",
@@ -4961,7 +4964,8 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const keyword = search.trim().toLowerCase();
   const searchedVisible = visibleConversations.filter((c) =>
     channelMatches(channelFilter, c.channel) &&
-    (!keyword || [c.visitorName, c.lastMessage, c.searchText, c.tags, c.contact, c.channel]
+    (!keyword || [c.visitorName, c.lastMessage, c.searchText, c.tags, c.contact, c.channel,
+      c.assignee, c.routingGroup, c.sourcePage]
       .some((field) => field.toLowerCase().includes(keyword))));
   // 分桶列表行来自服务端 bucket+tag 筛选，再叠加演示开关/渠道/关键词（与桶计数同口径）；
   // 分桶数据未返回时先用全量列表按同一规则兜底，避免列表闪空
@@ -4977,7 +4981,8 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
     (showDemo || !c.isDemo) && channelMatches(channelFilter, c.channel) &&
     (!awaitingOnly || c.awaitingReply) &&
     (!tagFilter || splitTags(c.tags).includes(tagFilter)) &&
-    (!keyword || [c.visitorName, c.lastMessage, c.searchText, c.tags, c.contact, c.channel]
+    (!keyword || [c.visitorName, c.lastMessage, c.searchText, c.tags, c.contact, c.channel,
+      c.assignee, c.routingGroup, c.sourcePage]
       .some((field) => field.toLowerCase().includes(keyword))));
   if (convSort === "waiting_longest") {
     filtered.sort((a, b) => (Number(b.pinned) - Number(a.pinned))
@@ -5586,10 +5591,17 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                     onChange={(e) => setExportForm({ ...exportForm, channel: e.target.value })}>
                     <option value="">全部渠道</option>
                     <option value="网站">网站</option>
+                    <option value="微信">微信（公众号/小程序）</option>
                     <option value="公众号">公众号</option>
                     <option value="小程序">小程序</option>
                     <option value="APP">APP</option>
                     <option value="对话链接">对话链接</option>
+                  </select>
+                  <select aria-label="导出接待客服" className={`${inputCls} !py-1.5 text-xs`}
+                    value={exportForm.assignee}
+                    onChange={(e) => setExportForm({ ...exportForm, assignee: e.target.value })}>
+                    <option value="">全部接待客服</option>
+                    {settings.agents.map((a) => <option key={a.name} value={a.name}>{a.name}</option>)}
                   </select>
                   <input aria-label="导出标签" className={`${inputCls} !py-1.5 text-xs`} placeholder="标签（精确）"
                     value={exportForm.tag}
@@ -5604,7 +5616,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                     <option value="orderNo">有订单号</option>
                   </select>
                   <input aria-label="导出关键词" className={`${inputCls} col-span-2 !py-1.5 text-xs`}
-                    placeholder="关键词（访客/联系方式/会员标识/标签）"
+                    placeholder="关键词（访客/联系方式/会员标识/标签/渠道/接待客服）"
                     value={exportForm.keyword}
                     onChange={(e) => setExportForm({ ...exportForm, keyword: e.target.value })} />
                   <label className="text-[11px] text-[var(--dim)]">创建起
@@ -6736,6 +6748,7 @@ function CustomerFieldSettings({ settings, currentUser, toast, invalidate }: {
   const [form, setForm] = useState<{ id?: number; name: string; type: "text" | "select" | "number"; optionsText: string; enabled: boolean }>(
     { name: "", type: "text", optionsText: "", enabled: true });
   const [confirmDelete, setConfirmDelete] = useState<CustomerFieldDef | null>(null);
+  const [defSearch, setDefSearch] = useState("");
   const save = useMutation({
     mutationFn: () => api.saveCustomerFieldDef({
       id: form.id, name: form.name.trim(), type: form.type,
@@ -6760,7 +6773,11 @@ function CustomerFieldSettings({ settings, currentUser, toast, invalidate }: {
   if (!isAdmin) return <p className="text-sm text-[var(--dim)]">客户自定义字段仅管理员可维护，普通客服可在工作台客户档案里填写。</p>;
   if (q.isLoading) return <SkeletonRows rows={3} label="正在加载字段定义…" />;
   if (q.isError) return <ErrorState text="字段定义加载失败，请检查网络后重试。" onRetry={() => void q.refetch()} />;
-  const items = q.data?.items ?? [];
+  const allItems = q.data?.items ?? [];
+  /* v3.1.1：字段定义全量返回、本地搜索——此前字段一多靠后
+     字段难定位编辑/停用/删除。 */
+  const items = allItems.filter((d) => configSearchHit(defSearch,
+    d.name, FIELD_TYPE_LABEL[d.type], d.options));
   const locked = !pro;
   return (
     <div className="space-y-3">
@@ -6770,8 +6787,15 @@ function CustomerFieldSettings({ settings, currentUser, toast, invalidate }: {
           ? "当前档位未包含此功能（专业版），以下为只读展示，升级后可维护。"
           : "停用字段后不再展示填写，存量值保留；删除会同时删除全部填写值。"}
       </p>
+      {allItems.length > 0 && (
+        <input type="search" maxLength={80} aria-label="搜索客户字段" className={inputCls}
+          placeholder="搜索字段名 / 类型 / 单选选项（全量匹配）"
+          value={defSearch} onChange={(e) => setDefSearch(e.target.value)} />
+      )}
       {items.length === 0
-        ? <Empty text="还没有自定义字段。在下方添加第一个字段，如「公司」文本、「客户等级」单选、「年采购额」数字。" />
+        ? <Empty text={defSearch.trim() && allItems.length > 0
+            ? "没有符合搜索的客户字段，换个关键词试试。"
+            : "还没有自定义字段。在下方添加第一个字段，如「公司」文本、「客户等级」单选、「年采购额」数字。"} />
         : (
           <ul className="divide-y divide-[var(--border)]">
             {items.map((d) => (
@@ -13431,7 +13455,12 @@ function OccupancyOverview() {
     queryKey: ["occupancy"], queryFn: () => api.listOccupancy({}),
     refetchInterval: 10000,
   });
-  const items = q.data?.items ?? [];
+  /* v3.1.1：占用一览全量返回、本地关键词搜索——此前占用一多
+     只能肉眼逐条找某位客服/访客的占用。 */
+  const [occSearch, setOccSearch] = useState("");
+  const allItems = q.data?.items ?? [];
+  const items = allItems.filter((it) => configSearchHit(occSearch,
+    it.visitorName, it.assignee, it.channel, String(it.conversationId)));
   return (
     <div className="rounded-xl border border-[var(--border)] p-3">
       <div className="flex flex-wrap items-center gap-2">
@@ -13439,12 +13468,18 @@ function OccupancyOverview() {
         {q.data && <span className="text-xs text-[var(--dim)]">占用超时 {q.data.timeoutMinutes} 分钟 · 离线或超时无操作自动释放回等待队列</span>}
         <button className={`${ghostCls} ml-auto !px-2 !py-1 text-xs`} disabled={q.isFetching} onClick={() => void q.refetch()}>刷新</button>
       </div>
+      {allItems.length > 0 && (
+        <input type="search" maxLength={80} aria-label="搜索会话占用" className={`${inputCls} mt-2`}
+          placeholder="搜索访客 / 处理人 / 渠道 / 会话号（全量匹配）"
+          value={occSearch} onChange={(e) => setOccSearch(e.target.value)} />
+      )}
       {q.isLoading ? (
         <p className="mt-2 text-sm text-[var(--dim)]">正在加载占用情况…</p>
       ) : q.isError ? (
         <p className="mt-2 text-sm text-[var(--dim)]">占用情况加载失败，稍后重试。</p>
       ) : items.length === 0 ? (
-        <p className="mt-2 text-sm text-[var(--dim)]">当前没有进行中的会话占用。</p>
+        <p className="mt-2 text-sm text-[var(--dim)]">{occSearch.trim() && allItems.length > 0
+          ? "没有符合搜索的会话占用，换个关键词试试。" : "当前没有进行中的会话占用。"}</p>
       ) : (
         <ul className="mt-2 space-y-1.5">
           {items.map((it) => (
