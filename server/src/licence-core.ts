@@ -118,16 +118,28 @@ export function parseLicenceCode(
 /* 域名匹配：精确主机名，或 *.example.com 通配子域名（不含裸域本身）。
    本机/内网主机（localhost、127.*、192.168.*、10.*、172.16-31.*、*.local）
    视为试用环境，跳过域名校验，方便客户先在本机验货再绑正式域名。 */
+/* v3.2.0：授权域名全角/尾点写法与半角主机名同一身份——客户从
+   中文文档复制 ｋｅｆｕ．ｅｘａｍｐｌｅ．ｃｏｍ 或浏览器带 FQDN
+   尾点访问时，此前域名不符误判授权未生效。只折全角 ASCII 并去
+   单个尾点，www 与裸域仍是不同主机、不合并。 */
+function foldDomain(v: string): string {
+  /* v3.2.1：复制域名常带零宽/BOM/NBSP，与半角主机名同一身份。 */
+  return v.replace(/[\u00AD\u061C\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g, "")
+    .replace(/[\uFF01-\uFF5E]/g,
+      (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
+    .replace(/[\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]/g, " ")
+    .trim().toLowerCase().replace(/\.$/, "");
+}
 export function isLocalHost(host: string): boolean {
-  const h = host.toLowerCase().replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
+  const h = foldDomain(host).replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
   return h === "localhost" || h === "::1" || h.endsWith(".local")
     || /^127\./.test(h) || /^192\.168\./.test(h) || /^10\./.test(h)
     || /^172\.(1[6-9]|2\d|3[01])\./.test(h) || !h.includes(".");
 }
 export function domainMatches(licenceDomain: string, host: string): boolean {
-  const want = licenceDomain.trim().toLowerCase();
+  const want = foldDomain(licenceDomain);
   if (!want) return true;
-  const h = (host ?? "").trim().toLowerCase().replace(/:\d+$/, "");
+  const h = foldDomain(host ?? "").replace(/:\d+$/, "");
   if (!h || isLocalHost(h)) return true;
   if (want.startsWith("*.")) {
     const suffix = want.slice(1); // ".example.com"

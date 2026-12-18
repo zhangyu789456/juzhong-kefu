@@ -59,7 +59,11 @@ const months = Number(args.months ?? 12);
 if (!Number.isInteger(months) || months < 1 || months > 120) {
   console.error("--months 必须是 1-120 的整数"); process.exit(1);
 }
-const domain = (args.domain ?? "").trim().toLowerCase();
+const domain = (args.domain ?? "")
+  .replace(/[\u00AD\u061C\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g, "")
+  .replace(/[\uFF01-\uFF5E]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
+  .replace(/[\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]/g, " ")
+  .trim().toLowerCase().replace(/\.$/, "");
 if (domain && !/^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(domain)) {
   console.error(`--domain 格式不正确: ${domain}（只填主机名如 kefu.example.com 或 *.example.com，不要带 https://、端口、路径）`);
   process.exit(1);

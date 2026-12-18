@@ -42,6 +42,25 @@ import { api, IS_EMBED, type ApiResponse, storedSessionToken, saveSessionToken, 
 import type { Actions } from "../../server/src/actions";
 import { LanguageSwitch, LocaleContext, LOCALE_STORAGE_KEY, STRINGS, VISITOR_LOCALE_LABELS, VISITOR_LOCALES, VISITOR_STRINGS, VisitorLanguageSelect, normalizeLocale, normalizeVisitorLocale, pickLocalized, saveVisitorLocale, storedVisitorLocale, useLocale, type Locale, type VisitorLocale } from "./i18n";
 const FIELDS = actionFields<typeof Actions>();
+/* v3.2.0：全角折半角（与服务端 identityKey 同口径）——成员管理
+   手机号/邮箱校验、会员等级与标签兜底判定认全角写法。登录页未动。 */
+function foldFullWidth(v: string): string {
+  /* v3.2.1：与服务端同口径剥零宽/BOM 等不可见字符、Unicode 空白
+     归一空格（零宽连接/非连接符有正字法含义，不剥）。 */
+  return v.replace(/[\u00AD\u061C\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g, "")
+    .replace(/[\uFF01-\uFF5E]/g,
+      (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
+    .replace(/[\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]/g, " ");
+}
+function identityKey(v: string): string {
+  return foldFullWidth(v).trim().toLowerCase();
+}
+/* v3.2.2：日期筛选/统计「今日」一律按查看者（浏览器）时区，与
+   服务端 parseTimeFilter/stats 同口径；此前日期筛选按服务器时区，
+   云主机 UTC 时与界面日期差 8 小时。取不到时回退 Asia/Shanghai。 */
+function viewerTimeZone(): string {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai";
+}
 
 type Settings = ApiResponse<typeof api, "getSettings">["settings"];
 type Conv = ApiResponse<typeof api, "listConversations">["conversations"][number];
@@ -363,10 +382,10 @@ const MEMBER_BADGE_CLS = [
 /* v3.1.6：会员等级按访客名大小写不敏感读（与服务端同口径，
    存量等级键可能是任一写法，同名异写法取较高等级） */
 function memberLevelOf(settings: Settings, name: string): number {
-  const want = name.trim().toLowerCase();
+  const want = identityKey(name);
   let level = 0;
   for (const [k, v] of Object.entries(settings.memberLevels)) {
-    if (k.trim().toLowerCase() === want) level = Math.max(level, v);
+    if (identityKey(k) === want) level = Math.max(level, v);
   }
   return level;
 }
@@ -637,11 +656,71 @@ function configSearchHit(query: string, ...fields: (string | string[])[]): boole
 function filterPhrases(items: Phrase[], scope: PhraseScopeFilter, query: string): Phrase[] {
   return filterPhrasesByScope(items, scope).filter((p) => phraseMatchesQuery(p, query));
 }
-/* 话术批量导入解析（v2.8.4）：每行一条，支持「标题|分类|内容」
-   「标题|内容」与 CSV（标题,分类,内容 / 标题,分类,范围,内容，
-   与导出格式一致，范围列忽略、按导入时所选范围）；首行表头自动跳过。
-   内容里可含逗号时请用 | 分隔或 CSV 引号。 */
+/* 话术批量导入解析（v2.8.4，v3.2.3 往返一致性）：支持
+   「标题|分类|内容」「标题|内容」逐行格式与导出 CSV（标题,分类,
+   范围,内容 / 标题,分类,内容，范围列忽略、按导入时所选范围）。
+   带表头的 CSV 必须按 CSV 记录解析而非逐行拆——此前先按行拆再按
+   |/制表拆，导出的话术只要内容含换行就被拆成两条假话术、含 |
+   或制表符就错位截断，csvCell 防公式注入加的单引号前缀导回时
+   还留在标题/内容里（去重认不出、变成带撇号的重复话术），且
+   解析封顶 200 条静默丢弃其余（导出上限 2000 条）。现 CSV 模式
+   全文记录级解析（引号内换行/逗号/|/制表/双引号原样保留）、
+   还原防注入单引号，解析不再封顶，超 200 条由导入分批提交。 */
 function parsePhraseImport(text: string): { title: string; category: string; body: string }[] {
+  const src = text.replace(/^\uFEFF/, "");
+  /* 导出 CSV 的逆操作：csvCell 对以 = + - @（可带前导空白）或
+     制表/回车开头的单元格加单引号防公式注入，导回时剥掉这一枚，
+     否则同一话术导回变成带撇号的新话术、去重失效。仅 CSV 模式
+     还原，逐行手写格式里撇号是原文照留。 */
+  const unescapeCsvCell = (v: string): string =>
+    /^'(?='*[\s\uFEFF]*[=+\-@])/.test(v) || /^'(?='*[\t\r])/.test(v)
+      ? v.slice(1) : v;
+  const toItem = (cells: string[], fromCsv: boolean, joiner = ",") => {
+    let row = cells;
+    if (row.length >= 4
+      && ["团队话术", "个人话术"].includes((row[2] ?? "").trim())) {
+      row = [row[0] as string, row[1] as string, row.slice(3).join(",")];
+    }
+    const clean = (v: string) => (fromCsv ? unescapeCsvCell(v) : v).trim();
+    const title = clean(row[0] ?? "").slice(0, 80);
+    const body = clean(row.length >= 3
+      ? row.slice(2).join(joiner) : row[1] ?? "").slice(0, 2000);
+    const category = clean(row.length >= 3 ? row[1] ?? "" : "")
+      .slice(0, 40) || "通用";
+    return title && body ? { title, category, body } : null;
+  };
+  const out: { title: string; category: string; body: string }[] = [];
+  if (/^\s*(?:"标题"|标题|"title"|title)\s*,/i.test(src)) {
+    /* CSV 记录级解析：引号字段内的换行/逗号/|/制表都是内容，
+       双写引号还原为一枚；记录分隔只认引号外的 CRLF/LF/CR。 */
+    const records: string[][] = [];
+    let record: string[] = [], field = "", inQuote = false, quoted = false;
+    const endField = () => { record.push(field); field = ""; quoted = false; };
+    const endRecord = () => { endField(); records.push(record); record = []; };
+    for (let i = 0; i < src.length; i++) {
+      const ch = src[i] as string;
+      if (inQuote) {
+        if (ch === '"' && src[i + 1] === '"') { field += '"'; i++; }
+        else if (ch === '"') inQuote = false;
+        else field += ch;
+      } else if (ch === '"' && field === "" && !quoted) {
+        inQuote = true; quoted = true;
+      } else if (ch === ",") endField();
+      else if (ch === "\r" || ch === "\n") {
+        if (ch === "\r" && src[i + 1] === "\n") i++;
+        endRecord();
+      } else field += ch;
+    }
+    if (field !== "" || record.length) endRecord();
+    for (const cells of records) {
+      const head = (cells[0] ?? "").trim();
+      if (!cells.some((c) => c.trim())
+        || head === "标题" || head.toLowerCase() === "title") continue;
+      const item = toItem(cells, true);
+      if (item) out.push(item);
+    }
+    return out;
+  }
   const splitCsv = (line: string): string[] => {
     const cells: string[] = [];
     let cur = "", inQuote = false;
@@ -656,26 +735,18 @@ function parsePhraseImport(text: string): { title: string; category: string; bod
       else cur += ch;
     }
     cells.push(cur);
-    return cells.map((c) => c.trim());
+    return cells;
   };
-  const out: { title: string; category: string; body: string }[] = [];
-  for (const rawLine of text.split(/\r?\n/)) {
+  for (const rawLine of src.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
-    let cells = line.includes("|")
-      ? line.split("|").map((c) => c.trim())
-      : line.includes("\t")
-        ? line.split("\t").map((c) => c.trim())
-        : splitCsv(line);
-    if (cells[0] === "标题" || cells[0]?.toLowerCase() === "title") continue;
-    if (cells.length >= 4 && (cells[2] === "团队话术" || cells[2] === "个人话术")) {
-      cells = [cells[0] as string, cells[1] as string, cells.slice(3).join(",")];
-    }
-    const title = (cells[0] ?? "").slice(0, 80);
-    const body = (cells.length >= 3 ? cells.slice(2).join("|") : cells[1] ?? "").slice(0, 2000);
-    const category = (cells.length >= 3 ? cells[1] : "")?.slice(0, 40) || "通用";
-    if (title && body) out.push({ title, category, body });
-    if (out.length >= 200) break;
+    const joiner = line.includes("|") ? "|"
+      : line.includes("\t") ? "\t" : ",";
+    const cells = joiner === "," ? splitCsv(line) : line.split(joiner);
+    if ((cells[0] ?? "").trim() === "标题"
+      || (cells[0] ?? "").trim().toLowerCase() === "title") continue;
+    const item = toItem(cells, false, joiner);
+    if (item) out.push(item);
   }
   return out;
 }
@@ -2547,7 +2618,7 @@ function Mine({ settings, currentUser, go, toast, invalidate, notifications, set
   // 今日接待/待处理工单按服务端真实记录计算（演示数据不计入），口径见卡片小字
   const summaryQ = useQuery({
     queryKey: ["mySummary"],
-    queryFn: () => api.mySummary({ timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai" }),
+    queryFn: () => api.mySummary({ timeZone: viewerTimeZone() }),
     refetchInterval: 10000,
   });
   const todayCount = summaryQ.data?.todayHandled ?? 0;
@@ -2940,7 +3011,7 @@ function TransferCard({ transfer, myRole, busy, onClaim, onReturn, isAdmin, onCo
           {transfer.status === "awaiting_payment" && myRole === "agent" && isAdmin && onConfirmCollection && (
             <div className="mt-2 flex gap-2">
               <input aria-label="渠道收款交易号" className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-sm"
-                value={collectionRef} onChange={(e) => setCollectionRef(e.target.value)} placeholder="渠道收款交易号" />
+                value={collectionRef} onChange={(e) => setCollectionRef(e.target.value)} placeholder="渠道收款交易号（大小写/空格/全角半角/零宽不敏感）" />
               <button className={btnCls} disabled={busy || !collectionRef.trim()}
                 onClick={() => onConfirmCollection(transfer.id, collectionRef.trim())}>确认收款</button>
             </div>
@@ -4747,7 +4818,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   // 已暂停用对话列表真实计数（stats 无此项）；没有数据就是 0，不编造
   const overviewQ = useQuery({
     queryKey: ["stats", "all"],
-    queryFn: () => api.stats({ range: "all", timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai" }),
+    queryFn: () => api.stats({ range: "all", timeZone: viewerTimeZone() }),
     refetchInterval: 10000,
   });
   /* v1.9.0 全文检索：搜索框输入后防抖 350ms 查服务端 FTS 索引（跨全部
@@ -4880,7 +4951,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
       assignee: exportForm.assignee,
       keyword: exportForm.keyword.trim(),
       keyField: exportForm.keyField as "" | "phone" | "email" | "orderNo" | "any",
-      from: exportForm.from, to: exportForm.to ? `${exportForm.to}T23:59:59` : "",
+      from: exportForm.from, to: exportForm.to, timeZone: viewerTimeZone(),
     }),
     onSuccess: (r) => {
       downloadCsvFile(r.filename, r.csv);
@@ -4990,7 +5061,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const filtered = bucketQ.data ? [...bucketRows] : bucketRows.filter((c) =>
     (showDemo || !c.isDemo) && channelMatches(channelFilter, c.channel) &&
     (!awaitingOnly || c.awaitingReply) &&
-    (!tagFilter || splitTags(c.tags).some((t) => t.toLowerCase() === tagFilter.toLowerCase())) &&
+    (!tagFilter || splitTags(c.tags).some((t) => identityKey(t) === identityKey(tagFilter))) &&
     (!keyword || [c.visitorName, c.lastMessage, c.searchText, c.tags, c.contact, c.channel,
       c.assignee, c.routingGroup, c.sourcePage]
       .some((field) => field.toLowerCase().includes(keyword))));
@@ -5013,10 +5084,10 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
       /* v3.1.3：兜底计数与服务端同口径，VIP/vip 合并一枚 chips */
       const seen = new Set<string>();
       for (const tag of splitTags(c.tags)) {
-        const key = tag.toLowerCase();
+        const key = identityKey(tag);
         if (seen.has(key)) continue;
         seen.add(key);
-        const display = [...map.keys()].find((k) => k.toLowerCase() === key) ?? tag;
+        const display = [...map.keys()].find((k) => identityKey(k) === key) ?? tag;
         map.set(display, (map.get(display) ?? 0) + 1);
       }
       return map;
@@ -5648,6 +5719,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                       onChange={(e) => setExportForm({ ...exportForm, to: e.target.value })} />
                   </label>
                 </div>
+                <p className="text-[11px] text-[var(--dim)]">日期按你所在时区计算，结束日含全天。</p>
                 <button className={`${btnCls} w-full !py-1.5 text-xs`}
                   disabled={exportConversations.isPending}
                   onClick={() => exportConversations.mutate()}>
@@ -9534,7 +9606,7 @@ function Customers({ settings, open, toast, invalidate }: {
       <div className="pt-5">
         <h1 className="text-xl font-bold">{t.navCustomers}</h1>
         <p className="mt-1 text-sm text-[var(--dim)]">
-          按会员标识 / 联系方式聚合客户（手机号 +86 与分隔写法视为同一号码；都没有时按访客名，同名可能合并）。点「详情画像」看历史会话、工单、满意度与标签。
+          按会员标识 / 联系方式聚合客户（手机号 +86/分隔/全角半角/零宽写法视为同一号码，会员标识与访客名大小写/全角半角/零宽不敏感；都没有时按访客名，同名可能合并）。点「详情画像」看历史会话、工单、满意度与标签。
         </p>
       </div>
       <input type="search" maxLength={80} aria-label={t.custSearchAria} className={`${inputCls} mt-4`} placeholder="搜索姓名、联系方式、会员标识、标签或字段值"
@@ -9996,7 +10068,7 @@ function Stats({ currentUser }: { currentUser: CurrentUser }) {
   const [range, setRange] = useState<StatsRange>("7d");
   const q = useQuery({
     queryKey: ["stats", range],
-    queryFn: () => api.stats({ range, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai" }),
+    queryFn: () => api.stats({ range, timeZone: viewerTimeZone() }),
     refetchInterval: 10000,
     // 切换时间范围时保留上一档数据，只更新数字与趋势图，不整页闪烁重载
     placeholderData: keepPreviousData,
@@ -10420,12 +10492,12 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
   const [repTo, setRepTo] = useState("");
   const reportQ = useQuery({
     queryKey: ["qualityReport", repAgent, repGroup, repFrom, repTo],
-    queryFn: () => api.getQualityReport({ agent: repAgent, group: repGroup, from: repFrom, to: repTo }),
+    queryFn: () => api.getQualityReport({ agent: repAgent, group: repGroup, from: repFrom, to: repTo, timeZone: viewerTimeZone() }),
     refetchInterval: 10000,
   });
   const rep = reportQ.data;
   const exportCsv = useMutation({
-    mutationFn: () => api.exportQualityReportCsv({ agent: repAgent, group: repGroup, from: repFrom, to: repTo }),
+    mutationFn: () => api.exportQualityReportCsv({ agent: repAgent, group: repGroup, from: repFrom, to: repTo, timeZone: viewerTimeZone() }),
     onSuccess: (r) => {
       const blob = new Blob([r.csv], { type: "text/csv;charset=utf-8" });
       const url = URL.createObjectURL(blob);
@@ -10704,6 +10776,7 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
               <button className={ghostCls} onClick={() => void reportQ.refetch()}>刷新</button>
               <button className={btnCls} disabled={exportCsv.isPending || !rep || rep.overall.total === 0}
                 onClick={() => exportCsv.mutate()}>导出 CSV</button>
+              <span className="text-xs text-[var(--dim)]">日期按你所在时区计算，结束日含全天</span>
             </div>
             {reportQ.isLoading ? (
               <p className="py-8 text-center text-sm text-[var(--dim)]">正在加载报表…</p>
@@ -11118,7 +11191,7 @@ function Funds({ currentUser, toast, invalidate }: {
     : new Date(Date.now() - (summaryRange === "7d" ? 7 : 30) * 86400000).toISOString();
   const summaryQ = useQuery({
     queryKey: ["fundsSummary", summaryRange],
-    queryFn: () => api.getFundsSummary({ from: summaryFrom, to: "" }),
+    queryFn: () => api.getFundsSummary({ from: summaryFrom, to: "", timeZone: viewerTimeZone() }),
     refetchInterval: 10000,
   });
   const transactions = txQ.data?.items ?? [];
@@ -11422,7 +11495,7 @@ function Funds({ currentUser, toast, invalidate }: {
                   onChange={(e) => setTxForm({ ...txForm, productName: e.target.value })} placeholder="商品名称" /></Field>
                 <Field label="金额（元）"><input aria-label="订单金额" inputMode="decimal" className={inputCls} value={txForm.amount}
                   onChange={(e) => setTxForm({ ...txForm, amount: e.target.value })} placeholder="0.00" /></Field>
-                <Field label="订单号（选填，留空自动生成）"><input {...FIELDS.createTransaction.orderNo} aria-label="订单号" className={inputCls} value={txForm.orderNo}
+                <Field label="订单号（选填，留空自动生成；大小写/空格/全角半角/零宽不敏感防重）"><input {...FIELDS.createTransaction.orderNo} aria-label="订单号" className={inputCls} value={txForm.orderNo}
                   onChange={(e) => setTxForm({ ...txForm, orderNo: e.target.value })} placeholder="自动生成" /></Field>
               </div>
               {txError && <p className="mt-2 text-sm text-red-600" role="alert">{txError}</p>}
@@ -11591,7 +11664,7 @@ function Funds({ currentUser, toast, invalidate }: {
                               </span>
                               <span className="flex gap-2">
                                 <input {...FIELDS.confirmAfterSaleVoucher.voucherNo} aria-label={`售后单 ${item.id} 打款凭证号`} className={inputCls}
-                                  placeholder="已在渠道后台打款的凭证号"
+                                  placeholder="已在渠道后台打款的凭证号（大小写/空格/全角半角/零宽不敏感）"
                                   value={vouchers[item.id] ?? ""}
                                   onChange={(e) => setVouchers({ ...vouchers, [item.id]: e.target.value })} />
                                 <button className={`${ghostCls} shrink-0`}
@@ -11890,7 +11963,7 @@ function AiQuotaPanel({ toast, invalidate }: {
               ? `额度扣减中 · 余额 ${quota.balance} 条（累计发放 ${quota.totalGranted}、已用 ${quota.totalUsed}）${quota.exhausted ? " · 已用完，AI 已降级" : quota.lowBalance ? " · 余额不足请补充" : ""}`
               : `自备模型 · 不扣额度（累计模型调用 ${quota.totalUsed} 次，余额 ${quota.balance} 条未启用）`}
           </div>
-          <Field label="付款凭证号（防重复入账，可选）">
+          <Field label="付款凭证号（防重复入账，可选；大小写/空格/全角半角/零宽不敏感）">
             <input aria-label="付款凭证号" className={inputCls} maxLength={80}
               placeholder="如微信/支付宝交易号" value={paymentRef}
               onChange={(e) => setPaymentRef(e.target.value)} />
@@ -12011,7 +12084,7 @@ function AccountSecurity({ settings, currentUser, toast, invalidate }: {
     onError: (e) => setTwoFactorNotice(e instanceof Error && e.message ? e.message : "双重认证暂不可用"),
   });
   const submitEdit = () => {
-    if (op === "phone" && !/^(?:\+86|0086|86)?1[3-9]\d{9}$/.test(phoneValue.replace(/[\s\-().]/g, ""))) { setError("请输入正确的 11 位手机号"); return; }
+    if (op === "phone" && !/^(?:\+86|0086|86)?1[3-9]\d{9}$/.test(foldFullWidth(phoneValue).replace(/[\s\-().]/g, ""))) { setError("请输入正确的 11 位手机号"); return; }
     if (op === "email" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailValue.trim())) { setError("请输入正确的邮箱地址"); return; }
     if (op === "password") {
       if (newPassword.length < 8) { setError("新密码至少 8 位，请重新输入"); return; }
@@ -12238,7 +12311,7 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
     setModalError("");
     if (!modal) return;
     if (modal.kind === "add") {
-      if (!/^(?:\+86|0086|86)?1[3-9]\d{9}$/.test(form.account.replace(/[\s\-().]/g, "")) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.account.trim())) {
+      if (!/^(?:\+86|0086|86)?1[3-9]\d{9}$/.test(foldFullWidth(form.account).replace(/[\s\-().]/g, "")) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(foldFullWidth(form.account).trim())) {
         setModalError("登录账号请填手机号或邮箱"); return;
       }
       if (!form.name.trim()) { setModalError("请填写姓名"); return; }
@@ -14192,9 +14265,28 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "保存失败，请重试"),
   });
   const importPhrases = useMutation({
-    mutationFn: () => api.importPhrases({
-      scope: phraseImportScope, items: parsePhraseImport(phraseImportText),
-    }),
+    /* v3.2.3：服务端单批上限 200 条不变，前端自动分批顺序提交，
+       导出上限 2000 条的话术 CSV 可整份导回，不再解析封顶静默
+       丢弃 200 条之后的话术；半途失败明示已落库条数，整份重试
+       靠服务端标题+内容去重跳过已导入，不会重复建。 */
+    mutationFn: async () => {
+      const items = parsePhraseImport(phraseImportText);
+      let added = 0, skipped = 0;
+      for (let i = 0; i < items.length; i += 200) {
+        try {
+          const r = await api.importPhrases({
+            scope: phraseImportScope, items: items.slice(i, i + 200),
+          });
+          added += r.added; skipped += r.skipped;
+        } catch (e) {
+          const msg = e instanceof Error && e.message ? e.message : "导入失败";
+          throw new Error(added || skipped
+            ? `已处理 ${added + skipped} 条后失败：${msg}。可整份重试，已导入的会自动跳过`
+            : msg);
+        }
+      }
+      return { added, skipped };
+    },
     onSuccess: (r) => {
       toast(`话术导入完成：新增 ${r.added} 条${r.skipped ? `，重复跳过 ${r.skipped} 条` : ""}`);
       setPhraseImportText("");
@@ -14857,8 +14949,8 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
             批量导入话术 <span aria-hidden className="text-[11px] text-[var(--dim)]">▾</span>
           </summary>
           <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
-            每行一条：标题|分类|内容（也可省略分类写 标题|内容，或粘贴导出的 CSV）。
-            单批最多 200 条，与已有话术重复的自动跳过；团队话术仅管理员可导入。
+            每行一条：标题|分类|内容（也可省略分类写 标题|内容，或粘贴导出的 CSV，内容含换行/竖线也能原样导回）。
+            超过 200 条自动分批导入，与已有话术重复的自动跳过；团队话术仅管理员可导入。
           </p>
           <textarea aria-label="批量导入话术内容" rows={5}
             className={`${inputCls} mt-2 w-full resize-y`}
@@ -14879,7 +14971,15 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
                 onChange={(e) => {
                   const file = e.target.files?.[0];
                   if (!file) return;
-                  void file.text().then((text) => setPhraseImportText(text.slice(0, 200000)));
+                  /* v3.2.3：此前文件只取前 20 万字静默截断，导出
+                     2000 条话术的 CSV 选文件导回会丢后半份且无
+                     提示；上限放宽到覆盖整份导出（约 430 万字），
+                     超限明示拆分，不再截断冒充全量。 */
+                  if (file.size > 8 * 1024 * 1024) {
+                    toast("话术文件超过 8MB，请拆分后分次导入");
+                  } else {
+                    void file.text().then((text) => setPhraseImportText(text));
+                  }
                   e.target.value = "";
                 }} />
             </label>
