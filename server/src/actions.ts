@@ -334,9 +334,9 @@ const settingsSchema = z.object({
     presence: z.enum(["online", "busy", "offline"]).default("online"),
     enabled: z.boolean().default(true),
     capacity: z.number().int().min(1).max(50).default(5),
-  })).max(50),
+  })).max(500),
   // 坐席上限：启用的坐席数不得超过此数，超过新增/启用时明确提示坐席已满
-  seatLimit: z.number().int().min(1).max(50).default(5),
+  seatLimit: z.number().int().min(1).max(500).default(5),
   // 会员等级名称（普通/银卡/金卡/钻石卡，可改名）与客户会员等级（访客名 -> 0-3）
   memberLevelNames: z.array(z.string().trim().min(1).max(20)).length(4).default(["普通", "银卡", "金卡", "钻石卡"]),
   memberLevels: z.record(z.string().max(80), z.number().int().min(0).max(3)).default({}),
@@ -1471,7 +1471,7 @@ const onlineSeats = s.agents.filter((a) => a.enabled && a.presence!== "offline")
 if (!seat ||!seat.enabled || seat.presence!== "offline") {
 return { seatFull: false, onlineSeats, seatLimit: s.seatLimit};
 }
-if (onlineSeats >= s.seatLimit) return { seatFull: true, onlineSeats, seatLimit: s.seatLimit};
+if (!s.licence.seatsUnlimited && onlineSeats >= s.seatLimit) return { seatFull: true, onlineSeats, seatLimit: s.seatLimit};
 await persistSettings(ctx, {
 ...s, avatarUrls: {},
 agents: s.agents.map((a) => a.name === account.agentName? {...a, presence: "online" as const, online: true}: a),
@@ -1494,7 +1494,7 @@ if (prev.presence !== presence) await recordPresence(ctx, agentName, presence, s
 已有同名坐席则直接关联（老团队成员开账号即接上原坐席）。 */
 async function ensureSeatForAccount(ctx: Ctx, name: string, accountLabel: string) {
 const s = await loadSettings(ctx);
-if (s.agents.some((a) => identityKey(a.name) === identityKey(name)) || s.agents.length >= 50) return;
+if (s.agents.some((a) => identityKey(a.name) === identityKey(name)) || s.agents.length >= 500) return;
 await persistSettings(ctx, {
 ...s, avatarUrls: {},
 agents: [...s.agents, {
@@ -5623,6 +5623,34 @@ function assertCanAccept(s: Settings) {
 const CURRENT_VERSION_DATE = "2026-12-19";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
   {
+    version: "3.8.3", date: "2026-12-19",
+    notes: [
+      "接受主动邀请后访客令牌接线：访客接受客服主动邀请新建会话时，服务端随 respondInvite 签发与该对话绑定的 visitorToken（明文只返回这一次），但嵌入访客窗与独立访客页两处前端都丢弃该令牌、只保存会话 id——实测复现接受邀请后读会话、发消息、令牌续期全部 401，聊天窗打开却进不去、发不了，接受邀请即进入死会话。现两处访客端与 visitorStart 同口径先保存签发令牌再切会话；复用已有进行中会话时服务端回 visitorToken: null，保留本地原令牌不覆盖。服务端鉴权口径不变（无凭证/跨对话仍拒绝），主动邀请专业版档位与定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.8.2", date: "2026-12-19",
+    notes: [
+      "企业版不限坐席真不限：此前系统坐席硬上限 50 人与「企业版 39,800 元/不限坐席」售卖口径对不上——实测复现企业版授权（seatsUnlimited=true）下第 51 名坐席连离线名单都存不进去（设置保存参数校验拒绝），在线满 50 人时工作台/成员页/设置页还假报「坐席已满」，超席加购签发也只能加到 50。现坐席名单硬上限提到 500 人（授权推导/设置名单/坐席上限字段/建号补坐席/签发工具超席加购五处同口径），企业版不限档位一切坐席满判定（登录上线/切换在线/无坐席行指派/设置保存）认 seatsUnlimited 一律放行，标准版 5 坐席/专业版 20 坐席与超席加购（最高 500）上限判定不变；成员页坐席用量下发不限标记，工作台横幅/成员页/设置页不限档位显示「N 人（不限）」不再假报已满。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.8.1", date: "2026-12-19",
+    notes: [
+      "停用成员释放当前工作、不能再被指派：此前停用成员只踢下线与坐席离线——指定停用客服接手的待接手转接其他客服接不了、其未完工单别人改不了也认领不了（实测复现，只有管理员能逐个救），工单还能转交给已停用客服，管理员在设置页把停用成员坐席改回在线后转接与自动分配还能派单给登不进来的人。现停用即释放当前工作回公共队列（未结束会话接待人清空回等待、待接手转接解除指定客服与发起人、未完工单负责人清空可重新认领、待回应邀请过期、待领取转账/红包转公共队列），坐席/技能组/个人话术等身份与配置保留、重新启用可继续工作但已释放归属不自动恢复；会话分配（转接/直调指派/宏/触发器/自动分配）、工单转交与工单 CSV 导回负责人、设置页坐席在线状态统一拒绝账号停用成员，技能组内成员全部停用时转接与自动分配按公共池放行不卡死",
+      "成员管理页明示停用连带口径。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.8.0", date: "2026-12-19",
+    notes: [
+      "转接目标组与人必须一致、不能转回当前接待客服：此前服务端只分别校验技能组存在与客服可分配，不校验二者关系——直调同时指定售后组与组外客服照样建待接手记录（实测复现：会话指定技能组写售后组、组外客服接手成功，组内成员反因已指定他人接不了，技能组分工形同虚设）；转回当前接待客服也照单全收，接待中会话被清回等待、挂一条指定原接待人接手的待接手记录，访客收到转接消息、原接待人还要再点接手。现同时指定技能组与客服时该客服须为组内成员（成员表与坐席所属组并集，与接手判定同口径），目标是当前接待客服一律拒绝且不建记录不改会话；只转技能组进公共池、只指定客服、管理员把他人会话转给自己接手原路径不变。转接面板候选同步不列当前接待客服并明示口径",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
     version: "3.7.9", date: "2026-12-19",
     notes: [
       "交接摘要编辑确认认相关客服：此前任意登录客服都能编辑并确认任意会话的交接摘要——非接待、非转接发起人、非指定接手人的外人客服能改写待接手转接的客户诉求、清空待办，并把确认人写成自己（实测复现），接手客服看到的是被篡改且已确认的摘要；无交接的普通会话也能凭空造一份已确认摘要。现只有当前接待客服、转接发起人、待接手指定客服/技能组成员或管理员可编辑确认，无交接会话拒绝凭空创建；诉求清空时待接手记录一句话摘要同步清空不留旧值。工作台编辑按钮与服务端口径一致，其余客服只读并明示",
@@ -6672,6 +6700,39 @@ async function activeLoadOf(ctx: Ctx, assignee: string, excludeConversationId: n
       ne(schema.conversations.id, excludeConversationId)));
   return Number(rows[0]?.n ?? 0);
 }
+/* v3.8.1 停用成员唯一口径：账号停用 = 不能登录、不能持有或被
+   指派当前工作（接待会话/待接手转接/未完工单在停用时释放回
+   公共队列，见 setAccountEnabled）；坐席/技能组/个人话术等身份
+   与配置保留，重新启用可继续工作、已释放归属不自动恢复。此前
+   停用只踢会话+坐席离线：指定停用客服接手的待接手转接其他客服
+   接不了、其未完工单别人改不了也认领不了（只有管理员能救），
+   工单还能转交给停用客服，管理员把坐席改回在线后转接/自动分配
+   还能派单给登不进来的人（实测复现）。判定统一走本组辅助：
+   账号存在且 enabled=0 即停用（agentName 优先、name 兜底，
+   identityKey 异写法同认）；无账号的纯坐席不算停用。 */
+async function accountForAgentName(ctx: Ctx, name: string) {
+  const db = ctx.db<typeof schema>();
+  const accounts = await db.select({
+    agentName: schema.accounts.agentName, name: schema.accounts.name,
+    enabled: schema.accounts.enabled,
+  }).from(schema.accounts)
+    .where(sql`${identityKeySql(sql`${schema.accounts.agentName}`)} = ${identityKey(name)}
+      OR ${identityKeySql(sql`${schema.accounts.name}`)} = ${identityKey(name)}`).limit(5);
+  return accounts.find(
+    (a) => identityKey(a.agentName) === identityKey(name)) ?? accounts[0] ?? null;
+}
+async function disabledAccountNameKeys(ctx: Ctx): Promise<Set<string>> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select({
+    agentName: schema.accounts.agentName, name: schema.accounts.name,
+  }).from(schema.accounts).where(eq(schema.accounts.enabled, 0));
+  const keys = new Set<string>();
+  for (const r of rows) {
+    if (r.agentName) keys.add(identityKey(r.agentName));
+    if (r.name) keys.add(identityKey(r.name));
+  }
+  return keys;
+}
 async function assertAssignable(ctx: Ctx, assignee: string, conversationId: number, selfAccept = false) {
   const s = await loadSettings(ctx);
   const agent = s.agents.find(
@@ -6679,15 +6740,7 @@ async function assertAssignable(ctx: Ctx, assignee: string, conversationId: numb
   if (!agent) {
     // 坐席名单里没有时再查登录账号（成员/账号任一处能找到才算存在）；
     // 两处都查无此人直接抛错，绝不静默放过（转接给不存在的客服不得建单）。
-    const db = ctx.db<typeof schema>();
-    const accounts = await db.select({
-      agentName: schema.accounts.agentName, name: schema.accounts.name,
-      enabled: schema.accounts.enabled,
-    }).from(schema.accounts)
-      .where(sql`${identityKeySql(sql`${schema.accounts.agentName}`)} = ${identityKey(assignee)}
-        OR ${identityKeySql(sql`${schema.accounts.name}`)} = ${identityKey(assignee)}`).limit(5);
-    const account = accounts.find(
-      (a) => identityKey(a.agentName) === identityKey(assignee)) ?? accounts[0];
+    const account = await accountForAgentName(ctx, assignee);
     if (!account) throw new Error("目标客服不存在");
     if (account.enabled !== 1) throw new Error(`坐席 ${assignee} 已停用，不能分配新对话`);
     /* v2.9.0 售卖闭环：只有账号、没有坐席名单行的客服此前绕过
@@ -6695,7 +6748,7 @@ async function assertAssignable(ctx: Ctx, assignee: string, conversationId: numb
        无坐席行按未占坐席计：在线坐席已满时拒绝新接待，容量按
        默认 5 计，与有坐席行同口径。 */
     const onlineSeats = s.agents.filter((a) => a.enabled && a.presence !== "offline").length;
-    if (onlineSeats >= s.seatLimit) {
+    if (!s.licence.seatsUnlimited && onlineSeats >= s.seatLimit) {
       throw new Error(`坐席已满（在线 ${onlineSeats}/${s.seatLimit}），${assignee} 未在坐席名单中占席，不能分配新对话，请管理员先为其添加坐席或释放坐席`);
     }
     const load = await activeLoadOf(ctx, account.agentName || assignee, conversationId);
@@ -6703,6 +6756,14 @@ async function assertAssignable(ctx: Ctx, assignee: string, conversationId: numb
     return;
   }
   if (!agent.enabled) throw new Error(`坐席 ${assignee} 已停用，不能分配新对话`);
+  /* v3.8.1：有坐席行此前只查坐席 enabled/presence、不查账号
+     停用——管理员把停用成员坐席改回在线（或存量在线）后，转接/
+     直调指派/宏/触发器照样派单给登不进来的人。账号停用一律
+     拒绝分配（无账号纯坐席不受影响）。 */
+  const seatAccount = await accountForAgentName(ctx, agent.name);
+  if (seatAccount && seatAccount.enabled !== 1) {
+    throw new Error(`客服 ${assignee} 账号已停用，不能分配新对话，请改派其他客服或先由管理员启用该成员`);
+  }
   if (!selfAccept && agent.presence === "offline") throw new Error(`坐席 ${assignee} 当前离线，不能分配新对话`);
   const load = await activeLoadOf(ctx, agent.name, conversationId);
   if (load >= agent.capacity) throw new Error(`坐席 ${assignee} 接待已满（当前接待 ${load}/${agent.capacity}），不能分配新对话`);
@@ -6851,7 +6912,13 @@ async function assertCanHandleTransfer(ctx: Ctx, authUser: AccountRow, record: T
     const group = await canonicalSkillGroup(ctx, record.toGroup);
     const members = await skillGroupMemberNames(
       ctx, group?.name ?? record.toGroup, group?.id ?? null);
-    if (members.length > 0 && !members.some(
+    /* v3.8.1：组内成员全部账号停用时无人能登录接手，按空组进
+       公共池放行（成员名单仍保留停用成员，重新启用即恢复组内
+       口径）；还有未停用成员时组外仍不可接手，口径不变。 */
+    const disabledKeys = await disabledAccountNameKeys(ctx);
+    const eligible = members.filter(
+      (name) => !disabledKeys.has(identityKey(name)));
+    if (eligible.length > 0 && !eligible.some(
       (name) => identityKey(name) === identityKey(authUser.agentName))) {
       throw new Error(`该转接面向「${record.toGroup}」，只有组内客服可以接手`);
     }
@@ -6896,7 +6963,12 @@ async function assertPendingTransferAllows(
     const group = await canonicalSkillGroup(ctx, record.toGroup);
     const members = await skillGroupMemberNames(
       ctx, group?.name ?? record.toGroup, group?.id ?? null);
-    if (!members.length || members.some(
+    /* v3.8.1：与 assertCanHandleTransfer 同口径——组内成员全部
+       账号停用时按公共池放行，不把会话卡死在无人能接的组里。 */
+    const disabledKeys = await disabledAccountNameKeys(ctx);
+    const eligible = members.filter(
+      (name) => !disabledKeys.has(identityKey(name)));
+    if (!eligible.length || eligible.some(
       (name) => identityKey(name) === identityKey(nextAssignee))) return;
     throw new Error(`该会话已有待接手转接，面向技能组「${record.toGroup}」，只有组内客服可以接手，不能绕过交接卡片直接接入或指派；请等组内客服接手或拒绝后再处理`);
   }
@@ -9883,7 +9955,7 @@ export const Actions = {
       }
       if (args.presence !== "offline" && seat && seat.presence === "offline") {
         const onlineSeats = s.agents.filter((a) => a.enabled && a.presence !== "offline").length;
-        if (onlineSeats >= s.seatLimit) {
+        if (!s.licence.seatsUnlimited && onlineSeats >= s.seatLimit) {
           throw new Error(`坐席已满（在线 ${onlineSeats}/${s.seatLimit}），请管理员强制下线不在岗的客服后重试`);
         }
       }
@@ -9907,6 +9979,8 @@ export const Actions = {
       total: z.number(), memberCount: z.number(),
       defaultAdminPending: z.boolean(),
       onlineSeats: z.number(), seatLimit: z.number(),
+      /* v3.8.2：企业版不限坐席标记，成员页据此不假报坐席已满 */
+      seatsUnlimited: z.boolean().default(false),
     }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
@@ -9954,6 +10028,7 @@ export const Actions = {
         defaultAdminPending: Number(agg?.pending ?? 0) > 0,
         onlineSeats: s.agents.filter((a) => a.enabled && a.presence !== "offline").length,
         seatLimit: s.seatLimit,
+        seatsUnlimited: s.licence.seatsUnlimited,
       };
     },
   }),
@@ -10138,7 +10213,7 @@ export const Actions = {
   }),
 
   setAccountEnabled: defineAction({
-    description: "管理员停用/启用成员：停用后立即登不进去且现有会话失效；至少保留一个启用的管理员",
+    description: "管理员停用/启用成员：停用后立即登不进去且现有会话失效，当前工作同步释放回公共队列（未结束会话接待人清空回等待、待接手转接解除指定客服与发起人、未完工单负责人清空可重新认领、待回应邀请过期、待领取聊天转账/红包收款人转公共队列，v3.8.1）；坐席/技能组/个人话术等身份与配置保留，重新启用可继续工作、已释放归属不自动恢复；至少保留一个启用的管理员",
     request: z.object({
       sessionToken: sessionTokenField,
       id: z.number().int().positive(),
@@ -10162,12 +10237,64 @@ export const Actions = {
       }
       await db.update(schema.accounts).set({ enabled: args.enabled ? 1 : 0, updatedAt: new Date() })
         .where(eq(schema.accounts.id, args.id));
+      let releaseDetail = "";
       if (!args.enabled) {
         await deleteAccountSessions(ctx, args.id);
         await setSeatPresence(ctx, target.agentName, "offline", "forced");
+        /* v3.8.1 停用连带释放当前工作（与移除成员 v3.3.0 同口径
+           子集）：此前停用只踢会话+坐席离线——接待中会话靠占用
+           懒释放才回队列，指定停用客服接手的待接手转接其他客服
+           接不了、其未完工单别人改不了也认领不了、待领取转账
+           指定收款人卡死，只有管理员能逐个救。现停用即释放：
+           未结束会话接待人清空回等待（暂停中保留暂停只清接待
+           人）、待接手转接 toAgent/fromAgent 清空（进组内/公共
+           池、拒绝回落等待不派回停用人）、未完工单负责人清空
+           可重新认领、待回应邀请过期、待付款/待领取转账收款人
+           转「客服」公共队列。身份与配置（坐席/技能组/个人话术/
+           通知/历史）保留，重新启用不自动恢复已释放归属；已停用
+           再停用幂等重跑连带，存量卡死归属可自愈。 */
+        const nameKeys = [...new Set([target.agentName, target.name]
+          .filter(Boolean).map((n) => identityKey(n)))];
+        const keyIn = (col: unknown) => sql`${identityKeySql(sql`${col as never}`)}
+          IN (${sql.join(nameKeys.map((k) => sql`${k}`), sql`, `)})`;
+        const now = new Date();
+        const releasedConvs = await db.update(schema.conversations).set({
+          assignee: "", handledAt: null, updatedAt: now,
+          status: sql`CASE WHEN ${schema.conversations.status} = 'snoozed'
+            THEN 'snoozed' ELSE 'waiting' END`,
+          snoozedUntil: sql`CASE WHEN ${schema.conversations.status} = 'snoozed'
+            THEN ${schema.conversations.snoozedUntil} ELSE NULL END`,
+          ...CLEAR_ASSIGN,
+        }).where(and(ne(schema.conversations.status, "closed"),
+          keyIn(schema.conversations.assignee)))
+          .returning({ id: schema.conversations.id });
+        const releasedTo = await db.update(schema.transferRecords)
+          .set({ toAgent: "" })
+          .where(and(eq(schema.transferRecords.status, "pending"),
+            keyIn(schema.transferRecords.toAgent)))
+          .returning({ id: schema.transferRecords.id });
+        await db.update(schema.transferRecords).set({ fromAgent: "" })
+          .where(and(eq(schema.transferRecords.status, "pending"),
+            keyIn(schema.transferRecords.fromAgent)));
+        const releasedTickets = await db.update(schema.tickets)
+          .set({ owner: "", updatedAt: now })
+          .where(and(inArray(schema.tickets.status, ["待处理", "处理中"]),
+            keyIn(schema.tickets.owner)))
+          .returning({ id: schema.tickets.id });
+        await db.update(schema.visitorInvites)
+          .set({ status: "expired", respondedAt: now })
+          .where(and(eq(schema.visitorInvites.status, "pending"),
+            keyIn(schema.visitorInvites.agentName)));
+        await db.update(schema.chatTransfers).set({ receiverName: "客服" })
+          .where(and(eq(schema.chatTransfers.senderRole, "visitor"),
+            inArray(schema.chatTransfers.status,
+              ["awaiting_payment", "pending"]),
+            keyIn(schema.chatTransfers.receiverName)));
+        releaseDetail = `现有会话已失效；释放接待会话 ${releasedConvs.length} 条、`
+          + `待接手转接 ${releasedTo.length} 条、未完工单 ${releasedTickets.length} 张回公共队列`;
       }
       await logAccountEvent(ctx, me.name, target.name, args.enabled ? "启用成员" : "停用成员",
-        args.enabled ? "" : "现有会话已失效");
+        args.enabled ? "" : releaseDetail);
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -10759,8 +10886,19 @@ export const Actions = {
       // 坐席不是账号数：账号可开很多个不受限；坐席 = 同一时间能在线接待的人数。
       // 在线（在线/忙碌）人数超过坐席上限时明确拒绝上线（坐席已满），切到离线不占坐席。
       const onlineSeats = merged.agents.filter((a) => a.enabled && a.presence !== "offline").length;
-      if (onlineSeats > merged.seatLimit) {
+      if (!merged.licence.seatsUnlimited && onlineSeats > merged.seatLimit) {
         throw new Error(`坐席已满：当前在线 ${onlineSeats} 人，已超过坐席上限 ${merged.seatLimit} 个，请先将不在岗的客服强制离线再上线`);
+      }
+      /* v3.8.1：账号已停用的成员坐席不能设为在线/忙碌——此前
+         管理员在设置页把停用成员改回在线保存成功，转接/自动
+         分配随即派单给登不进来的人且白占坐席。先启用成员或
+         把坐席改回离线；无账号纯坐席不受影响。 */
+      const disabledSeatKeys = await disabledAccountNameKeys(ctx);
+      for (const a of merged.agents) {
+        if (a.presence !== "offline"
+          && disabledSeatKeys.has(identityKey(a.name))) {
+          throw new Error(`成员「${a.name}」账号已停用，坐席不能设为在线/忙碌：请先在成员管理启用该成员，或把其坐席改回离线后再保存`);
+        }
       }
       if (merged.translationWebhookUrl && !isHttpsWebhookUrl(merged.translationWebhookUrl)) {
         throw new Error("翻译 Webhook 请填写公网 https 地址（或留空表示未配置，消息按原文显示）");
@@ -12575,7 +12713,7 @@ export const Actions = {
   }),
 
   respondInvite: defineAction({
-    description: "访客回应主动邀请：接受则直接新建对话进等待队列并关联访客行（同时签发与该对话绑定的访客通话令牌），拒绝/忽略只记时间线；超过 120 秒未回应的邀请已过期，回应会被拒绝",
+    description: "访客回应主动邀请：接受则直接新建对话进等待队列并关联访客行（同时签发与该对话绑定的访客令牌，明文只返回这一次，访客端须与 visitorStart 同口径保存后凭它读会话/发消息，v3.8.3；复用已有进行中会话时 visitorToken 回 null，访客端保留本地原令牌），拒绝/忽略只记时间线；超过 120 秒未回应的邀请已过期，回应会被拒绝",
     request: z.object({
       inviteId: z.number().int().positive(),
       visitorId: z.string().trim().min(1).max(80),
@@ -12989,7 +13127,12 @@ export const Actions = {
       }
       const loadOf = (name: string) => loadMap.get(identityKey(name)) ?? 0;
       // 可分配：已启用且在线；忙碌/离线/停用不派新对话
-      let candidates = settings.agents.filter((a) => a.enabled && a.presence === "online");
+      /* v3.8.1：账号停用同样不派——存量坐席在线但账号已停用时
+         此前照常派单给登不进来的人，与 assertAssignable 同口径。 */
+      const disabledKeys = await disabledAccountNameKeys(ctx);
+      let candidates = settings.agents.filter((a) => a.enabled
+        && a.presence === "online"
+        && !disabledKeys.has(identityKey(a.name)));
       if (settings.queueEnabled) {
         candidates = candidates.filter((a) => loadOf(a.name) < a.capacity);
       }
@@ -13009,7 +13152,10 @@ export const Actions = {
         const memberNames = new Set(
           (await skillGroupMemberNames(ctx,
             group?.name ?? conv.routingGroup, group?.id ?? null,
-            settings.agents)).map((name) => identityKey(name)));
+            settings.agents)).map((name) => identityKey(name))
+            /* v3.8.1：组内成员全部账号停用按空组回退全员派单，
+               与转接接手公共池口径一致，不卡死在无人能接的组。 */
+            .filter((key) => !disabledKeys.has(key)));
         if (memberNames.size > 0) {
           const inGroup = candidates.filter(
             (a) => memberNames.has(identityKey(a.name)));
@@ -13077,7 +13223,7 @@ export const Actions = {
       const excluded = settings.agents.filter((a) => !candidates.includes(a));
       const excludedText = excluded.length
         ? `，另有 ${excluded.length} 人未参与（${excluded.map((a) =>
-            `${a.name}${!a.enabled ? "已停用" : a.presence === "busy" ? "忙碌"
+            `${a.name}${!a.enabled || disabledKeys.has(identityKey(a.name)) ? "已停用" : a.presence === "busy" ? "忙碌"
               : a.presence === "offline" ? "离线" : "接待已满"}`).join("、")}）`
         : "";
       const loadText = `当前接待 ${loadOf(chosen.name)}/${chosen.capacity}`;
@@ -14823,7 +14969,7 @@ export const Actions = {
 
   /* ---- 分级 / 跨组转接 ---- */
   transferConversation: defineAction({
-    description: "把会话转接给目标技能组和/或目标客服：转接原因必填，一句话摘要/待办可选（留空自动生成结构化交接摘要：诉求/已尝试/情绪意图/关键信息/待办，无模型时本地规则提炼并标注）；会话回到等待中并向访客发系统消息说明，返回待接手的转接记录",
+    description: "把会话转接给目标技能组和/或目标客服：同时指定技能组与客服时该客服必须是组内成员（成员表与坐席所属组并集，v3.8.0），不能转回当前接待客服；转接原因必填，一句话摘要/待办可选（留空自动生成结构化交接摘要：诉求/已尝试/情绪意图/关键信息/待办，无模型时本地规则提炼并标注）；会话回到等待中并向访客发系统消息说明，返回待接手的转接记录",
     request: z.object({
       sessionToken: sessionTokenField,
       conversationId: z.number().int().positive(),
@@ -14855,13 +15001,41 @@ export const Actions = {
       // 目标技能组必须真实存在（skill_groups 表中能找到），不存在直接报错：
       // 不建转接记录、不改会话状态、不向访客发系统消息
       let toGroup = args.toGroup;
+      let toGroupId: number | null = null;
       if (args.toGroup) {
         const group = await canonicalSkillGroup(ctx, args.toGroup);
         if (!group) throw new Error("目标技能组不存在");
         toGroup = group.name;
+        toGroupId = group.id;
       }
       const toAgent = args.toAgent
         ? await canonicalAgentName(ctx, args.toAgent) : "";
+      /* v3.8.0 转接目标一致性：此前服务端只分别校验技能组
+         存在、客服可分配，不校验二者关系——直调同时指定
+         售后组与组外客服照样建待接手记录（实测复现：会话
+         routingGroup 写售后组、指定组外客服接手成功，组内
+         成员反因已指定他人接不了，技能组分工形同虚设；
+         转接面板本就只列组内客服）。转回当前接待客服
+         同样照单全收：接待中会话被清回等待、挂一条指定
+         原接待人接手的 pending，访客收到转接消息、原
+         接待人还要再点接手，纯空转。现同时指定组与人
+         时该客服须为组内成员（成员表∪坐席所属组，与
+         接手判定同口径，异写法同认），目标是当前接待
+         客服一律拒绝且不建记录、不改会话、不发访客
+         消息；只转组进公共池、只指定组外客服（不带
+         组）、管理员把他人会话转给自己接手原路径不变。 */
+      if (toAgent && conv.assignee
+        && identityKey(toAgent) === identityKey(conv.assignee)) {
+        throw new Error(`该会话已由 ${conv.assignee} 接待，不能再转接给同一位客服`);
+      }
+      if (toGroup && toAgent) {
+        const members = await skillGroupMemberNames(
+          ctx, toGroup, toGroupId);
+        if (!members.some(
+          (name) => identityKey(name) === identityKey(toAgent))) {
+          throw new Error(`指定客服 ${toAgent} 不在技能组「${toGroup}」内，不能同时指定该组与组外客服；请只指定客服、改选组内客服，或只转技能组进公共池`);
+        }
+      }
       // 指定目标客服时沿用坐席分配校验：客服不存在/离线/停用/接待已满不转过去
       if (toAgent) await assertAssignable(ctx, toAgent, conv.id);
       const fromAgent = conv.assignee || authUser.agentName;
@@ -17675,7 +17849,7 @@ export const Actions = {
   }),
 
   transferTicket: defineAction({
-    description: "负责人或管理员把工单转交给团队成员中的另一位客服（已被他人认领时普通客服不能转交）",
+    description: "负责人或管理员把工单转交给团队成员中的另一位客服（已被他人认领时普通客服不能转交；账号已停用的客服不能接工单，v3.8.1，离线但未停用可转交异步处理）",
     request: z.object({
       sessionToken: sessionTokenField,
       id: z.number().int().positive(),
@@ -17689,6 +17863,13 @@ export const Actions = {
       const s = await loadSettings(ctx);
       args = { ...args, agentName: authUser.agentName };
       if (!s.agents.some((a) => a.name === args.toAgent)) throw new Error("转交对象不在团队成员中");
+      /* v3.8.1：工单转交此前只认坐席名单，账号已停用照样接单
+         ——负责人登不进来，其他客服改不了也认领不了。离线未
+         停用仍可转交（工单异步处理），只拦账号停用。 */
+      const toAccount = await accountForAgentName(ctx, args.toAgent);
+      if (toAccount && toAccount.enabled !== 1) {
+        throw new Error(`客服 ${args.toAgent} 账号已停用，不能把工单转交给他；请转交其他客服，或先由管理员启用该成员`);
+      }
       const ticket = await getTicket(ctx, args.id);
       if (!ticket.owner) throw new Error("工单还没被认领，请先认领再转交");
       assertTicketOwnerAccess(authUser, ticket);
@@ -17830,7 +18011,7 @@ export const Actions = {
   }),
 
   importTicketsCsv: defineAction({
-    description: "管理员整份导入工单 CSV（本系统导出格式，记录级解析，描述含换行/逗号/引号/公式开头原样还原；标题必填，优先级/状态/来源不认或超长的行计 invalid；与已有非演示工单全字段相同自动跳过、整份重试不重复建单；负责人不在团队成员中则导入为未认领并计 ownerCleared；工单ID/关联对话ID/原时间不认，SLA 按导入时刻重算；单次上限 5000 张）",
+    description: "管理员整份导入工单 CSV（本系统导出格式，记录级解析，描述含换行/逗号/引号/公式开头原样还原；标题必填，优先级/状态/来源不认或超长的行计 invalid；与已有非演示工单全字段相同自动跳过、整份重试不重复建单；负责人不在团队成员中或账号已停用则导入为未认领并计 ownerCleared（v3.8.1）；工单ID/关联对话ID/原时间不认，SLA 按导入时刻重算；单次上限 5000 张）",
     request: z.object({
       sessionToken: sessionTokenField,
       csv: z.string().min(1).max(8_000_000),
@@ -17852,8 +18033,12 @@ export const Actions = {
       const settings = await loadSettings(ctx);
       /* 负责人按身份归一认团队成员（大小写/全角/零宽同口径），
          归一到成员现有写法；认不出不挂幽灵负责人，导入为未
-         认领进公共池并如实计数（与删成员清负责人同口径）。 */
-      const ownerByKey = new Map(settings.agents.map((a) => [identityKey(a.name), a.name]));
+         认领进公共池并如实计数（与删成员清负责人同口径）。
+         v3.8.1：负责人账号已停用同样改未认领，不导入即卡死。 */
+      const disabledOwnerKeys = await disabledAccountNameKeys(ctx);
+      const ownerByKey = new Map(settings.agents
+        .filter((a) => !disabledOwnerKeys.has(identityKey(a.name)))
+        .map((a) => [identityKey(a.name), a.name]));
       const existing = await db.select().from(schema.tickets)
         .where(eq(schema.tickets.isDemo, 0)).orderBy(asc(schema.tickets.id));
       const tupleOf = (t: { title: string; description: string; contact: string;

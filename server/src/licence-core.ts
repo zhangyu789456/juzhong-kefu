@@ -30,8 +30,11 @@ export const TIER_LABELS: Record<string, string> = {
    （不砖化客户系统），录入授权码即恢复对应档位。 */
 export const TRIAL_SEATS = 5;
 export const TRIAL_DAYS = 7;
-/* 坐席硬上限与 agents 名单上限一致（50）；企业版不限在此封顶展示。 */
-export const SEAT_HARD_CAP = 50;
+/* 坐席名单硬上限与 agents 名单上限一致（500）；企业版不限时
+   seatLimit 取此值作展示/兼容口径，坐席满判定另认 seatsUnlimited
+   一律放行（v3.8.2：此前硬上限 50，企业版第 51 名坐席连离线
+   名单都存不进去，与「不限坐席」售卖口径对不上）。 */
+export const SEAT_HARD_CAP = 500;
 
 export type LicenceTier = "standard" | "professional" | "enterprise";
 export type LicencePayload = {

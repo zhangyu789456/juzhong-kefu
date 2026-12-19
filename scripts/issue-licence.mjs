@@ -45,8 +45,8 @@ if (!customer || !(tier in TIER_SEATS)) {
   process.exit(1);
 }
 const seats = args.seats !== undefined ? Number(args.seats) : TIER_SEATS[tier];
-if (!Number.isInteger(seats) || seats < 0 || seats > 50) {
-  console.error("--seats 必须是 0-50 整数（0=不限，仅企业版；系统坐席硬上限 50）"); process.exit(1);
+if (!Number.isInteger(seats) || seats < 0 || seats > 500) {
+  console.error("--seats 必须是 0-500 整数（0=不限，仅企业版；系统坐席名单硬上限 500）"); process.exit(1);
 }
 if (tier === "enterprise" && seats !== 0) {
   console.error("企业版为不限坐席，--seats 只能省略或填 0"); process.exit(1);

@@ -156,16 +156,32 @@ try {
     role: "agent", password: "AgentPass123!",
   }));
   check("建无席测试账号", created?.ok === true, JSON.stringify(created));
-  const cur = dataOf(await action("getSettings", { sessionToken: admin })).settings;
   const fiveOnline = ["我", "小王", "坐席三", "坐席四", "坐席五"].map((name) => ({
     name, group: "", online: true, account: "", presence: "online",
     enabled: true, capacity: 5,
   }));
-  const saved = await action("saveSettings", {
-    sessionToken: admin, settings: { ...cur, agents: fiveOnline },
-  });
+  /* v3.8.3 造数方式更新：v3.5.8 起 saveSettings 禁止直接移除
+     仍有登录账号的坐席行（守卫口径不变），无坐席行账号只能是
+     存量数据。停服后直改临时库 settings 模拟存量无席账号，
+     再起服验证上线/指派守卫，不经设置接口绕守卫。 */
+  await stopServer();
+  const { Database } = await import("bun:sqlite");
+  const sqlite = new Database(join(dataDir, "juzhong.db"));
+  const row = sqlite.query("SELECT data FROM settings WHERE id = 1").get();
+  const stored = JSON.parse(row.data);
+  stored.agents = fiveOnline;
+  sqlite.query("UPDATE settings SET data = ? WHERE id = 1")
+    .run(JSON.stringify(stored));
+  sqlite.close();
+  startServer();
+  await waitHealth();
+  const after = dataOf(await action("getSettings",
+    { sessionToken: admin })).settings;
   check("坐席名单置 5 人在线（试用上限）且无无席客服行",
-    saved.status < 400, JSON.stringify(saved.body).slice(0, 200));
+    after.agents.length === 5
+    && after.agents.every((a) => a.enabled && a.presence !== "offline")
+    && !after.agents.some((a) => a.name === "无席客服"),
+    JSON.stringify(after.agents.map((a) => a.name)));
   const agentToken = await loginAs("13800002900", "AgentPass123!");
   check("无席账号可登录", Boolean(agentToken));
   const presence = await action("setMyPresence", {

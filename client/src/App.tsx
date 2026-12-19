@@ -4453,12 +4453,16 @@ function TransferPanel({ conv, skillGroups, groupsLoading, candidates, onClose, 
   const [error, setError] = useState("");
   const group = skillGroups.find((g) => g.name === groupName);
   const candidateOf = (name: string) => candidates.find((c) => c.agent.name === name);
-  const agentOptions = group
+  /* v3.8.0：候选不列当前接待客服（服务端同口径拒绝
+     转回原接待人）；选组时只列组内成员，与服务端
+     「组+人须一致」校验对齐。 */
+  const agentOptions = (group
     ? group.members.map((name) => candidateOf(name) ?? {
         agent: { name, group: group.name, online: false, account: "", presence: "offline" as const, enabled: true, capacity: 5 },
         load: 0, blockedReason: "离线",
       })
-    : candidates;
+    : candidates).filter(({ agent: a }) =>
+      identityKey(a.name) !== identityKey(conv.assignee));
   const submit = useMutation({
     mutationFn: () => api.transferConversation({
       conversationId: conv.id, toGroup: groupName, toAgent: agentName,
@@ -4487,7 +4491,7 @@ function TransferPanel({ conv, skillGroups, groupsLoading, candidates, onClose, 
           <h2 className="font-bold">转接会话</h2>
           <button aria-label="关闭转接面板" className="px-2 text-xl leading-none text-[var(--dim)]" onClick={onClose}>×</button>
         </div>
-        <p className="mt-1 text-sm text-[var(--dim)]">将 {conv.visitorName} 的会话转给其他技能组或客服，交接信息会随会话一起过去。</p>
+        <p className="mt-1 text-sm text-[var(--dim)]">将 {conv.visitorName} 的会话转给其他技能组或客服，交接信息会随会话一起过去。同时选组与客服时只能选组内客服；不能转回当前接待客服。</p>
         <div className="mt-4 space-y-3">
           <Field label="目标技能组">
             {groupsLoading ? (
@@ -5236,7 +5240,8 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const onlineSeats = settings.agents.filter((a) => a.enabled && a.presence !== "offline").length;
   const mySeat = settings.agents.find((a) => a.name === me);
   const mySeatOffline = !mySeat || mySeat.presence === "offline";
-  const seatsFullNow = onlineSeats >= settings.seatLimit;
+  /* v3.8.2：企业版不限坐席不假报已满（seatLimit 只是名单硬上限展示值） */
+  const seatsFullNow = !settings.licence.seatsUnlimited && onlineSeats >= settings.seatLimit;
   /* v3.0.7：累计对话次数用详情下发的服务端精确值，列表兜底行
      （无详情）才按窗口估算。v3.7.3：兜底与服务端同口径——
      强标识（会员标识/联系方式）任一相同即同一客户（身份归一
@@ -7697,6 +7702,12 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
       api.respondInvite({ inviteId: pendingInvite?.id ?? 0, visitorId: visitorIdRef.current, heartbeatToken: storedHeartbeatToken(), response, locale: visitorLocale }),
     onSuccess: (r, response) => {
       if (response === "accepted" && r.conversationId) {
+        /* v3.8.3：接受邀请新建会话时服务端签发 visitorToken，
+           必须与 visitorStart 同口径先保存再切会话——此前两处
+           访客端都丢弃该令牌，读会话/发消息/续期全因无凭证
+           401，接受邀请即进入死会话。复用已有会话时服务端
+           回 null，保留本地原令牌不覆盖。 */
+        if (r.visitorToken) saveVisitorToken(r.conversationId, r.visitorToken);
         setConvId(r.conversationId);
         localStorage.setItem("visitor-conv", String(r.conversationId));
         setPendingInvite(null);
@@ -8105,6 +8116,9 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
       api.respondInvite({ inviteId: pendingInvite?.id ?? 0, visitorId: visitorIdRef.current, heartbeatToken: storedHeartbeatToken(), response, locale: visitorLocale }),
     onSuccess: (r, response) => {
       if (response === "accepted" && r.conversationId) {
+        /* v3.8.3：同嵌入窗——接受邀请新建会话的 visitorToken
+           必须保存，复用已有会话回 null 时保留本地原令牌。 */
+        if (r.visitorToken) saveVisitorToken(r.conversationId, r.visitorToken);
         setConvId(r.conversationId);
         localStorage.setItem("visitor-conv", String(r.conversationId));
         setPendingInvite(null);
@@ -9555,7 +9569,7 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
       toast(`工单导入完成：新增 ${r.imported} 张`
         + (r.skipped ? `，已存在跳过 ${r.skipped} 张` : "")
         + (r.invalid ? `，无效行 ${r.invalid} 行` : "")
-        + (r.ownerCleared ? `，负责人不在团队中改为未认领 ${r.ownerCleared} 张` : ""));
+        + (r.ownerCleared ? `，负责人不在团队中或账号已停用改为未认领 ${r.ownerCleared} 张` : ""));
       invalidate();
     },
     onError: errToast("导入失败，请重试"),
@@ -9636,7 +9650,7 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
         <div className="mt-3 flex flex-wrap items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface2)]/60 px-3 py-2.5" role="status">
           <p className="text-sm">
             待导入 {ticketCsv.name}（{(ticketCsv.size / 1024).toFixed(0)} KB）：
-            与已有工单全字段相同的自动跳过，负责人不在团队中改为未认领，
+            与已有工单全字段相同的自动跳过，负责人不在团队中或账号已停用改为未认领，
             工单编号/关联对话不认、SLA 按导入时刻重算。
           </p>
           <span className="ml-auto flex gap-2">
@@ -12736,7 +12750,7 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
   });
   const setEnabled = useMutation({
     mutationFn: (item: AccountItem) => api.setAccountEnabled({ id: item.id, enabled: !item.enabled }),
-    onSuccess: (_r, item) => { toast(item.enabled ? `已停用 ${item.name}，该账号立刻无法登录` : `已启用 ${item.name}`); invalidate(); },
+    onSuccess: (_r, item) => { toast(item.enabled ? `已停用 ${item.name}，该账号立刻无法登录，当前接待/待接手转接/未完工单已释放回公共队列` : `已启用 ${item.name}，可重新登录接待（停用时已释放的归属不自动恢复）`); invalidate(); },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "操作失败，请重试"),
   });
   const forceOffline = useMutation({
@@ -12786,12 +12800,15 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-3">
         <p className="min-w-0 flex-1 text-sm leading-relaxed text-[var(--dim)]">
-          管理员可添加成员、切换角色、重置密码、停用或移除成员；普通客服只能接待对话、处理工单、看自己的数据。
+          管理员可添加成员、切换角色、重置密码、停用或移除成员；普通客服只能接待对话、处理工单、看自己的数据。停用成员立即无法登录，其当前接待会话、待接手转接与未完工单自动释放回公共队列由其他客服接手（坐席/技能组等配置保留，重新启用可继续工作、已释放归属不自动恢复）；停用成员也不能再被指派新会话或工单。
           {accountsQ.data && (
             <span className="mt-0.5 block">
               成员 {accountsQ.data.memberCount} 人{debouncedSearch ? `（搜索匹配 ${accountsQ.data.total} 人）` : ""} · 坐席已用 <span className="font-semibold text-[var(--text)] num">
-                {accountsQ.data.onlineSeats}/{accountsQ.data.seatLimit}</span>
-              {accountsQ.data.onlineSeats >= accountsQ.data.seatLimit
+                {accountsQ.data.seatsUnlimited
+                  ? `${accountsQ.data.onlineSeats} 人（不限）`
+                  : `${accountsQ.data.onlineSeats}/${accountsQ.data.seatLimit}`}</span>
+              {!accountsQ.data.seatsUnlimited
+                && accountsQ.data.onlineSeats >= accountsQ.data.seatLimit
                 ? "，坐席已满，可强制下线不在岗成员腾位" : ""}
             </span>
           )}
@@ -14666,7 +14683,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
     }
     if (group === "team") {
       const onlineSeats = form.agents.filter((a) => a.enabled && a.presence !== "offline").length;
-      if (onlineSeats > form.seatLimit) {
+      if (!form.licence.seatsUnlimited && onlineSeats > form.seatLimit) {
         toast(`坐席已满：当前在线 ${onlineSeats} 人，已超过坐席上限 ${form.seatLimit} 个，请先将不在岗的客服强制离线再上线`);
         return;
       }
@@ -15179,11 +15196,12 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         {groupHeader("team", "团队成员与坐席")}
         {(() => {
           const onlineSeats = form.agents.filter((a) => a.enabled && a.presence !== "offline").length;
-          const seatsFull = onlineSeats >= form.seatLimit;
+          const seatsFull = !form.licence.seatsUnlimited && onlineSeats >= form.seatLimit;
           return (
             <div className="space-y-2">
               <p className="text-sm">
-                坐席已用 <span className="font-bold num">{onlineSeats}/{form.seatLimit}</span>
+                坐席已用 <span className="font-bold num">{form.licence.seatsUnlimited
+                  ? `${onlineSeats} 人（不限）` : `${onlineSeats}/${form.seatLimit}`}</span>
                 <span className="text-[var(--dim)]">（坐席是同一时间能在线接待的人数，账号可开很多个不受限；切到离线就不占坐席）</span>
               </p>
               {seatsFull && (
@@ -15294,7 +15312,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
             name: "新客服", group: "售前组", online: false, account: "", presence: "offline", enabled: true, capacity: 5,
           }] })}>新增坐席</button>
         <p className="text-xs leading-relaxed text-[var(--dim)]">
-          新增账号不受坐席数限制，新坐席默认离线不占坐席；上线时若坐席已满会明确提示。转接与自动分配按在线状态与当前接待量选人，离线、停用或接满的坐席不再被分配新对话。坐席改名保存时自动同步账号姓名与会话接待人、工单负责人、技能组成员、宏/触发器指派等全部归属（一次只改一位、不要同时增删其他坐席）；仍有账号或正在接待/负责工单的坐席不能直接移除，请到「成员管理」移除成员（自动清理归属），纯坐席先转交或处理完其归属再移除。
+          新增账号不受坐席数限制，新坐席默认离线不占坐席；上线时若坐席已满会明确提示。企业版不限坐席（在线人数不设上限，坐席名单最多 500 人），标准版/专业版按授权坐席数（含超席加购）计在线人数。转接与自动分配按在线状态与当前接待量选人，离线、停用或接满的坐席不再被分配新对话。坐席改名保存时自动同步账号姓名与会话接待人、工单负责人、技能组成员、宏/触发器指派等全部归属（一次只改一位、不要同时增删其他坐席）；仍有账号或正在接待/负责工单的坐席不能直接移除，请到「成员管理」移除成员（自动清理归属），纯坐席先转交或处理完其归属再移除。
         </p>
         <OccupancyOverview />
       </section>
