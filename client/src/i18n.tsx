@@ -601,7 +601,7 @@ X-API-Key: <你的密钥>
   statsEmptyRange: (label: string) => `${label}内还没有真实对话数据。`,
   statsEmptyHint: "演示数据不计入统计，去访客端发一条消息后这里就会有统计。",
   statsNote: (label: string, firstCount: number, handoffCount: number, total: number) =>
-    `统计口径：时间范围按对话创建时间筛选（${label}），演示数据不计入。平均首次响应时长按访客首条消息到首次客服/AI 回复的时间计算，取平均值（本次统计 ${firstCount} 条已有首次回复的对话）。转人工率 = 转人工对话数（${handoffCount}）÷ 对话总数（${total}）。`,
+    `统计口径：时间范围按对话创建时间筛选（${label}），演示数据不计入。平均首次响应时长按访客首条消息到首次客服/AI 回复的时间计算，取平均值（本次统计 ${firstCount} 条已有首次回复的对话）。转人工率 = 转人工对话数（${handoffCount}）÷ 对话总数（${total}）。AI 独立解决率是团队口径：已结束且无接待人、从未转人工/无客服回复的对话 ÷ 团队全部已结束对话，普通客服看到的也是团队数字。`,
   prevPeriod: "上期",
   momLabel: "环比",
   sampleLabel: (n: number, prev: number | null) => prev == null ? `分母/样本 ${n}` : `分母/样本 ${n}（上期 ${prev}）`,
@@ -1336,7 +1336,7 @@ X-API-Key: <your key>
   statsEmptyRange: (label) => `No real conversation data in the ${label.toLowerCase()}.`,
   statsEmptyHint: "Demo data isn't counted. Send a message from the visitor side and statistics will appear here.",
   statsNote: (label, firstCount, handoffCount, total) =>
-    `How this is counted: the time range filters by conversation creation time (${label}), and demo data is excluded. Average first response is the mean time from the visitor's first message to the first agent/AI reply (based on ${firstCount} ${firstCount === 1 ? "conversation" : "conversations"} with a first reply). Handoff rate = handed-off conversations (${handoffCount}) ÷ total conversations (${total}).`,
+    `How this is counted: the time range filters by conversation creation time (${label}), and demo data is excluded. Average first response is the mean time from the visitor's first message to the first agent/AI reply (based on ${firstCount} ${firstCount === 1 ? "conversation" : "conversations"} with a first reply). Handoff rate = handed-off conversations (${handoffCount}) ÷ total conversations (${total}). Resolved by AI alone is a team metric: closed conversations with no agent and no handoff/agent reply ÷ all closed team conversations, shown the same to every agent.`,
   prevPeriod: "Previous",
   momLabel: "vs prev.",
   sampleLabel: (n, prev) => prev == null ? `Base/sample ${n}` : `Base/sample ${n} (prev. ${prev})`,

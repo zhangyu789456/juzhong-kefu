@@ -4992,7 +4992,8 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const setMember = useMutation({
     mutationFn: (args: { name: string; level: number }) => api.setMemberLevel(args),
     onSuccess: () => { toast("会员等级已保存"); invalidate(); },
-    onError: () => toast(t.opFail),
+    /* v3.7.1：等级保存失败明示服务端原因，不只弹通用失败 */
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : t.opFail),
   });
   const demo = useMutation({
     mutationFn: () => api.loadDemo({}),
@@ -5415,11 +5416,19 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
         )}
       </div>
       <Field label="会员等级">
+        {/* v3.7.1：演示会话禁用等级选择——演示里授的等级清演示后仍在，
+            同名真实访客会继承演示等级；真实会话/客户名单照常设置 */}
         <select aria-label={`${conv.visitorName}会员等级`} className={inputCls}
+          disabled={conv.isDemo}
           value={memberLevelOf(settings, conv.visitorName)}
           onChange={(e) => setMember.mutate({ name: conv.visitorName, level: Number(e.target.value) })}>
           {settings.memberLevelNames.map((name, i) => <option key={i} value={i}>{name}</option>)}
         </select>
+        {conv.isDemo && (
+          <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+            演示会话不能设置会员等级：演示里授的等级清演示后仍会留给同名真实客户。请在真实会话或客户名单里设置。
+          </p>
+        )}
       </Field>
       {conv.memberId && <p className="text-xs text-[var(--dim)]">会员标识：{conv.memberId}</p>}
       <ProfileEditor key={conv.id} conv={conv} onSave={(tags, note) => update.mutate({ id: conv.id, tags, note }, { onSuccess: () => toast(t.profileSaved) })} />
@@ -5568,7 +5577,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
             {search.trim() && (
               <div aria-label="全文检索结果" className="rounded-xl border border-[var(--border)] bg-[var(--surface2)]/60 p-2">
                 <p role="status" className="px-1 pb-1 text-[11px] font-medium text-[var(--dim)]">
-                  全文检索（全部会话消息 / 工单 / 知识库）
+                  全文检索（全部会话消息含图片提取文字 / 工单 / 知识库含别名问法）
                   {globalSearchQ.isFetching ? " · 搜索中…"
                     : globalSearchQ.data
                       ? globalSearchQ.data.totalIsExact
@@ -6731,6 +6740,14 @@ function BlockVisitorPanel({ conv, toast, invalidate }: {
     },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "操作失败，请重试"),
   });
+  /* v3.7.1：演示会话不拉黑（会误拦同名真实访客），入口换明示说明 */
+  if (conv.isDemo) {
+    return (
+      <p className="rounded-lg border border-[var(--border)] bg-[var(--surface2)] px-3 py-2 text-xs leading-relaxed text-[var(--dim)]">
+        演示会话不能拉黑访客：演示访客不是真实客户，拉黑会误拦同名真实访客。请在真实会话里拉黑。
+      </p>
+    );
+  }
   if (!open) {
     return (
       <button className="w-full rounded-lg border border-[var(--danger)]/40 px-3 py-2 text-sm font-medium text-[var(--danger)]"
@@ -6789,7 +6806,17 @@ function BlocklistSettings({ currentUser, toast, invalidate }: {
   });
   const unblock = useMutation({
     mutationFn: (id: number) => api.unblockVisitor({ id }),
-    onSuccess: () => { toast("已解除拦截，该访客可重新咨询"); invalidate(); },
+    /* v3.6.5：双键拉黑同组连带解除；同名仍有有效拦截
+       （存量无组/另有记录）时明示可能仍被拦截，不假报
+       「可重新咨询」。 */
+    onSuccess: (r) => {
+      toast(r.remainingSameName > 0
+        ? `已解除 ${r.removedCount} 条拦截，但同名访客仍有 ${r.remainingSameName} 条有效拦截记录，可能仍被拦截，请逐条解除`
+        : r.removedCount > 1
+          ? `已连带解除同组 ${r.removedCount} 条拦截，该访客可重新咨询`
+          : "已解除拦截，该访客可重新咨询");
+      invalidate();
+    },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "解除失败，请重试"),
   });
   const typeLabel = { member: "会员标识", contact: "联系方式", name: "访客名" } as const;
@@ -6828,7 +6855,7 @@ function BlocklistSettings({ currentUser, toast, invalidate }: {
             </span>
           </span>
           {currentUser.role === "admin"
-            ? <button className={ghostCls} disabled={unblock.isPending} onClick={() => unblock.mutate(item.id)}>解除拦截</button>
+            ? <button className={ghostCls} disabled={unblock.isPending} onClick={() => unblock.mutate(item.id)}>{item.groupSize > 1 ? `解除拦截（连带 ${item.groupSize} 条）` : "解除拦截"}</button>
             : <span className="text-xs text-[var(--dim)]">解除需管理员</span>}
         </li>
       ))}
@@ -8914,7 +8941,9 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
       imageUrl: form.imageUrl,
       aliases: form.aliases.split(/[、,，\n]/).map((a) => a.trim()).filter(Boolean).slice(0, 5) }),
     onSuccess: () => { toast(t.kbSavedToast); setShowForm(false); setEditing(null); invalidate(); },
-    onError: () => toast(t.kbSaveFail),
+    /* v3.6.0：保存被拒要明示原因（如问法已在其它条目中），
+       此前只弹通用失败，管理员不知道撞的是哪条。 */
+    onError: (e) => toast(locale === "en" ? t.kbSaveFail : e instanceof Error && e.message ? e.message : t.kbSaveFail),
   });
   const del = useMutation({
     mutationFn: (id: number) => api.deleteKnowledge({ id }),
@@ -8926,7 +8955,7 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
   const toggle = useMutation({
     mutationFn: (k: Kb) => api.saveKnowledge({ id: k.id, question: k.question, answer: k.answer, category: k.category, enabled: !k.enabled }),
     onSuccess: (_r, k) => { toast(k.enabled ? t.kbDisabledToast : t.kbEnabledToast); invalidate(); },
-    onError: () => toast(t.kbOpFail),
+    onError: (e) => toast(locale === "en" ? t.kbOpFail : e instanceof Error && e.message ? e.message : t.kbOpFail),
   });
   /* 导入：网页 URL / 粘贴文本生成草稿，草稿不生效，逐条确认才加入知识库 */
   const [showImport, setShowImport] = useState(false);
@@ -9350,7 +9379,7 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
           onSubmit={(e) => { e.preventDefault(); if (!form.question.trim() || !form.answer.trim()) { toast(t.kbNeedQa); return; } save.mutate(); }}>
           <Field label={t.kbQuestion}><input {...FIELDS.saveKnowledge.question} aria-label={t.kbQuestion} className={inputCls} value={form.question} onChange={(e) => setForm({ ...form, question: e.target.value })} placeholder={t.kbQuestionPh} required /></Field>
           <Field label={t.kbAnswer}><textarea {...FIELDS.saveKnowledge.answer} aria-label={t.kbAnswer} className={`${inputCls} resize-none`} rows={3} value={form.answer} onChange={(e) => setForm({ ...form, answer: e.target.value })} required /></Field>
-          <Field label="别名问法（最多 5 条，用、分隔）"><input aria-label="别名问法" className={inputCls} value={form.aliases} onChange={(e) => setForm({ ...form, aliases: e.target.value })} placeholder="如：怎么退货、退货流程" /></Field>
+          <Field label="别名问法（最多 5 条，用、分隔；问题与别名问法全库不能与其它条目重复）"><input aria-label="别名问法" className={inputCls} value={form.aliases} onChange={(e) => setForm({ ...form, aliases: e.target.value })} placeholder="如：怎么退货、退货流程" /></Field>
           <Field label="图片附件（AI 命中本条作答时主动发出，JPG/PNG/WebP/GIF ≤5MB）">
             <span className="flex flex-wrap items-center gap-3">
               {form.imagePreviewUrl
@@ -9876,7 +9905,8 @@ function Customers({ settings, currentUser, open, toast, invalidate }: {
   const setMember = useMutation({
     mutationFn: (args: { name: string; level: number }) => api.setMemberLevel(args),
     onSuccess: () => { toast("会员等级已保存"); invalidate(); },
-    onError: () => toast(t.opFail),
+    /* v3.7.1：等级保存失败明示服务端原因，不只弹通用失败 */
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : t.opFail),
   });
   /* v3.3.7 客户名单 CSV 往返（管理员）：此前客户名单无导出/
      导入入口，回访名单/迁 CRM/批量改等级字段标签只能逐个手
@@ -10327,14 +10357,17 @@ function VisitorMonitor({ toast, invalidate, openConversation }: {
                 </span>
               </span>
               <span className="flex shrink-0 gap-2" onClick={(e) => e.stopPropagation()}>
-                {v.hasConversation && v.conversationId != null ? (
+                {v.hasConversation && v.conversationId != null && (
                   <button className={ghostCls} onClick={() => openConversation(v.conversationId as number)}>{t.vmGoChat}</button>
-                ) : v.pendingInvite ? (
+                )}
+                {/* v3.5.7：关联会话已结束的访客可再邀约（此前聊完
+                    还在线也邀不回来）；进行中对话不重复邀约。 */}
+                {(!v.hasConversation || v.conversationStatus === "closed") && (v.pendingInvite ? (
                   <button className={ghostCls} disabled>{t.vmInvited}</button>
                 ) : (
                   <button className={btnCls} disabled={invite.isPending && invite.variables === v.visitorId}
                     onClick={() => invite.mutate(v.visitorId)}>{t.vmInvite}</button>
-                )}
+                ))}
               </span>
             </div>
           ))}
@@ -10364,10 +10397,10 @@ function VisitorMonitor({ toast, invalidate, openConversation }: {
               {selected.hasConversation && selected.conversationId != null && (
                 <button className={btnCls} onClick={() => { setSelectedId(null); setSelectedSnap(null); openConversation(selected.conversationId as number); }}>{t.vmGoChat}</button>
               )}
-              {!selected.hasConversation && !selected.pendingInvite && (
+              {(!selected.hasConversation || selected.conversationStatus === "closed") && !selected.pendingInvite && (
                 <button className={btnCls} disabled={invite.isPending} onClick={() => invite.mutate(selected.visitorId)}>{t.vmInvite}</button>
               )}
-              {!selected.hasConversation && selected.pendingInvite && (
+              {(!selected.hasConversation || selected.conversationStatus === "closed") && selected.pendingInvite && (
                 <button className={ghostCls} disabled>{t.vmInvited}</button>
               )}
             </div>
@@ -10650,7 +10683,7 @@ function Stats({ currentUser }: { currentUser: CurrentUser }) {
                 <div className="rounded-xl bg-[var(--surface2)] p-3">
                   <p className="text-xs text-[var(--dim)]">AI 独立解决率</p>
                   <p className="mt-1 text-2xl font-bold num">{ins.closedCount ? `${ins.aiResolvedRate}%` : t.noData}</p>
-                  <p className="text-xs text-[var(--dim)] num">AI 独立解决 {ins.aiResolvedCount} / 已关闭 {ins.closedCount}</p>
+                  <p className="text-xs text-[var(--dim)] num">AI 独立解决 {ins.aiResolvedCount} / 团队已结束 {ins.closedCount}（未转人工、无人接待才算）</p>
                 </div>
                 <div className="rounded-xl bg-[var(--surface2)] p-3">
                   <p className="text-xs text-[var(--dim)]">平均服务评分</p>
@@ -10790,7 +10823,8 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
   const deleteRule = useMutation({
     mutationFn: (id: number) => api.deleteQaSampleRule({ id }),
     onSuccess: () => { toast("规则已删除"); void rulesQ.refetch(); },
-    onError: () => toast("删除规则失败"),
+    /* v3.6.1：删除被拒明示服务端原因，不只弹通用失败 */
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "删除规则失败"),
   });
   const runSampling = useMutation({
     mutationFn: (ruleId?: number) => api.runQaSampling(ruleId ? { ruleId } : {}),
@@ -10935,7 +10969,7 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
           {/* 抽检规则：随机比例 / 指定客服 / 指定标签，只抽进行中会话 */}
           <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
             <h2 className="font-semibold">抽检规则</h2>
-            <p className="mt-1 text-sm text-[var(--dim)]">只针对进行中会话（未关闭），命中会话进入质检队列；已在队列的不重复抽检。</p>
+            <p className="mt-1 text-sm text-[var(--dim)]">只针对进行中会话（未关闭），命中会话进入质检队列；已在队列的不重复抽检。规则名不可重复；指定客服须为团队成员（打错字保存会被拒绝）；指定标签只填一个，不要带逗号或空格。</p>
             {rules.length > 0 && (
               <input type="search" maxLength={80} aria-label="搜索抽检规则" className={`${inputCls} mt-2`}
                 placeholder="搜索规则名 / 指定客服 / 标签（全量匹配）"
@@ -10980,12 +11014,12 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
               {ruleType === "tag" && (
                 <Field label="标签"><input {...FIELDS.saveQaSampleRule.tag} className={inputCls} value={ruleTag} onChange={(e) => setRuleTag(e.target.value)} placeholder="如：投诉" /></Field>
               )}
-              <button className={btnCls} disabled={!ruleName.trim() || saveRule.isPending} onClick={() => saveRule.mutate()}>保存规则</button>
+              <button className={btnCls} disabled={!ruleName.trim() || (ruleType === "agent" && !ruleAgent.trim()) || (ruleType === "tag" && !ruleTag.trim()) || saveRule.isPending} onClick={() => saveRule.mutate()}>保存规则</button>
               <button className={ghostCls} disabled={runSampling.isPending || !rules.some((r) => r.enabled)}
                 onClick={() => runSampling.mutate(undefined)}>执行全部启用规则</button>
             </div>
             <div className="mt-3 flex flex-wrap items-end gap-2 border-t border-[var(--border)] pt-3">
-              <Field label="手动抽检（会话 ID）"><input {...FIELDS.sampleConversation.conversationId} className={inputCls} inputMode="numeric" value={manualConvId}
+              <Field label="手动抽检（真实会话 ID，演示会话不能抽检）"><input {...FIELDS.sampleConversation.conversationId} className={inputCls} inputMode="numeric" value={manualConvId}
                 onChange={(e) => setManualConvId(e.target.value.replace(/[^0-9]/g, ""))} placeholder="如：12" /></Field>
               <button className={ghostCls} disabled={!manualConvId || manualSample.isPending} onClick={() => manualSample.mutate()}>手动抽检</button>
             </div>
@@ -11231,7 +11265,7 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
         <div className="mt-4 space-y-4">
           <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
             <h2 className="font-semibold">敏感词库</h2>
-            <p className="mt-1 text-sm text-[var(--dim)]">规则匹配，不依赖大模型；客服发送前命中会弹提醒，访客消息命中在客服侧标红并记日志。</p>
+            <p className="mt-1 text-sm text-[var(--dim)]">规则匹配，不依赖大模型；客服发送前命中会弹提醒，访客消息命中在客服侧标红并记日志。全部停用即不再检测；把词库删空才会回落内置词表。</p>
             <input type="search" maxLength={80} aria-label="搜索敏感词" className={`${inputCls} mt-3`}
               placeholder="搜索敏感词、分类或添加人（服务端全量匹配）"
               value={wordSearch} onChange={(e) => setWordSearch(e.target.value)} />
@@ -11884,9 +11918,11 @@ function Funds({ currentUser, toast, invalidate }: {
                           <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
                             订单号 {tx.orderNo} · 出售方 {tx.sellerName} · 购买方 {tx.buyerName} · {fmtTime(tx.createdAt, locale)}
                           </p>
-                          <button className="mt-2 text-xs font-medium text-[var(--accent)]"
+                          {/* v3.5.9 已全额退款订单禁用售后入口（服务端同口径拒绝，防重复退款） */}
+                          <button className="mt-2 text-xs font-medium text-[var(--accent)] disabled:cursor-not-allowed disabled:text-[var(--dim)]"
+                            disabled={tx.status === "refunded"}
                             onClick={() => { setAfterForm({ ...afterForm, transactionId: tx.id }); setTab("after"); }}>
-                            为此订单提交售后
+                            {tx.status === "refunded" ? "已全额退款，不能再提交售后" : "为此订单提交售后"}
                           </button>
                         </li>
                       );
@@ -11927,7 +11963,9 @@ function Funds({ currentUser, toast, invalidate }: {
                   onChange={(e) => setAfterForm({ ...afterForm, transactionId: Number(e.target.value) })}>
                   <option value={0}>请选择订单</option>
                   {transactions.map((tx) => (
-                    <option key={tx.id} value={tx.id}>{tx.orderNo} · {tx.productName} · {yuan(tx.amountCents)}</option>
+                    <option key={tx.id} value={tx.id} disabled={tx.status === "refunded"}>
+                      {tx.orderNo} · {tx.productName} · {yuan(tx.amountCents)}{tx.status === "refunded" ? "（已全额退款）" : ""}
+                    </option>
                   ))}
                 </select>
               </Field>
@@ -11971,7 +12009,7 @@ function Funds({ currentUser, toast, invalidate }: {
                 </button>
               )}
             </div>
-            <p className="mt-2 text-xs text-[var(--dim)]">单笔超过 1000 元需二次确认；金额不得超过订单剩余可退/可扣金额。金额按元填、最多两位小数，可带 ¥ 与千分位（如 ¥1,234.56），全角数字同样识别。</p>
+            <p className="mt-2 text-xs text-[var(--dim)]">单笔超过 1000 元需二次确认；金额不得超过订单剩余可退/可扣金额；历史已退款/部分退款/已扣款订单在本系统无已完成售后单记录历史金额时不能再建售后单（防重复退款，服务端同口径拒绝）。金额按元填、最多两位小数，可带 ¥ 与千分位（如 ¥1,234.56），全角数字同样识别。</p>
           </div>
           <div className="overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
             {afterQ.isLoading ? loadingText("售后单")
@@ -14662,7 +14700,8 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
     /* v3.2.3：服务端单批上限 200 条不变，前端自动分批顺序提交，
        导出上限 2000 条的话术 CSV 可整份导回，不再解析封顶静默
        丢弃 200 条之后的话术；半途失败明示已落库条数，整份重试
-       靠服务端标题+内容去重跳过已导入，不会重复建。 */
+       靠服务端标题+分类+内容去重跳过已导入（v3.6.7，同标题
+       同内容不同分类是两条不互吞），不会重复建。 */
     mutationFn: async () => {
       const items = parsePhraseImport(phraseImportText);
       let added = 0, skipped = 0;
@@ -15212,7 +15251,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
             name: "新客服", group: "售前组", online: false, account: "", presence: "offline", enabled: true, capacity: 5,
           }] })}>新增坐席</button>
         <p className="text-xs leading-relaxed text-[var(--dim)]">
-          新增账号不受坐席数限制，新坐席默认离线不占坐席；上线时若坐席已满会明确提示。转接与自动分配按在线状态与当前接待量选人，离线、停用或接满的坐席不再被分配新对话。
+          新增账号不受坐席数限制，新坐席默认离线不占坐席；上线时若坐席已满会明确提示。转接与自动分配按在线状态与当前接待量选人，离线、停用或接满的坐席不再被分配新对话。坐席改名保存时自动同步账号姓名与会话接待人、工单负责人、技能组成员、宏/触发器指派等全部归属（一次只改一位、不要同时增删其他坐席）；仍有账号或正在接待/负责工单的坐席不能直接移除，请到「成员管理」移除成员（自动清理归属），纯坐席先转交或处理完其归属再移除。
         </p>
         <OccupancyOverview />
       </section>
@@ -15286,7 +15325,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         <p className="text-sm text-[var(--dim)]">
           {demoCounts
             ? demoCounts.total > 0
-              ? `当前有演示对话 ${demoCounts.conversations} 条、演示工单 ${demoCounts.tickets} 条、模板问答 ${demoCounts.knowledge} 条、模板话术 ${demoCounts.phrases} 条。演示数据不计入数据统计与客户汇总，工单列表默认隐藏；你改过内容的模板会转为自己的数据，不会被清除。`
+              ? `当前有演示对话 ${demoCounts.conversations} 条、演示工单 ${demoCounts.tickets} 条、模板问答 ${demoCounts.knowledge} 条、模板话术 ${demoCounts.phrases} 条。演示数据不计入数据统计与客户汇总，工单列表默认隐藏；你改过内容的模板会转为自己的数据，不会被清除（问答加别名问法/挂图片、话术转为个人也算改过；仅启停不算）。`
               : "当前没有演示数据。载入演示数据或常用模板后，这里可以一键清除。"
             : "正在统计演示数据…"}
         </p>
@@ -15427,7 +15466,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
 
       <section id="settings-blocklist" aria-label="访客黑名单" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
         {groupHeader("blocklist", "访客黑名单", false)}
-        <p className="text-sm text-[var(--dim)]">被拦截的访客不能再发起对话或继续发消息，访客侧只看到统一提示。在工作台客户档案里拉黑；解除拦截仅管理员。</p>
+        <p className="text-sm text-[var(--dim)]">被拦截的访客不能再发起对话或继续发消息，访客侧只看到统一提示。在工作台客户档案里拉黑；解除拦截仅管理员，同一次拉黑的会员标识与联系方式两条记录解除时连带整组解除。</p>
         <BlocklistSettings currentUser={currentUser} toast={toast} invalidate={invalidate} />
       </section>
 

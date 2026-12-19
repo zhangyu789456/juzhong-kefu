@@ -727,6 +727,25 @@ async function loadSettings(ctx: Ctx): Promise<Settings> {
   return s;
 }
 function licenceOf(s: Settings): LicenceState { return s.licence; }
+/* v3.6.8 授权下发唯一口径：授权客户/绑定域名/授权编号只给管理员，
+   普通客服只拿档位/坐席/维护到期等接待所需状态。此前 getSettings
+   剥了三字段，getLicence 却整包下发（普通客服直调即可读到客户
+   公司名、绑定域名与授权编号）；域名不符时 message 还内嵌绑定
+   域名，getSettings/账号总览剥字段也漏。现三条下发路径统一走
+   licenceForRole：非管理员三字段清空，message 换通用文案并把
+   客户/域名/编号子串一并抹掉（防今后 message 再内嵌）。 */
+function licenceForRole(lic: LicenceState, isAdmin: boolean): LicenceState {
+  if (isAdmin) return lic;
+  let message = lic.status === "domain_mismatch"
+    ? "授权域名不符，授权未生效，请管理员在设置「授权与版本」核对绑定域名。"
+    : lic.message;
+  for (const secret of [lic.customer, lic.domain, lic.licenceId]) {
+    if (secret && message.includes(secret)) {
+      message = message.split(secret).join("");
+    }
+  }
+  return { ...lic, customer: "", domain: "", licenceId: "", message };
+}
 async function requirePro(ctx: Ctx, feature: ProFeature): Promise<Settings> {
   const s = await loadSettings(ctx);
   assertProFeature(licenceOf(s), feature);
@@ -2124,6 +2143,9 @@ const visitorOut = z.object({
   firstSeenAt: z.string(), lastSeenAt: z.string(), pageEnteredAt: z.string(),
   staySeconds: z.number(), totalSeconds: z.number(),
   hasConversation: z.boolean(), conversationId: z.number().nullable(),
+  /* v3.5.7：关联会话状态（已结束可再邀约、已删除关联自愈
+     为无对话）；旧客户端不读不影响。 */
+  conversationStatus: z.string().nullable().default(null),
   pendingInvite: z.object({ id: z.number(), agentName: z.string(), createdAt: z.string() }).nullable(),
   lastInvite: z.object({ status: z.string(), agentName: z.string(), createdAt: z.string() }).nullable(),
 });
@@ -2560,7 +2582,10 @@ async function accountStatusOverview(ctx: Ctx, authUser: AccountRow) {
     licence: {
       status: lic.status, tier: lic.tier, tierLabel: lic.tierLabel,
       trialDaysLeft: lic.trialDaysLeft, maintenanceUntil: lic.maintenanceUntil,
-      maintenanceDaysLeft, proFeatures: lic.proFeatures, message: lic.message,
+      maintenanceDaysLeft, proFeatures: lic.proFeatures,
+      /* v3.6.8：总览 message 同 licenceForRole 口径，域名不符时
+         普通客服不拿内嵌绑定域名的原文 */
+      message: licenceForRole(lic, authUser.role === "admin").message,
     },
     seats: { online: onlineSeats, limit: s.seatLimit, unlimited: lic.seatsUnlimited },
     aiQuota: quota,
@@ -3560,6 +3585,70 @@ function rankKnowledge(kb: KnowledgeRow[], query: string, limit = 5): KnowledgeR
 function normalizeQuestion(text: string): string {
   return foldFullWidth(text).toLowerCase().replace(/[\s，。？?！!、；;：:,.·…—~"'“”‘’（）()【】\[\]]/g, "").slice(0, 300);
 }
+/* v3.6.0 知识身份唯一口径：一条问法（问题或别名问法）规范化后
+   全库只能属于一条知识。此前只有未匹配新建 FAQ、FAQ 候选审核
+   查问题撞车，手动新增/编辑（问题与别名）、未匹配「加为问法」
+   挂到另一条、文件导入直调确认、CSV 导入（按 identityKey 判重，
+   标点差异即绕过且别名不查）都能建出同问法多条、答案互相冲突
+   的条目——AI 检索同分靠命中数/编号决胜，访客可能拿到旧答案，
+   导出再导回第二条又被当重复跳过丢答案。现全部写入入口共用
+   本组辅助：问题/别名规范化为空（纯标点）拒绝，别名按规范化
+   去重且与本条问题同问法的不重复存；编辑存量已重复条目时，
+   本条原有问法祖父放行（只改答案/启停不被存量重复卡死），
+   新增或改出的问法撞其它条目一律拒绝并指明撞的是哪条。 */
+function cleanKnowledgeAliases(question: string, aliases: string[]): string[] {
+  const seen = new Set<string>([normalizeQuestion(question)]);
+  const out: string[] = [];
+  for (const a of aliases) {
+    const text = a.trim();
+    if (!text) continue;
+    const key = normalizeQuestion(text);
+    if (!key) throw new Error(`别名问法「${text}」只有标点符号，请填写实际问法`);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(text);
+  }
+  return out.slice(0, 5);
+}
+function knowledgeIdentityClash(
+  rows: Pick<KnowledgeRow, "id" | "question" | "aliases">[],
+  question: string, aliases: string[],
+  opts?: { excludeId?: number; grandfatherKeys?: Set<string> },
+): { row: Pick<KnowledgeRow, "id" | "question" | "aliases">; text: string } | null {
+  const wanted = new Map<string, string>();
+  for (const text of [question, ...aliases]) {
+    const key = normalizeQuestion(text);
+    if (key && !opts?.grandfatherKeys?.has(key) && !wanted.has(key)) {
+      wanted.set(key, text.trim());
+    }
+  }
+  if (!wanted.size) return null;
+  for (const row of rows) {
+    if (opts?.excludeId && row.id === opts.excludeId) continue;
+    for (const text of [row.question, ...parseAliases(row.aliases)]) {
+      const hit = wanted.get(normalizeQuestion(text));
+      if (hit) return { row, text: hit };
+    }
+  }
+  return null;
+}
+async function assertKnowledgeIdentityUnique(
+  ctx: Ctx, question: string, aliases: string[],
+  opts?: { excludeId?: number; grandfatherKeys?: Set<string> },
+): Promise<void> {
+  if (!normalizeQuestion(question)) {
+    throw new Error("问题只有标点符号，请填写实际问题");
+  }
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select({
+    id: schema.knowledge.id, question: schema.knowledge.question,
+    aliases: schema.knowledge.aliases,
+  }).from(schema.knowledge).orderBy(asc(schema.knowledge.id));
+  const clash = knowledgeIdentityClash(rows, question, aliases, opts);
+  if (clash) {
+    throw new Error(`问法「${clash.text}」已在知识条目「${clash.row.question}」中（问题或别名问法），同一问法不能建两条；请直接修改那条的答案，或换个问法`);
+  }
+}
 function parseIdList(raw: string | null | undefined): number[] {
   try {
     const v = JSON.parse(raw || "[]") as unknown;
@@ -3605,8 +3694,15 @@ async function recordUnmatchedQuestion(
   } catch { /* 记录失败不阻塞访客对话主流程 */ }
 }
 
-/* ---- 敏感词：词库在 sensitive_words 表（管理员可维护），未建表/空库时回落内置词表 ----
-   命中检测是规则匹配（子串），不依赖大模型，未配置模型时照常工作。 */
+/* ---- 敏感词：词库在 sensitive_words 表（管理员可维护），未建表/词库删空时回落内置词表 ----
+   命中检测是规则匹配（子串），不依赖大模型，未配置模型时照常工作。
+   v3.6.4：回落只认「表里一行都没有」，不认「启用行数为 0」——
+   管理员把词全部停用是明确关掉检测，此前启用行查不到就回落
+   内置词表，18 枚种子词全部复活：界面显示全部已停用，客服
+   发送仍弹敏感词确认、访客消息仍标红记日志、打码模式仍打码，
+   停用等于假成功；停到只剩最后一枚时还正常、停掉最后一枚
+   反而全回来。现表里有行就只用启用行（可为空=不检测），
+   删空全部词才回落内置（界面空库文案同口径）。 */
 const SENSITIVE_WORDS = [
   "傻逼", "他妈", "妈的", "滚蛋", "去死", "废物", "脑残", "贱人", "混蛋", "王八蛋",
   "私下转账", "加私人微信", "刷单返利", "博彩", "fuck", "shit", "bitch", "bastard",
@@ -3623,9 +3719,12 @@ async function loadSensitiveWords(ctx: Ctx): Promise<SensitiveWordRow[]> {
   let words: SensitiveWordRow[];
   try {
     const db = ctx.db<typeof schema>();
-    const rows = await db.select().from(schema.sensitiveWords).where(eq(schema.sensitiveWords.enabled, 1));
+    /* v3.6.4：查全部行再分启用——表里有行（哪怕全停用）就只用
+       启用行，全部停用=不检测；一行都没有（删空）才回落内置。 */
+    const rows = await db.select().from(schema.sensitiveWords);
     words = rows.length
-      ? rows.map((r) => ({ word: r.word, category: r.category }))
+      ? rows.filter((r) => r.enabled === 1)
+        .map((r) => ({ word: r.word, category: r.category }))
       : SENSITIVE_WORDS.map((w) => ({ word: w, category: "内置" }));
   } catch { /* 迁移未应用时回落内置词表 */
     words = SENSITIVE_WORDS.map((w) => ({ word: w, category: "内置" }));
@@ -3769,6 +3868,81 @@ async function deleteKnowledgeImageIfUnreferenced(
   if (!KNOWLEDGE_IMAGE_RE.test(imageUrl) || imageUrl.includes("..")) return;
   await deleteBlobIfUnreferenced(ctx, imageUrl);
 }
+/* v3.5.7 删除连带补漏：会话被删（保留策略清理/清演示）与知识
+   条目被删（删条目/清演示模板/导入撤销）此前各写各的连带，
+   三处漏网——保留清理删会话不摘访客监控关联与未匹配/FAQ 的
+   对话 id 列表（监控页显示已对话指向不存在会话、再邀约被
+   「已发起对话」永久拒绝、待回应邀请接受后进入不存在会话且
+   无令牌）；清演示删模板知识与导入撤销删新增条目不回退未
+   匹配问题（仍显示已解决指向已删条目、管理员以为闭环实际
+   FAQ 已没，访客再问仍答不上）、FAQ 候选留悬空 knowledgeId。
+   现两类删除连带各收敛为唯一辅助，四条删除路径共用。访客
+   令牌行按防枚举口径保留（同清演示既有口径）。 */
+async function scrubDeletedConversationRefs(
+  ctx: Ctx, convIds: number[],
+): Promise<void> {
+  if (!convIds.length) return;
+  const db = ctx.db<typeof schema>();
+  await db.update(schema.tickets).set({ conversationId: null })
+    .where(inArray(schema.tickets.conversationId, convIds));
+  await db.update(schema.visitorInvites).set({ conversationId: null })
+    .where(inArray(schema.visitorInvites.conversationId, convIds));
+  await db.update(schema.unmatchedQuestions).set({ lastConversationId: null })
+    .where(inArray(schema.unmatchedQuestions.lastConversationId, convIds));
+  await db.update(schema.visitorSessions).set({ conversationId: null })
+    .where(inArray(schema.visitorSessions.conversationId, convIds));
+  /* 未匹配/FAQ 候选行本身是真实派生数据保留，只摘已删会话
+     id，界面不再显示指向不存在会话的 #编号。 */
+  const clearSet = new Set(convIds);
+  const scrubIds = async (
+    rows: { id: number; list: string }[],
+    write: (id: number, next: string) => Promise<void>,
+  ) => {
+    for (const r of rows) {
+      const ids = parseIdList(r.list);
+      if (!ids.some((id) => clearSet.has(id))) continue;
+      await write(r.id, JSON.stringify(ids.filter((id) => !clearSet.has(id))));
+    }
+  };
+  await scrubIds(
+    (await db.select({
+      id: schema.unmatchedQuestions.id,
+      list: schema.unmatchedQuestions.relatedConversationIds,
+    }).from(schema.unmatchedQuestions))
+      .filter((r) => convIds.some((id) => r.list.includes(String(id)))),
+    async (id, next) => {
+      await db.update(schema.unmatchedQuestions)
+        .set({ relatedConversationIds: next })
+        .where(eq(schema.unmatchedQuestions.id, id));
+    });
+  await scrubIds(
+    (await db.select({
+      id: schema.faqCandidates.id,
+      list: schema.faqCandidates.sourceConversationIds,
+    }).from(schema.faqCandidates))
+      .filter((r) => convIds.some((id) => r.list.includes(String(id)))),
+    async (id, next) => {
+      await db.update(schema.faqCandidates)
+        .set({ sourceConversationIds: next })
+        .where(eq(schema.faqCandidates.id, id));
+    });
+}
+async function cascadeKnowledgeRemoved(
+  ctx: Ctx, knowledgeIds: number[],
+): Promise<void> {
+  const ids = [...new Set(knowledgeIds.filter((id) => id > 0))];
+  if (!ids.length) return;
+  const db = ctx.db<typeof schema>();
+  /* 由已删条目解决的未匹配问题回到待处理（问题本身保留待
+     重新处理），FAQ 候选的条目引用解除（审核历史保留）。 */
+  await db.update(schema.unmatchedQuestions)
+    .set({ status: "pending", resolvedKnowledgeId: null, updatedAt: new Date() })
+    .where(and(inArray(schema.unmatchedQuestions.resolvedKnowledgeId, ids),
+      eq(schema.unmatchedQuestions.status, "resolved")));
+  await db.update(schema.faqCandidates)
+    .set({ knowledgeId: null, updatedAt: new Date() })
+    .where(inArray(schema.faqCandidates.knowledgeId, ids));
+}
 export async function runRetentionCleanup(ctx: Ctx): Promise<{
   attachmentsRemoved: number; conversationsRemoved: number;
   conversationsSkipped: number;
@@ -3818,17 +3992,12 @@ export async function runRetentionCleanup(ctx: Ctx): Promise<{
         sql`NOT EXISTS (SELECT 1 FROM chat_transfers t WHERE t.conversation_id = ${schema.conversations.id})`,
         sql`NOT EXISTS (SELECT 1 FROM call_sessions cs WHERE cs.conversation_id = ${schema.conversations.id})`))
       .limit(200);
+    const removedIds: number[] = [];
     for (const { id } of rows) {
       const imgs = await db.select({ imageUrl: schema.messages.imageUrl })
         .from(schema.messages)
         .where(and(eq(schema.messages.conversationId, id),
           sql`${schema.messages.imageUrl} LIKE '/blobs/chat-images/%'`));
-      await db.update(schema.tickets).set({ conversationId: null })
-        .where(eq(schema.tickets.conversationId, id));
-      await db.update(schema.visitorInvites).set({ conversationId: null })
-        .where(eq(schema.visitorInvites.conversationId, id));
-      await db.update(schema.unmatchedQuestions).set({ lastConversationId: null })
-        .where(eq(schema.unmatchedQuestions.lastConversationId, id));
       // 通话信令按 call_id 关联、已有 7 天过期清理，不在此删
       await db.delete(schema.messages).where(eq(schema.messages.conversationId, id));
       await db.delete(schema.conversationEvents).where(eq(schema.conversationEvents.conversationId, id));
@@ -3843,8 +4012,13 @@ export async function runRetentionCleanup(ctx: Ctx): Promise<{
       /* v3.4.1：消息行删完再按全站引用判定删文件（同图被其它
          会话引用时保留），不再无条件删破别人的图 */
       for (const img of imgs) await deleteBlobIfUnreferenced(ctx, img.imageUrl);
+      removedIds.push(id);
       conversationsRemoved++;
     }
+    /* v3.5.7：整批删完统一摘关联（工单/邀请/未匹配最近会话/
+       访客监控关联/未匹配与 FAQ 对话 id 列表），与清演示同
+       口径走 scrubDeletedConversationRefs。 */
+    await scrubDeletedConversationRefs(ctx, removedIds);
     if (rows.length < 200) break;
     }
   }
@@ -3870,6 +4044,12 @@ async function runCloseAi(ctx: Ctx, conversationId: number): Promise<void> {
     const conv = (await db.select().from(schema.conversations)
       .where(eq(schema.conversations.id, conversationId)))[0];
     if (!conv) return;
+    /* v3.6.2：演示会话不进质检唯一口径——此前关闭演示会话
+       照样跑 AI 摘要/质检模型（配了模型白烧额度）并写质检
+       行，但质检队列/报表/洞察全部按 is_demo=0 排除，记录
+       永远看不到（与 runQaSampling 排除演示、手动抽检拒绝
+       演示同口径）。演示会话关闭只关会话，不生成摘要/质检。 */
+    if (conv.isDemo === 1) return;
     const recent = await db.select().from(schema.messages)
       .where(eq(schema.messages.conversationId, conversationId))
       .orderBy(desc(schema.messages.id)).limit(20);
@@ -5371,6 +5551,11 @@ function findDuplicateEntry(entry: KbFileEntry, kb: KnowledgeRow[]): KnowledgeRo
   for (const k of kb) {
     const kq = normalizeForDup(k.question);
     if (nq && nq === kq) return k;
+    /* v3.6.0：与已有条目的别名问法同问法也算重复（此前预览
+       不认别名、确认直调更不查，导入问题正好是某条别名时
+       建出同问法第二条）。 */
+    if (nq && parseAliases(k.aliases)
+      .some((a) => normalizeForDup(a) === nq)) return k;
     if (nq.length >= 4 && kq.length >= 4 && (nq.includes(kq) || kq.includes(nq))) return k;
     if (na.length >= 8 && na === normalizeForDup(k.answer)) return k;
     const kt = textTokens(k.question);
@@ -5392,6 +5577,111 @@ function assertCanAccept(s: Settings) {
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
 const CURRENT_VERSION_DATE = "2026-12-19";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "3.7.1", date: "2026-12-19",
+    notes: [
+      "演示数据不产生真实拦截/等级：演示会话此前能拉黑访客，演示访客没有会员标识/联系方式只能按名拦截，实测在演示会话点拉黑后同名真实访客发起咨询被真实拦截、清演示也不回收；现演示会话拒绝拉黑，工作台入口换明示说明。会员等级在演示会话资料区此前可直接改，演示里给演示客户授的金卡清演示后仍在、同名真实访客会继承；现演示会话禁用等级选择并明示，预授未到访客户口径不变，已有真实会话时等级键归一到现有写法",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.7.0", date: "2026-12-19",
+    notes: [
+      "AI 独立解决率口径修正：此前只认「已结束且当前无接待人」，AI 关闭直转人工、AI 答不上来已转人工、客服回复后接待人被清空的会话只要访客结束对话，都被算成 AI 独立解决（实测复现：AI 关闭、无人接待的会话结束后，统计与 AI 洞察的 AI 独立解决率双双显示 100%）。现分子只算已结束、无接待人、且从未转人工/无客服回复的会话，分母为团队全部已结束会话；该指标是团队口径，普通客服看到的也是团队数字（此前普通客服按本人接待过滤、分子恒为 0，永远显示 0%），演示数据仍不计入",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.6.9", date: "2026-12-19",
+    notes: [
+      "触发器排序存量自愈：规则执行顺序靠 sortOrder 排列，正常新建不产生重复，但旧版本、备份恢复或手工迁入的存量数据 sortOrder 可能重复或跳号。此前上移/下移只交换相邻两行的 sortOrder，重复值交换的是等值，界面报调整成功、顺序却纹丝不动，管理员反复点也永远卡住（实测复现：三条规则 sortOrder 同为 5 时上移下移均回成功、顺序不变）。现移动时按当前展示顺序全量重排为连续序号再交换相邻位，存量重复/跳号一次移动即自愈，执行顺序与列表顺序保持同口径",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.6.8", date: "2026-12-19",
+    notes: [
+      "授权客户/域名只给管理员：授权客户公司名、绑定域名、授权编号只给管理员，普通客服只拿档位/坐席/维护到期等接待所需状态。此前设置读取对普通客服剥了这三字段，授权状态接口却整包下发，普通客服直调即可读到授权客户、绑定域名与授权编号（实测复现）；域名不符时授权文案还内嵌绑定域名，设置与账号总览剥字段也从文案漏出。现三条下发路径统一口径：非管理员三字段清空、域名不符换通用提示，管理员照常看全量核对授权",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.6.7", date: "2026-12-19",
+    notes: [
+      "话术整份导出导回不再丢分类变体：同一标题同一内容放在不同分类下是两条话术（售后/销售各一份同文话术，手动新建一直允许并存，导出 CSV 也逐条带分类），此前批量导入去重只认标题+内容，整份导出导回新部署时第二条被当重复跳过、分类变体无声丢失，与「整份导出 CSV 可导回」承诺对不上（实测复现：两条同标题同内容不同分类话术导出 2 条，删光导回只新增 1 条跳过 1 条）。现导入去重认标题+分类+内容+范围，同标题同内容不同分类两条都导回，同一份文件重复导回仍全部跳过不建重复",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.6.6", date: "2026-12-19",
+    notes: [
+      "全局搜索认别名问法与图片文字：知识库别名问法与图片 OCR 提取文字都是全文检索上线后才加的字段，此前没接进搜索索引——知识库页按别名能搜到、AI 也按别名命中，工作台全局搜索按别名问法却恒为 0 条；访客图片提取出的文字同样搜不到（实测复现）。现别名进索引与原文校验、命中片段明示别名，OCR 落库与只改别名都触发重索引（迁移 0043 补触发器列并回填存量知识与已有 OCR 文字），删别名/撤回图片后旧词不再命中",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.6.5", date: "2026-12-19",
+    notes: [
+      "黑名单双键解除连带整组：拉黑同时有会员标识与联系方式的访客会写两条拦截记录，此前设置页解除任意一条只删该条，界面报「已解除拦截，该访客可重新咨询」，访客实际仍被另一条拦下（实测复现）。现同一次拉黑的记录编为同组（迁移 0042），解除任意一条连带整组删除；只按联系方式再次拉黑沿用并合并旧组、不拆散原组；存量无组记录解除时回报同名剩余有效拦截数，界面明示可能仍被拦截、请逐条解除，不假报可重新咨询",
+      "设置页黑名单同组记录按钮明示「解除拦截（连带 N 条）」。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.6.4", date: "2026-12-19",
+    notes: [
+      "敏感词全部停用不再复活内置词表：此前命中检测只查启用行，启用行数为 0 就回落内置词表——18 枚种子词停到只剩 1 枚时其余词确实不命中，停掉最后一枚后全部复活，界面显示全部已停用，客服发送仍弹敏感词确认、访客消息仍标红记日志、打码模式仍打码，停用等于假成功。现回落只认词库删空（一行都没有）或未建表：表里有行就只用启用行，全部停用即不再检测，客服确认/访客标红日志/打码/质检敏感词命中同口径；删空全部词仍按界面空库文案回落内置词表，重新启用任意一枚只检测该枚、不带回其余内置词",
+      "质检中心敏感词库明示「全部停用即不再检测；把词库删空才会回落内置词表」。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.6.3", date: "2026-12-19",
+    notes: [
+      "模板转正补漏网：设置页一直承诺「改过内容的模板会转为自己的数据，不会被清除」，但转正判定只认问题/答案/分类（话术只认标题/内容/分类）——只给模板问答加别名问法、只挂 FAQ 图片、把真实未匹配问题挂为模板条目的别名、或把模板话术转为个人话术，保存都报成功却仍是演示标记，一键清演示把别名、图片附件、个人话术与条目一起删掉，未匹配问题也被打回待处理，用户劳动无声丢失。现结果带用户内容即转正：问答带别名问法或 FAQ 图片、未匹配挂问法、话术转为个人，清演示只删未改动的模板；存量已带用户别名/图片/个人归属的模板下次保存或确认引用时自愈转正",
+      "仅启停模板、摘掉全部别名/图片回到模板形态、个人话术转回团队且内容未改，不转正、仍可一键清除；设置页演示数据说明明示转正口径。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.6.2", date: "2026-12-19",
+    notes: [
+      "演示会话不进质检补漏网：质检队列/报表/洞察与规则抽检一直按非演示口径，但手动抽检、关闭自动质检、存量演示质检复核三处漏拦——手动抽检演示会话报成功、界面弹「已抽检进入质检队列」，队列计数却恒为 0 永远看不到；关闭演示会话照样跑 AI 摘要/质检模型（配了模型白烧额度）并写不可见的质检行；存量演示质检复核也报成功、结论无处可见。现三处与演示不进质检同口径：手动抽检与复核明确拒绝并指明原因，关闭演示会话只关会话、不生成摘要/质检、不调用模型；真实会话抽检/关闭质检/复核不变",
+      "质检中心手动抽检明示演示会话不能抽检。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.6.1", date: "2026-12-19",
+    notes: [
+      "质检抽检规则引用完整：此前抽检规则保存只验非空——指定客服是自由文本，打错字填了不存在的客服照样保存成功，规则名可重复多条，标签填「投诉,退款」或带空格（会话标签按逗号/顿号/空白拆分，这种规则标签永远匹配不到单个标签）也照单全收；执行抽检一条都抽不到，只回「本次没有新会话进入质检队列」，管理员以为在抽检、实际规则永远不命中，质检队列长期为空还无从定位。现与宏/触发器同口径：规则名按身份（大小写/全角/零宽）不可重复，指定客服须是团队成员并归一到现有写法，标签只认单个、带分隔符明确拒绝并指明改法",
+      "存量无效规则执行明示：旧版已存的幽灵客服/分隔符标签规则，指定执行时明确报错指明哪条规则什么问题，执行全部时跳过并在结果里列明跳过的规则，不再静默报没有新会话；存量无效规则可停用保存或删除清理，不被卡死。质检中心明示规则名唯一、指定客服须为团队成员、标签只填一个，保存/删除被拒明示服务端原因。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.6.0", date: "2026-12-19",
+    notes: [
+      "知识问法全库唯一：此前只有未匹配新建 FAQ 与 FAQ 候选审核查问题撞车，手动新增/编辑知识（问题与别名问法）、未匹配问题「加为问法」挂到另一条、文件导入确认直调、CSV 导入（按不去标点的口径判重、别名不查）都能建出同一问法多条、答案互相冲突的条目——AI 检索同分靠命中数与编号决胜，访客可能拿到旧答案，导出再导回第二条又被当重复跳过丢答案。现问题与别名问法规范化（去标点空白、大小写、全角）后全库只能属于一条知识：手动保存撞车拒绝并指明撞的是哪条，文件/CSV 导入撞车计入跳过如实回报，模板/演示载入同问法跳过，导入撤销还原撞车保留现状计数；存量已重复条目只改答案/启停不被卡死，纯标点问法拒绝，别名与本条问题同问法不重复存",
+      "知识库保存/启停被拒时明示服务端原因（如问法已在其它条目中），不再只弹通用失败；别名问法字段明示全库唯一口径。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.5.9", date: "2026-12-19",
+    notes: [
+      "历史订单售后防重复退款：订单可按已退款/部分退款/已扣款状态补录历史订单，但此前售后剩余金额只按本系统售后单合计计算——历史已全额退款订单照样能再建全额退款售后单（界面每行都有提交售后入口），走凭证确认或渠道打款即重复退款；历史部分退款/已扣款订单历史金额不明，同样可再退全额超退。现判定收敛为唯一辅助 historicalAfterSaleBlock：已退款且已完成退款合计未达订单金额、部分退款但无已完成退款单、已扣款但无已完成扣款单时，创建售后单与存量待处理售后单渠道打款一律拒绝并指明原因（打款拦截在渠道配置校验之前，未配置渠道也先明示不能打）；系统内售后推导出的状态不受影响，剩余金额仍按售后合计池计算，幂等重试回原单不变",
+      "订单状态回写不降级与对账同口径：存量待处理售后单凭凭证确认完成时，不再把历史「已退款」改写成部分退款/已支付抹掉历史事实；资金对账不再把历史补录状态报成不一致警告。交易资金页已全额退款订单禁用提交售后入口与选单。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.5.8", date: "2026-12-19",
+    notes: [
+      "设置页坐席改名/移除连带：此前坐席名单里改姓名只改坐席行，账号姓名、会话接待人、工单负责人、技能组成员、宏与触发器指派、个人话术、未结转账收发人全部停在旧名——同一人裂成两个身份，新名坐席在线被自动分配派单（本人以旧名回复被占用拦截），旧名账号无坐席行还能继续接待、接待容量按两个名字分别计数；移除仍在接待的坐席后接待人成幽灵，有账号者移除坐席后仍可登录接待、管理员以为已移出团队。现坐席改名保存时与成员改名同口径同步账号姓名与全部当前归属（纯大小写/全角写法变更同认，新名已被其他成员占用拒绝防身份合并），一次同时增删多位无法判断对应关系时拒绝并提示分开操作、不猜配对；仍有账号或当前归属的坐席不能直接移除，保存时拒绝并指明到成员管理移除（自动清理归属）或先处理完归属，无账号无归属的纯坐席照常可移除/整批替换",
+      "设置页坐席区明示改名同步与移除规则。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.5.7", date: "2026-12-19",
+    notes: [
+      "删除连带补三处漏网：数据保留清理删超期会话此前不摘访客监控关联与未匹配/FAQ 候选的对话 id 列表——访客行还挂着已删会话，监控页显示已对话点进去不存在，再邀约被「已发起对话」永久拒绝，待回应邀请接受后进入不存在的对话且不发令牌；清演示删模板知识、导入撤销删本批新增条目此前不回退未匹配问题，仍显示已解决指向已删条目，管理员以为问题闭环、实际答案已清，访客再问仍答不上。现会话删除与知识删除连带各收敛为唯一辅助，保留清理/清演示/删条目/导入撤销四条路径共用：删会话同步摘工单/邀请/未匹配最近会话/访客监控关联与 id 列表，删知识同步回退未匹配、解除 FAQ 候选引用、清无引用图片",
+      "访客监控失效关联自愈与已结束可再邀约：存量访客行关联会话已被删时列表按未对话展示并清关联；关联会话已结束的访客（聊完还在线浏览）监控页可再邀约，接受邀请新建对话并签发令牌，不再复用已结束/已删会话。管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
   {
     version: "3.5.6", date: "2026-12-19",
     notes: [
@@ -6525,6 +6815,240 @@ async function removeTriggerActions(
   }
 }
 
+/* v3.5.8 改名连带唯一辅助：成员改名（updateAccount）与设置页
+   坐席改名（saveSettings）共用同一份当前归属同步——此前设置页
+   改坐席名只改 settings.agents 一行，账号 agentName/会话接待人/
+   工单负责人/技能组成员/宏与触发器指派/个人话术/未结转账收发人
+   全部停在旧名，同一人裂成两个身份：新名坐席在线被自动分配派单
+   （本人以旧名回复被「已被新名接入」占用拦截），旧名账号无坐席行
+   还能按未占席口径继续接待、接待容量按两个名字分别计数。
+   oldNames 为旧身份全部写法（坐席旧名+账号 name/agentName），
+   按 identityKey 匹配改到 newName；历史事件保留当时原名。
+   settings 内的坐席行/dnd/avatar/lastAssigned 由调用方处理
+   （updateAccount 走 mutateSettings，saveSettings 改 merged）。 */
+async function renameAgentIdentity(
+  ctx: Ctx, oldNames: string[], newName: string,
+) {
+  const db = ctx.db<typeof schema>();
+  const oldKeys = [...new Set(oldNames.map((n) => identityKey(n)))];
+  const keyIn = (col: unknown) => sql`${identityKeySql(sql`${col as never}`)}
+    IN (${sql.join(oldKeys.map((k) => sql`${k}`), sql`, `)})`;
+  await db.update(schema.conversations).set({ assignee: newName })
+    .where(keyIn(schema.conversations.assignee));
+  await db.update(schema.tickets).set({ owner: newName })
+    .where(keyIn(schema.tickets.owner));
+  await db.update(schema.groupMembers).set({ agentName: newName })
+    .where(keyIn(schema.groupMembers.agentName));
+  /* 异写法成员行同组并存时改名后成重复成员，去重保最早一行 */
+  rawDb(ctx).run(sql`DELETE FROM group_members
+    WHERE agent_name = ${newName} AND EXISTS (
+      SELECT 1 FROM group_members g2
+      WHERE g2.group_id = group_members.group_id
+        AND g2.agent_name = ${newName} AND g2.id < group_members.id)`);
+  await db.update(schema.agentNotifications).set({ agentName: newName })
+    .where(keyIn(schema.agentNotifications.agentName));
+  /* v3.2.9 改名连带补齐：此前系统通知已读按旧名记、改名后
+     已读通知整批复活未读（角标/横幅误报）；抽检「指定客服」
+     规则仍指旧名、会话接待人已改新名后永远抽不到该客服；
+     内部备注作者停在旧名，本人删自己备注被拒（作者权限
+     口径）；待回应主动邀请仍记旧名。当前归属一并改到新名，
+     历史事件（上下线/处理记录/已回应邀请）保留原名。
+     已读表主键 (notice_id, agent_name)：新名已有存量已读行
+     （同名旧账号残留）时先删旧名冲突行再改名，不撞主键。 */
+  /* 已读行异写法与新名行可同存：先摘出旧身份已读的
+     notice 集合删旧行，再以新名补齐（INSERT OR IGNORE
+     防主键冲突），已读不复活也不丢。 */
+  const readRows = await db.select({
+    noticeId: schema.systemNoticeReads.noticeId,
+    agentName: schema.systemNoticeReads.agentName,
+  }).from(schema.systemNoticeReads)
+    .where(keyIn(schema.systemNoticeReads.agentName));
+  if (readRows.length) {
+    await db.delete(schema.systemNoticeReads)
+      .where(keyIn(schema.systemNoticeReads.agentName));
+    const nowMs = Date.now();
+    for (const noticeId of new Set(readRows.map((r) => r.noticeId))) {
+      rawDb(ctx).run(sql`INSERT OR IGNORE INTO system_notice_reads
+        (notice_id, agent_name, read_at)
+        VALUES (${noticeId}, ${newName}, ${nowMs})`);
+    }
+  }
+  await db.update(schema.qaSampleRules).set({ agentName: newName })
+    .where(keyIn(schema.qaSampleRules.agentName));
+  await db.update(schema.internalNotes).set({ author: newName })
+    .where(keyIn(schema.internalNotes.author));
+  for (const note of await db.select({
+    id: schema.internalNotes.id, mentions: schema.internalNotes.mentions,
+  }).from(schema.internalNotes)
+    .where(ne(schema.internalNotes.mentions, ""))) {
+    const parts = note.mentions.split(",").map((x) => x.trim()).filter(Boolean);
+    if (!parts.some((x) => oldKeys.includes(identityKey(x)))) continue;
+    await db.update(schema.internalNotes).set({
+      mentions: [...new Set(parts.map(
+        (x) => oldKeys.includes(identityKey(x)) ? newName : x))].join(","),
+    }).where(eq(schema.internalNotes.id, note.id));
+  }
+  await db.update(schema.visitorInvites).set({ agentName: newName })
+    .where(and(eq(schema.visitorInvites.status, "pending"),
+      keyIn(schema.visitorInvites.agentName)));
+  await db.update(schema.phrases).set({ owner: newName })
+    .where(keyIn(schema.phrases.owner));
+  await db.update(schema.macros).set({ assignee: newName })
+    .where(keyIn(schema.macros.assignee));
+  /* v2.8.8 触发器 assign_agent 改名同步：动作存 JSON，此前改名
+     后触发器仍指派旧名（坐席校验必拒、规则静默失效）。逐条
+     解析 actions，只改 assign_agent 的 agent 字段，其余原样；
+     坏 JSON 跳过不阻塞改名。历史执行日志保留当时原名。 */
+  for (const rule of await db.select().from(schema.triggerRules)) {
+    let acts: unknown;
+    try { acts = JSON.parse(rule.actions); } catch { continue; }
+    if (!Array.isArray(acts)) continue;
+    let changed = false;
+    const next = acts.map((a) => {
+      const act = a as Record<string, unknown>;
+      if (act?.type === "assign_agent" && typeof act.agent === "string"
+        && oldKeys.includes(identityKey(act.agent))) {
+        changed = true;
+        return { ...act, agent: newName };
+      }
+      return a;
+    });
+    if (changed) {
+      await db.update(schema.triggerRules)
+        .set({ actions: JSON.stringify(next), updatedAt: new Date() })
+        .where(eq(schema.triggerRules.id, rule.id));
+    }
+  }
+  await db.update(schema.transferRecords).set({ fromAgent: newName })
+    .where(and(eq(schema.transferRecords.status, "pending"),
+      keyIn(schema.transferRecords.fromAgent)));
+  await db.update(schema.transferRecords).set({ toAgent: newName })
+    .where(and(eq(schema.transferRecords.status, "pending"),
+      keyIn(schema.transferRecords.toAgent)));
+  /* v3.5.5 改名连带补聊天转账/红包：此前改名同步了接待
+     会话/工单/转接等当前归属，唯独未结转账的收发人停在
+     旧名——访客转账指定旧名领取，改名后本人领取被「指定
+     由旧名领取」拒绝（实测复现）；客服发的红包改名后本人
+     退回被「只有发起人旧名可以退回」拒绝；已领取待打款/
+     打款失败的收款人停在旧名，管理员打款收款人姓名也对
+     不上。现按角色守卫同步未结记录：客服发起的待付款/
+     待领取改发送人，访客发起的待付款/待领取/已领取/打款
+     失败改收款人（访客同名不误改）；已打款/已退回/已过期
+     为历史保留原名。 */
+  await db.update(schema.chatTransfers).set({ senderName: newName })
+    .where(and(eq(schema.chatTransfers.senderRole, "agent"),
+      inArray(schema.chatTransfers.status,
+        ["awaiting_payment", "pending"]),
+      keyIn(schema.chatTransfers.senderName)));
+  await db.update(schema.chatTransfers).set({ receiverName: newName })
+    .where(and(eq(schema.chatTransfers.senderRole, "visitor"),
+      inArray(schema.chatTransfers.status,
+        ["awaiting_payment", "pending", "claimed", "failed"]),
+      keyIn(schema.chatTransfers.receiverName)));
+  /* agent_activity 以姓名为主键：新名已有行则删旧身份行
+     （活跃时间以新名为准）；只有异写法多行时保一行改名、
+     其余删掉不撞主键，占用超时判断连续性不断。 */
+  const activityRows = await db.select()
+    .from(schema.agentActivity)
+    .where(keyIn(schema.agentActivity.agentName));
+  const keepActivity = activityRows.some((r) => r.agentName === newName)
+    ? null : activityRows[0];
+  for (const r of activityRows) {
+    if (keepActivity && r.agentName === keepActivity.agentName) continue;
+    await db.delete(schema.agentActivity)
+      .where(eq(schema.agentActivity.agentName, r.agentName));
+  }
+  if (keepActivity && keepActivity.agentName !== newName) {
+    await db.update(schema.agentActivity).set({ agentName: newName })
+      .where(eq(schema.agentActivity.agentName, keepActivity.agentName));
+  }
+}
+
+
+/* v3.5.8 坐席移除拦截判定：坐席名仍有登录账号或当前归属时，
+   在设置页直接移除坐席行会留下幽灵接待人/负责人（纯坐席无人能
+   回复其接待中会话、占用拦截其他客服；有账号者移除坐席后仍可
+   登录并按未占席口径接待，管理员以为已移出团队其实没有）。
+   返回人话原因，空串=无账号无归属、可直接移除。当前归属口径与
+   deleteAccount 连带清理一致（未结束会话/待接手转接/未完工单/
+   技能组成员/宏与触发器指派/抽检指定客服/待回应邀请/未结聊天
+   转账收发人/个人话术），历史记录不拦。 */
+async function seatIdentityInUse(ctx: Ctx, name: string): Promise<string> {
+  const db = ctx.db<typeof schema>();
+  const key = identityKey(name);
+  const keyEq = (col: unknown) =>
+    sql`${identityKeySql(sql`${col as never}`)} = ${key}`;
+  const has = async (rows: Promise<{ id: number }[]>) =>
+    (await rows).length > 0;
+  if (await has(db.select({ id: schema.accounts.id }).from(schema.accounts)
+    .where(sql`${keyEq(schema.accounts.agentName)} OR ${keyEq(schema.accounts.name)}`)
+    .limit(1))) return "仍有登录账号";
+  if (await has(db.select({ id: schema.conversations.id })
+    .from(schema.conversations)
+    .where(and(ne(schema.conversations.status, "closed"),
+      keyEq(schema.conversations.assignee))).limit(1))) {
+    return "仍在接待未结束会话";
+  }
+  if (await has(db.select({ id: schema.transferRecords.id })
+    .from(schema.transferRecords)
+    .where(and(eq(schema.transferRecords.status, "pending"),
+      sql`${keyEq(schema.transferRecords.toAgent)} OR ${keyEq(schema.transferRecords.fromAgent)}`))
+    .limit(1))) return "仍有待接手转接";
+  if (await has(db.select({ id: schema.tickets.id }).from(schema.tickets)
+    .where(and(inArray(schema.tickets.status, ["待处理", "处理中"]),
+      keyEq(schema.tickets.owner))).limit(1))) {
+    return "仍是未完工单负责人";
+  }
+  if (await has(db.select({ id: schema.groupMembers.id })
+    .from(schema.groupMembers)
+    .where(keyEq(schema.groupMembers.agentName)).limit(1))) {
+    return "仍是技能组成员";
+  }
+  if (await has(db.select({ id: schema.macros.id }).from(schema.macros)
+    .where(keyEq(schema.macros.assignee)).limit(1))) {
+    return "仍被宏指派";
+  }
+  if (await has(db.select({ id: schema.qaSampleRules.id })
+    .from(schema.qaSampleRules)
+    .where(and(eq(schema.qaSampleRules.type, "agent"),
+      keyEq(schema.qaSampleRules.agentName))).limit(1))) {
+    return "仍被抽检规则指定";
+  }
+  if (await has(db.select({ id: schema.visitorInvites.id })
+    .from(schema.visitorInvites)
+    .where(and(eq(schema.visitorInvites.status, "pending"),
+      keyEq(schema.visitorInvites.agentName))).limit(1))) {
+    return "仍有待回应邀请";
+  }
+  if (await has(db.select({ id: schema.chatTransfers.id })
+    .from(schema.chatTransfers)
+    .where(sql`(${schema.chatTransfers.senderRole} = 'agent'
+        AND ${schema.chatTransfers.status} IN ('awaiting_payment', 'pending')
+        AND ${keyEq(schema.chatTransfers.senderName)})
+      OR (${schema.chatTransfers.senderRole} = 'visitor'
+        AND ${schema.chatTransfers.status}
+          IN ('awaiting_payment', 'pending', 'claimed', 'failed')
+        AND ${keyEq(schema.chatTransfers.receiverName)})`)
+    .limit(1))) return "仍有未结聊天转账/红包";
+  if (await has(db.select({ id: schema.phrases.id }).from(schema.phrases)
+    .where(and(eq(schema.phrases.scope, "personal"),
+      keyEq(schema.phrases.owner))).limit(1))) {
+    return "仍有个人话术";
+  }
+  for (const rule of await db.select({ actions: schema.triggerRules.actions })
+    .from(schema.triggerRules)) {
+    let acts: unknown;
+    try { acts = JSON.parse(rule.actions); } catch { continue; }
+    if (!Array.isArray(acts)) continue;
+    if (acts.some((a) => {
+      const act = a as Record<string, unknown>;
+      return act?.type === "assign_agent" && typeof act.agent === "string"
+        && identityKey(act.agent) === key;
+    })) return "仍被触发器指派";
+  }
+  return "";
+}
+
 /* ---- 音视频通话与支付资金（v1.6.0 后端，迁移 0014；通话鉴权 v1.7.0，迁移 0016）----
    通话：WebRTC 信令经动作轮询交换（startCall/sendCallSignal/getCallSignals），
    不引入 WebSocket。访客侧凭 visitorStart 签发的访客通话令牌（与对话绑定、
@@ -7028,6 +7552,36 @@ function ledgerToOut(r: LedgerRow): z.infer<typeof ledgerOut> {
     createdAt: r.createdAt.toISOString(),
   };
 }
+/* v3.5.9 历史订单状态售后拦截：订单可按已退款/部分退款/已扣款
+   状态补录（createTransaction status，历史订单迁入），但这类
+   状态在本系统没有对应已完成售后单时，历史已退/已扣金额无从
+   知道——此前 createAfterSale 只按售后单合计算剩余金额，历史
+   已全额退款订单照样能再建全额退款售后单（实测复现）、走凭证
+   确认或渠道打款即重复退款；历史部分退款/已扣款同样可再退
+   全额超退。现判定收敛为唯一辅助：已退款且已完成退款合计
+   未达订单金额（差额是系统外历史退款）拒绝再建/再打款；
+   部分退款但无已完成退款单、已扣款但无已完成扣款单（历史
+   金额不明）拒绝并指明先核对。系统内售后推导出的状态（有
+   已完成售后单）不受影响，剩余金额仍按售后合计池计算。 */
+function historicalAfterSaleBlock(
+  order: TransactionRow, rows: AfterSaleRow[],
+): string {
+  const completedRefund = rows
+    .filter((r) => r.type === "refund" && r.status === "completed")
+    .reduce((a, r) => a + r.amountCents, 0);
+  const hasCompletedDeduction = rows
+    .some((r) => r.type === "deduction" && r.status === "completed");
+  if (order.status === "refunded" && completedRefund < order.amountCents) {
+    return `订单 ${order.orderNo} 已全额退款，不能再创建售后单，避免重复退款`;
+  }
+  if (order.status === "partially_refunded" && completedRefund === 0) {
+    return `订单 ${order.orderNo} 已部分退款，但本系统没有已完成退款售后单记录历史已退金额，剩余可退金额无法确认，不能再创建售后单，避免超退；请先核对历史退款记录`;
+  }
+  if (order.status === "deducted" && !hasCompletedDeduction) {
+    return `订单 ${order.orderNo} 已扣款，但本系统没有已完成扣款售后单记录历史已扣金额，剩余可退/可扣金额无法确认，不能再创建售后单，避免超退；请先核对历史扣款记录`;
+  }
+  return "";
+}
 /* 售后单完成后回写订单状态：已完成退款合计达订单金额→已退款，部分→部分退款；
    有已完成扣款→已扣款（退款状态优先展示）。 */
 function refreshTransactionStatusTx(tx: AppTx, transactionId: number) {
@@ -7040,9 +7594,22 @@ function refreshTransactionStatusTx(tx: AppTx, transactionId: number) {
   const refunded = rows.filter((r) => r.type === "refund" && r.status === "completed")
     .reduce((a, r) => a + r.amountCents, 0);
   const deducted = rows.some((r) => r.type === "deduction" && r.status === "completed");
-  const status = refunded >= row.amountCents && refunded > 0 ? "refunded"
+  let status: TransactionRow["status"] =
+    refunded >= row.amountCents && refunded > 0 ? "refunded"
     : refunded > 0 ? "partially_refunded"
     : deducted ? "deducted" : "paid";
+  /* v3.5.9 历史状态不降级：存量待处理售后单（旧版在历史已
+     退款订单上建的）凭凭证确认完成时，此前按本系统售后合计
+     把「已退款」改写成「部分退款/已支付」，历史全额退款事实
+     被抹掉、之后又能继续建售后单。历史状态无对应已完成
+     售后单时保留原状态，不被推导值覆盖。 */
+  if (row.status === "refunded" && status !== "refunded") {
+    status = "refunded";
+  } else if (row.status === "partially_refunded" && refunded === 0) {
+    status = "partially_refunded";
+  } else if (row.status === "deducted" && !deducted && refunded === 0) {
+    status = "deducted";
+  }
   if (status !== row.status) {
     tx.update(schema.transactions).set({ status })
       .where(eq(schema.transactions.id, transactionId)).run();
@@ -8133,12 +8700,16 @@ export function drainSearchIndexDb(
             body: tokenizeForSearch(`${r.description} ${r.contact} ${r.owner}`),
           })));
       } else if (kind === "knowledge") {
+        /* v3.6.6：别名问法进索引——aliases 是全文检索（0023）
+           之后才加的字段（0030），此前索引文本只含问题/答案/
+           分类，知识库页搜索与 AI 命中都认别名，工作台全局
+           搜索按别名问法却恒 0 条（实测复现）。 */
         insertRows(db.all(sql`
-          SELECT id, question, answer, category FROM knowledge WHERE id IN (${idList(ids)})`)
+          SELECT id, question, answer, category, aliases FROM knowledge WHERE id IN (${idList(ids)})`)
           .map((r) => ({
             rowid: Number(r.id) * 4 + code, refId: Number(r.id), convId: null,
             title: tokenizeForSearch(String(r.question)),
-            body: tokenizeForSearch(`${r.answer} ${r.category}`),
+            body: tokenizeForSearch(`${r.answer} ${r.category} ${parseAliases(String(r.aliases ?? "[]")).join(" ")}`),
           })));
       }
     }
@@ -8225,6 +8796,52 @@ async function validateMacroInput(ctx: Ctx, args: {
     }
   }
   return { assignee, addTags: tags.join(",") };
+}
+
+/* v3.6.1 抽检规则引用完整：此前 saveQaSampleRule 只验非空——
+   指定不存在的客服（前端自由文本打错字）、同名规则多条、
+   标签填「投诉,退款」/带空格（会话标签按逗号/顿号/空白拆分，
+   这种规则标签永远等不到单个标签）全都保存成功报「已保存」，
+   执行抽检 matched=0 只回「没有新会话进入质检队列」，管理员
+   以为在抽检、实际一条永远抽不到（改前实测四条全落库）。
+   现与宏/触发器同口径：规则名身份不可重复、指定客服须坐席/
+   账号真实存在并归一现有写法、标签只认单个；存量无效规则
+   指定执行明确报错、全部执行跳过并在结果里明示，不静默。 */
+async function qaAgentNameByKey(ctx: Ctx): Promise<Map<string, string>> {
+  const byKey = new Map<string, string>();
+  for (const a of (await loadSettings(ctx)).agents) {
+    if (!byKey.has(identityKey(a.name))) byKey.set(identityKey(a.name), a.name);
+  }
+  const db = ctx.db<typeof schema>();
+  for (const a of await db.select({
+    agentName: schema.accounts.agentName, name: schema.accounts.name,
+  }).from(schema.accounts)) {
+    const canonical = a.agentName || a.name;
+    if (a.agentName && !byKey.has(identityKey(a.agentName))) {
+      byKey.set(identityKey(a.agentName), canonical);
+    }
+    if (a.name && !byKey.has(identityKey(a.name))) {
+      byKey.set(identityKey(a.name), canonical);
+    }
+  }
+  return byKey;
+}
+function qaRuleProblem(
+  rule: { type: string; ratio: number; agentName: string; tag: string },
+  agentByKey: Map<string, string>,
+): string {
+  if (rule.type === "random") {
+    return rule.ratio < 1 || rule.ratio > 100
+      ? `随机抽检比例 ${rule.ratio}% 不在 1-100 之间` : "";
+  }
+  if (rule.type === "agent") {
+    if (!rule.agentName.trim()) return "指定客服为空";
+    return agentByKey.has(identityKey(rule.agentName))
+      ? "" : `指定的客服「${rule.agentName}」不存在`;
+  }
+  const parts = splitTagList(rule.tag);
+  return parts.length === 1 && parts[0] === rule.tag.trim()
+    ? "" : `指定的标签「${rule.tag}」不是单个标签`;
 }
 
 /* v3.5.2 访客首条消息唯一口径：visitorSend 与 visitorStart
@@ -9176,138 +9793,8 @@ export const Actions = {
            会话接待人指向不存在的人、触发器/宏指派静默失效、
            本人删自己备注被拒。现当前归属一律 identityKey 匹配
            改到新名，历史事件仍保留当时原名。 */
+        await renameAgentIdentity(ctx, oldNames, newName);
         const oldKeys = [...new Set(oldNames.map((n) => identityKey(n)))];
-        const keyIn = (col: unknown) => sql`${identityKeySql(sql`${col as never}`)}
-          IN (${sql.join(oldKeys.map((k) => sql`${k}`), sql`, `)})`;
-        await db.update(schema.conversations).set({ assignee: newName })
-          .where(keyIn(schema.conversations.assignee));
-        await db.update(schema.tickets).set({ owner: newName })
-          .where(keyIn(schema.tickets.owner));
-        await db.update(schema.groupMembers).set({ agentName: newName })
-          .where(keyIn(schema.groupMembers.agentName));
-        /* 异写法成员行同组并存时改名后成重复成员，去重保最早一行 */
-        rawDb(ctx).run(sql`DELETE FROM group_members
-          WHERE agent_name = ${newName} AND EXISTS (
-            SELECT 1 FROM group_members g2
-            WHERE g2.group_id = group_members.group_id
-              AND g2.agent_name = ${newName} AND g2.id < group_members.id)`);
-        await db.update(schema.agentNotifications).set({ agentName: newName })
-          .where(keyIn(schema.agentNotifications.agentName));
-        /* v3.2.9 改名连带补齐：此前系统通知已读按旧名记、改名后
-           已读通知整批复活未读（角标/横幅误报）；抽检「指定客服」
-           规则仍指旧名、会话接待人已改新名后永远抽不到该客服；
-           内部备注作者停在旧名，本人删自己备注被拒（作者权限
-           口径）；待回应主动邀请仍记旧名。当前归属一并改到新名，
-           历史事件（上下线/处理记录/已回应邀请）保留原名。
-           已读表主键 (notice_id, agent_name)：新名已有存量已读行
-           （同名旧账号残留）时先删旧名冲突行再改名，不撞主键。 */
-        /* 已读行异写法与新名行可同存：先摘出旧身份已读的
-           notice 集合删旧行，再以新名补齐（INSERT OR IGNORE
-           防主键冲突），已读不复活也不丢。 */
-        const readRows = await db.select({
-          noticeId: schema.systemNoticeReads.noticeId,
-          agentName: schema.systemNoticeReads.agentName,
-        }).from(schema.systemNoticeReads)
-          .where(keyIn(schema.systemNoticeReads.agentName));
-        if (readRows.length) {
-          await db.delete(schema.systemNoticeReads)
-            .where(keyIn(schema.systemNoticeReads.agentName));
-          const nowMs = Date.now();
-          for (const noticeId of new Set(readRows.map((r) => r.noticeId))) {
-            rawDb(ctx).run(sql`INSERT OR IGNORE INTO system_notice_reads
-              (notice_id, agent_name, read_at)
-              VALUES (${noticeId}, ${newName}, ${nowMs})`);
-          }
-        }
-        await db.update(schema.qaSampleRules).set({ agentName: newName })
-          .where(keyIn(schema.qaSampleRules.agentName));
-        await db.update(schema.internalNotes).set({ author: newName })
-          .where(keyIn(schema.internalNotes.author));
-        for (const note of await db.select({
-          id: schema.internalNotes.id, mentions: schema.internalNotes.mentions,
-        }).from(schema.internalNotes)
-          .where(ne(schema.internalNotes.mentions, ""))) {
-          const parts = note.mentions.split(",").map((x) => x.trim()).filter(Boolean);
-          if (!parts.some((x) => oldKeys.includes(identityKey(x)))) continue;
-          await db.update(schema.internalNotes).set({
-            mentions: [...new Set(parts.map(
-              (x) => oldKeys.includes(identityKey(x)) ? newName : x))].join(","),
-          }).where(eq(schema.internalNotes.id, note.id));
-        }
-        await db.update(schema.visitorInvites).set({ agentName: newName })
-          .where(and(eq(schema.visitorInvites.status, "pending"),
-            keyIn(schema.visitorInvites.agentName)));
-        await db.update(schema.phrases).set({ owner: newName })
-          .where(keyIn(schema.phrases.owner));
-        await db.update(schema.macros).set({ assignee: newName })
-          .where(keyIn(schema.macros.assignee));
-        /* v2.8.8 触发器 assign_agent 改名同步：动作存 JSON，此前改名
-           后触发器仍指派旧名（坐席校验必拒、规则静默失效）。逐条
-           解析 actions，只改 assign_agent 的 agent 字段，其余原样；
-           坏 JSON 跳过不阻塞改名。历史执行日志保留当时原名。 */
-        for (const rule of await db.select().from(schema.triggerRules)) {
-          let acts: unknown;
-          try { acts = JSON.parse(rule.actions); } catch { continue; }
-          if (!Array.isArray(acts)) continue;
-          let changed = false;
-          const next = acts.map((a) => {
-            const act = a as Record<string, unknown>;
-            if (act?.type === "assign_agent" && typeof act.agent === "string"
-              && oldKeys.includes(identityKey(act.agent))) {
-              changed = true;
-              return { ...act, agent: newName };
-            }
-            return a;
-          });
-          if (changed) {
-            await db.update(schema.triggerRules)
-              .set({ actions: JSON.stringify(next), updatedAt: new Date() })
-              .where(eq(schema.triggerRules.id, rule.id));
-          }
-        }
-        await db.update(schema.transferRecords).set({ fromAgent: newName })
-          .where(and(eq(schema.transferRecords.status, "pending"),
-            keyIn(schema.transferRecords.fromAgent)));
-        await db.update(schema.transferRecords).set({ toAgent: newName })
-          .where(and(eq(schema.transferRecords.status, "pending"),
-            keyIn(schema.transferRecords.toAgent)));
-        /* v3.5.5 改名连带补聊天转账/红包：此前改名同步了接待
-           会话/工单/转接等当前归属，唯独未结转账的收发人停在
-           旧名——访客转账指定旧名领取，改名后本人领取被「指定
-           由旧名领取」拒绝（实测复现）；客服发的红包改名后本人
-           退回被「只有发起人旧名可以退回」拒绝；已领取待打款/
-           打款失败的收款人停在旧名，管理员打款收款人姓名也对
-           不上。现按角色守卫同步未结记录：客服发起的待付款/
-           待领取改发送人，访客发起的待付款/待领取/已领取/打款
-           失败改收款人（访客同名不误改）；已打款/已退回/已过期
-           为历史保留原名。 */
-        await db.update(schema.chatTransfers).set({ senderName: newName })
-          .where(and(eq(schema.chatTransfers.senderRole, "agent"),
-            inArray(schema.chatTransfers.status,
-              ["awaiting_payment", "pending"]),
-            keyIn(schema.chatTransfers.senderName)));
-        await db.update(schema.chatTransfers).set({ receiverName: newName })
-          .where(and(eq(schema.chatTransfers.senderRole, "visitor"),
-            inArray(schema.chatTransfers.status,
-              ["awaiting_payment", "pending", "claimed", "failed"]),
-            keyIn(schema.chatTransfers.receiverName)));
-        /* agent_activity 以姓名为主键：新名已有行则删旧身份行
-           （活跃时间以新名为准）；只有异写法多行时保一行改名、
-           其余删掉不撞主键，占用超时判断连续性不断。 */
-        const activityRows = await db.select()
-          .from(schema.agentActivity)
-          .where(keyIn(schema.agentActivity.agentName));
-        const keepActivity = activityRows.some((r) => r.agentName === newName)
-          ? null : activityRows[0];
-        for (const r of activityRows) {
-          if (keepActivity && r.agentName === keepActivity.agentName) continue;
-          await db.delete(schema.agentActivity)
-            .where(eq(schema.agentActivity.agentName, r.agentName));
-        }
-        if (keepActivity && keepActivity.agentName !== newName) {
-          await db.update(schema.agentActivity).set({ agentName: newName })
-            .where(eq(schema.agentActivity.agentName, keepActivity.agentName));
-        }
         await mutateSettings(ctx, (cur) => {
           const renameKey = <T,>(rec: Record<string, T>) => {
             const next: Record<string, T> = {};
@@ -9762,7 +10249,7 @@ export const Actions = {
           agents: s.agents.map((a) => ({
             ...a, account: a.name === authUser.agentName ? a.account : "",
           })),
-          licence: { ...s.licence, customer: "", domain: "", licenceId: "" },
+          licence: licenceForRole(s.licence, false),
         }),
         licenceCode: "", hasLicenceCode: Boolean(s.licenceCode),
         httpTools: isAdmin ? s.httpTools.map((t) => ({ ...t, authValue: "", hasAuth: Boolean(t.authValue) })) : [],
@@ -9804,7 +10291,7 @@ export const Actions = {
   }),
 
   saveSettings: defineAction({
-    description: "保存客服系统设置",
+    description: "保存客服系统设置（坐席改名自动同步账号姓名与会话接待人/工单负责人/技能组成员/宏与触发器指派等全部当前归属，v3.5.8；仍有账号或当前归属的坐席不能直接移除，须到成员管理移除或先处理完归属）",
     request: z.object({
       sessionToken: sessionTokenField,
       // workHours/embed/intentAutoTag 可选：旧客户端（桌面/移动）不带
@@ -10109,13 +10596,144 @@ export const Actions = {
         }
         c.assignGroup = canonical;
       }
+      /* v3.5.8 坐席改名/移除连带：设置页坐席姓名可直接改、坐席
+         可直接移除，此前 saveSettings 整包落库不做任何连带——改名
+         后账号 agentName/会话接待人/工单负责人/技能组成员/宏与
+         触发器指派/个人话术/未结转账收发人全停旧名（实测复现），
+         同一人裂成两个身份（新名坐席在线被自动分配、本人旧名回复
+         被占用拦截、接待容量按两名分别计数）；移除仍在接待的坐席
+         后会话接待人成幽灵，有账号者移除坐席仍可登录接待、管理员
+         以为已移出团队。现保存前识别：纯写法变更（Alice→ALICE）
+         按身份同认；改名靠账号标识唯一对应（坐席 account 字段不
+         变）或一次只改一位且位置/账号标识不变配对，配对成功走
+         renameAgentIdentity 与成员改名同口径同步全部当前归属并
+         同步账号姓名，新名已被其他账号占用拒绝（防两身份合并）；
+         未配对消失的坐席仍有账号/当前归属时拒绝保存并指明走成员
+         管理移除（自动清理归属）或先处理完归属，无账号无归属的
+         纯坐席可直接移除/整批替换（初始名单整理不受影响）。一次
+         保存同时增删多位且无账号标识对应时无法判断谁改成了谁，
+         同样拒绝并提示分开操作，禁止猜配对把归属转给错的人。 */
+      type SeatRename = {
+        oldName: string; newName: string;
+        accountId: number; oldNames: string[];
+      };
+      const seatRenames: SeatRename[] = [];
+      const prevSeatByKey = new Map(
+        prev.agents.map((a) => [identityKey(a.name), a]));
+      const nextSeatByKey = new Map(
+        merged.agents.map((a) => [identityKey(a.name), a]));
+      const disappeared = prev.agents.filter(
+        (a) => !nextSeatByKey.has(identityKey(a.name)));
+      const appeared = merged.agents.filter(
+        (a) => !prevSeatByKey.has(identityKey(a.name)));
+      const pairedOld = new Set<string>();
+      const pairedNew = new Set<string>();
+      const pairRename = (
+        oldSeat: Settings["agents"][number],
+        newSeat: Settings["agents"][number],
+      ) => {
+        pairedOld.add(identityKey(oldSeat.name));
+        pairedNew.add(identityKey(newSeat.name));
+        seatRenames.push({ oldName: oldSeat.name, newName: newSeat.name,
+          accountId: 0, oldNames: [oldSeat.name] });
+      };
+      for (const a of merged.agents) {
+        const before = prevSeatByKey.get(identityKey(a.name));
+        if (before && before.name !== a.name) pairRename(before, a);
+      }
+      for (const oldSeat of disappeared) {
+        if (!oldSeat.account.trim()) continue;
+        const matches = appeared.filter((a) =>
+          !pairedNew.has(identityKey(a.name)) && a.account.trim()
+          && identityKey(a.account) === identityKey(oldSeat.account));
+        const oldMatches = disappeared.filter((a) => a.account.trim()
+          && identityKey(a.account) === identityKey(oldSeat.account));
+        if (matches.length === 1 && oldMatches.length === 1) {
+          pairRename(oldSeat, matches[0]!);
+        }
+      }
+      const restOld = disappeared.filter(
+        (a) => !pairedOld.has(identityKey(a.name)));
+      const restNew = appeared.filter(
+        (a) => !pairedNew.has(identityKey(a.name)));
+      if (restOld.length === 1 && restNew.length === 1
+        && prev.agents.indexOf(restOld[0]!)
+          === merged.agents.indexOf(restNew[0]!)
+        && identityKey(restOld[0]!.account)
+          === identityKey(restNew[0]!.account)) {
+        pairRename(restOld[0]!, restNew[0]!);
+      }
+      for (const rename of seatRenames) {
+        const oldKey = identityKey(rename.oldName);
+        const rows = await db.select().from(schema.accounts).where(sql`
+          ${identityKeySql(sql`${schema.accounts.agentName}`)} = ${oldKey}
+          OR ${identityKeySql(sql`${schema.accounts.name}`)} = ${oldKey}`);
+        const account = rows.find(
+          (r) => identityKey(r.agentName) === oldKey) ?? rows[0];
+        rename.accountId = account?.id ?? 0;
+        rename.oldNames = [...new Set([rename.oldName,
+          account?.agentName ?? "", account?.name ?? ""]
+          .filter((n) => n && n !== rename.newName))];
+        if (await accountNameTaken(ctx, rename.newName,
+          rename.accountId || undefined)) {
+          throw new Error(`坐席改名「${rename.oldName}」→「${rename.newName}」的新姓名已被其他成员使用，请换一个姓名或加区分后再保存`);
+        }
+      }
+      for (const seat of disappeared) {
+        if (pairedOld.has(identityKey(seat.name))) continue;
+        const inUse = await seatIdentityInUse(ctx, seat.name);
+        if (inUse) {
+          throw new Error(`坐席「${seat.name}」${inUse}，不能直接在坐席名单里移除或改名：改名请一次只改一位且不要同时增删其他坐席（保留其账号标识不变，保存时自动同步账号与全部归属）；移除成员请到「成员管理」移除（自动清理会话/工单/转接等归属），纯坐席请先转交或处理完其当前归属再移除`);
+        }
+      }
+      if (seatRenames.length) {
+        const renameKey = <T,>(rec: Record<string, T>) => {
+          const next: Record<string, T> = { ...rec };
+          for (const rename of seatRenames) {
+            const oldKeys = rename.oldNames.map((n) => identityKey(n));
+            for (const k of Object.keys(next)) {
+              if (!oldKeys.includes(identityKey(k))
+                || k === rename.newName) continue;
+              if (!(rename.newName in next)) next[rename.newName] = next[k] as T;
+              delete next[k];
+            }
+          }
+          return next;
+        };
+        merged.dndByAgent = renameKey(merged.dndByAgent);
+        merged.avatarOverrides = renameKey(merged.avatarOverrides);
+        for (const rename of seatRenames) {
+          if (rename.oldNames.some((n) =>
+            identityKey(n) === identityKey(merged.lastAssignedAgent))) {
+            merged.lastAssignedAgent = rename.newName;
+          }
+        }
+      }
+      const prevNameOf = (name: string) => seatRenames.find(
+        (r) => r.newName === name)?.oldName ?? name;
       // 管理员在坐席名单里把某人切到离线 = 强制下线：其登录会话立即失效（不踢自己）
       const forcedOffline = merged.agents
         .filter((a) => a.presence === "offline"
-          && prev.agents.some((x) => x.name === a.name && x.presence !== "offline")
-          && a.name !== authUser.agentName)
+          && prev.agents.some((x) => x.name === prevNameOf(a.name)
+            && x.presence !== "offline")
+          && a.name !== authUser.agentName
+          && prevNameOf(a.name) !== authUser.agentName)
         .map((a) => a.name);
       const settingsRevision = await persistSettings(ctx, merged as Settings, { bumpRevision: true });
+      /* 坐席改名落库后同步账号姓名与全部当前归属（与成员改名
+         同一 helper）；账号改名后其已登录会话的 agentName 随账号
+         行更新，下次请求即新身份，不踢下线。 */
+      for (const rename of seatRenames) {
+        if (rename.accountId) {
+          await db.update(schema.accounts).set({
+            name: rename.newName, agentName: rename.newName,
+            updatedAt: new Date(),
+          }).where(eq(schema.accounts.id, rename.accountId));
+        }
+        await renameAgentIdentity(ctx, rename.oldNames, rename.newName);
+        await logAccountEvent(ctx, authUser.name, rename.newName,
+          "修改成员", `坐席改名：${rename.oldName} → ${rename.newName}（账号与当前归属已同步）`);
+      }
       if (forcedOffline.length) {
         const accountRows = await db.select({ id: schema.accounts.id })
           .from(schema.accounts)
@@ -10124,7 +10742,7 @@ export const Actions = {
       }
       // 设置页调整坐席状态同样记上下线（被强制离线的记 forced，其余记 settings）
       for (const a of merged.agents) {
-        const before = prev.agents.find((x) => x.name === a.name);
+        const before = prev.agents.find((x) => x.name === prevNameOf(a.name));
         if (before && before.presence !== a.presence) {
           await recordPresence(ctx, a.name, a.presence,
             forcedOffline.includes(a.name) ? "forced" : "settings");
@@ -10137,7 +10755,7 @@ export const Actions = {
 
 
   cleanupExpiredData: defineAction({
-    description: "管理员按数据保留设置立即清理：超期聊天图片附件删文件留占位、已结束超期对话整删（含转账/通话记录的跳过保账）；保留天数为 0（永久）时不删任何数据。平时每小时自动执行",
+    description: "管理员按数据保留设置立即清理：超期聊天图片附件删文件留占位、已结束超期对话整删并同步摘关联（工单/邀请/未匹配最近会话/访客监控关联/未匹配与 FAQ 对话 id 列表，v3.5.7；含转账/通话记录的跳过保账）；保留天数为 0（永久）时不删任何数据。平时每小时自动执行",
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
       ok: z.boolean(), attachmentsRemoved: z.number(),
@@ -10158,15 +10776,18 @@ export const Actions = {
 
   /* ---- 授权（v2.1.0）：离线签名授权码，坐席/档位由授权决定 ---- */
   getLicence: defineAction({
-    description: "读取当前授权状态（档位/坐席/域名/维护到期/试用剩余），授权码本身不下发",
+    description: "读取当前授权状态（档位/坐席/维护到期/试用剩余），授权码本身不下发；授权客户/绑定域名/授权编号仅管理员可见，普通客服只拿档位与坐席等接待所需状态（v3.6.8，与 getSettings 同口径）",
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
       licence: settingsSchema.shape.licence, hasLicenceCode: z.boolean(),
     }),
     async handler(ctx, args) {
-      await requireAuth(ctx, args.sessionToken);
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const s = await loadSettings(ctx);
-      return { licence: s.licence, hasLicenceCode: Boolean(s.licenceCode) };
+      return {
+        licence: licenceForRole(s.licence, authUser.role === "admin"),
+        hasLicenceCode: Boolean(s.licenceCode),
+      };
     },
   }),
 
@@ -10635,7 +11256,7 @@ export const Actions = {
   }),
 
   setMemberLevel: defineAction({
-    description: "手动设置客户会员等级（0 普通 / 1 银卡 / 2 金卡 / 3 钻石卡，等级名称可在设置中改）",
+    description: "手动设置客户会员等级（0 普通 / 1 银卡 / 2 金卡 / 3 钻石卡，等级名称可在设置中改）；可预授未到访客户（到访后生效、未到访不计入会员统计），已有真实会话时等级键归一到现有写法（v3.7.1）；演示会话资料区不提供设置入口，防演示操作污染同名真实客户",
     request: z.object({
       sessionToken: sessionTokenField,
       name: z.string().trim().min(1).max(80),
@@ -10645,6 +11266,25 @@ export const Actions = {
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
       const s = await loadSettings(ctx);
+      /* v3.7.1 等级键归一真实写法：预授未到访客户是既有
+         口径（v3.3.4 未到访会员不计人数、到访后生效），不
+         能一刀切拒绝无会话姓名；但已有真实会话时此前按输
+         入异写法落键（ALICE 授金卡、键与真实访客名 Alice
+         两写法并存靠读取归一兜底）。现真实客户等级键归一
+         到会话现有写法，未到访预授保持输入写法。演示会话
+         资料区前端禁用等级选择（演示操作不污染同名真实
+         客户），服务端无法区分预授意图、不拦直调。 */
+      let canonicalName = args.name;
+      if (args.level > 0) {
+        const db = ctx.db<typeof schema>();
+        const real = (await db.select({
+          visitorName: schema.conversations.visitorName,
+        }).from(schema.conversations)
+          .where(and(eq(schema.conversations.isDemo, 0),
+            sql`${identityKeySql(sql`${schema.conversations.visitorName}`)} = ${identityKey(args.name)}`))
+          .limit(1))[0];
+        if (real) canonicalName = real.visitorName;
+      }
       /* v3.1.6：等级键大小写不敏感——写入前清掉同名异写法旧键，
          否则 Alice 授金卡、alice 回访读不到，且清等级清不掉异写法。 */
       const memberLevels = { ...s.memberLevels };
@@ -10653,7 +11293,7 @@ export const Actions = {
           delete memberLevels[k];
         }
       }
-      if (args.level > 0) memberLevels[args.name] = args.level;
+      if (args.level > 0) memberLevels[canonicalName] = args.level;
       await persistSettings(ctx, { ...s, avatarUrls: {}, memberLevels });
       ctx.invalidateQueries();
       return { ok: true };
@@ -11546,6 +12186,27 @@ export const Actions = {
           sql`${schema.visitorInvites.id} IN (SELECT MAX(id) FROM visitor_invites GROUP BY visitor_id)`)) : [];
       const lastByVisitor = new Map<string, (typeof invites)[number]>();
       for (const inv of invites) if (!lastByVisitor.has(inv.visitorId)) lastByVisitor.set(inv.visitorId, inv);
+      /* v3.5.7 失效关联自愈：关联会话已被保留清理/清演示删
+         掉的存量访客行，此前 hasConversation 恒真、监控页
+         「去对话」指向不存在会话、邀约被永久拒绝。现回读真
+         实状态：会话不存在按未对话展示并清关联，已结束保留
+         关联供查看历史但界面可再邀约。 */
+      const linkedIds = [...new Set(rows.map((r) => r.conversationId)
+        .filter((id): id is number => id != null))];
+      const convStatusById = new Map<number, string>();
+      if (linkedIds.length) {
+        for (const c of await db.select({
+          id: schema.conversations.id, status: schema.conversations.status,
+        }).from(schema.conversations)
+          .where(inArray(schema.conversations.id, linkedIds))) {
+          convStatusById.set(c.id, c.status);
+        }
+        const staleIds = linkedIds.filter((id) => !convStatusById.has(id));
+        if (staleIds.length) {
+          await db.update(schema.visitorSessions).set({ conversationId: null })
+            .where(inArray(schema.visitorSessions.conversationId, staleIds));
+        }
+      }
       const visitors = rows.map((r) => {
         const last = lastByVisitor.get(r.visitorId) ?? null;
         const pending = last?.status === "pending" ? last : null;
@@ -11555,7 +12216,12 @@ export const Actions = {
           firstSeenAt: r.firstSeenAt.toISOString(), lastSeenAt: r.lastSeenAt.toISOString(), pageEnteredAt: r.pageEnteredAt.toISOString(),
           staySeconds: Math.max(0, Math.floor((now - r.pageEnteredAt.getTime()) / 1000)),
           totalSeconds: Math.max(0, Math.floor((now - r.firstSeenAt.getTime()) / 1000)),
-          hasConversation: r.conversationId != null, conversationId: r.conversationId ?? null,
+          hasConversation: r.conversationId != null
+            && convStatusById.has(r.conversationId),
+          conversationId: r.conversationId != null
+            && convStatusById.has(r.conversationId) ? r.conversationId : null,
+          conversationStatus: r.conversationId != null
+            ? convStatusById.get(r.conversationId) ?? null : null,
           pendingInvite: pending ? { id: pending.id, agentName: pending.agentName, createdAt: pending.createdAt.toISOString() } : null,
           lastInvite: last ? { status: last.status, agentName: last.agentName, createdAt: last.createdAt.toISOString() } : null,
         };
@@ -11571,7 +12237,7 @@ export const Actions = {
   }),
 
   inviteVisitor: defineAction({
-    description: "客服主动邀请在线访客对话：仅对在线、未发起对话、无待回应邀请的访客可发；邀请记进访客时间线，访客端下次心跳收到后弹出邀请卡片",
+    description: "客服主动邀请在线访客对话：仅对在线、当前无进行中对话（关联会话已结束或已被清理删除的可再邀约，v3.5.7）、无待回应邀请的访客可发；邀请记进访客时间线，访客端下次心跳收到后弹出邀请卡片",
     request: z.object({ sessionToken: sessionTokenField, visitorId: z.string().trim().min(1).max(80) }),
     response: z.object({ inviteId: z.number(), alreadyInvited: z.boolean() }),
     async handler(ctx, args) {
@@ -11587,7 +12253,19 @@ export const Actions = {
       await pruneOfflineVisitors(ctx, now);
       const session = (await db.select().from(schema.visitorSessions).where(eq(schema.visitorSessions.visitorId, args.visitorId)))[0];
       if (!session) throw new Error("该访客已离开");
-      if (session.conversationId != null) throw new Error("该访客已发起对话");
+      if (session.conversationId != null) {
+        /* v3.5.7：关联会话已结束/已被清理删除时可再邀约并
+           清失效关联——此前只要关联过会话就永久拒绝，访客
+           聊完还在线浏览也邀不回来，存量失效关联更是死锁。 */
+        const linked = (await db.select({ status: schema.conversations.status })
+          .from(schema.conversations)
+          .where(eq(schema.conversations.id, session.conversationId)))[0];
+        if (linked && linked.status !== "closed") {
+          throw new Error("该访客已发起对话");
+        }
+        await db.update(schema.visitorSessions).set({ conversationId: null })
+          .where(eq(schema.visitorSessions.id, session.id));
+      }
       await expireStaleInvites(ctx, now, args.visitorId);
       const existing = (await db.select().from(schema.visitorInvites)
         .where(and(eq(schema.visitorInvites.visitorId, args.visitorId), eq(schema.visitorInvites.status, "pending")))
@@ -11654,8 +12332,17 @@ export const Actions = {
         /* v2.9.6：主动邀请为专业版（visitorMonitor）——降档后存量待回应
            邀请此前仍可接受建会话白用；拒绝/忽略为清理路径不拦。 */
         await requirePro(ctx, "visitorMonitor");
-        if (session.conversationId != null) {
-          // 访客自己先开了对话：直接复用，不重复建会话
+        const linkedConv = session.conversationId != null
+          ? (await db.select({ status: schema.conversations.status })
+            .from(schema.conversations)
+            .where(eq(schema.conversations.id, session.conversationId)))[0]
+          : undefined;
+        if (session.conversationId != null && linkedConv
+          && linkedConv.status !== "closed") {
+          // 访客自己先开了进行中对话：直接复用，不重复建会话
+          /* v3.5.7：关联会话已结束/已被清理删除时不复用——
+             此前接受邀请返回已删会话 id 且不发令牌，访客进
+             入不存在的对话假成功；现落到下方新建并签发令牌。 */
           if (!await claimInvite("accepted", session.conversationId)) {
             throw new Error("邀请已过期");
           }
@@ -12509,7 +13196,7 @@ export const Actions = {
   }),
 
   listBlocklist: defineAction({
-    description: "列出访客黑名单（防骚扰，仅管理员）：按会员标识/联系方式/访客名拦截的记录，含原因、操作人、到期时间；已过期的不返回；可按 search 关键词（访客名/拦截标识/原因/操作人）服务端筛选，total 为筛选口径、grandTotal 为有效拦截全量，传 limit 时回 truncated 明示窗口截断",
+    description: "列出访客黑名单（防骚扰，仅管理员）：按会员标识/联系方式/访客名拦截的记录，含原因、操作人、到期时间与 groupSize（同一次拉黑连带解除的记录数，v3.6.5）；已过期的不返回；可按 search 关键词（访客名/拦截标识/原因/操作人）服务端筛选，total 为筛选口径、grandTotal 为有效拦截全量，传 limit 时回 truncated 明示窗口截断",
     request: z.object({
       sessionToken: sessionTokenField,
       search: z.string().trim().max(80).default(""),
@@ -12522,6 +13209,7 @@ export const Actions = {
         id: z.number(), keyType: z.enum(["member", "contact", "name"]),
         blockKey: z.string(), displayName: z.string(), reason: z.string(),
         createdBy: z.string(), expiresAt: z.string().nullable(), createdAt: z.string(),
+        groupSize: z.number(),
       })),
     }),
     async handler(ctx, args) {
@@ -12547,6 +13235,16 @@ export const Actions = {
       const baseQuery = db.select().from(schema.visitorBlocklist)
         .where(cond).orderBy(desc(schema.visitorBlocklist.id));
       const rows = args.limit ? await baseQuery.limit(args.limit) : await baseQuery;
+      /* v3.6.5 groupSize：同组有效记录数（解除连带条数），
+         按全量有效行分组计数，不受搜索/窗口截断影响；
+         存量无组行恒为 1。 */
+      const groupRows = await db.select({
+        blockGroup: schema.visitorBlocklist.blockGroup,
+        n: sql<number>`count(*)`,
+      }).from(schema.visitorBlocklist)
+        .where(and(valid, ne(schema.visitorBlocklist.blockGroup, "")))
+        .groupBy(schema.visitorBlocklist.blockGroup);
+      const groupSizes = new Map(groupRows.map((g) => [g.blockGroup, Number(g.n)]));
       return {
         total, truncated: total > rows.length,
         limit: args.limit ?? 500, grandTotal,
@@ -12555,13 +13253,14 @@ export const Actions = {
           displayName: r.displayName, reason: r.reason, createdBy: r.createdBy,
           expiresAt: r.expiresAt ? r.expiresAt.toISOString() : null,
           createdAt: r.createdAt.toISOString(),
+          groupSize: r.blockGroup ? (groupSizes.get(r.blockGroup) ?? 1) : 1,
         })),
       };
     },
   }),
 
   blockVisitor: defineAction({
-    description: "把当前会话的访客加入黑名单：优先按会员标识与联系方式拦截（都存在则各记一条），两者都没有时按访客名拦截（同名访客可能被误拦，界面会提示）。days=0 长期有效；被拦截访客不能再发起对话或在本会话发消息，访客侧只看到统一提示",
+    description: "把当前会话的访客加入黑名单：优先按会员标识与联系方式拦截（都存在则各记一条、同组连带解除 v3.6.5），两者都没有时按访客名拦截（同名访客可能被误拦，界面会提示）。days=0 长期有效；被拦截访客不能再发起对话或在本会话发消息，访客侧只看到统一提示；演示会话拒绝拉黑（演示访客不是真实客户，拉黑会误拦同名真实访客且清演示不回收，v3.7.1）",
     request: z.object({
       sessionToken: sessionTokenField,
       conversationId: z.number().int().positive(),
@@ -12575,6 +13274,14 @@ export const Actions = {
       const conv = (await db.select().from(schema.conversations)
         .where(eq(schema.conversations.id, args.conversationId)))[0];
       if (!conv) throw new Error("对话不存在");
+      /* v3.7.1 演示会话不拉黑：演示访客（张小明等）无会员
+         标识/联系方式，只能按名拦截——实测在演示会话点拉黑
+         后，同名真实访客发起咨询被真实拦截，清演示也不回
+         收黑名单记录（与批量操作/质检/客户字段拒绝演示同
+         口径，演示数据不得产生真实外部连带）。 */
+      if (conv.isDemo === 1) {
+        throw new Error("演示会话不能拉黑访客：演示访客不是真实客户，拉黑会误拦同名真实访客；请在真实会话里拉黑");
+      }
       // 普通客服只能拉黑自己接待（或无人接待）会话的访客，管理员不限
       await assertNotOccupiedByOther(ctx, conv, authUser.agentName,
         { allowAdmin: true, account: authUser });
@@ -12584,14 +13291,31 @@ export const Actions = {
       const nameOnly = keys.length === 0;
       if (nameOnly) keys.push(["name", blockKeyOf("name", conv.visitorName)]);
       const expiresAt = args.days > 0 ? new Date(Date.now() + args.days * 86400000) : null;
+      /* v3.6.5 同一次拉黑同组：会员+联系方式两条记录编为
+         一组，解除任意一条连带整组（此前只删一条、界面报
+         可重新咨询，访客仍被另一条拦下）。命中存量行时沿用
+         其旧组并把旧组全部行并入本次组——只按联系方式
+         再次拉黑（改天数/原因）不拆散原组；两条存量行原属
+         不同组时合并两组（本次会话已证明是同一访客）。 */
+      const existingRows: (typeof schema.visitorBlocklist.$inferSelect | undefined)[] = [];
       for (const [keyType, blockKey] of keys) {
-        const existing = (await db.select().from(schema.visitorBlocklist)
+        existingRows.push((await db.select().from(schema.visitorBlocklist)
           .where(and(eq(schema.visitorBlocklist.keyType, keyType),
             keyType === "contact"
               ? sql`${contactKeySql(sql`${schema.visitorBlocklist.blockKey}`)} = ${blockKey}`
-              : sql`${identityKeySql(sql`${schema.visitorBlocklist.blockKey}`)} = ${blockKey}`)))[0];
+              : sql`${identityKeySql(sql`${schema.visitorBlocklist.blockKey}`)} = ${blockKey}`)))[0]);
+      }
+      const oldGroups = [...new Set(existingRows
+        .map((r) => r?.blockGroup ?? "").filter(Boolean))];
+      const blockGroup = oldGroups[0] ?? crypto.randomUUID();
+      for (const old of oldGroups.slice(1)) {
+        await db.update(schema.visitorBlocklist).set({ blockGroup })
+          .where(eq(schema.visitorBlocklist.blockGroup, old));
+      }
+      for (const [i, [keyType, blockKey]] of keys.entries()) {
+        const existing = existingRows[i];
         const values = {
-          keyType, blockKey, displayName: conv.visitorName,
+          keyType, blockKey, blockGroup, displayName: conv.visitorName,
           reason: args.reason, createdBy: authUser.agentName, expiresAt,
         };
         if (existing) {
@@ -12607,17 +13331,41 @@ export const Actions = {
   }),
 
   unblockVisitor: defineAction({
-    description: "把一条黑名单记录解除（仅管理员）：解除后该访客可重新发起咨询",
+    description: "把一条黑名单记录解除（仅管理员）：同一次拉黑的同组记录（会员标识+联系方式）连带整组解除（v3.6.5），返回 removedCount 与同名剩余有效拦截数 remainingSameName（存量无组记录或另有拦截时大于 0，界面据此明示可能仍被拦截、不假报可重新咨询）",
     request: z.object({
       sessionToken: sessionTokenField, id: z.number().int().positive(),
     }),
-    response: z.object({ ok: z.boolean() }),
+    response: z.object({
+      ok: z.boolean(), removedCount: z.number(), remainingSameName: z.number(),
+    }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
-      await db.delete(schema.visitorBlocklist).where(eq(schema.visitorBlocklist.id, args.id));
+      const row = (await db.select().from(schema.visitorBlocklist)
+        .where(eq(schema.visitorBlocklist.id, args.id)))[0];
+      if (!row) return { ok: true, removedCount: 0, remainingSameName: 0 };
+      /* v3.6.5 连带整组：此前双键拉黑解除一条只删该条，
+         界面报「可重新咨询」访客仍被另一条拦下。存量无组
+         行只删本条，靠 remainingSameName 如实提示。 */
+      const removed = row.blockGroup
+        ? await db.delete(schema.visitorBlocklist)
+          .where(eq(schema.visitorBlocklist.blockGroup, row.blockGroup))
+          .returning({ id: schema.visitorBlocklist.id })
+        : await db.delete(schema.visitorBlocklist)
+          .where(eq(schema.visitorBlocklist.id, args.id))
+          .returning({ id: schema.visitorBlocklist.id });
+      const now = new Date();
+      const remaining = await db.select({
+        displayName: schema.visitorBlocklist.displayName,
+      }).from(schema.visitorBlocklist)
+        .where(or(sql`${schema.visitorBlocklist.expiresAt} IS NULL`,
+          gt(schema.visitorBlocklist.expiresAt, now)));
+      const remainingSameName = row.displayName.trim()
+        ? remaining.filter((r) =>
+          identityKey(r.displayName) === identityKey(row.displayName)).length
+        : 0;
       ctx.invalidateQueries();
-      return { ok: true };
+      return { ok: true, removedCount: removed.length, remainingSameName };
     },
   }),
 
@@ -14729,7 +15477,7 @@ export const Actions = {
   }),
 
   saveKnowledge: defineAction({
-    description: "新增或修改一条知识库问答",
+    description: "新增或修改一条知识库问答（问题与别名问法规范化后全库唯一，同一问法已在其它条目中时拒绝并指明条目，v3.6.0；存量已重复条目只改答案/启停不拦；模板问答改问题/答案/分类或带别名问法/FAQ 图片即转为自己的数据、清演示不删，仅启停或摘掉别名/图片回到模板不转正，v3.6.3）",
     request: z.object({
       sessionToken: sessionTokenField,
       id: z.number().int().positive().optional(),
@@ -14748,8 +15496,10 @@ export const Actions = {
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
+      /* v3.6.0：别名按规范化去重、与本条问题同问法不重复存；
+         问题/别名与其它条目撞车在下方按新建/编辑分别判定。 */
       const aliases = args.aliases
-        ? [...new Set(args.aliases.map((a) => a.trim()).filter(Boolean))].slice(0, 5)
+        ? cleanKnowledgeAliases(args.question, args.aliases)
         : undefined;
       const category = await canonicalKnowledgeCategory(ctx, args.category, args.id);
       if (args.imageUrl !== undefined && !args.id) {
@@ -14763,11 +15513,32 @@ export const Actions = {
            同口径）。删除动作保持幂等（目标状态已达成），保存
            必须目标仍存在。 */
         if (!existing) throw new Error("知识条目不存在或已被删除，请刷新后重试");
+        /* v3.6.0 编辑判定：本条原有问法祖父放行（存量已重复时
+           只改答案/启停/分类不卡死），新改出的问法撞其它条目
+           拒绝；旧客户端不带 aliases 时按保留的原别名判定。 */
+        await assertKnowledgeIdentityUnique(ctx, args.question,
+          aliases ?? parseAliases(existing.aliases), {
+            excludeId: existing.id,
+            grandfatherKeys: new Set(
+              [existing.question, ...parseAliases(existing.aliases)]
+                .map((t) => normalizeQuestion(t)).filter(Boolean)),
+          });
         if (args.imageUrl !== undefined) {
           await assertKnowledgeImageUsable(ctx, args.imageUrl, existing.imageUrl);
         }
-        // 改过内容的模板问答视为用户自己的，不再算演示数据；仅启停不改变标记
-        const adopted = existing && (existing.question !== args.question || existing.answer !== args.answer || existing.category !== category);
+        /* v3.6.3 模板转正漏网：此前只认问题/答案/分类改动，
+           只加别名问法或只挂 FAQ 图片（都是用户自己的内容，
+           模板本身不带别名/图片）仍是演示标记，清演示把别名、
+           图片附件与条目一起删掉，与界面「改过内容的模板会
+           转为自己的数据」承诺不符。现结果带别名或图片即转正
+           （存量已带用户别名/图片的模板下次保存自愈）；仅启停
+           不转正，摘掉全部别名/图片回到模板形态也不转正。 */
+        const nextAliases = aliases ?? parseAliases(existing.aliases);
+        const nextImageUrl = args.imageUrl ?? existing.imageUrl;
+        const adopted = existing.question !== args.question
+          || existing.answer !== args.answer
+          || existing.category !== category
+          || nextAliases.length > 0 || Boolean(nextImageUrl);
         await db.update(schema.knowledge).set({
           question: args.question, answer: args.answer, category,
           enabled: args.enabled ? 1 : 0, updatedAt: new Date(),
@@ -14782,6 +15553,7 @@ export const Actions = {
         ctx.invalidateQueries();
         return { id: args.id };
       }
+      await assertKnowledgeIdentityUnique(ctx, args.question, aliases ?? []);
       const inserted = await db.insert(schema.knowledge).values({
         question: args.question, answer: args.answer, category, enabled: args.enabled ? 1 : 0,
         aliases: JSON.stringify(aliases ?? []),
@@ -14808,13 +15580,7 @@ export const Actions = {
            占磁盘/备份；未匹配问题仍显示「已解决」却指向不
            存在的条目，管理员以为问题已闭环、实际 FAQ 已删
            访客再问仍答不上；FAQ 候选留悬空 knowledgeId。 */
-        await db.update(schema.unmatchedQuestions)
-          .set({ status: "pending", resolvedKnowledgeId: null, updatedAt: new Date() })
-          .where(and(eq(schema.unmatchedQuestions.resolvedKnowledgeId, args.id),
-            eq(schema.unmatchedQuestions.status, "resolved")));
-        await db.update(schema.faqCandidates)
-          .set({ knowledgeId: null, updatedAt: new Date() })
-          .where(eq(schema.faqCandidates.knowledgeId, args.id));
+        await cascadeKnowledgeRemoved(ctx, [args.id]);
         await deleteKnowledgeImageIfUnreferenced(ctx, existing.imageUrl);
       }
       ctx.invalidateQueries();
@@ -14923,7 +15689,7 @@ export const Actions = {
   }),
 
   confirmKnowledgeFileImport: defineAction({
-    description: "确认导入文件解析出的知识库条目：逐条新增、跳过或覆盖已有条目，并记一条导入记录",
+    description: "确认导入文件解析出的知识库条目：逐条新增、跳过或覆盖已有条目，并记一条导入记录；问题与已有条目问题/别名问法同问法（或本批内重复）时计入跳过不建第二条（v3.6.0）",
     request: z.object({
       sessionToken: sessionTokenField,
       fileName: z.string().trim().min(1).max(200),
@@ -14948,8 +15714,19 @@ export const Actions = {
       const snap = (r: { question: string; answer: string; category: string; enabled: number; isDemo: number; aliases: string; imageUrl: string }) =>
         JSON.stringify({ question: r.question, answer: r.answer, category: r.category, enabled: r.enabled, isDemo: r.isDemo, aliases: parseAliases(r.aliases), imageUrl: r.imageUrl });
       const details: { knowledgeId: number; action: "import" | "overwrite"; beforeJson: string; afterJson: string }[] = [];
+      /* v3.6.0 身份唯一：确认导入此前完全信任客户端 action，
+         直调 action=import 可绕过预览查重建同问法第二条，本批
+         内两条同问法也照单全收。现落库前按问题/别名身份判定，
+         撞车计入 skipped（如实回报，不假装导入）；覆盖目标
+         本条原有问法祖父放行，改出的问法撞第三条同样跳过。
+         内存清单随本批落库同步更新，批内重复同口径。 */
+      const identityRows = await db.select({
+        id: schema.knowledge.id, question: schema.knowledge.question,
+        aliases: schema.knowledge.aliases,
+      }).from(schema.knowledge).orderBy(asc(schema.knowledge.id));
       for (const item of args.items) {
         if (item.action === "skip") { skipped++; continue; }
+        if (!normalizeQuestion(item.question)) { skipped++; continue; }
         const itemCategory = await canonicalKnowledgeCategory(
           ctx, item.category,
           item.action === "overwrite" && item.duplicateOfId
@@ -14957,6 +15734,13 @@ export const Actions = {
         if (item.action === "overwrite" && item.duplicateOfId) {
           const existing = (await db.select().from(schema.knowledge).where(eq(schema.knowledge.id, item.duplicateOfId)))[0];
           if (existing) {
+            if (knowledgeIdentityClash(identityRows, item.question,
+              parseAliases(existing.aliases), {
+                excludeId: existing.id,
+                grandfatherKeys: new Set(
+                  [existing.question, ...parseAliases(existing.aliases)]
+                    .map((t) => normalizeQuestion(t)).filter(Boolean)),
+              })) { skipped++; continue; }
             await db.update(schema.knowledge).set({
               question: item.question, answer: item.answer, category: itemCategory,
               updatedAt: new Date(), isDemo: 0,
@@ -14965,10 +15749,15 @@ export const Actions = {
               knowledgeId: existing.id, action: "overwrite", beforeJson: snap(existing),
               afterJson: snap({ question: item.question, answer: item.answer, category: itemCategory, enabled: existing.enabled, isDemo: 0, aliases: existing.aliases, imageUrl: existing.imageUrl }),
             });
+            const memRow = identityRows.find((r) => r.id === existing.id);
+            if (memRow) memRow.question = item.question;
             overwritten++;
             continue;
           }
           // 目标条目已被删：退化为新增，不丢数据
+        }
+        if (knowledgeIdentityClash(identityRows, item.question, [])) {
+          skipped++; continue;
         }
         const inserted = await db.insert(schema.knowledge).values({
           question: item.question, answer: item.answer, category: itemCategory, enabled: 1,
@@ -14976,6 +15765,9 @@ export const Actions = {
         details.push({
           knowledgeId: inserted[0]?.id ?? 0, action: "import", beforeJson: "",
           afterJson: snap({ question: item.question, answer: item.answer, category: itemCategory, enabled: 1, isDemo: 0, aliases: "[]", imageUrl: "" }),
+        });
+        identityRows.push({
+          id: inserted[0]?.id ?? 0, question: item.question, aliases: "[]",
         });
         imported++;
       }
@@ -15039,7 +15831,7 @@ export const Actions = {
   }),
 
   importKnowledgeCsv: defineAction({
-    description: "管理员整份导入知识库 CSV（本系统导出格式，记录级解析，答案含换行/逗号/引号/公式开头原样还原；同一问题身份归一判定，内容相同自动跳过，重复问题默认跳过、mode=overwrite 才覆盖；无效行计数回报，单次上限 5000 条；记导入记录存快照可整批撤销）",
+    description: "管理员整份导入知识库 CSV（本系统导出格式，记录级解析，答案含换行/逗号/引号/公式开头原样还原；同一问法按规范化（去标点空白/大小写/全角）判定且问题与别名问法同查，内容相同自动跳过，重复问题默认跳过、mode=overwrite 才覆盖，问法撞其它条目计入跳过（v3.6.0）；无效行计数回报，单次上限 5000 条；记导入记录存快照可整批撤销）",
     request: z.object({
       sessionToken: sessionTokenField,
       fileName: z.string().trim().max(200).default("知识库 CSV 导入"),
@@ -15062,14 +15854,20 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const existing = await db.select().from(schema.knowledge)
         .orderBy(asc(schema.knowledge.id));
-      /* 同一问题身份归一（大小写/全角/零宽同口径 identityKey）：
-         存量多条同题取先出现一条判定，其余不动。分类同样归一
-         到已有写法，整批用内存映射不逐条查库。 */
+      /* v3.6.0 同一问法按 normalizeQuestion 判定（去标点空白/
+         大小写/全角，与未匹配/FAQ 审核同口径）：此前 identityKey
+         不去标点，「退款？」与「退款」被当两条导入；别名问法
+         此前不查，可与其它条目问题/别名撞车。存量多条同题取
+         先出现一条判定，其余不动。分类同样归一到已有写法，
+         整批用内存映射不逐条查库，清单随本批落库同步。 */
       const byQuestion = new Map<string, KnowledgeRow>();
       const catByKey = new Map<string, string>();
+      const identityRows = existing.map((r) => ({
+        id: r.id, question: r.question, aliases: r.aliases,
+      }));
       for (const r of existing) {
-        if (!byQuestion.has(identityKey(r.question))) {
-          byQuestion.set(identityKey(r.question), r);
+        if (!byQuestion.has(normalizeQuestion(r.question))) {
+          byQuestion.set(normalizeQuestion(r.question), r);
         }
         if (!catByKey.has(identityKey(r.category))) {
           catByKey.set(identityKey(r.category), r.category);
@@ -15081,14 +15879,18 @@ export const Actions = {
       let imported = 0, skipped = 0, overwritten = 0;
       const seenInFile = new Set<string>();
       for (const item of entries) {
-        const key = identityKey(item.question);
-        if (seenInFile.has(key)) { skipped++; continue; }
+        const key = normalizeQuestion(item.question);
+        if (!key || seenInFile.has(key)) { skipped++; continue; }
         seenInFile.add(key);
+        let cleanAliases: string[];
+        try {
+          cleanAliases = cleanKnowledgeAliases(item.question, item.aliases);
+        } catch { skipped++; continue; }
         const category = catByKey.get(identityKey(item.category)) ?? item.category;
         if (!catByKey.has(identityKey(category))) {
           catByKey.set(identityKey(category), category);
         }
-        const aliasesJson = JSON.stringify(item.aliases);
+        const aliasesJson = JSON.stringify(cleanAliases);
         const dup = byQuestion.get(key);
         if (dup) {
           const identical = dup.question === item.question
@@ -15096,6 +15898,13 @@ export const Actions = {
             && JSON.stringify(parseAliases(dup.aliases)) === aliasesJson
             && (dup.enabled === 1) === item.enabled;
           if (identical || args.mode === "skip") { skipped++; continue; }
+          if (knowledgeIdentityClash(identityRows, item.question,
+            cleanAliases, {
+              excludeId: dup.id,
+              grandfatherKeys: new Set(
+                [dup.question, ...parseAliases(dup.aliases)]
+                  .map((t) => normalizeQuestion(t)).filter(Boolean)),
+            })) { skipped++; continue; }
           await db.update(schema.knowledge).set({
             question: item.question, answer: item.answer, category,
             aliases: aliasesJson, enabled: item.enabled ? 1 : 0,
@@ -15105,9 +15914,16 @@ export const Actions = {
             knowledgeId: dup.id, action: "overwrite", beforeJson: snap(dup),
             afterJson: snap({ question: item.question, answer: item.answer, category, enabled: item.enabled ? 1 : 0, isDemo: 0, aliases: aliasesJson, imageUrl: dup.imageUrl }),
           });
+          const memRow = identityRows.find((r) => r.id === dup.id);
+          if (memRow) {
+            memRow.question = item.question;
+            memRow.aliases = aliasesJson;
+          }
           overwritten++;
           continue;
         }
+        if (knowledgeIdentityClash(identityRows, item.question,
+          cleanAliases)) { skipped++; continue; }
         const inserted = await db.insert(schema.knowledge).values({
           question: item.question, answer: item.answer, category,
           aliases: aliasesJson, enabled: item.enabled ? 1 : 0,
@@ -15115,6 +15931,10 @@ export const Actions = {
         details.push({
           knowledgeId: inserted[0]?.id ?? 0, action: "import", beforeJson: "",
           afterJson: snap({ question: item.question, answer: item.answer, category, enabled: item.enabled ? 1 : 0, isDemo: 0, aliases: aliasesJson, imageUrl: "" }),
+        });
+        identityRows.push({
+          id: inserted[0]?.id ?? 0, question: item.question,
+          aliases: aliasesJson,
         });
         imported++;
       }
@@ -15190,7 +16010,7 @@ export const Actions = {
   }),
 
   undoKnowledgeImport: defineAction({
-    description: "整批撤销一次知识库文档导入：删除本批新增条目、把被覆盖条目还原为导入前内容；导入后被人工改过或已删除的条目保留现状并如实计数（仅管理员）",
+    description: "整批撤销一次知识库文档导入：删除本批新增条目（同步回退由其解决的未匹配问题、解除 FAQ 候选引用、清无引用图片，v3.5.7）、把被覆盖条目还原为导入前内容；导入后被人工改过或已删除的条目保留现状并如实计数（仅管理员）",
     request: z.object({
       sessionToken: sessionTokenField, importId: z.number().int().positive() }),
     response: z.object({
@@ -15228,6 +16048,8 @@ export const Actions = {
         } catch { return null; }
       };
       let removed = 0, restored = 0, keptEdited = 0, alreadyGone = 0;
+      const removedIds: number[] = [];
+      const removedImages: string[] = [];
       // 倒序处理：同批多次覆盖同一条目时逐层还原到导入前
       for (const d of details) {
         const cur = (await db.select().from(schema.knowledge)
@@ -15244,10 +16066,27 @@ export const Actions = {
         if (edited) { keptEdited++; continue; }
         if (d.action === "import") {
           await db.delete(schema.knowledge).where(eq(schema.knowledge.id, d.knowledgeId));
+          removedIds.push(d.knowledgeId);
+          if (cur.imageUrl) removedImages.push(cur.imageUrl);
           removed++;
         } else {
           const before = parseSnap(d.beforeJson);
           if (!before) { keptEdited++; continue; }
+          /* v3.6.0：还原的问法若已被另一条占用（导入后管理员
+             另建同问法条目），还原会带回同问法两条——保留
+             现状并计入 keptEdited，不制造重复。旧快照无别名
+             字段时按当前别名判定。 */
+          const allRows = await db.select({
+            id: schema.knowledge.id, question: schema.knowledge.question,
+            aliases: schema.knowledge.aliases,
+          }).from(schema.knowledge);
+          if (knowledgeIdentityClash(allRows, before.question,
+            before.aliases ?? parseAliases(cur.aliases), {
+              excludeId: cur.id,
+              grandfatherKeys: new Set(
+                [cur.question, ...parseAliases(cur.aliases)]
+                  .map((t) => normalizeQuestion(t)).filter(Boolean)),
+            })) { keptEdited++; continue; }
           await db.update(schema.knowledge).set({
             question: before.question, answer: before.answer, category: before.category,
             enabled: before.enabled, isDemo: before.isDemo, updatedAt: new Date(),
@@ -15257,6 +16096,24 @@ export const Actions = {
               ? { imageUrl: before.imageUrl } : {}),
           }).where(eq(schema.knowledge.id, d.knowledgeId));
           restored++;
+        }
+      }
+      /* v3.5.7 撤销删除连带：此前只删条目行——由本批条目
+         解决的未匹配问题仍显示已解决指向已删条目（管理员以
+         为闭环、实际 FAQ 已撤，访客再问仍答不上）、FAQ 候选
+         留悬空引用、旧快照条目后挂的图片文件成孤儿。现与删
+         条目同口径：确认条目确实已不在库（同批多层处理后仍
+         在的保留现状不误回退）才回退未匹配/解除候选引用，
+         图片无其它引用时删文件。 */
+      if (removedIds.length) {
+        const stillThere = new Set((await db.select({ id: schema.knowledge.id })
+          .from(schema.knowledge)
+          .where(inArray(schema.knowledge.id, [...new Set(removedIds)])))
+          .map((r) => r.id));
+        await cascadeKnowledgeRemoved(ctx,
+          removedIds.filter((id) => !stillThere.has(id)));
+        for (const u of removedImages) {
+          await deleteKnowledgeImageIfUnreferenced(ctx, u);
         }
       }
       await db.update(schema.knowledgeImports).set({
@@ -15345,7 +16202,7 @@ export const Actions = {
   }),
 
   resolveUnmatchedQuestion: defineAction({
-    description: "处理一条未匹配问题：新建 FAQ 入知识库 / 加为已有条目的别名问法（最多 5 条）/ 忽略 / 找回待处理（仅管理员）",
+    description: "处理一条未匹配问题：新建 FAQ 入知识库 / 加为已有条目的别名问法（最多 5 条，挂到模板问答时该条目转为自己的数据、清演示不删，v3.6.3）/ 忽略 / 找回待处理（仅管理员）",
     request: z.object({
       sessionToken: sessionTokenField,
       id: z.number().int().positive(),
@@ -15415,15 +16272,37 @@ export const Actions = {
         .where(eq(schema.knowledge.id, args.knowledgeId)))[0];
       if (!target) throw new Error("选择的知识条目不存在，请刷新后重试");
       const aliasText = (args.question || row.question).trim();
+      if (!normalizeQuestion(aliasText)) {
+        throw new Error("问法只有标点符号，请填写实际问法");
+      }
       const aliases = parseAliases(target.aliases);
       const already = normalizeQuestion(target.question) === normalizeQuestion(aliasText)
         || aliases.some((a) => normalizeQuestion(a) === normalizeQuestion(aliasText));
       if (!already) {
+        /* v3.6.0：此前只查目标条目本身，问法已是另一条的
+           问题/别名时照样挂过来，同问法两条答案冲突。 */
+        await assertKnowledgeIdentityUnique(ctx, target.question,
+          [...aliases, aliasText], {
+            excludeId: target.id,
+            grandfatherKeys: new Set(
+              [target.question, ...aliases]
+                .map((t) => normalizeQuestion(t)).filter(Boolean)),
+          });
         if (aliases.length >= 5) {
           throw new Error(`「${target.question}」已有 5 条别名问法（上限），请先在知识库里删掉不用的问法`);
         }
+        /* v3.6.3：真实未匹配问题挂到模板问答上，别名是用户
+           内容、条目已被真实问题引用——同步转正，清演示不再
+           把条目删掉、未匹配问题打回待处理（此前实测正是如此）。 */
         await db.update(schema.knowledge)
-          .set({ aliases: JSON.stringify([...aliases, aliasText]), updatedAt: now })
+          .set({ aliases: JSON.stringify([...aliases, aliasText]),
+            isDemo: 0, updatedAt: now })
+          .where(eq(schema.knowledge.id, target.id));
+      }
+      if (already && target.isDemo === 1 && aliases.length > 0) {
+        // 存量模板已带用户别名（旧版挂问法未转正）：本次确认
+        // 引用即自愈转正，清演示不删已解决问题的答案条目
+        await db.update(schema.knowledge).set({ isDemo: 0, updatedAt: now })
           .where(eq(schema.knowledge.id, target.id));
       }
       await db.update(schema.unmatchedQuestions)
@@ -15876,7 +16755,7 @@ export const Actions = {
   }),
 
   importPhrases: defineAction({
-    description: "批量导入快捷话术（单批最多 200 条，界面超量自动分批顺序提交、整份导出 CSV 可导回；团队话术仅管理员可导入，个人话术归本人；与已有话术标题+内容+范围相同自动跳过，返回新增/跳过数）",
+    description: "批量导入快捷话术（单批最多 200 条，界面超量自动分批顺序提交、整份导出 CSV 可导回；团队话术仅管理员可导入，个人话术归本人；与已有话术标题+分类+内容+范围相同自动跳过，同标题同内容不同分类是两条话术不互吞（v3.6.7），返回新增/跳过数）",
     request: z.object({
       sessionToken: sessionTokenField,
       scope: z.enum(["team", "personal"]).default("personal"),
@@ -15896,13 +16775,22 @@ export const Actions = {
       const owner = args.scope === "personal" ? authUser.agentName : "";
       const existing = await db.select({
         title: schema.phrases.title, body: schema.phrases.body,
+        category: schema.phrases.category,
       }).from(schema.phrases)
         .where(and(eq(schema.phrases.scope, args.scope),
           eq(schema.phrases.owner, owner))); /* v2.9.3 去 2000 截断：靠后已有话术查重漏检会重复导入 */
-      const seen = new Set(existing.map((r) => `${r.title}\u0000${r.body}`));
+      /* v3.6.7 话术身份含分类：savePhrase 允许同标题同内容
+         不同分类并存（售后/销售各一份同文话术），导出 CSV
+         也逐条带分类；此前导入去重只认标题+内容，整份导出
+         导回新部署时第二条被当重复跳过，分类变体无声丢失，
+         与「整份导出 CSV 可导回」承诺对不上。现去重键含
+         分类（与话术列表分类分组同口径、精确写法），同
+         标题+分类+内容重复导回仍全部跳过不建重复。 */
+      const seen = new Set(existing.map(
+        (r) => `${r.title}\u0000${r.category}\u0000${r.body}`));
       let added = 0, skipped = 0;
       for (const item of args.items) {
-        const dupKey = `${item.title}\u0000${item.body}`;
+        const dupKey = `${item.title}\u0000${item.category}\u0000${item.body}`;
         if (seen.has(dupKey)) { skipped++; continue; }
         seen.add(dupKey);
         await db.insert(schema.phrases).values({
@@ -16003,7 +16891,7 @@ export const Actions = {
   }),
 
   savePhrase: defineAction({
-    description: "新增或修改一条快捷话术，可选团队话术（全员可见）或个人话术（仅本人可见）",
+    description: "新增或修改一条快捷话术，可选团队话术（全员可见）或个人话术（仅本人可见）；模板话术改标题/内容/分类或转为个人话术即转为自己的数据、清演示不删（v3.6.3）",
     request: z.object({
       sessionToken: sessionTokenField,
       id: z.number().int().positive().optional(),
@@ -16032,8 +16920,15 @@ export const Actions = {
         if (existing && existing.scope === "team" && authUser.role !== "admin") {
           throw new Error("团队话术只有管理员可以修改");
         }
-        // 改过内容的模板话术视为用户自己的，不再算演示数据
-        const adopted = existing && (existing.title !== args.title || existing.body !== args.body || existing.category !== args.category);
+        /* v3.6.3 模板转正漏网：此前只认标题/内容/分类改动，
+           把模板话术转为个人话术（归属已是本人）仍是演示标记，
+           清演示把个人话术一并删掉。现结果为个人话术即转正
+           （存量个人演示话术下次保存自愈）；转回团队且内容未改
+           回到模板形态不转正。 */
+        const adopted = existing.title !== args.title
+          || existing.body !== args.body
+          || existing.category !== args.category
+          || args.scope === "personal";
         await db.update(schema.phrases)
           .set({ title: args.title, body: args.body, category: args.category, scope: args.scope, owner, ...(adopted ? { isDemo: 0 } : {}) })
           .where(eq(schema.phrases.id, args.id));
@@ -17004,7 +17899,7 @@ export const Actions = {
   }),
 
   moveTriggerRule: defineAction({
-    description: "调整触发器规则执行顺序（仅管理员）：与相邻规则交换位置",
+    description: "调整触发器规则执行顺序（仅管理员）：与相邻规则交换位置；存量 sortOrder 重复/跳号时按当前展示顺序全量重排自愈后再交换，不再交换等值假成功（v3.6.9）",
     request: z.object({
       sessionToken: sessionTokenField,
       id: z.number().int().positive(),
@@ -17019,13 +17914,27 @@ export const Actions = {
         .orderBy(asc(schema.triggerRules.sortOrder), asc(schema.triggerRules.id)) /* v2.9.1 去 200 截断：靠后规则此前永不执行/不可见 */;
       const idx = rows.findIndex((r) => r.id === args.id);
       if (idx < 0) throw new Error("触发器规则不存在");
-      const other = args.direction === "up" ? rows[idx - 1] : rows[idx + 1];
-      if (!other) return { ok: true };
-      const cur = rows[idx] as TriggerRuleRow;
-      await db.update(schema.triggerRules).set({ sortOrder: other.sortOrder })
-        .where(eq(schema.triggerRules.id, cur.id));
-      await db.update(schema.triggerRules).set({ sortOrder: cur.sortOrder })
-        .where(eq(schema.triggerRules.id, other.id));
+      /* v3.6.9 存量自愈：正常新建取 max+1 不产生重复，但旧版本/
+         备份恢复/手工迁入的存量数据 sortOrder 可重复或跳号。此前
+         只交换相邻两行 sortOrder，重复值交换等值、回 ok 顺序却
+         纹丝不动，管理员反复点上移/下移永远卡住（假成功）。
+         现按当前展示顺序（sortOrder,id，与执行顺序同口径）先
+         全量重排为 0..n-1 再交换相邻位，只写发生变化的行；
+         已在首/末位时顺序不变但同样完成重排自愈。 */
+      const reordered = [...rows];
+      const target = args.direction === "up" ? idx - 1 : idx + 1;
+      if (target >= 0 && target < reordered.length) {
+        const tmp = reordered[idx] as TriggerRuleRow;
+        reordered[idx] = reordered[target] as TriggerRuleRow;
+        reordered[target] = tmp;
+      }
+      for (let i = 0; i < reordered.length; i++) {
+        const row = reordered[i] as TriggerRuleRow;
+        if (row.sortOrder !== i) {
+          await db.update(schema.triggerRules).set({ sortOrder: i })
+            .where(eq(schema.triggerRules.id, row.id));
+        }
+      }
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -17380,7 +18289,7 @@ export const Actions = {
   }),
 
   getAiInsights: defineAction({
-    description: "AI 数据洞察（全部按真实数据计算，无数据返回空列表与 0）：高频问题排行（知识命中）、知识缺口（AI 答不上来转人工的问题）、AI 独立解决率、平均服务评分、情绪分布；演示数据不计入，普通客服只看自己的对话。v1.9.0 改为 SQL/预聚合表聚合，不再受旧版 2000 条拉取上限截断",
+    description: "AI 数据洞察（全部按真实数据计算，无数据返回空列表与 0）：高频问题排行（知识命中）、知识缺口（AI 答不上来转人工的问题）、AI 独立解决率、平均服务评分、情绪分布；演示数据不计入，普通客服的知识缺口/评分/情绪只看自己的对话，AI 独立解决率是团队口径（分子=已结束且无接待人、从未转人工/无客服回复，分母=团队全部已结束，v3.7.0）。v1.9.0 改为 SQL/预聚合表聚合，不再受旧版 2000 条拉取上限截断",
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
       topQuestions: z.array(z.object({
@@ -17416,14 +18325,23 @@ export const Actions = {
         .map((r) => ({ question: String(r.question), count: Number(r.count) }))
         .sort((a, b) => b.count - a.count || a.question.localeCompare(b.question))
         .slice(0, 10);
+      /* v3.7.0 AI 独立解决唯一口径：分子只算已结束、无接待人、
+         且从未转人工/无客服回复的会话（预聚合 handoff_count
+         每会话 0/1，含直转人工/AI 转人工/客服已回复，分子=
+         无接待人已结束数−其中转人工数）；此前只认无接待人，
+         AI 关闭直转人工、无人接待结束也算 AI 独立解决，解决率
+         虚高到 100%。该指标无个人归属、是团队口径：不按
+         ownOnly 过滤（此前普通客服分子恒 0、永远 0%），
+         分母同为团队全部已结束；演示不计。 */
       const closedRow = db.all(sql`
         SELECT COALESCE(SUM(conv_count), 0) AS closed,
-          COALESCE(SUM(CASE WHEN assignee = '' THEN conv_count ELSE 0 END), 0) AS ai_resolved
+          COALESCE(SUM(CASE WHEN assignee = ''
+            THEN conv_count - handoff_count ELSE 0 END), 0) AS ai_resolved
         FROM stats_conv_agg
-        WHERE is_demo = 0 AND status = 'closed'
-          ${ownOnly ? sql`AND assignee = ${authUser.agentName}` : sql``}`)[0];
+        WHERE is_demo = 0 AND status = 'closed'`)[0];
       const closedCount = Number(closedRow?.closed ?? 0);
-      const aiResolvedCount = Number(closedRow?.ai_resolved ?? 0);
+      const aiResolvedCount = Math.max(0,
+        Number(closedRow?.ai_resolved ?? 0));
       // 报表口径用最终分（复核分覆盖 AI 分，未复核用 AI 分），与质检报表一致；
       // v2.0.0 走 stats_quality_agg 预聚合（score_*_all 与旧 COUNT/SUM 口径一致）
       const qualityRows = queryQualityAgg(db, {
@@ -17544,7 +18462,7 @@ export const Actions = {
   }),
 
   setSensitiveWordEnabled: defineAction({
-    description: "管理员启用/停用敏感词（停用后不再参与命中检测，历史日志保留）",
+    description: "管理员启用/停用敏感词（停用后不再参与命中检测，全部停用即不再检测、不回落内置词表，v3.6.4；历史日志保留）",
     request: z.object({ sessionToken: sessionTokenField, id: z.number().int().positive(), enabled: z.boolean() }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
@@ -17562,7 +18480,7 @@ export const Actions = {
   }),
 
   deleteSensitiveWord: defineAction({
-    description: "管理员删除敏感词（历史命中日志保留，仅不再参与新检测）",
+    description: "管理员删除敏感词（历史命中日志保留，仅不再参与新检测；词库删空时命中检测回落内置词表，v3.6.4）",
     request: z.object({ sessionToken: sessionTokenField, id: z.number().int().positive() }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
@@ -17659,7 +18577,7 @@ export const Actions = {
   }),
 
   saveQaSampleRule: defineAction({
-    description: "管理员新增或修改抽检规则（random 须填 1-100 的比例；agent 须填客服名；tag 须填标签；传 id 为修改）",
+    description: "管理员新增或修改抽检规则（名称不可重复；random 须填 1-100 的比例；agent 指定的客服须为团队成员并归一现有写法；tag 只填单个标签、不能带逗号/顿号/空格；传 id 为修改，存量无效规则停用保存不拦，v3.6.1）",
     request: z.object({
       sessionToken: sessionTokenField,
       id: z.number().int().positive().optional(),
@@ -17680,16 +18598,49 @@ export const Actions = {
       if (args.type === "agent" && !args.agentName) throw new Error("指定客服抽检须填写客服姓名");
       if (args.type === "tag" && !args.tag) throw new Error("指定标签抽检须填写标签");
       const db = ctx.db<typeof schema>();
+      const existing = args.id
+        ? (await db.select().from(schema.qaSampleRules)
+          .where(eq(schema.qaSampleRules.id, args.id)))[0]
+        : undefined;
+      if (args.id && !existing) throw new Error("抽检规则不存在");
+      /* v3.6.1：存量无效规则（同名/幽灵客服/分隔符标签）停用
+         保存是清理路径，不拦；启用保存或新建一律按新口径校验，
+         改名/换客服/改标签到合法值即可恢复。 */
+      const keepStock = (same: boolean) => Boolean(
+        existing && !args.enabled && same);
+      const dup = (await db.select({ id: schema.qaSampleRules.id })
+        .from(schema.qaSampleRules)
+        .where(sql`${identityKeySql(sql`${schema.qaSampleRules.name}`)} = ${identityKey(args.name)}`))
+        .find((r) => r.id !== args.id);
+      if (dup && !keepStock(
+        identityKey(args.name) === identityKey(existing?.name ?? ""))) {
+        throw new Error(`已有名为「${args.name}」的抽检规则，请换一个名称`);
+      }
+      let agentName = "";
+      if (args.type === "agent") {
+        const canonical = (await qaAgentNameByKey(ctx))
+          .get(identityKey(args.agentName));
+        if (!canonical && !keepStock(existing?.type === "agent"
+          && identityKey(args.agentName) === identityKey(existing.agentName))) {
+          throw new Error(`抽检规则指定的客服「${args.agentName}」不存在，请从团队成员中选择后再保存`);
+        }
+        agentName = canonical ?? args.agentName;
+      }
+      if (args.type === "tag") {
+        const parts = splitTagList(args.tag);
+        if ((parts.length !== 1 || parts[0] !== args.tag)
+          && !keepStock(existing?.type === "tag"
+            && identityKey(args.tag) === identityKey(existing.tag))) {
+          throw new Error("指定标签抽检只能填一个标签，不要带逗号、顿号或空格；多个标签请分别建规则");
+        }
+      }
       const values = {
         name: args.name, type: args.type, ratio: args.type === "random" ? args.ratio : 100,
-        agentName: args.type === "agent" ? args.agentName : "",
+        agentName,
         tag: args.type === "tag" ? args.tag : "",
         enabled: args.enabled ? 1 : 0,
       };
       if (args.id) {
-        const row = (await db.select().from(schema.qaSampleRules)
-          .where(eq(schema.qaSampleRules.id, args.id)))[0];
-        if (!row) throw new Error("抽检规则不存在");
         await db.update(schema.qaSampleRules).set(values).where(eq(schema.qaSampleRules.id, args.id));
         ctx.invalidateQueries();
         return { id: args.id };
@@ -17717,7 +18668,7 @@ export const Actions = {
   }),
 
   runQaSampling: defineAction({
-    description: "管理员执行抽检：按一条规则或全部启用规则抽检进行中会话（未关闭），命中会话进入质检队列并记抽检记录；已在队列的会话不再重复抽检",
+    description: "管理员执行抽检：按一条规则或全部启用规则抽检进行中会话（未关闭），命中会话进入质检队列并记抽检记录；已在队列的会话不再重复抽检；存量无效规则（指定客服不存在/标签非单个）指定执行明确报错、全部执行跳过并在结果明示（v3.6.1）",
     request: z.object({ sessionToken: sessionTokenField, ruleId: z.number().int().positive().optional() }),
     response: z.object({
       sampled: z.array(z.number()), skipped: z.number(), matched: z.number(), message: z.string(),
@@ -17734,6 +18685,21 @@ export const Actions = {
         rules = [one];
       }
       if (!rules.length) throw new Error("没有启用的抽检规则，请先创建规则");
+      /* v3.6.1 存量无效规则不静默：指定执行直接报错指明问题，
+         全部执行跳过并在结果 message 列明（此前 matched=0 只回
+         「没有新会话」，与真没命中分不清）。 */
+      const agentByKey = await qaAgentNameByKey(ctx);
+      const invalid = rules
+        .map((rule) => ({ rule, problem: qaRuleProblem(rule, agentByKey) }))
+        .filter((x) => x.problem);
+      if (args.ruleId && invalid.length) {
+        throw new Error(`抽检规则「${invalid[0]?.rule.name}」无法执行：${invalid[0]?.problem}，请修改或删除后再执行`);
+      }
+      const validRules = rules.filter(
+        (rule) => !invalid.some((x) => x.rule.id === rule.id));
+      const invalidNote = invalid.length
+        ? `另有 ${invalid.length} 条启用规则无法执行已跳过（${invalid.map((x) => `「${x.rule.name}」${x.problem}`).join("；")}），请修改或删除`
+        : "";
       // 进行中 = 未关闭；演示会话不进质检
       /* v2.9.2：过滤下推 SQL 且去 200 截断——此前最近 200 条被已关闭/
          演示会话占满时，进行中会话永远抽不到。 */
@@ -17755,7 +18721,7 @@ export const Actions = {
       const tagOf = (c: (typeof convs)[number], tag: string) =>
         c.tags.split(/[,，、\s]+/).map((x) => identityKey(x))
           .includes(identityKey(tag));
-      for (const rule of rules) {
+      for (const rule of validRules) {
         for (const c of convs) {
           if (sampled.includes(c.id)) continue;
           const hit = rule.type === "random" ? Math.random() * 100 < rule.ratio
@@ -17785,15 +18751,18 @@ export const Actions = {
         }
       }
       ctx.invalidateQueries();
+      const baseMessage = sampled.length
+        ? `本次抽检 ${sampled.length} 个会话进入质检队列`
+        : "本次没有新会话进入质检队列";
       return {
         sampled, skipped, matched,
-        message: sampled.length ? `本次抽检 ${sampled.length} 个会话进入质检队列` : "本次没有新会话进入质检队列",
+        message: invalidNote ? `${baseMessage}；${invalidNote}` : baseMessage,
       };
     },
   }),
 
   sampleConversation: defineAction({
-    description: "管理员手动抽检单个进行中会话进入质检队列（已关闭会话已有自动质检，无需抽检；已在队列返回已抽检）",
+    description: "管理员手动抽检单个进行中真实会话进入质检队列（演示会话不进质检、明确拒绝 v3.6.2；已关闭会话已有自动质检，无需抽检；已在队列返回已抽检）",
     request: z.object({ sessionToken: sessionTokenField, conversationId: z.number().int().positive() }),
     response: z.object({ already: z.boolean(), conversationId: z.number() }),
     async handler(ctx, args) {
@@ -17803,6 +18772,13 @@ export const Actions = {
       const conv = (await db.select().from(schema.conversations)
         .where(eq(schema.conversations.id, args.conversationId)))[0];
       if (!conv) throw new Error("对话不存在");
+      /* v3.6.2：此前手动抽检不拦演示会话——抽检成功回
+         already=false、界面弹「已抽检进入质检队列」，但队列/
+         计数/报表按 is_demo=0 排除，抽检记录永远看不到
+         （假成功）；与规则抽检排除演示同口径明确拒绝。 */
+      if (conv.isDemo === 1) {
+        throw new Error("演示会话不进质检队列，不能抽检；请填写真实会话的 ID");
+      }
       if (conv.status === "closed") throw new Error("会话已关闭，关闭时已自动生成质检，无需抽检");
       const existing = (await db.select().from(schema.aiQuality)
         .where(eq(schema.aiQuality.conversationId, args.conversationId)))[0];
@@ -17953,7 +18929,7 @@ export const Actions = {
   }),
 
   reviewQuality: defineAction({
-    description: "质检员/管理员复核质检：同意 AI 分或修正分数与是否解决，写评语；复核结果覆盖最终分数并留痕（复核人/时间/评语/复核前后分数都保留），状态由待复核变为已复核",
+    description: "质检员/管理员复核质检：同意 AI 分或修正分数与是否解决，写评语；复核结果覆盖最终分数并留痕（复核人/时间/评语/复核前后分数都保留），状态由待复核变为已复核；演示会话的存量质检记录不进队列/报表、复核明确拒绝（v3.6.2）",
     request: z.object({
       sessionToken: sessionTokenField,
       conversationId: z.number().int().positive(),
@@ -17972,6 +18948,15 @@ export const Actions = {
       const row = (await db.select().from(schema.aiQuality)
         .where(eq(schema.aiQuality.conversationId, args.conversationId)))[0];
       if (!row) throw new Error("该会话暂无质检记录");
+      /* v3.6.2：存量演示质检行（旧版关闭/抽检演示会话生成）
+         不进队列/报表，此前复核照样报成功、结论永远看不到；
+         与演示不进质检同口径明确拒绝，清演示时一并删除。 */
+      const conv = (await db.select({ isDemo: schema.conversations.isDemo })
+        .from(schema.conversations)
+        .where(eq(schema.conversations.id, args.conversationId)))[0];
+      if (conv?.isDemo === 1) {
+        throw new Error("演示会话不进质检队列/报表，不能复核；清演示数据时该记录会一并删除");
+      }
       // 同意 AI 分：AI 未评分（模型未配置）时无法同意，须填写修正分数
       const finalScore = args.agree
         ? (row.qualityScore ?? args.finalScore ?? null)
@@ -18119,7 +19104,7 @@ export const Actions = {
   }),
 
   stats: defineAction({
-    description: "客服数据统计：按时间范围（近7天/近30天/全部，按对话创建时间）统计总量、状态、渠道、满意度、AI 独立解决率、平均首次响应时长、转人工率与趋势，并给出核心指标与上一等长周期（今日对话与昨日）的环比：上期值、绝对差值、环比百分比与分母/样本数（演示数据不计入）。v1.9.0 走预聚合表（stats_conv_agg/stats_ticket_agg 等，触发器写入时增量维护、迁移 0023 历史回填），口径与旧全表算法逐项一致，且不再受旧版 2000 对话/10000 消息拉取上限截断",
+    description: "客服数据统计：按时间范围（近7天/近30天/全部，按对话创建时间）统计总量、状态、渠道、满意度、AI 独立解决率、平均首次响应时长、转人工率与趋势，并给出核心指标与上一等长周期（今日对话与昨日）的环比：上期值、绝对差值、环比百分比与分母/样本数（演示数据不计入；AI 独立解决率是团队口径，分子=已结束且无接待人、从未转人工/无客服回复，分母=团队全部已结束，普通客服其余指标仍只看自己，v3.7.0）。v1.9.0 走预聚合表（stats_conv_agg/stats_ticket_agg 等，触发器写入时增量维护、迁移 0023 历史回填），且不再受旧版 2000 对话/10000 消息拉取上限截断",
     request: z.object({
       sessionToken: sessionTokenField, range: z.enum(["7d", "30d", "all"]).default("7d"), timeZone: z.string().max(64).default("Asia/Shanghai") }),
     response: z.object({
@@ -18209,8 +19194,26 @@ export const Actions = {
           sum(convRows.filter((r) => r.status === status), "c");
         const total = sum(convRows, "c");
         const closed = byStatus("closed");
-        const aiClosed = sum(convRows.filter(
-          (r) => r.status === "closed" && r.assignee === ""), "c");
+        /* v3.7.0 AI 独立解决唯一口径（与 getAiInsights 同源）：
+           团队口径不随 ownOnly 缩放——分子只算已结束、无接待人、
+           从未转人工/无客服回复（无接待人已结束数减其中
+           handoff_count，预聚合每会话 0/1），分母=团队全部
+           已结束。此前只认无接待人且按本人接待过滤：管理员侧
+           AI 关闭直转人工也算独立解决虚高 100%，普通客服侧
+           分子恒 0 永远 0%。 */
+        const aiRows = db.all(sql`
+          SELECT assignee, SUM(conv_count) AS c,
+            SUM(handoff_count) AS h
+          FROM stats_conv_agg
+          WHERE is_demo = 0 AND status = 'closed'
+            ${bucketRange(fromUtc, toUtc)}
+          GROUP BY assignee`);
+        const aiClosedTotal = aiRows.reduce(
+          (a, r) => a + Number(r.c ?? 0), 0);
+        const aiClosed = aiRows
+          .filter((r) => r.assignee === "")
+          .reduce((a, r) => a + Math.max(0,
+            Number(r.c ?? 0) - Number(r.h ?? 0)), 0);
         const handoff = sum(convRows, "h");
         const satisfactionCount = sum(convRows, "sc");
         const firstResponseCount = sum(convRows, "frc");
@@ -18227,7 +19230,9 @@ export const Actions = {
           firstResponseCount,
           handoffCount: handoff,
           handoffRate: total ? Math.round((handoff / total) * 1000) / 10 : 0,
-          aiResolvedRate: closed ? Math.round((aiClosed / closed) * 100) : 0,
+          aiResolvedRate: aiClosedTotal
+            ? Math.round((aiClosed / aiClosedTotal) * 100) : 0,
+          aiClosedTotal,
           satisfactionAvg: satisfactionCount
             ? Math.round((sum(convRows, "ss") / satisfactionCount) * 10) / 10 : 0,
           satisfactionCount,
@@ -18281,7 +19286,7 @@ export const Actions = {
           cur.avgFirstResponseSeconds, prev?.avgFirstResponseSeconds ?? null,
           cur.firstResponseCount, prev?.firstResponseCount ?? null),
         handoffRate: compare(cur.handoffRate, prev?.handoffRate ?? null, cur.total, prev?.total ?? null),
-        aiResolvedRate: compare(cur.aiResolvedRate, prev?.aiResolvedRate ?? null, cur.closed, prev?.closed ?? null),
+        aiResolvedRate: compare(cur.aiResolvedRate, prev?.aiResolvedRate ?? null, cur.aiClosedTotal, prev?.aiClosedTotal ?? null),
         // 无评价时平均满意度无值（null），不拿 0 冒充
         satisfactionAvg: compare(
           cur.satisfactionCount ? cur.satisfactionAvg : null,
@@ -18464,7 +19469,7 @@ export const Actions = {
   }),
 
   searchAll: defineAction({
-    description: "全文检索（v1.9.0）：跨全部会话消息、工单、知识库按关键词搜索，走 FTS5 索引（自研中文二元分词，2 字中文词可查；英文词前缀匹配），多词空格分隔为 AND，bm25 相关性排序（标题加权），结果带命中片段。替代旧版仅在已加载对话最近约 4000 字 searchText 里本地过滤。须登录；演示数据一并返回并以 isDemo 标记",
+    description: "全文检索（v1.9.0）：跨全部会话消息（含图片 OCR 提取文字）、工单、知识库（含别名问法，v3.6.6）按关键词搜索，走 FTS5 索引（自研中文二元分词，2 字中文词可查；英文词前缀匹配），多词空格分隔为 AND，bm25 相关性排序（标题加权），结果带命中片段。替代旧版仅在已加载对话最近约 4000 字 searchText 里本地过滤。须登录；演示数据一并返回并以 isDemo 标记",
     request: z.object({
       sessionToken: sessionTokenField,
       keyword: z.string().trim().min(1).max(100),
@@ -18546,7 +19551,7 @@ export const Actions = {
       const kbIds = idsOf("knowledge");
       if (kbIds.length) {
         for (const r of db.all(sql`
-          SELECT id, question, answer, category, enabled, is_demo, created_at
+          SELECT id, question, answer, category, aliases, enabled, is_demo, created_at
           FROM knowledge WHERE id IN (${idList(kbIds)})`)) {
           originals.set(`knowledge:${r.id}`, r);
         }
@@ -18577,11 +19582,16 @@ export const Actions = {
         if (!row) continue; // 原文已删/所属会话已删，索引残留不下发
         const title = kind === "message" ? String(row.visitor_name)
           : kind === "ticket" ? String(row.title) : String(row.question);
+        /* v3.6.6：知识原文校验与命中片段同认别名问法——只改
+           索引不改这里，候选会被子串精确校验过滤掉照样 0 条；
+           片段明示命中的别名，客服知道为什么搜到这条。 */
+        const kbAliases = kind === "knowledge"
+          ? parseAliases(String(row.aliases ?? "[]")) : [];
         const body = kind === "message"
           ? `${row.body}${row.ocr_text ? ` ${row.ocr_text}` : ""}`
           : kind === "ticket"
             ? `${row.description} ${row.contact} ${row.owner}`
-            : `${row.answer} ${row.category}`;
+            : `${row.answer} ${row.category}${kbAliases.length ? ` 别名问法：${kbAliases.join("、")}` : ""}`;
         // 原文子串精确校验：过滤 bigram 散布在不同位置造成的误报
         const haystack = foldFullWidth(`${title} ${body}`).toLowerCase();
         if (!segments.every((seg) => haystack.includes(seg))) continue;
@@ -18827,8 +19837,15 @@ export const Actions = {
       const existingKb = await db.select().from(schema.knowledge) /* v2.9.1 去 500 截断：去重/查重漏检靠后条目会重复入库存量 */;
       const existingPh = await db.select({ title: schema.phrases.title, scope: schema.phrases.scope }).from(schema.phrases) /* v2.9.1 去 500 截断防重复载入模板 */;
       let knowledgeAdded = 0, phrasesAdded = 0;
+      /* v3.6.0：模板问法与已有条目问题/别名同问法（规范化）
+         时跳过，此前只认精确同题，用户改过标点的同问法条目
+         之外再叠一条模板答案。 */
+      const kbKeys = new Set(existingKb.flatMap((k) =>
+        [k.question, ...parseAliases(k.aliases)]
+          .map((t) => normalizeQuestion(t)).filter(Boolean)));
       for (const [question, answer, category] of STARTER_KB) {
-        if (existingKb.some((k) => k.question === question)) continue;
+        if (kbKeys.has(normalizeQuestion(question))) continue;
+        kbKeys.add(normalizeQuestion(question));
         await db.insert(schema.knowledge).values({ question, answer, category, enabled: 1, isDemo: 1 });
         knowledgeAdded++;
       }
@@ -18851,8 +19868,12 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const now = Date.now();
       const existingKb = await db.select().from(schema.knowledge) /* v2.9.1 去 500 截断：去重/查重漏检靠后条目会重复入库存量 */;
+      const kbKeys = new Set(existingKb.flatMap((k) =>
+        [k.question, ...parseAliases(k.aliases)]
+          .map((t) => normalizeQuestion(t)).filter(Boolean)));
       for (const [question, answer, category] of STARTER_KB.slice(0, 5)) {
-        if (!existingKb.some((k) => k.question === question)) {
+        if (!kbKeys.has(normalizeQuestion(question))) {
+          kbKeys.add(normalizeQuestion(question));
           await db.insert(schema.knowledge).values({ question, answer, category, enabled: 1, isDemo: 1 });
         }
       }
@@ -18932,7 +19953,7 @@ export const Actions = {
   }),
 
   clearDemo: defineAction({
-    description: "一键清除全部演示数据（演示对话及消息/内部备注/转接/通知/质检/日志等关联记录、演示工单及处理记录、模板问答与话术），不动真实数据；含聊天转账/通话记录的演示对话保留保账并计 skippedConversations 明示",
+    description: "一键清除全部演示数据（演示对话及消息/内部备注/转接/通知/质检/日志等关联记录、演示工单及处理记录、模板问答与话术，模板问答被真实未匹配/FAQ 引用的同步回退解除 v3.5.7），不动真实数据；含聊天转账/通话记录的演示对话保留保账并计 skippedConversations 明示",
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
       ok: z.boolean(), conversations: z.number(), messages: z.number(),
@@ -18994,49 +20015,8 @@ export const Actions = {
         messages = msgs.length;
         const demoImageUrls = [...new Set(msgs.map((m) => m.imageUrl)
           .filter((u) => u.startsWith("/blobs/chat-images/")))];
-        await db.update(schema.tickets).set({ conversationId: null })
-          .where(inArray(schema.tickets.conversationId, convIds));
-        await db.update(schema.visitorInvites).set({ conversationId: null })
-          .where(inArray(schema.visitorInvites.conversationId, convIds));
-        await db.update(schema.unmatchedQuestions).set({ lastConversationId: null })
-          .where(inArray(schema.unmatchedQuestions.lastConversationId, convIds));
-        await db.update(schema.visitorSessions).set({ conversationId: null })
-          .where(inArray(schema.visitorSessions.conversationId, convIds));
-        /* 未匹配/FAQ 候选行本身是真实派生数据保留，只摘已删
-           演示对话 id，界面不再显示指向不存在会话的 #编号。 */
-        const clearSet = new Set(convIds);
-        const scrubIds = async (
-          rows: { id: number; list: string }[],
-          write: (id: number, next: string) => Promise<void>,
-        ) => {
-          for (const r of rows) {
-            const ids = parseIdList(r.list);
-            if (!ids.some((id) => clearSet.has(id))) continue;
-            await write(r.id, JSON.stringify(ids.filter((id) => !clearSet.has(id))));
-          }
-        };
-        await scrubIds(
-          (await db.select({
-            id: schema.unmatchedQuestions.id,
-            list: schema.unmatchedQuestions.relatedConversationIds,
-          }).from(schema.unmatchedQuestions))
-            .filter((r) => convIds.some((id) => r.list.includes(String(id)))),
-          async (id, next) => {
-            await db.update(schema.unmatchedQuestions)
-              .set({ relatedConversationIds: next })
-              .where(eq(schema.unmatchedQuestions.id, id));
-          });
-        await scrubIds(
-          (await db.select({
-            id: schema.faqCandidates.id,
-            list: schema.faqCandidates.sourceConversationIds,
-          }).from(schema.faqCandidates))
-            .filter((r) => convIds.some((id) => r.list.includes(String(id)))),
-          async (id, next) => {
-            await db.update(schema.faqCandidates)
-              .set({ sourceConversationIds: next })
-              .where(eq(schema.faqCandidates.id, id));
-          });
+        /* v3.5.7：关联摘除走唯一辅助，与保留策略清理同口径。 */
+        await scrubDeletedConversationRefs(ctx, convIds);
         await db.delete(schema.messages).where(inArray(schema.messages.conversationId, convIds));
         await db.delete(schema.conversationEvents).where(inArray(schema.conversationEvents.conversationId, convIds));
         await db.delete(schema.internalNotes).where(inArray(schema.internalNotes.conversationId, convIds));
@@ -19057,6 +20037,10 @@ export const Actions = {
       }
       if (demoKb.length) {
         await db.delete(schema.knowledge).where(eq(schema.knowledge.isDemo, 1));
+        /* v3.5.7：模板知识被真实未匹配问题/FAQ 候选引用时
+           同步回退/解除——此前清演示后未匹配仍显示已解决指
+           向已删模板条目，管理员以为问题闭环、实际答案已清。 */
+        await cascadeKnowledgeRemoved(ctx, demoKb.map((k) => k.id));
         /* v3.4.0：演示条目挂过的图片附件同步清（无引用才删） */
         for (const k of demoKb) {
           if (k.imageUrl) await deleteKnowledgeImageIfUnreferenced(ctx, k.imageUrl);
@@ -20496,7 +21480,7 @@ return { items: items.map(transactionToOut), total, truncated: total > items.len
 }),
 
 createTransaction: defineAction({
-description: "管理员新增订单/交易记录（出售方、购买方、商品、金额必填，amountCents 为整数分、单笔上限 ¥100 亿；订单号可空自动生成）；带 clientRequestId 时同一次提交重试幂等返回原订单，不重复建单（v3.2.6）",
+description: "管理员新增订单/交易记录（出售方、购买方、商品、金额必填，amountCents 为整数分、单笔上限 ¥100 亿；订单号可空自动生成；status 可按已退款/部分退款/已扣款补录历史订单，这类订单在本系统无已完成售后单记录历史金额时不能再建售后单，防重复退款 v3.5.9）；带 clientRequestId 时同一次提交重试幂等返回原订单，不重复建单（v3.2.6）",
 request: z.object({
 sessionToken: sessionTokenField,
 orderNo: z.string().trim().max(64).default(""),
@@ -20543,7 +21527,7 @@ return { transaction: transactionToOut(row) };
 }),
 
 createAfterSale: defineAction({
-description: "创建售后单（退款/扣款，reason 必填，amountCents 为整数分、单笔上限 ¥100 亿；管理员与普通客服均可提交申请，执行打款/凭证确认仅管理员）：金额不得超过订单剩余可退/可扣金额，单笔超过 1000 元需 confirmed=true 二次确认；建单 pending 并写账本待处理记录；带 clientRequestId 时同一次提交重试幂等返回原售后单，不重复建单/写账本（v3.2.6）",
+description: "创建售后单（退款/扣款，reason 必填，amountCents 为整数分、单笔上限 ¥100 亿；管理员与普通客服均可提交申请，执行打款/凭证确认仅管理员）：金额不得超过订单剩余可退/可扣金额，历史已退款/部分退款/已扣款订单无已完成售后单记录历史金额时拒绝建单防重复退款（v3.5.9），单笔超过 1000 元需 confirmed=true 二次确认；建单 pending 并写账本待处理记录；带 clientRequestId 时同一次提交重试幂等返回原售后单，不重复建单/写账本（v3.2.6）",
 request: z.object({
 sessionToken: sessionTokenField,
 transactionId: z.number().int().positive(),
@@ -20581,6 +21565,11 @@ const outcome = withSyncTransaction(ctx, (tx) => {
   /* v2.9.3 去 500 截断：靠后售后单不计入已用额度会超退/超扣 */
   const existing = tx.select().from(schema.afterSales)
     .where(eq(schema.afterSales.transactionId, args.transactionId)).all();
+  /* v3.5.9 历史状态拦截（幂等重试回原单在上方，不受影响）：
+     历史已退款/部分退款/已扣款订单无已完成售后单记录历史
+     金额时，剩余池会把整单金额当可退，建单即重复退款入口。 */
+  const historicalBlock = historicalAfterSaleBlock(order, existing);
+  if (historicalBlock) throw new Error(historicalBlock);
   const used = existing
     .filter((r) => r.status !== "failed")
     .reduce((a, r) => a + r.amountCents, 0);
@@ -20616,7 +21605,7 @@ return { ok: true, needConfirm: false, afterSale: afterSaleToOut(outcome.row), m
 }),
 
 executeAfterSalePayout: defineAction({
-description: "管理员按售后单执行渠道打款（支付宝填收款方支付宝账号、微信填收款方 openid 于 payeeAccount，收款方为购买方）：成功置 completed 写渠道交易号并回写订单状态，失败置 failed 写明原因；未配置渠道明确报错",
+description: "管理员按售后单执行渠道打款（支付宝填收款方支付宝账号、微信填收款方 openid 于 payeeAccount，收款方为购买方）：成功置 completed 写渠道交易号并回写订单状态，失败置 failed 写明原因；历史已退款等订单的存量待处理售后单拒绝打款防重复退款（v3.5.9）；未配置渠道明确报错",
 request: z.object({
 sessionToken: sessionTokenField,
 afterSaleId: z.number().int().positive(),
@@ -20626,6 +21615,26 @@ response: z.object({ ok: z.boolean(), afterSale: afterSaleOut, message: z.string
 async handler(ctx, args) {
 const authUser = await requireAuth(ctx, args.sessionToken, { admin: true});
       await requirePro(ctx, "funds"); // 授权档位拦截（标准版置灰的服务端对应）
+/* v3.5.9 存量待处理售后单打款前先查历史状态拦截（旧版在
+   历史已退款订单上建的单，渠道打款即重复退款）；放在渠道
+   配置校验之前，未配置渠道时也先明示这张单不能打，不诱导
+   管理员配好渠道再打。prep 事务内同查防并发改状态。 */
+{
+  const db = ctx.db<typeof schema>();
+  const pendingRow = (await db.select().from(schema.afterSales)
+    .where(eq(schema.afterSales.id, args.afterSaleId)))[0];
+  if (pendingRow && pendingRow.status !== "completed"
+    && pendingRow.status !== "processing") {
+    const orderRow = (await db.select().from(schema.transactions)
+      .where(eq(schema.transactions.id, pendingRow.transactionId)))[0];
+    if (orderRow) {
+      const rows = await db.select().from(schema.afterSales)
+        .where(eq(schema.afterSales.transactionId, orderRow.id));
+      const block = historicalAfterSaleBlock(orderRow, rows);
+      if (block) throw new Error(block.replace("不能再创建售后单", "不能再打款"));
+    }
+  }
+}
 const pay = await loadPayConfig(ctx);
 if (!payConfigured(pay)) throw new Error(PAY_NOT_CONFIGURED);
 // v2.7.5：打款前置状态（售后单 processing+账本 processing）同事务
@@ -20640,6 +21649,12 @@ const prep = withSyncTransaction(ctx, (tx) => {
   if (row.status === "processing") throw new Error("售后单处理中，请稍后再试");
   const order = tx.select().from(schema.transactions)
     .where(eq(schema.transactions.id, row.transactionId)).all()[0];
+  if (order) {
+    const block = historicalAfterSaleBlock(order,
+      tx.select().from(schema.afterSales)
+        .where(eq(schema.afterSales.transactionId, order.id)).all());
+    if (block) throw new Error(block.replace("不能再创建售后单", "不能再打款"));
+  }
   const label = row.type === "refund" ? "退款" : "扣款";
   const outLedger = latestLedgerTx(tx, row.type, row.id, "out");
   const ledgerId = outLedger && outLedger.status !== "completed"
@@ -21062,6 +22077,14 @@ async handler(ctx, args) {
     GROUP BY t.id
     HAVING t.status != CASE
       WHEN refunded >= t.amount_cents AND refunded > 0 THEN 'refunded'
+      /* v3.5.9 历史补录状态（无已完成售后单记录历史金额）是
+         权威状态，不报不一致——与建单拦截/状态回写不降级同
+         口径，否则历史已退款订单永远挂一条对账警告。 */
+      WHEN t.status = 'refunded' THEN 'refunded'
+      WHEN t.status = 'partially_refunded' AND refunded = 0
+        THEN 'partially_refunded'
+      WHEN t.status = 'deducted' AND deducted = 0 AND refunded = 0
+        THEN 'deducted'
       WHEN refunded > 0 THEN 'partially_refunded'
       WHEN deducted > 0 THEN 'deducted' ELSE 'paid' END
     ORDER BY t.id LIMIT ${LIMIT + 1}`), (r) => ({

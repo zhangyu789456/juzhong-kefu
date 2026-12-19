@@ -112,17 +112,21 @@ function oldStats(db, { range, timeZone, role, agentName, memberLevels, memberLe
     && (role === "admin" || c.assignee === agentName));
   const convs = realConvs.filter((c) => inRange(c.created_at));
   const prevConvs = prevStartKey == null ? null : realConvs.filter((c) => inPrev(c.created_at));
+  /* v3.7.0：AI 独立解决率是团队口径，不随客服作用域缩放 */
+  const teamRealConvs = allConvs.filter((c) => c.is_demo !== 1);
+  const teamConvs = teamRealConvs.filter((c) => inRange(c.created_at));
+  const teamPrevConvs = prevStartKey == null ? null
+    : teamRealConvs.filter((c) => inPrev(c.created_at));
   const allMsgs = db.query(
     "SELECT id, conversation_id, sender, created_at FROM messages ORDER BY id").all();
   const realTickets = db.query("SELECT * FROM tickets").all()
     .filter((t) => t.is_demo !== 1 && (role === "admin" || t.owner === agentName));
   const tix = realTickets.filter((t) => inRange(t.created_at));
   const prevTix = prevStartKey == null ? null : realTickets.filter((t) => inPrev(t.created_at));
-  const computePeriod = (periodConvs, periodTickets) => {
+  const computePeriod = (periodConvs, periodTickets, teamPeriodConvs) => {
     const ids = new Set(periodConvs.map((c) => c.id));
     const periodMsgs = allMsgs.filter((m) => ids.has(m.conversation_id));
     const periodClosed = periodConvs.filter((c) => c.status === "closed");
-    const aiClosed = periodClosed.filter((c) => !c.assignee).length;
     const rated = periodConvs.filter((c) => c.satisfaction != null);
     const firstVisitorAt = new Map(), firstReplyAt = new Map(), agentReplied = new Set();
     for (const m of periodMsgs) {
@@ -143,6 +147,15 @@ function oldStats(db, { range, timeZone, role, agentName, memberLevels, memberLe
     const handoff = periodConvs.filter((c) =>
       c.handoff_at != null || c.handoff_reason !== "" || c.assignee !== ""
       || agentReplied.has(c.id)).length;
+    /* v3.7.0：AI 独立解决只算已结束、无接待人、从未转人工/
+       无客服回复（旧复刻只认无接待人，直转人工也算独立解决），
+       且按团队全部已结束算分母（普通客服不再恒 0%） */
+    const teamAgentReplied = new Set(allMsgs
+      .filter((m) => m.sender === "agent").map((m) => m.conversation_id));
+    const teamClosed = teamPeriodConvs.filter((c) => c.status === "closed");
+    const aiClosed = teamClosed.filter((c) => !c.assignee
+      && c.handoff_at == null && c.handoff_reason === ""
+      && !teamAgentReplied.has(c.id)).length;
     const total = periodConvs.length;
     return {
       total,
@@ -156,7 +169,8 @@ function oldStats(db, { range, timeZone, role, agentName, memberLevels, memberLe
       firstResponseCount: responseSeconds.length,
       handoffCount: handoff,
       handoffRate: total ? Math.round((handoff / total) * 1000) / 10 : 0,
-      aiResolvedRate: periodClosed.length ? Math.round((aiClosed / periodClosed.length) * 100) : 0,
+      aiResolvedRate: teamClosed.length ? Math.round((aiClosed / teamClosed.length) * 100) : 0,
+      aiClosedTotal: teamClosed.length,
       satisfactionAvg: rated.length
         ? Math.round((rated.reduce((a, c) => a + c.satisfaction, 0) / rated.length) * 10) / 10 : 0,
       satisfactionCount: rated.length,
@@ -164,8 +178,9 @@ function oldStats(db, { range, timeZone, role, agentName, memberLevels, memberLe
       ticketTotal: periodTickets.length,
     };
   };
-  const cur = computePeriod(convs, tix);
-  const prev = prevConvs == null ? null : computePeriod(prevConvs, prevTix);
+  const cur = computePeriod(convs, tix, teamConvs);
+  const prev = prevConvs == null ? null
+    : computePeriod(prevConvs, prevTix, teamPrevConvs);
   const todayCount = realConvs.filter((c) => dayKey(c.created_at) === todayKey).length;
   const yesterdayCount = realConvs.filter((c) => dayKey(c.created_at) === todayKey - DAY).length;
   const round1 = (x) => Math.round(x * 10) / 10;
@@ -187,7 +202,7 @@ function oldStats(db, { range, timeZone, role, agentName, memberLevels, memberLe
     avgFirstResponseSeconds: compare(cur.avgFirstResponseSeconds,
       prev?.avgFirstResponseSeconds ?? null, cur.firstResponseCount, prev?.firstResponseCount ?? null),
     handoffRate: compare(cur.handoffRate, prev?.handoffRate ?? null, cur.total, prev?.total ?? null),
-    aiResolvedRate: compare(cur.aiResolvedRate, prev?.aiResolvedRate ?? null, cur.closed, prev?.closed ?? null),
+    aiResolvedRate: compare(cur.aiResolvedRate, prev?.aiResolvedRate ?? null, cur.aiClosedTotal, prev?.aiClosedTotal ?? null),
     satisfactionAvg: compare(
       cur.satisfactionCount ? cur.satisfactionAvg : null,
       prev == null ? null : prev.satisfactionCount ? prev.satisfactionAvg : null,

@@ -661,10 +661,13 @@ export const agentActivity = sqliteTable("agent_activity", {
 
 // 客服系统通知（迁移 0016）：抢接、占用释放等需要原客服知道的事。
 // 只存未读的才进 listNotifications；已读即从列表消失， durable 记录在会话事件里。
+// noteId（迁移 0041）：@提及通知派生自哪条内部备注，删备注时同事务
+// 撤下派生通知（正文摘录+未读角标），禁止删了备注通知还留全文。
 export const agentNotifications = sqliteTable("agent_notifications", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   agentName: text("agent_name").notNull(),
   conversationId: integer("conversation_id"),
+  noteId: integer("note_id"),
   type: text("type", { enum: ["takeover", "released", "mention", "system"] }).notNull(),
   title: text("title").notNull(),
   body: text("body").notNull().default(""),
@@ -716,10 +719,13 @@ export const triggerLogs = sqliteTable("trigger_logs", {
 
 // 访客黑名单（迁移 0024）：防骚扰拦截。key_type=member/contact/name，
 // block_key 为归一化值（去空白、联系方式小写）；expires_at 空=长期。
+// block_group（迁移 0042，v3.6.5）：同一次拉黑写下的多条记录
+// （会员标识+联系方式）同组，解除任意一条连带整组；存量行为空。
 export const visitorBlocklist = sqliteTable("visitor_blocklist", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   keyType: text("key_type", { enum: ["member", "contact", "name"] }).notNull().default("name"),
   blockKey: text("block_key").notNull(),
+  blockGroup: text("block_group").notNull().default(""),
   displayName: text("display_name").notNull().default(""),
   reason: text("reason").notNull().default(""),
   createdBy: text("created_by").notNull().default(""),
