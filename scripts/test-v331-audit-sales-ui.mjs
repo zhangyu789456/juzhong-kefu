@@ -109,6 +109,8 @@ try {
     return action("saveSettings", { ...S, settings: { ...settings, channels } });
   };
 
+  /* v3.4.3：渠道分配组须真实存在，夹具先建组再配（此前幽灵组也保存成功） */
+  await action("createSkillGroup", { ...S, name: "售后组331" });
   /* 停用公众号 + 给它配分配组（验公开配置不下发） */
   let channels = await getChannels();
   check("默认五渠道齐全", channels.length === 5, JSON.stringify(channels));

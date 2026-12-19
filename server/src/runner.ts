@@ -616,6 +616,8 @@ const READ_ONLY = new Set([
   // v2.8.4：条件导出/话术导出/链接预览只读（话术导入走全局写锁）
   "exportConversationsCsv", "exportPhrases", "getLinkPreview",
   "exportKnowledgeCsv", // v3.2.8 知识库导出只读（CSV 导入走全局写锁）
+  "exportTicketsCsv", // v3.3.6 工单导出只读（CSV 导入走全局写锁）
+  "exportCustomersCsv", // v3.3.7 客户名单导出只读（CSV 导回走全局写锁）
   "getAiQuota", // v2.8.5 AI 额度余额只读（发放/调整走全局写锁）
   "getAppIntegrationStatus", // v2.8.9 APP 推送/OCR 状态只读（测试回调/提取走写锁）
 ]);

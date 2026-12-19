@@ -195,15 +195,16 @@ function oldStats(db, { range, timeZone, role, agentName, memberLevels, memberLe
     ticketOpen: compare(cur.ticketOpen, prev?.ticketOpen ?? null, cur.ticketTotal, prev?.ticketTotal ?? null),
   };
   const levelOf = (name) => memberLevels[name] ?? 0;
-  const memberNames = Object.entries(memberLevels).filter(([, lv]) => lv > 0);
   const memberConvs = convs.filter((c) => levelOf(c.visitor_name) > 0 || c.member_id).length;
+  /* v3.3.4：会员总数/各等级按作用域内到访客户直接计数
+     （旧复刻的「到访数−全局会员数」在客服作用域算出负数） */
+  const visitedLevels = [...new Set(realConvs.map((c) => c.visitor_name))]
+    .map((name) => levelOf(name));
   const memberStats = {
-    totalMembers: memberNames.length,
+    totalMembers: visitedLevels.filter((lv) => lv > 0).length,
     byLevel: memberLevelNames.map((name, level) => ({
       level, name,
-      count: level === 0
-        ? new Set(realConvs.map((c) => c.visitor_name)).size - memberNames.length
-        : memberNames.filter(([, lv]) => lv === level).length,
+      count: visitedLevels.filter((lv) => lv === level).length,
     })),
     memberConvs,
     memberConvRate: convs.length ? Math.round((memberConvs / convs.length) * 1000) / 10 : 0,
@@ -307,7 +308,7 @@ function oldMySummary(db, { timeZone, role, agentName }) {
     }
   }
   const openTickets = db.query("SELECT status, is_demo, owner FROM tickets").all()
-    .filter((t) => t.is_demo !== 1 && t.status !== "已关闭"
+    .filter((t) => t.is_demo !== 1 && (t.status === "待处理" || t.status === "处理中") /* v3.3.5 待处理口径 */
       && (!ownOnly || t.owner === agentName || t.owner === "")).length;
   return { todayHandled: handled.size, openTickets };
 }

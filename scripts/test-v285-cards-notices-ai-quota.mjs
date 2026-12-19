@@ -183,8 +183,10 @@ try {
     JSON.stringify(orderMsg));
   check("AI 回复真实调用假模型", llmCalls > callsBefore, `calls=${llmCalls}`);
   const q1 = dataOf(await action("getAiQuota", { sessionToken: admin }));
-  check("AI 回复扣 1 条额度", q1.quota?.balance === 9999
-    && q1.quota?.totalUsed === 1, JSON.stringify(q1.quota));
+  /* v3.5.2：开场卡片 contextNote 是真实问题，现与已有会话
+     发卡同口径 AI 作答扣 1 条，订单卡再扣 1 条共 2 条。 */
+  check("AI 回复扣额度（开场问题+订单卡各1条）", q1.quota?.balance === 9998
+    && q1.quota?.totalUsed === 2, JSON.stringify(q1.quota));
   check("扣减流水记 feature", (q1.ledger ?? []).some(
     (r) => r.kind === "consume" && r.feature === "ai_reply" && r.delta === -1),
     JSON.stringify(q1.ledger?.slice(0, 3)));
@@ -241,8 +243,8 @@ try {
   /* ---- 账号状态总览 + 状态派生通知 ---- */
   const overview = dataOf(await action("getAccountStatusOverview",
     { sessionToken: admin }));
-  check("账号总览含额度与坐席", overview.headline?.includes("AI 额度 9999 条")
-    && overview.aiQuota?.balance === 9999
+  check("账号总览含额度与坐席", overview.headline?.includes("AI 额度 9998 条")
+    && overview.aiQuota?.balance === 9998
     && typeof overview.seats?.online === "number",
     JSON.stringify(overview).slice(0, 400));
   const settings = dataOf(await action("getSettings",

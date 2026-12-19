@@ -121,10 +121,15 @@ try {
   const saveB = dataOf(await action("saveKnowledge", { ...S,
     question: "发票怎么开", answer: "在订单页申请电子发票",
     category: "通用", enabled: false, aliases: [] }));
+  /* v3.4.0 起附件须为真实上传文件（不存在路径保存拒绝），
+     本夹具改走 uploadKnowledgeImage 真上传再挂条目。 */
+  const up328 = dataOf(await action("uploadKnowledgeImage", { ...S,
+    dataBase64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+    mimeType: "image/png" }));
   const saveC = dataOf(await action("saveKnowledge", { ...S,
     question: "带图条目328", answer: "看图操作", category: "通用",
     enabled: true, aliases: [],
-    imageUrl: "/blobs/knowledge-images/test328.png" }));
+    imageUrl: up328.imageUrl }));
   check("建三条知识（含公式开头/多行/停用/带图）",
     Boolean(saveA.id && saveB.id && saveC.id),
     JSON.stringify({ saveA, saveB, saveC }));
