@@ -2561,7 +2561,7 @@ function AccountStatusCard({ currentUser, toast, invalidate, go }: {
   /* v2.8.7 审计修复：此前管理员只能发布系统通知、前端无下线入口
      （服务端 deactivateSystemNotice 已有），发错只能等过期。发布
      面板内列出生效中的人工通知并可下线，派生通知由状态自动管理
-     不在此下线（下线后同状态当天不重复生成，口径见服务端）。 */
+     不在此下线（v3.7.7 起状态恢复后自动下线、不再残留未读）。 */
   const noticesQ = useQuery({
     queryKey: ["systemNotices", "admin-manage"],
     /* v3.0.3：按人工类型服务端筛选——此前从未读优先窗口前端过滤，
@@ -2627,6 +2627,7 @@ function AccountStatusCard({ currentUser, toast, invalidate, go }: {
             <button className={btnCls} disabled={!title.trim() || publish.isPending}
               onClick={() => publish.mutate()}>{publish.isPending ? "发布中…" : "发布"}</button>
           </div>
+          <p className="text-xs opacity-70">账号/授权/AI 额度等状态派生通知由系统按真实状态自动生成，状态恢复后自动下线、不再计未读；下方人工通知需手动下线。</p>
           {noticesQ.data?.truncated && (
             <p className="text-xs text-amber-600">生效中的人工通知共 {noticesQ.data.total} 条，仅显示最近 {noticesQ.data.limit} 条，更早人工通知不在下方列表。</p>
           )}
@@ -4045,7 +4046,7 @@ function CallManager({ conversationId, role, peerName, toast, invalidate, reques
         if (phase === "incoming" && seconds >= 65) {
           if (callRef.current) handledCallRef.current = callRef.current.id;
           setCall(null); setPhase("idle");
-          toast("未接来电已记为未接听");
+          toast("来电等待超时，已关闭来电窗（服务端将记为未接听）");
           invalidate();
         }
       }
@@ -4522,7 +4523,7 @@ function TransferPanel({ conv, skillGroups, groupsLoading, candidates, onClose, 
               ))}
             </select>
             {group && group.members.length === 0 && (
-              <p className="mt-1 text-xs text-[var(--dim)]">该组暂无成员，转接后进公共池，任意客服可接手。</p>
+              <p className="mt-1 text-xs text-[var(--dim)]">该组暂无成员（成员表与坐席所属组均无），转接后进公共池，任意客服可接手。</p>
             )}
           </Field>
           <Field label="转接原因（必填）">
@@ -6021,7 +6022,11 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                     onClick={() => setCallRequest({ type: "video", nonce: Date.now() })}>
                     <Icon name="video" size={17} />
                   </button>
-                  {(conv.status === "waiting" || conv.status === "bot" || (conv.status === "active" && conv.assignee && conv.assignee !== me)) && (
+                  {/* v3.7.8：已有待接手转接时等待/AI 中不显示「接入」，
+                      只能通过交接卡片接手/拒绝，不能绕过指定客服/技能组抢接；
+                      已被他人接待时保留抢接确认入口（服务端同认待接手指定） */}
+                  {((conv.status === "waiting" || conv.status === "bot") && !latestTransfer
+                    || (conv.status === "active" && conv.assignee && conv.assignee !== me)) && (
                     <button className={`${btnCls} shrink-0 max-md:rounded-full max-md:px-4`}
                       onClick={() => handleAccept(conv)}>
                       {occupiedByOther ? "接手" : t.accept}
@@ -6234,6 +6239,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                       </div>
                     )}
                   </dl>
+                  <p className="mt-2 text-xs text-[var(--dim)]">待接手期间请通过本卡片接手或拒绝；直接接入、回复、宏、通话与触发器指派不能绕过指定客服或技能组（管理员介入除外）。</p>
                   <HandoffSummaryView conversationId={conv.id}
                     summary={latestTransfer.handoffSummary}
                     source={latestTransfer.handoffSummarySource}
@@ -13872,7 +13878,7 @@ function SkillGroupSettings({ settings, toast, invalidate }: {
   });
   return (
     <div className="space-y-3">
-      <p className="text-sm text-[var(--dim)]">按问题类型分工：售前、售后、技术、投诉等。转接时先选组再选组内客服，或只选组进公共池。仅管理员可维护。改组名会自动同步会话指定组、待接手转接、触发器与渠道指定组，不会让组外客服误接。删组会清空未结束会话指定组、待接手转接目标组（进公共池）、渠道指定组与坐席所属组，并移除触发器里指派/转到该组的动作（规则无动作时自动停用）；已结束会话保留原组名。</p>
+      <p className="text-sm text-[var(--dim)]">按问题类型分工：售前、售后、技术、投诉等。转接时先选组再选组内客服，或只选组进公共池。仅管理员可维护。成员名单含成员表与坐席所属组为该组的客服（自动分配与转接接手同一口径），移出成员会一并清坐席所属组。改组名会自动同步会话指定组、待接手转接、触发器与渠道指定组，不会让组外客服误接。删组会清空未结束会话指定组、待接手转接目标组（进公共池）、渠道指定组与坐席所属组，并移除触发器里指派/转到该组的动作（规则无动作时自动停用）；已结束会话保留原组名。</p>
       <form className="space-y-3 rounded-xl bg-[var(--surface2)] p-3"
         onSubmit={(e) => { e.preventDefault(); if (!form.name.trim()) { toast("请填写技能组名称"); return; } save.mutate(); }}>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -13936,7 +13942,7 @@ function SkillGroupSettings({ settings, toast, invalidate }: {
                 {g.description && <p className="mt-1 text-sm text-[var(--dim)]">{g.description}</p>}
                 <div className="mt-2 flex flex-wrap items-center gap-1.5">
                   {g.members.length === 0
-                    ? <span className="text-sm text-[var(--dim)]">组内暂无客服，转接到该组时进公共池。</span>
+                    ? <span className="text-sm text-[var(--dim)]">组内暂无客服（成员表与坐席所属组均无），转接到该组时进公共池。</span>
                     : g.members.map((name) => (
                       <span key={name} className="inline-flex items-center gap-1 rounded-full bg-[var(--surface2)] py-0.5 pl-2.5 pr-1 text-xs font-medium">
                         {name}
@@ -15204,6 +15210,9 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
                     onChange={(e) => setForm({ ...form, returningCustomerFirst: e.target.checked })} />
                   回头客优先派给上次客服
                 </label>
+                {/* v3.7.5：回头客判定口径明示——认会员标识/联系方式，
+                    同名不同会员不算、演示会话不算上次接待。 */}
+                <p className="pb-2 text-xs text-[var(--dim)]">同一客户认会员标识或联系方式（换访客名也算回头客）；同名但会员标识/联系方式不同不算，演示会话不算上次接待。上次客服不在线或已接满时照常按分配策略派单。</p>
               </div>
             </div>
           );
