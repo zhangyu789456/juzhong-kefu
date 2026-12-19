@@ -5623,6 +5623,13 @@ function assertCanAccept(s: Settings) {
 const CURRENT_VERSION_DATE = "2026-12-19";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
   {
+    version: "3.7.9", date: "2026-12-19",
+    notes: [
+      "交接摘要编辑确认认相关客服：此前任意登录客服都能编辑并确认任意会话的交接摘要——非接待、非转接发起人、非指定接手人的外人客服能改写待接手转接的客户诉求、清空待办，并把确认人写成自己（实测复现），接手客服看到的是被篡改且已确认的摘要；无交接的普通会话也能凭空造一份已确认摘要。现只有当前接待客服、转接发起人、待接手指定客服/技能组成员或管理员可编辑确认，无交接会话拒绝凭空创建；诉求清空时待接手记录一句话摘要同步清空不留旧值。工作台编辑按钮与服务端口径一致，其余客服只读并明示",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
     version: "3.7.8", date: "2026-12-19",
     notes: [
       "待接手转接不能被直调绕过抢接：此前只有交接卡片接手/拒绝与自动分配认指定客服/技能组——转接指定目标客服等待接手时，非指定客服点「接入」、直调改派自己、直接回复（回复即接入）都能把会话抢到自己名下（实测复现），待接手记录悬空，目标客服随后点接手反被「已由外人接待」拒绝，交接卡片无从结案。现直调接入/改派、回复/发图、宏回复/指派、发起或接听通话、发或领转账红包、抢接、触发器指派客服/改技能组统一认待接手指定：非指定客服/组外成员一律拒绝且不落消息不半执行，指定客服本人与组内成员原路径不变，管理员介入豁免；已有待接手时等待/AI 中不再显示「接入」按钮，交接卡片明示口径",
@@ -15131,7 +15138,7 @@ export const Actions = {
   }),
 
   updateHandoffSummary: defineAction({
-    description: "编辑并确认交接摘要（接手客服）：五字段可改，确认后记录确认人与时间、来源标为人工编辑；同步更新待接手转接记录的摘要快照",
+    description: "编辑并确认交接摘要：只有当前接待客服、待接手转接发起人、待接手指定客服/技能组成员或管理员可编辑确认（v3.7.9，非相关客服不能篡改摘要或冒充确认，无交接的普通会话不能凭空造摘要）；五字段可改，确认后记录确认人与时间、来源标为人工编辑；同步更新待接手转接记录的摘要快照（诉求清空同步清空一句话摘要，不留旧值）",
     request: z.object({
       sessionToken: sessionTokenField,
       conversationId: z.number().int().positive(),
@@ -15149,6 +15156,34 @@ export const Actions = {
       const conv = (await db.select().from(schema.conversations)
         .where(eq(schema.conversations.id, args.conversationId)))[0];
       if (!conv) throw new Error("对话不存在");
+      /* v3.7.9 交接摘要编辑权限唯一口径：此前任意登录客服都能
+         编辑并确认任意会话的交接摘要（实测复现：非接待、非
+         发起人、非指定接手人的外人客服改写待接手转接的诉求、
+         清空待办并把确认人写成自己，接手客服看到的是被篡改
+         且「已确认」的摘要；无交接的普通会话也能凭空造一份
+         已确认摘要）。现只有当前接待客服、待接手转接发起人、
+         待接手指定客服/技能组成员（与接手判定同口径，空组/
+         公共池不拦）或管理员可编辑确认；会话须已有交接
+         （AI 转人工摘要/原因或待接手转接），普通会话不造摘要。 */
+      const pending = await pendingTransferRecord(ctx, conv.id);
+      if (!conv.handoffSummary && !conv.handoffReason && !pending) {
+        throw new Error("该会话没有交接摘要，不能凭空创建；转接或转人工后才有交接摘要可编辑确认");
+      }
+      let canEdit = authUser.role === "admin"
+        || (Boolean(conv.assignee)
+          && identityKey(conv.assignee) === identityKey(authUser.agentName))
+        || (Boolean(pending?.fromAgent)
+          && identityKey(pending?.fromAgent ?? "")
+            === identityKey(authUser.agentName));
+      if (!canEdit && pending) {
+        try {
+          await assertCanHandleTransfer(ctx, authUser, pending);
+          canEdit = true;
+        } catch { /* 非指定客服/组外成员不可编辑确认 */ }
+      }
+      if (!canEdit) {
+        throw new Error("只有当前接待客服、转接发起人、待接手指定客服/技能组成员或管理员可以编辑并确认交接摘要");
+      }
       const summary: HandoffSummary = {
         demand: args.summary.demand.trim(), attempted: args.summary.attempted.trim(),
         emotionIntent: args.summary.emotionIntent.trim(),
@@ -15167,7 +15202,7 @@ export const Actions = {
       }).where(eq(schema.conversations.id, conv.id));
       await db.update(schema.transferRecords).set({
         handoffSummary: JSON.stringify(summary), handoffSummarySource: "manual",
-        summary: summary.demand.slice(0, 500) || undefined,
+        summary: summary.demand.slice(0, 500),
         todo: summary.todo.slice(0, 500),
       }).where(and(eq(schema.transferRecords.conversationId, conv.id),
         eq(schema.transferRecords.status, "pending")));

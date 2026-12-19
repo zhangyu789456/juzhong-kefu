@@ -4402,6 +4402,9 @@ function HandoffSummaryView({ conversationId, summary, source, confirmedBy, conf
         {editable && !editing && (
           <button className={`${ghostCls} ml-auto`} onClick={() => { setForm(summary ?? form); setEditing(true); }}>编辑并确认</button>
         )}
+        {!editable && !editing && (
+          <span className="ml-auto text-xs text-[var(--dim)]">仅当前接待、转接发起人、待接手指定客服/技能组成员或管理员可编辑确认</span>
+        )}
       </div>
       {editing ? (
         <div className="mt-2 space-y-2">
@@ -6240,10 +6243,20 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                     )}
                   </dl>
                   <p className="mt-2 text-xs text-[var(--dim)]">待接手期间请通过本卡片接手或拒绝；直接接入、回复、宏、通话与触发器指派不能绕过指定客服或技能组（管理员介入除外）。</p>
+                  {/* v3.7.9：交接摘要编辑按钮与服务端口径一致——
+                      管理员/发起人/指定客服/技能组成员（成员表或
+                      坐席所属组）才可编辑确认，其余客服只读 */}
                   <HandoffSummaryView conversationId={conv.id}
                     summary={latestTransfer.handoffSummary}
                     source={latestTransfer.handoffSummarySource}
-                    toast={toast} invalidate={invalidate} editable />
+                    toast={toast} invalidate={invalidate}
+                    editable={currentUser.role === "admin"
+                      || me === latestTransfer.fromAgent
+                      || me === latestTransfer.toAgent
+                      || (!latestTransfer.toAgent && Boolean(latestTransfer.toGroup)
+                        && (skillGroups.some((g) => g.name === latestTransfer.toGroup
+                          && g.members.includes(me))
+                          || mySeat?.group === latestTransfer.toGroup))} />
                   {rejecting ? (
                     <div className="mt-3 space-y-2">
                       <input {...FIELDS.rejectTransfer.reason} aria-label="拒绝转接原因" className={inputCls}
@@ -6330,7 +6343,8 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                       summary={conv.handoffSummary} source={conv.handoffSummarySource}
                       confirmedBy={conv.handoffSummaryConfirmedBy}
                       confirmedAt={conv.handoffSummaryConfirmedAt}
-                      toast={toast} invalidate={invalidate} editable />
+                      toast={toast} invalidate={invalidate}
+                      editable={currentUser.role === "admin" || me === conv.assignee} />
                   </div>
                 </section>
               )}
