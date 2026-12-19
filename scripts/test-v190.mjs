@@ -162,6 +162,8 @@ function oldStats(db, { range, timeZone, role, agentName, memberLevels, memberLe
       waiting: periodConvs.filter((c) => c.status === "waiting").length,
       bot: periodConvs.filter((c) => c.status === "bot").length,
       active: periodConvs.filter((c) => c.status === "active").length,
+      /* v3.7.2：状态分布补已暂停，五状态之和=总量 */
+      snoozed: periodConvs.filter((c) => c.status === "snoozed").length,
       closed: periodClosed.length,
       messageTotal: periodMsgs.length,
       avgFirstResponseSeconds: responseSeconds.length
@@ -197,6 +199,7 @@ function oldStats(db, { range, timeZone, role, agentName, memberLevels, memberLe
     waiting: compare(cur.waiting, prev?.waiting ?? null, cur.total, prev?.total ?? null),
     bot: compare(cur.bot, prev?.bot ?? null, cur.total, prev?.total ?? null),
     active: compare(cur.active, prev?.active ?? null, cur.total, prev?.total ?? null),
+    snoozed: compare(cur.snoozed, prev?.snoozed ?? null, cur.total, prev?.total ?? null),
     closed: compare(cur.closed, prev?.closed ?? null, cur.total, prev?.total ?? null),
     messageTotal: compare(cur.messageTotal, prev?.messageTotal ?? null, cur.total, prev?.total ?? null),
     avgFirstResponseSeconds: compare(cur.avgFirstResponseSeconds,
@@ -282,13 +285,17 @@ function oldStats(db, { range, timeZone, role, agentName, memberLevels, memberLe
     .sort((a, b) => b.value - a.value || a.name.localeCompare(b.name));
   return {
     range, total: cur.total, todayCount, bot: cur.bot, waiting: cur.waiting,
-    active: cur.active, closed: cur.closed, aiResolvedRate: cur.aiResolvedRate,
+    active: cur.active, snoozed: cur.snoozed, closed: cur.closed, aiResolvedRate: cur.aiResolvedRate,
     satisfactionAvg: cur.satisfactionAvg, satisfactionCount: cur.satisfactionCount,
     avgFirstResponseSeconds: cur.avgFirstResponseSeconds,
     firstResponseCount: cur.firstResponseCount, handoffCount: cur.handoffCount,
     handoffRate: cur.handoffRate, messageTotal: cur.messageTotal, ticketOpen: cur.ticketOpen,
     callsTotal: calls.length,
+    /* v3.7.2：已接通只算 accepted+ended，拒接单独计数，
+       接通率不再把拒接/响铃算接通 */
+    callsConnected: calls.filter((c) => c.status === "accepted" || c.status === "ended").length,
     callsMissed: calls.filter((c) => c.status === "missed").length,
+    callsRejected: calls.filter((c) => c.status === "rejected").length,
     slaResolveRate: resolved.length ? Math.round((onTime / resolved.length) * 1000) / 10 : null,
     slaResolvedCount: resolved.length,
     slaOverdueOpen: tix.filter((t) => t.status !== "已解决" && t.status !== "已关闭"
@@ -425,6 +432,9 @@ function seed(db, now) {
   call.run(ids.c9, "missed", now - 20 * 60000);
   call.run(ids.c5, "missed", now - 10 * D + H);
   call.run(ids.c5, "ended", now - 10 * 60000);
+  /* v3.7.2：拒接/响铃不算接通，对照须覆盖 */
+  call.run(ids.c1, "rejected", now - 40 * 60000);
+  call.run(ids.c9, "ringing", now - 5 * 60000);
 
   const kb = db.prepare(`INSERT INTO knowledge
     (question, answer, category, enabled, hits, created_at, updated_at)

@@ -5578,6 +5578,20 @@ function assertCanAccept(s: Settings) {
 const CURRENT_VERSION_DATE = "2026-12-19";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
   {
+    version: "3.7.3", date: "2026-12-19",
+    notes: [
+      "首次/老客户判定与客户身份口径统一：触发器「首次会话/老客户」条件此前只认联系方式、完全不看会员标识，且演示会话也算「以前来过」——实测载入演示后同名真实访客第一次来就被判老客户（首次欢迎/优惠规则永不触发），同一会员标识换访客名与联系方式回访又被判首次（欢迎/优惠重复发）。现会员标识或联系方式任一与以前真实会话相同即老客户（换名也算），都没有时按同渠道同访客名判定，演示会话不算以前来过；档案栏累计对话次数同口径，同一会员换名回访不再少计",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.7.2", date: "2026-12-19",
+    notes: [
+      "统计状态与通话接通口径补齐：数据统计此前只显示待接入/AI 接待中/人工接待中/已结束四种状态，暂停中的会话计入对话总量却不进任一状态卡（实测 1 条暂停会话总量 1、四态全 0），状态之和与总量对不上；现补「已暂停」卡与环比，五状态之和恒等于总量。通话接通率此前按（总数−未接听）÷总数计算，访客来电被拒接或还在响铃都被算成接通（实测 1 通被拒接、未接听 0，接通率显示 100%）；现已接通只算已接听/已结束，已拒绝单独计数明示，接通率=已接通÷通话总数",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
     version: "3.7.1", date: "2026-12-19",
     notes: [
       "演示数据不产生真实拦截/等级：演示会话此前能拉黑访客，演示访客没有会员标识/联系方式只能按名拦截，实测在演示会话点拉黑后同名真实访客发起咨询被真实拦截、清演示也不回收；现演示会话拒绝拉黑，工作台入口换明示说明。会员等级在演示会话资料区此前可直接改，演示里给演示客户授的金卡清演示后仍在、同名真实访客会继承；现演示会话禁用等级选择并明示，预授未到访客户口径不变，已有真实会话时等级键归一到现有写法",
@@ -8232,21 +8246,57 @@ handoffAtMs?: number;
 isFirstTime?: boolean;
 }
 
-/* 首次会话：该客户（有联系方式按联系方式，否则按访客名+渠道）在本会话之前
-没有其他会话。id 自增，id 更小即更早创建。v3.1.7：联系方式按
-手机号归一、访客名大小写不敏感——此前异写法老客户被误判首次，
-触发器 customer_type 条件失真（欢迎/优惠重复发）。 */
+/* 同一客户判定唯一口径（v3.7.3）：有强标识（会员标识/联系方式）
+   时任一相同即同一客户（与黑名单双键、客户聚合标识优先级同
+   口径，会员标识/访客名身份归一、联系方式手机号归一）；两者都
+   没有才退回弱标识访客名（首次判定再限定同渠道，累计对话次数
+   跨渠道，与客户聚合 name 键同口径）。cols 为调用方的列片段
+   （drizzle 列或原始 SQL 列名），weakByChannel 区分弱标识范围。 */
+function sameCustomerCond(
+  c: { memberId: string; contact: string; visitorName: string; channel: string },
+  cols: {
+    memberId: ReturnType<typeof sql>; contact: ReturnType<typeof sql>;
+    visitorName: ReturnType<typeof sql>; channel: ReturnType<typeof sql>;
+  },
+  weakByChannel: boolean,
+) {
+  const strong: ReturnType<typeof sql>[] = [];
+  if (c.memberId.trim()) {
+    strong.push(sql`${identityKeySql(cols.memberId)} = ${identityKey(c.memberId)}`);
+  }
+  if (c.contact.trim()) {
+    strong.push(sql`${contactKeySql(cols.contact)} = ${normalizeContactKey(c.contact)}`);
+  }
+  if (strong.length) return sql`(${sql.join(strong, sql` OR `)})`;
+  const byName = sql`${identityKeySql(cols.visitorName)} = ${identityKey(c.visitorName)}`;
+  return weakByChannel ? sql`(${byName} AND ${cols.channel} = ${c.channel})` : byName;
+}
+
+/* 首次会话：该客户在本会话之前没有其他真实会话。id 自增，id
+   更小即更早创建。v3.1.7：联系方式按手机号归一、访客名大小写
+   不敏感——此前异写法老客户被误判首次，触发器 customer_type
+   条件失真（欢迎/优惠重复发）。
+   v3.7.3：此前只认联系方式、完全不看会员标识，且演示会话也
+   算「以前来过」——实测复现：载入演示后同名真实访客张小明
+   第一次来就被打上「老客户」标签（首次欢迎/优惠规则永不
+   触发）；同一会员标识换访客名与联系方式回访又被判首次
+   （欢迎/优惠重复发）。现走 sameCustomerCond 强标识任一相同
+   即老客户，且更早会话只认非演示（演示数据不产生真实连带，
+   与 v3.7.1 拉黑/等级同口径）。 */
 async function isFirstTimeCustomer(ctx: Ctx, conv: ConvRow): Promise<boolean> {
 const db = ctx.db<typeof schema>();
-const key = normalizeContactKey(conv.contact);
 /* v2.9.0：定向 SQL 查更早会话（旧实现拉 2000 条内存比对，会话
    超 2000 后老客户被误判首次，触发器 customer_type 条件失真）。 */
 const rows = await db.select({ id: schema.conversations.id })
 .from(schema.conversations)
 .where(and(lt(schema.conversations.id, conv.id),
-  key ? sql`${contactKeySql(sql`${schema.conversations.contact}`)} = ${key}`
-    : and(sql`${identityKeySql(sql`${schema.conversations.visitorName}`)} = ${identityKey(conv.visitorName)}`,
-      eq(schema.conversations.channel, conv.channel))))
+  ne(schema.conversations.isDemo, 1),
+  sameCustomerCond(conv, {
+    memberId: sql`${schema.conversations.memberId}`,
+    contact: sql`${schema.conversations.contact}`,
+    visitorName: sql`${schema.conversations.visitorName}`,
+    channel: sql`${schema.conversations.channel}`,
+  }, true)))
 .limit(1);
 return rows.length === 0;
 }
@@ -11732,12 +11782,18 @@ export const Actions = {
         : (await awaitingInfoMap(ctx, [row])).get(row.id);
       const convKeyFields = visitorMode ? EMPTY_KEY_FIELDS
         : (await keyFieldsByConversation(ctx, [row])).get(customerKeyOf(row)) ?? EMPTY_KEY_FIELDS;
-      /* v3.0.7：累计对话次数 SQL 精确统计（同档案栏旧口径：非
-         演示、同访客名、有联系方式时再同联系方式），访客模式不下发。 */
+      /* v3.0.7：累计对话次数 SQL 精确统计，访客模式不下发。
+         v3.7.3：与首次/老客户判定同走 sameCustomerCond——此前
+         只认访客名（有联系方式再加联系方式），同一会员换访客
+         名/联系方式回访时累计次数各记一份、档案栏少报；现强
+         标识（会员标识/联系方式）任一相同即同一客户，弱标识
+         按访客名跨渠道（与客户聚合 name 键同口径），演示不计。 */
       const customerConversationCount = visitorMode ? 0 : Number(rawDb(ctx).all(sql`
         SELECT COUNT(*) AS c FROM conversations
-        WHERE is_demo = 0 AND ${identityKeySql(sql`visitor_name`)} = ${identityKey(row.visitorName)}
-        ${row.contact ? sql`AND ${contactKeySql(sql`contact`)} = ${normalizeContactKey(row.contact)}` : sql``}`)[0]?.c ?? 0);
+        WHERE is_demo = 0 AND ${sameCustomerCond(row, {
+          memberId: sql`member_id`, contact: sql`contact`,
+          visitorName: sql`visitor_name`, channel: sql`channel`,
+        }, false)}`)[0]?.c ?? 0);
       const conv = convToOut(row, lastBody, [s.welcome, s.offlineMessage, ...Object.values(s.welcomeByLocale), ...Object.values(s.offlineByLocale)], "", lastSource,
         visitorMode ? null : occupancyOf(row, s, activity), convAwaiting, convKeyFields,
         customerConversationCount);
@@ -17836,7 +17892,7 @@ export const Actions = {
   }),
 
   createTriggerRule: defineAction({
-    description: "新建触发器规则（仅管理员）：名称不可重复、启用、满足全部/任一、触发事件、条件、动作；动作目标不存在时拒绝保存，指派客服/技能组归一到现有写法（v3.4.3）",
+    description: "新建触发器规则（仅管理员）：名称不可重复、启用、满足全部/任一、触发事件、条件、动作；动作目标不存在时拒绝保存，指派客服/技能组归一到现有写法（v3.4.3）；首次会话/老客户条件按强标识（会员标识或联系方式任一与以前真实会话相同即老客户）判定，演示会话不算以前来过（v3.7.3）",
     request: z.object({ sessionToken: sessionTokenField }).merge(triggerRuleInput),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
@@ -19104,20 +19160,22 @@ export const Actions = {
   }),
 
   stats: defineAction({
-    description: "客服数据统计：按时间范围（近7天/近30天/全部，按对话创建时间）统计总量、状态、渠道、满意度、AI 独立解决率、平均首次响应时长、转人工率与趋势，并给出核心指标与上一等长周期（今日对话与昨日）的环比：上期值、绝对差值、环比百分比与分母/样本数（演示数据不计入；AI 独立解决率是团队口径，分子=已结束且无接待人、从未转人工/无客服回复，分母=团队全部已结束，普通客服其余指标仍只看自己，v3.7.0）。v1.9.0 走预聚合表（stats_conv_agg/stats_ticket_agg 等，触发器写入时增量维护、迁移 0023 历史回填），且不再受旧版 2000 对话/10000 消息拉取上限截断",
+    description: "客服数据统计：按时间范围（近7天/近30天/全部，按对话创建时间）统计总量、状态（含已暂停，五状态之和=总量，v3.7.2）、渠道、满意度、AI 独立解决率、平均首次响应时长、转人工率与趋势，并给出核心指标与上一等长周期（今日对话与昨日）的环比：上期值、绝对差值、环比百分比与分母/样本数（演示数据不计入；AI 独立解决率是团队口径，分子=已结束且无接待人、从未转人工/无客服回复，分母=团队全部已结束，普通客服其余指标仍只看自己，v3.7.0；通话已接通只算已接听/已结束，响铃/拒接/未接听不算接通，v3.7.2）。v1.9.0 走预聚合表（stats_conv_agg/stats_ticket_agg 等，触发器写入时增量维护、迁移 0023 历史回填），且不再受旧版 2000 对话/10000 消息拉取上限截断",
     request: z.object({
       sessionToken: sessionTokenField, range: z.enum(["7d", "30d", "all"]).default("7d"), timeZone: z.string().max(64).default("Asia/Shanghai") }),
     response: z.object({
       range: z.enum(["7d", "30d", "all"]),
-      total: z.number(), todayCount: z.number(), bot: z.number(), waiting: z.number(), active: z.number(), closed: z.number(),
+      total: z.number(), todayCount: z.number(), bot: z.number(), waiting: z.number(), active: z.number(), snoozed: z.number(), closed: z.number(),
       aiResolvedRate: z.number(), satisfactionAvg: z.number(), satisfactionCount: z.number(),
       // 平均首次响应时长（秒）：访客首条消息 → 首次客服/AI 回复；无可统计对话时为 null
       avgFirstResponseSeconds: z.number().nullable(), firstResponseCount: z.number(),
       // 转人工率 = 转人工对话数 ÷ 对话总数（百分比，保留一位小数）
       handoffCount: z.number(), handoffRate: z.number(),
       messageTotal: z.number(), ticketOpen: z.number(),
-      // 通话统计（本期范围、与对话同口径）：通话总数与未接听数（missed）
-      callsTotal: z.number(), callsMissed: z.number(),
+      // 通话统计（本期范围、与对话同口径）：总数/已接通（accepted+ended）/
+      // 未接听（missed）/已拒绝（rejected）；接通率=已接通÷总数（v3.7.2）
+      callsTotal: z.number(), callsConnected: z.number(),
+      callsMissed: z.number(), callsRejected: z.number(),
       // SLA：已解决工单在解决到期前完成的占比（无样本为 null）、样本数、逾期未解决数
       slaResolveRate: z.number().nullable(), slaResolvedCount: z.number(), slaOverdueOpen: z.number(),
       // 会员统计：会员总数/各等级人数按作用域内到访客户（全部时间，
@@ -19135,7 +19193,7 @@ export const Actions = {
       // sample 本期分母/样本数、prevSample 上期分母/样本数
       comparisons: z.object({
         todayCount: metricComparison, total: metricComparison, waiting: metricComparison,
-        bot: metricComparison, active: metricComparison, closed: metricComparison,
+        bot: metricComparison, active: metricComparison, snoozed: metricComparison, closed: metricComparison,
         messageTotal: metricComparison, avgFirstResponseSeconds: metricComparison,
         handoffRate: metricComparison, aiResolvedRate: metricComparison,
         satisfactionAvg: metricComparison, ticketOpen: metricComparison,
@@ -19221,6 +19279,11 @@ export const Actions = {
           total,
           waiting: byStatus("waiting"),
           bot: byStatus("bot"),
+          /* v3.7.2 状态分布补已暂停：此前 stats 只回待接入/AI/
+             人工/已结束四态，暂停会话计入 total 却不进任一状态
+             卡（实测 1 条暂停会话 total=1、四态全 0），五状态
+             之和与总量对不上、暂停量在统计页无从看。 */
+          snoozed: byStatus("snoozed"),
           active: byStatus("active"),
           closed,
           messageTotal: sum(convRows, "m"),
@@ -19280,6 +19343,7 @@ export const Actions = {
         waiting: compare(cur.waiting, prev?.waiting ?? null, cur.total, prev?.total ?? null),
         bot: compare(cur.bot, prev?.bot ?? null, cur.total, prev?.total ?? null),
         active: compare(cur.active, prev?.active ?? null, cur.total, prev?.total ?? null),
+        snoozed: compare(cur.snoozed, prev?.snoozed ?? null, cur.total, prev?.total ?? null),
         closed: compare(cur.closed, prev?.closed ?? null, cur.total, prev?.total ?? null),
         messageTotal: compare(cur.messageTotal, prev?.messageTotal ?? null, cur.total, prev?.total ?? null),
         avgFirstResponseSeconds: compare(
@@ -19419,8 +19483,15 @@ export const Actions = {
         }
       }
       // 通话：通话与所属对话都须在本期范围内（与旧口径一致），走事实表索引
+      /* v3.7.2 通话接通口径：已接通只算 accepted（通话中）+
+         ended（已接听后结束）；此前前端接通率=(总数−未接听)÷
+         总数，拒接与响铃中都被算成接通（实测访客来电被拒接
+         1 通、未接听 0，统计页接通率显示 100%）。已拒绝单独
+         计数明示，不并入未接听。 */
       const callRow = db.all(sql`
         SELECT COUNT(*) AS total,
+          COALESCE(SUM(cf.status IN ('accepted', 'ended')), 0) AS connected,
+          COALESCE(SUM(cf.status = 'rejected'), 0) AS rejected,
           COALESCE(SUM(cf.status = 'missed'), 0) AS missed
         FROM stats_call_facts cf
         JOIN stats_conv_facts f ON f.conv_id = cf.conversation_id
@@ -19441,6 +19512,7 @@ export const Actions = {
         bot: cur.bot,
         waiting: cur.waiting,
         active: cur.active,
+        snoozed: cur.snoozed,
         closed: cur.closed,
         aiResolvedRate: cur.aiResolvedRate,
         satisfactionAvg: cur.satisfactionAvg,
@@ -19452,7 +19524,9 @@ export const Actions = {
         messageTotal: cur.messageTotal,
         ticketOpen: cur.ticketOpen,
         callsTotal: Number(callRow?.total ?? 0),
+        callsConnected: Number(callRow?.connected ?? 0),
         callsMissed: Number(callRow?.missed ?? 0),
+        callsRejected: Number(callRow?.rejected ?? 0),
         slaResolveRate: cur.slaResolvedCount
           ? Math.round((cur.slaOntimeCount / cur.slaResolvedCount) * 1000) / 10 : null,
         slaResolvedCount: cur.slaResolvedCount,

@@ -5234,11 +5234,21 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const mySeatOffline = !mySeat || mySeat.presence === "offline";
   const seatsFullNow = onlineSeats >= settings.seatLimit;
   /* v3.0.7：累计对话次数用详情下发的服务端精确值，列表兜底行
-     （无详情）才按窗口估算 */
+     （无详情）才按窗口估算。v3.7.3：兜底与服务端同口径——
+     强标识（会员标识/联系方式）任一相同即同一客户（身份归一
+     比较），都没有才按访客名；此前只认访客名+联系方式，同
+     一会员换名回访在列表兜底里少计。 */
   const customerConvCount = (c: Conv) => c.customerConversationCount > 0
     ? c.customerConversationCount
-    : conversations.filter((x) =>
-      !x.isDemo && x.visitorName === c.visitorName && (c.contact ? x.contact === c.contact : true)).length;
+    : conversations.filter((x) => {
+      if (x.isDemo) return false;
+      const strong = Boolean(c.memberId.trim() || c.contact.trim());
+      if (!strong) return identityKey(x.visitorName) === identityKey(c.visitorName);
+      return (c.memberId.trim()
+          && identityKey(x.memberId) === identityKey(c.memberId))
+        || (c.contact.trim()
+          && identityKey(x.contact) === identityKey(c.contact));
+    }).length;
   const accountBlocked = settings.accountStatus === "expired" || settings.accountStatus === "seatsFull";
   /* 账号/授权状态横幅（v2.7.13）：合并真实授权状态（档位/试用
      剩余/维护到期/域名不符/授权无效）+ 账号状态 + 在线坐席用量。
@@ -10503,6 +10513,8 @@ function Stats({ currentUser }: { currentUser: CurrentUser }) {
     { label: t.cardWaiting, value: String(s.waiting), cmp: s.comparisons.waiting, fmt: fmtInt, deltaUnit: "" },
     { label: t.cardBot, value: String(s.bot), cmp: s.comparisons.bot, fmt: fmtInt, deltaUnit: "" },
     { label: t.cardActive, value: String(s.active), cmp: s.comparisons.active, fmt: fmtInt, deltaUnit: "" },
+    /* v3.7.2 状态卡补已暂停，五状态之和=对话总量 */
+    { label: t.cardSnoozed, value: String(s.snoozed), cmp: s.comparisons.snoozed, fmt: fmtInt, deltaUnit: "" },
     { label: t.cardClosed, value: String(s.closed), cmp: s.comparisons.closed, fmt: fmtInt, deltaUnit: "" },
     { label: t.cardMessages, value: String(s.messageTotal), cmp: s.comparisons.messageTotal, fmt: fmtInt, deltaUnit: "" },
     { label: t.cardFirstResponse, value: fmtDuration(s.avgFirstResponseSeconds, t), cmp: s.comparisons.avgFirstResponseSeconds, fmt: (n) => fmtDuration(n, t), deltaUnit: "" },
@@ -10575,17 +10587,18 @@ function Stats({ currentUser }: { currentUser: CurrentUser }) {
           </p>
           <p className="text-xs leading-relaxed text-[var(--dim)]">按工单解决到期时间统计，演示工单不计入。</p>
         </div>
-        {/* 通话统计卡片：本期对话内的音视频通话总量与未接听数（真实记录） */}
+        {/* 通话统计卡片：本期对话内的音视频通话总量与已接通/未接听/已拒绝（真实记录） */}
         <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
           <p className="flex items-center gap-2 text-xs text-[var(--dim)]">
             音视频通话
             {s.callsMissed > 0 && <Pill tone="amber">未接听 {s.callsMissed}</Pill>}
+            {s.callsRejected > 0 && <Pill tone="red">已拒绝 {s.callsRejected}</Pill>}
           </p>
           <p className="mt-1 text-2xl font-bold num">{s.callsTotal}</p>
           <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)] num">
-            未接听 {s.callsMissed} 次 · 接通率 {s.callsTotal > 0 ? `${Math.round(((s.callsTotal - s.callsMissed) / s.callsTotal) * 100)}%` : "—"}
+            已接通 {s.callsConnected} 次 · 未接听 {s.callsMissed} 次 · 已拒绝 {s.callsRejected} 次 · 接通率 {s.callsTotal > 0 ? `${Math.round((s.callsConnected / s.callsTotal) * 100)}%` : "—"}
           </p>
-          <p className="text-xs leading-relaxed text-[var(--dim)]">按本期对话内的通话记录统计，60 秒无人接听记为未接听。</p>
+          <p className="text-xs leading-relaxed text-[var(--dim)]">按本期对话内的通话记录统计，接通只算已接听/已结束，响铃中、拒接与 60 秒无人接听都不算接通。</p>
         </div>
       </div>
       <p className="mt-3 text-xs leading-relaxed text-[var(--dim)]">
@@ -13520,11 +13533,18 @@ function TriggerSettings({ settings, isAdmin, toast, invalidate }: {
             value={c.tags.join(",")} onChange={(e) => setCond(i, { type: "tag", tags: csv(e.target.value) })} />
         )}
         {c.type === "customer_type" && (
-          <select aria-label="首次会话或老客户" className={inputCls} value={c.value}
-            onChange={(e) => setCond(i, { type: "customer_type", value: e.target.value as "first" | "returning" })}>
-            <option value="first">首次会话（该客户第一次来）</option>
-            <option value="returning">老客户（该客户以前来过）</option>
-          </select>
+          <>
+            <select aria-label="首次会话或老客户" className={inputCls} value={c.value}
+              onChange={(e) => setCond(i, { type: "customer_type", value: e.target.value as "first" | "returning" })}>
+              <option value="first">首次会话（该客户第一次来）</option>
+              <option value="returning">老客户（该客户以前来过）</option>
+            </select>
+            {/* v3.7.3：判定口径明示——强标识任一相同即老客户，
+                演示会话不算以前来过 */}
+            <p className="text-xs leading-relaxed text-[var(--dim)]">
+              按客户标识判定：会员标识或联系方式任一与以前的真实会话相同即老客户（换访客名也算）；都没有时按同渠道同访客名判定。演示会话不算以前来过。
+            </p>
+          </>
         )}
         {c.type === "wait_minutes" && (
           <label className="flex items-center gap-2 text-sm">
