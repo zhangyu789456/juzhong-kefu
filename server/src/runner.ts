@@ -620,6 +620,7 @@ const READ_ONLY = new Set([
   "exportCustomersCsv", // v3.3.7 客户名单导出只读（CSV 导回走全局写锁）
   "getAiQuota", // v2.8.5 AI 额度余额只读（发放/调整走全局写锁）
   "getAppIntegrationStatus", // v2.8.9 APP 推送/OCR 状态只读（测试回调/提取走写锁）
+  "setTyping", // v4.1.3 正在输入只写内存临时状态，不占会话锁（AI 回复堵会话时也能报）
 ]);
 const locks = new Map<string, Promise<unknown>>();
 const lockDepths = new Map<string, number>();
@@ -706,30 +707,74 @@ const AUTH_ACTIONS = new Set([
 ]);
 /* 访客高频动作（发消息/心跳，多访客共用出口 IP 时量大）与低频敏感动作
    （建会话/领令牌/回应邀请，防刷）分开限流 */
-const VISITOR_ACTIONS = new Set(["visitorSend", "visitorHeartbeat", "sendImageMessage", "getVisitorConfig", "getWorkHoursStatus"]);
+/* v4.1.3：setTyping 访客每 2.5 秒续报，与发消息/心跳同高频桶
+   （只写进程内存临时状态、不落库，防刷面与心跳同级）。 */
+const VISITOR_ACTIONS = new Set(["visitorSend", "visitorHeartbeat", "sendImageMessage", "getVisitorConfig", "getWorkHoursStatus", "setTyping",
+  /* v4.1.9：访客已读上报只推进本会话水位（前端按新消息去重
+     上报），与发消息/心跳同高频桶；客服上报走 general。 */
+  "markConversationRead"]);
 const VISITOR_SENSITIVE_ACTIONS = new Set([
   "visitorStart", "respondInvite", "getVisitorToken",
   "createChatTransfer", "claimChatTransfer", "returnChatTransfer",
+  /* v4.1.7：AI 回答反馈「没解决」会转人工+记未匹配问题，
+     低频敏感动作进敏感桶（默认 30 次/分钟/IP），防刷转人工。 */
+  "submitAiFeedback",
 ]);
 const rateBuckets = new Map<string, { windowStart: number; count: number }>();
 /* v2.7.12：访客模式（无登录会话）的留言工单/结束评价/撤回此前走
    general 3000/分，访客可高速刷工单与评价；按 visitor-sensitive
-   收紧。客服带会话调用同名动作不受影响。 */
+   收紧。客服带会话调用同名动作不受影响。
+   v4.0.5：访客模式翻译/发起通话同口径收紧——翻译每次真实调用
+   管理员自备的翻译 Webhook（外部服务成本），发起通话每次建响铃
+   记录+系统消息并弹全局来电，此前同走 general 3000/分（实测
+   敏感限流设 5/分时访客翻译/发起通话各 8 次全 200）。客服带
+   登录会话翻译/发起通话不带 visitorToken，不受影响；信令/轮询
+   等高频通话动作不收紧。
+   v4.0.6：访客发真实图片同口径收紧——每张 ≤5MB 落盘 blobs
+   （附件保留默认永久），配了 OCR 时还自动调用管理员自备 OCR
+   Webhook，此前 sendImageMessage 整入口同走 visitor 3000/分
+   高频桶（实测敏感限流设 5/分时访客连发 8 张真实图片全 200、
+   落盘 8 份），单个访客令牌即可高速刷满免费托管磁盘与 OCR
+   成本。表情不落盘不提取、客服发图带登录会话，均不收紧。 */
 const VISITOR_MODE_SENSITIVE_ACTIONS = new Set([
   "saveTicket", "updateConversation", "recallMessage",
+  "translateMessage", "startCall",
 ]);
 function rateLimit(
   ip: string, action: string, args?: any,
 ): { ok: boolean; retryAfterSec: number } {
+  /* v4.0.5：访客模式判定认 visitorToken——翻译/发起通话的动作层
+     对无效 sessionToken 按访客模式回退（optionalAuthStrict），
+     只看 sessionToken 是否为空时，访客塞一个伪造 sessionToken
+     即可绕回 general 限流；带 visitorToken 的调用一律按访客
+     模式计，客服正常调用不带 visitorToken 不受影响。 */
   const visitorModeSensitive = VISITOR_MODE_SENSITIVE_ACTIONS.has(action)
-    && !args?.sessionToken;
+    && (!args?.sessionToken || Boolean(args?.visitorToken));
+  /* v4.0.6：访客真实图片（非表情）进敏感桶。访客模式判定认
+     senderRole="visitor"（动作层 resolvePartyRole 对显式访客
+     角色不看 sessionToken，塞伪造/真实会话都按访客落盘）与
+     visitorToken（成功发图必须出示本对话令牌），无会话亦然；
+     客服发图 senderRole="agent"/只带登录会话不带访客令牌，
+     不受影响；表情 sticker 不落盘不提取，走原 visitor 桶。 */
+  const visitorImageSensitive = action === "sendImageMessage"
+    && !args?.sticker
+    && (args?.senderRole === "visitor" || Boolean(args?.visitorToken)
+      || !args?.sessionToken);
+  /* v4.1.8：访客发文件同口径进敏感桶——每份 ≤5MB 落盘 blobs，
+     与发真实图片同防刷磁盘面；访客模式判定认 senderRole/令牌，
+     塞伪造 sessionToken 不能绕回高频桶，客服发文件不受影响。 */
+  const visitorFileSensitive = action === "sendFileMessage"
+    && (args?.senderRole === "visitor" || Boolean(args?.visitorToken)
+      || !args?.sessionToken);
   const limit = AUTH_ACTIONS.has(action) ? RATE_AUTH
     : VISITOR_SENSITIVE_ACTIONS.has(action) || visitorModeSensitive
+      || visitorImageSensitive || visitorFileSensitive
       ? RATE_VISITOR_SENSITIVE
     : VISITOR_ACTIONS.has(action) ? RATE_VISITOR : RATE_GENERAL;
   if (!limit) return { ok: true, retryAfterSec: 0 };
   const cls = AUTH_ACTIONS.has(action) ? "auth"
     : VISITOR_SENSITIVE_ACTIONS.has(action) || visitorModeSensitive
+      || visitorImageSensitive || visitorFileSensitive
       ? "visitor-sensitive"
     : VISITOR_ACTIONS.has(action) ? "visitor" : "general";
   const key = `${ip}|${cls}`;

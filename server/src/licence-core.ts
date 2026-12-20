@@ -249,6 +249,15 @@ export const PRO_FEATURE_LABELS: Record<ProFeature, string> = {
   aiQa: "AI 质检与洞察",
   customerFields: "客户自定义字段与深度画像",
 };
+/* 在线更新唯一门控口径（v3.8.5）：维护期内或试用中才可检查/下载/
+   安装更新；维护到期、试用到期、授权无效/域名不符一律停止在线
+   更新（系统继续可用）。手动检查、立即更新与定时检查共用本判定，
+   禁止任一入口漏拦（此前定时检查不查授权，维护/试用到期后仍
+   向更新服务查询、下载，开自动安装时凌晨还会自动装）。 */
+export function licenceAllowsOnlineUpdate(state: LicenceState): boolean {
+  return state.maintenanceActive || state.status === "trial";
+}
+
 export function assertProFeature(state: LicenceState, feature: ProFeature): void {
   if (!state.proFeatures) {
     throw new Error(

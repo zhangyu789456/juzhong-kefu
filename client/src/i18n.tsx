@@ -81,7 +81,7 @@ const ZH = {
   hintSettings: "窗口外观、渠道、团队、工具",
   /* 实时访客监控 */
   vmTitle: "实时访客",
-  vmSub: "正在浏览网站的访客，每 12 秒更新一次；3 分钟无心跳视为离开",
+  vmSub: "正在浏览网站的访客，每 12 秒更新一次；3 分钟无心跳视为离开；访客接受主动邀请后会给你发站内通知",
   vmOnline: (n: number) => `在线 ${n}`,
   vmUnchatted: (n: number) => `未对话 ${n}`,
   vmFilterAll: "全部",
@@ -101,7 +101,7 @@ const ZH = {
   vmUnchattedBadge: "未对话",
   vmInvite: "邀请对话",
   vmInvited: "已邀请",
-  vmInviteSent: "邀请已发出，访客端会弹出邀请卡片",
+  vmInviteSent: "邀请已发出，访客端会弹出邀请卡片，访客接受后会通知你",
   vmInviteAlready: "已邀请过该访客，等待回应中",
   vmInviteFail: "邀请失败，请重试",
   vmGoChat: "进入对话",
@@ -160,6 +160,8 @@ const ZH = {
   goVisitorTry: "去访客端试聊",
   loadDemo: "载入演示数据",
   noMessage: "（无消息）",
+  draftBadge: "草稿",
+  draftBadgeTitle: "有未发送草稿，切回该会话可继续写",
   selectConv: "从左侧选择一条对话开始接待。",
   profileAria: "客户档案",
   profileHint: "选择对话后，这里显示客户档案、标签与扩展页面。",
@@ -250,7 +252,11 @@ const ZH = {
   chatWindowAria: "在线客服聊天窗口",
   closeChat: "关闭聊天窗口",
   transferring: "正在为您转接人工…",
+  queueNext: "您是下一位，客服接入后会立即回复",
+  queueAhead: (n: number) => `前面还有 ${n >= 100 ? "99+" : n} 位访客在等待，请稍候`,
   agentHandling: (a: string) => `${a} 正在接待`,
+  agentTyping: (a: string) => `${a} 正在输入…`,
+  visitorTyping: "访客正在输入…",
   convEnded: "对话已结束 · 发消息可重新开启",
   aiOnlineNamed: (name: string) => `${name} 在线`,
   yourName: "您的称呼",
@@ -398,7 +404,7 @@ const ZH = {
     `已整批撤销（${by}）：删除 ${removed} 条、还原 ${restored} 条${kept > 0 ? `、保留 ${kept} 条` : ""}`,
   kbLegacyNoUndo: "旧版本导入记录，未存条目快照，不可整批撤销",
   /* 工单 / 客户 / 设置 / 开发文档页标题区 */
-  ticketsSubtitle: "访客留言自动生成工单，也可手动新建跟进。",
+  ticketsSubtitle: "访客留言自动生成工单，也可手动新建跟进；工单转交会给新负责人发站内通知提醒处理。",
   customersSubtitle: "按访客汇总全部渠道对话，点开回到工作台接待。",
   custSearchAria: "搜索客户",
   custSearchPh: "搜索姓名 / 标签 / 联系方式",
@@ -823,7 +829,7 @@ const EN: Strings = {
   hintSettings: "Window, channels, team, tools",
   /* Live visitor monitoring */
   vmTitle: "Live visitors",
-  vmSub: "Visitors browsing your site, updated every 12 seconds; no heartbeat for 3 minutes counts as left",
+  vmSub: "Visitors browsing your site, updated every 12 seconds; no heartbeat for 3 minutes counts as left; you will get an in-app notification when a visitor accepts your invite",
   vmOnline: (n: number) => `Online ${n}`,
   vmUnchatted: (n: number) => `Not chatted ${n}`,
   vmFilterAll: "All",
@@ -843,7 +849,7 @@ const EN: Strings = {
   vmUnchattedBadge: "Not chatted",
   vmInvite: "Invite to chat",
   vmInvited: "Invited",
-  vmInviteSent: "Invite sent — an invite card will pop up for the visitor",
+  vmInviteSent: "Invite sent — an invite card will pop up for the visitor, and you will be notified if they accept",
   vmInviteAlready: "Already invited this visitor, waiting for a reply",
   vmInviteFail: "Invite failed, please retry",
   vmGoChat: "Open conversation",
@@ -900,6 +906,8 @@ const EN: Strings = {
   goVisitorTry: "Try the visitor side",
   loadDemo: "Load demo data",
   noMessage: "(no message)",
+  draftBadge: "Draft",
+  draftBadgeTitle: "Unsent draft — reopen this conversation to continue",
   selectConv: "Select a conversation on the left to start.",
   profileAria: "Customer profile",
   profileHint: "Select a conversation to see the customer profile, tags and extension page here.",
@@ -989,7 +997,11 @@ const EN: Strings = {
   chatWindowAria: "Live chat window",
   closeChat: "Close chat window",
   transferring: "Connecting you to a human agent…",
+  queueNext: "You are next — an agent will reply as soon as they connect",
+  queueAhead: (n: number) => `${n >= 100 ? "99+" : n} visitor${n === 1 ? "" : "s"} ahead of you, please wait`,
   agentHandling: (a) => `${a} is helping you`,
+  agentTyping: (a) => `${a} is typing…`,
+  visitorTyping: "Visitor is typing…",
   convEnded: "This chat has ended · send a message to reopen",
   aiOnlineNamed: (name) => `${name} is online`,
   yourName: "Your name",
@@ -1134,7 +1146,7 @@ const EN: Strings = {
   kbUndoneBadge: (by: string, removed: number, restored: number, kept: number) =>
     `Batch undone by ${by}: ${removed} deleted, ${restored} restored${kept > 0 ? `, ${kept} kept` : ""}`,
   kbLegacyNoUndo: "Imported by an older version without snapshots — batch undo unavailable",
-  ticketsSubtitle: "Visitor messages become tickets automatically; you can also create follow-ups manually.",
+  ticketsSubtitle: "Visitor messages become tickets automatically; you can also create follow-ups manually. Transferring a ticket notifies the new owner in-app.",
   customersSubtitle: "Conversations from all channels grouped by visitor — tap one to return to the workbench.",
   custSearchAria: "Search customers",
   custSearchPh: "Search name / tag / contact",
@@ -1560,7 +1572,8 @@ export function pickLocalized(
 
 export type VisitorStrings = {
   language: string; chatWindowAria: string; closeChat: string;
-  transferring: string; agentHandling: (a: string) => string; convEnded: string;
+  transferring: string; queueNext: string; queueAhead: (n: number) => string;
+  agentHandling: (a: string) => string; agentTyping: (a: string) => string; convEnded: string;
   aiOnlineNamed: (name: string) => string; yourName: string; yourNamePh: string;
   contactLabel: string; contactPh: string; memberIdLabel: string; memberIdPh: string;
   channelLabel: string; channels: Record<string, string>; noChannel: string;
@@ -1580,11 +1593,23 @@ export type VisitorStrings = {
   translate: string; translateOff: string; translateNotConfigured: string;
   translateDisabledMsg: string; translateNotConfiguredMsg: string; translateFailedMsg: string;
   showOriginal: string; translating: string;
+  /* AI 回答反馈（v4.1.7）：知识库/引导流程 AI 回答下点有帮助/没解决 */
+  aiHelpful: string; aiUnhelpful: string; aiFeedbackThanks: string;
+  aiFeedbackTransferred: string; aiFeedbackRecorded: string; aiFeedbackFail: string;
+  /* 文件消息（v4.1.8）：文件卡下载入口与不可下载提示 */
+  fileDownload: string; fileUnavailable: string;
+  /* 已读回执（v4.1.9）：接待客服已读到访客消息 */
+  readReceipt: string;
+  /* 关联工单进度（v4.2.2）：访客窗常驻进度条，只报工单号与状态 */
+  ticketProgress: (id: number, status: string) => string;
+  ticketStatusPending: string; ticketStatusProcessing: string;
+  ticketStatusResolved: string; ticketStatusClosed: string;
 };
 
 const VISITOR_ZH: VisitorStrings = {
   language: ZH.language, chatWindowAria: ZH.chatWindowAria, closeChat: ZH.closeChat,
-  transferring: ZH.transferring, agentHandling: ZH.agentHandling, convEnded: ZH.convEnded,
+  transferring: ZH.transferring, queueNext: ZH.queueNext, queueAhead: ZH.queueAhead,
+  agentHandling: ZH.agentHandling, agentTyping: ZH.agentTyping, convEnded: ZH.convEnded,
   aiOnlineNamed: ZH.aiOnlineNamed, yourName: ZH.yourName, yourNamePh: ZH.yourNamePh,
   contactLabel: ZH.contactLabel, contactPh: ZH.contactPh,
   memberIdLabel: "会员标识（选填）", memberIdPh: "如会员号，客服侧会显示会员标识",
@@ -1610,10 +1635,15 @@ const VISITOR_ZH: VisitorStrings = {
   translateNotConfiguredMsg: "双向翻译已开启但未配置翻译服务，消息按原文显示",
   translateFailedMsg: "翻译失败，消息按原文显示",
   showOriginal: "原文", translating: "翻译中…",
+  aiHelpful: "有帮助", aiUnhelpful: "没解决", aiFeedbackThanks: "感谢反馈，已记录",
+  aiFeedbackTransferred: "已为您转人工客服，请稍候", aiFeedbackRecorded: "已记录反馈，客服会跟进处理",
+  aiFeedbackFail: "反馈提交失败，请重试",
+  fileDownload: "下载文件", fileUnavailable: "文件已不可下载", readReceipt: "已读", ticketProgress: (id, status) => `工单 #${id} · ${status}，进展会在这里同步`, ticketStatusPending: "待处理", ticketStatusProcessing: "处理中", ticketStatusResolved: "已解决", ticketStatusClosed: "已关闭",
 };
 const VISITOR_EN: VisitorStrings = {
   language: EN.language, chatWindowAria: EN.chatWindowAria, closeChat: EN.closeChat,
-  transferring: EN.transferring, agentHandling: EN.agentHandling, convEnded: EN.convEnded,
+  transferring: EN.transferring, queueNext: EN.queueNext, queueAhead: EN.queueAhead,
+  agentHandling: EN.agentHandling, agentTyping: EN.agentTyping, convEnded: EN.convEnded,
   aiOnlineNamed: EN.aiOnlineNamed, yourName: EN.yourName, yourNamePh: EN.yourNamePh,
   contactLabel: EN.contactLabel, contactPh: EN.contactPh,
   memberIdLabel: "Member ID (optional)", memberIdPh: "e.g. your member number, shown to agents",
@@ -1639,6 +1669,10 @@ const VISITOR_EN: VisitorStrings = {
   translateNotConfiguredMsg: "Translation is on but no translation service is configured; messages are shown in the original language",
   translateFailedMsg: "Translation failed; showing the original message",
   showOriginal: "Original", translating: "Translating…",
+  aiHelpful: "Helpful", aiUnhelpful: "Not solved", aiFeedbackThanks: "Thanks, feedback recorded",
+  aiFeedbackTransferred: "Connecting you to a human agent, please wait", aiFeedbackRecorded: "Feedback recorded; our team will follow up",
+  aiFeedbackFail: "Could not submit feedback, please retry",
+  fileDownload: "Download file", fileUnavailable: "File no longer available", readReceipt: "Read", ticketProgress: (id, status) => `Ticket #${id} · ${status}; updates will appear here`, ticketStatusPending: "Pending", ticketStatusProcessing: "In progress", ticketStatusResolved: "Resolved", ticketStatusClosed: "Closed",
 };
 
 export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
@@ -1646,7 +1680,8 @@ export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
   en: VISITOR_EN,
   "zh-TW": {
     language: "語言", chatWindowAria: "線上客服聊天視窗", closeChat: "關閉聊天視窗",
-    transferring: "正在為您轉接人工…", agentHandling: (a) => `${a} 正在接待`,
+    transferring: "正在為您轉接人工…",
+    queueNext: "您是下一位，客服接入後會立即回覆", queueAhead: (n) => `前面還有 ${n >= 100 ? "99+" : n} 位訪客在等待，請稍候`, agentHandling: (a) => `${a} 正在接待`, agentTyping: (a) => `${a} 正在輸入…`,
     convEnded: "對話已結束 · 發訊息可重新開啟", aiOnlineNamed: (n) => `${n} 線上`,
     yourName: "您的稱呼", yourNamePh: "如：王小明",
     contactLabel: "聯絡方式（選填，方便回訪）", contactPh: "手機號或電子郵件",
@@ -1673,10 +1708,15 @@ export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
     translateDisabledMsg: "雙向翻譯未開啟，訊息按原文顯示",
     translateNotConfiguredMsg: "雙向翻譯已開啟但未配置翻譯服務，訊息按原文顯示",
     translateFailedMsg: "翻譯失敗，訊息按原文顯示", showOriginal: "原文", translating: "翻譯中…",
+    aiHelpful: "有幫助", aiUnhelpful: "沒解決", aiFeedbackThanks: "感謝回饋，已記錄",
+    aiFeedbackTransferred: "已為您轉人工客服，請稍候", aiFeedbackRecorded: "已記錄回饋，客服會跟進處理",
+    aiFeedbackFail: "回饋提交失敗，請重試",
+    fileDownload: "下載檔案", fileUnavailable: "檔案已無法下載", readReceipt: "已讀", ticketProgress: (id, status) => `工單 #${id} · ${status}，進展會在這裡同步`, ticketStatusPending: "待處理", ticketStatusProcessing: "處理中", ticketStatusResolved: "已解決", ticketStatusClosed: "已關閉",
   },
   ja: {
     language: "言語", chatWindowAria: "オンラインサポートのチャット", closeChat: "チャットを閉じる",
-    transferring: "担当者におつなぎしています…", agentHandling: (a) => `${a} が対応中です`,
+    transferring: "担当者におつなぎしています…",
+    queueNext: "次の順番です。担当者が接続次第すぐに返信します", queueAhead: (n) => `前に ${n >= 100 ? "99+" : n} 人の訪問者が待っています。少々お待ちください`, agentHandling: (a) => `${a} が対応中です`, agentTyping: (a) => `${a} が入力中…`,
     convEnded: "会話は終了しました · メッセージで再開できます", aiOnlineNamed: (n) => `${n} オンライン`,
     yourName: "お名前", yourNamePh: "例：山田太郎",
     contactLabel: "連絡先（任意）", contactPh: "電話番号またはメール",
@@ -1703,10 +1743,15 @@ export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
     translateDisabledMsg: "翻訳はオフです。原文で表示します",
     translateNotConfiguredMsg: "翻訳はオンですが翻訳サービスが未設定のため原文で表示します",
     translateFailedMsg: "翻訳に失敗しました。原文で表示します", showOriginal: "原文", translating: "翻訳中…",
+    aiHelpful: "役に立った", aiUnhelpful: "解決していない", aiFeedbackThanks: "フィードバックありがとうございます",
+    aiFeedbackTransferred: "担当者におつなぎしています。少々お待ちください", aiFeedbackRecorded: "フィードバックを記録しました。担当者が対応します",
+    aiFeedbackFail: "送信に失敗しました。再試行してください",
+    fileDownload: "ファイルをダウンロード", fileUnavailable: "ファイルは利用できません", readReceipt: "既読", ticketProgress: (id, status) => `チケット #${id} · ${status}、進捗はここに表示されます`, ticketStatusPending: "未対応", ticketStatusProcessing: "対応中", ticketStatusResolved: "解決済み", ticketStatusClosed: "終了",
   },
   ko: {
     language: "언어", chatWindowAria: "온라인 상담 채팅", closeChat: "채팅 닫기",
-    transferring: "상담원에게 연결 중입니다…", agentHandling: (a) => `${a} 님이 상담 중입니다`,
+    transferring: "상담원에게 연결 중입니다…",
+    queueNext: "다음 순서입니다. 상담원이 연결되면 바로 답변드립니다", queueAhead: (n) => `앞에 ${n >= 100 ? "99+" : n}명의 방문자가 대기 중입니다. 잠시만 기다려 주세요`, agentHandling: (a) => `${a} 님이 상담 중입니다`, agentTyping: (a) => `${a} 님이 입력 중…`,
     convEnded: "대화가 종료되었습니다 · 메시지를 보내면 다시 시작됩니다", aiOnlineNamed: (n) => `${n} 온라인`,
     yourName: "이름", yourNamePh: "예: 김민준",
     contactLabel: "연락처(선택)", contactPh: "휴대폰 번호 또는 이메일",
@@ -1733,10 +1778,15 @@ export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
     translateDisabledMsg: "번역이 꺼져 있어 원문으로 표시합니다",
     translateNotConfiguredMsg: "번역은 켜져 있지만 번역 서비스가 설정되지 않아 원문으로 표시합니다",
     translateFailedMsg: "번역에 실패해 원문으로 표시합니다", showOriginal: "원문", translating: "번역 중…",
+    aiHelpful: "도움이 됐어요", aiUnhelpful: "해결 안 됐어요", aiFeedbackThanks: "피드백 감사합니다. 기록되었습니다",
+    aiFeedbackTransferred: "상담원에게 연결 중입니다. 잠시만 기다려 주세요", aiFeedbackRecorded: "피드백이 기록되었습니다. 상담원이 후속 처리합니다",
+    aiFeedbackFail: "피드백 제출에 실패했습니다. 다시 시도해 주세요",
+    fileDownload: "파일 다운로드", fileUnavailable: "파일을 더 이상 다운로드할 수 없습니다", readReceipt: "읽음", ticketProgress: (id, status) => `티켓 #${id} · ${status}, 진행 상황은 여기에 표시됩니다`, ticketStatusPending: "대기 중", ticketStatusProcessing: "처리 중", ticketStatusResolved: "해결됨", ticketStatusClosed: "종료됨",
   },
   es: {
     language: "Idioma", chatWindowAria: "Chat de atención en línea", closeChat: "Cerrar el chat",
-    transferring: "Conectando con un agente…", agentHandling: (a) => `${a} le está atendiendo`,
+    transferring: "Conectando con un agente…",
+    queueNext: "Es el siguiente: un agente le responderá en cuanto se conecte", queueAhead: (n) => `Hay ${n >= 100 ? "99+" : n} visitantes antes que usted, espere un momento`, agentHandling: (a) => `${a} le está atendiendo`, agentTyping: (a) => `${a} está escribiendo…`,
     convEnded: "Conversación terminada · Envíe un mensaje para reabrirla", aiOnlineNamed: (n) => `${n} en línea`,
     yourName: "Su nombre", yourNamePh: "Ej.: María García",
     contactLabel: "Contacto (opcional)", contactPh: "Teléfono o correo electrónico",
@@ -1763,10 +1813,15 @@ export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
     translateDisabledMsg: "La traducción está desactivada; se muestra el texto original",
     translateNotConfiguredMsg: "La traducción está activada pero no hay servicio configurado; se muestra el texto original",
     translateFailedMsg: "La traducción falló; se muestra el texto original", showOriginal: "Original", translating: "Traduciendo…",
+    aiHelpful: "Útil", aiUnhelpful: "No resuelto", aiFeedbackThanks: "Gracias, comentario registrado",
+    aiFeedbackTransferred: "Conectando con un agente, espere un momento", aiFeedbackRecorded: "Comentario registrado; nuestro equipo hará seguimiento",
+    aiFeedbackFail: "No se pudo enviar, inténtelo de nuevo",
+    fileDownload: "Descargar archivo", fileUnavailable: "Archivo no disponible", readReceipt: "Leído", ticketProgress: (id, status) => `Ticket #${id} · ${status}; las novedades aparecerán aquí`, ticketStatusPending: "Pendiente", ticketStatusProcessing: "En curso", ticketStatusResolved: "Resuelto", ticketStatusClosed: "Cerrado",
   },
   fr: {
     language: "Langue", chatWindowAria: "Chat d'assistance en ligne", closeChat: "Fermer le chat",
-    transferring: "Mise en relation avec un conseiller…", agentHandling: (a) => `${a} vous répond`,
+    transferring: "Mise en relation avec un conseiller…",
+    queueNext: "Vous êtes le prochain : un conseiller vous répondra dès sa connexion", queueAhead: (n) => `Il y a ${n >= 100 ? "99+" : n} visiteurs avant vous, merci de patienter`, agentHandling: (a) => `${a} vous répond`, agentTyping: (a) => `${a} est en train d'écrire…`,
     convEnded: "Conversation terminée · Envoyez un message pour la rouvrir", aiOnlineNamed: (n) => `${n} en ligne`,
     yourName: "Votre nom", yourNamePh: "Ex. : Marie Dupont",
     contactLabel: "Contact (facultatif)", contactPh: "Téléphone ou e-mail",
@@ -1793,10 +1848,15 @@ export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
     translateDisabledMsg: "La traduction est désactivée ; texte original affiché",
     translateNotConfiguredMsg: "La traduction est activée mais aucun service n'est configuré ; texte original affiché",
     translateFailedMsg: "Échec de la traduction ; texte original affiché", showOriginal: "Original", translating: "Traduction…",
+    aiHelpful: "Utile", aiUnhelpful: "Non résolu", aiFeedbackThanks: "Merci, retour enregistré",
+    aiFeedbackTransferred: "Mise en relation avec un conseiller, merci de patienter", aiFeedbackRecorded: "Retour enregistré ; notre équipe assurera le suivi",
+    aiFeedbackFail: "Échec de l'envoi, veuillez réessayer",
+    fileDownload: "Télécharger le fichier", fileUnavailable: "Fichier indisponible", readReceipt: "Lu", ticketProgress: (id, status) => `Ticket #${id} · ${status} ; les mises à jour apparaîtront ici`, ticketStatusPending: "En attente", ticketStatusProcessing: "En cours", ticketStatusResolved: "Résolu", ticketStatusClosed: "Fermé",
   },
   de: {
     language: "Sprache", chatWindowAria: "Online-Support-Chat", closeChat: "Chat schließen",
-    transferring: "Verbindung mit einem Mitarbeiter…", agentHandling: (a) => `${a} betreut Sie`,
+    transferring: "Verbindung mit einem Mitarbeiter…",
+    queueNext: "Sie sind als Nächstes dran – ein Mitarbeiter antwortet, sobald er verbunden ist", queueAhead: (n) => `Vor Ihnen warten noch ${n >= 100 ? "99+" : n} Besucher, bitte einen Moment Geduld`, agentHandling: (a) => `${a} betreut Sie`, agentTyping: (a) => `${a} schreibt…`,
     convEnded: "Gespräch beendet · Nachricht senden zum Wiederöffnen", aiOnlineNamed: (n) => `${n} online`,
     yourName: "Ihr Name", yourNamePh: "z. B. Anna Müller",
     contactLabel: "Kontakt (optional)", contactPh: "Telefon oder E-Mail",
@@ -1823,6 +1883,10 @@ export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
     translateDisabledMsg: "Übersetzung ist aus; Originaltext wird angezeigt",
     translateNotConfiguredMsg: "Übersetzung ist an, aber kein Dienst konfiguriert; Originaltext wird angezeigt",
     translateFailedMsg: "Übersetzung fehlgeschlagen; Originaltext wird angezeigt", showOriginal: "Original", translating: "Übersetzen…",
+    aiHelpful: "Hilfreich", aiUnhelpful: "Nicht gelöst", aiFeedbackThanks: "Danke, Feedback gespeichert",
+    aiFeedbackTransferred: "Verbindung mit einem Mitarbeiter, bitte einen Moment Geduld", aiFeedbackRecorded: "Feedback gespeichert; unser Team kümmert sich darum",
+    aiFeedbackFail: "Senden fehlgeschlagen, bitte erneut versuchen",
+    fileDownload: "Datei herunterladen", fileUnavailable: "Datei nicht mehr verfügbar", readReceipt: "Gelesen", ticketProgress: (id, status) => `Ticket #${id} · ${status}; Updates erscheinen hier`, ticketStatusPending: "Ausstehend", ticketStatusProcessing: "In Bearbeitung", ticketStatusResolved: "Gelöst", ticketStatusClosed: "Geschlossen",
   },
 };
 

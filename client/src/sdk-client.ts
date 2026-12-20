@@ -44,7 +44,7 @@ const LONG_ACTIONS = new Set([
   "checkUpdate", "applyUpdate", "runQaSampling",
   "exportLedgerCsv", "exportQualityReportCsv", "reconcileFunds",
   "executeAfterSalePayout", "executeTransferPayout",
-  "sendVerificationCode", "sendImageMessage", "loadDemo",
+  "sendVerificationCode", "sendImageMessage", "sendFileMessage", "loadDemo",
   "extractImageText", "testPushCallback", // v2.8.9 外部 Webhook 调用
 ]);
 

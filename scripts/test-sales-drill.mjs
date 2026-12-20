@@ -173,7 +173,7 @@ try {
   for (const [name, cliArgs, pattern] of [
     ["标准版少于5席误发被拦", ["--tier", "standard", "--seats", "3"], /只能加购/],
     ["标准版填0席变不限误发被拦", ["--tier", "standard", "--seats", "0"], /只能加购/],
-    ["专业版超50席误发被拦", ["--tier", "professional", "--seats", "99"], /0-50/],
+    ["专业版超500席误发被拦", ["--tier", "professional", "--seats", "501"], /0-500/],
     ["企业版填具体坐席被拦", ["--tier", "enterprise", "--seats", "10"], /不限坐席/],
     ["域名带https://被拦", ["--tier", "standard", "--domain", "https://kefu.example.com"], /格式不正确/],
     ["域名带端口被拦", ["--tier", "standard", "--domain", "kefu.example.com:8443"], /格式不正确/],

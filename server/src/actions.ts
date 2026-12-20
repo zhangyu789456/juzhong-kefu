@@ -2,14 +2,15 @@ import { defineAction, z, type ActionsModule, type Ctx } from "./sdk";
 import { lookup } from "node:dns/promises";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { and, asc, desc, eq, gt, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { updateContracts } from "./privileged";
 import * as schema from "./schema";
 import {
 CURRENT_VERSION, UPDATE_CHECK_FAILED, fetchUpdateCheck, validateUpdateUrl,
 } from "./update-core";
 import {
-  assertProFeature, deriveLicenceState, parseLicenceCode,
+  assertProFeature, deriveLicenceState, licenceAllowsOnlineUpdate,
+  parseLicenceCode,
   type LicenceState, type ProFeature,
 } from "./licence-core";
 import { liveKitConfig, mintLiveKitToken } from "./livekit";
@@ -71,6 +72,39 @@ function foldFullWidth(v: string): string {
 }
 function identityKey(v: string): string {
   return foldFullWidth(v).trim().toLowerCase();
+}
+/* v4.1.5 复用文案变量唯一口径：快捷话术（前端插入）、宏回复、
+   触发器自动回复/内部提醒/建工单共用同一组占位——{访客}/{访客名}
+   访客称呼、{客服}/{客服名} 当前客服（触发器无接待人时 AI 名字）、
+   {渠道} 会话渠道、{对话号} 会话编号；触发器建工单另认既有
+   {消息}（访客最近一条）。此前只有触发器建工单标题认
+   {访客}{渠道}{消息}，话术插入原样填、宏与触发器自动回复
+   原样直发，管理员写「您好{访客}，我是{客服}」访客收到
+   字面占位符，未知占位如 {订单号} 也照样发出去。直发访客的
+   文案（宏回复/触发器自动回复）替换后仍有未解析占位一律
+   不发送（宏整宏拒绝不半执行、触发器动作记失败日志且不算
+   已自动回复，AI/人工原路径继续），禁止把占位符发给访客；
+   话术插入只替换已知变量、未知占位留在草稿里由客服手填；
+   内部提醒/工单等内部文案未知占位保留原文供管理员核对。
+   占位只认 {字母/数字/下划线/汉字} 形状，JSON/代码里的
+   花括号带引号冒号空格不误伤。欢迎语/离线/非工作时间提示
+   不在本口径（开始前预览时尚无访客称呼），照原文发送。 */
+const TEMPLATE_VAR_RE = /\{([\p{L}\p{N}_]{1,20})\}/gu;
+function fillTemplateVars(text: string, vars: {
+  visitorName: string; agentName: string; channel: string;
+  conversationId: number; message?: string;
+}): string {
+  const map: Record<string, string> = {
+    "访客": vars.visitorName, "访客名": vars.visitorName,
+    "客服": vars.agentName, "客服名": vars.agentName,
+    "渠道": vars.channel, "对话号": String(vars.conversationId),
+  };
+  if (vars.message !== undefined) map["消息"] = vars.message;
+  return text.replace(TEMPLATE_VAR_RE, (whole, name: string) =>
+    name in map ? (map[name] ?? whole) : whole);
+}
+function unresolvedTemplateVars(text: string): string[] {
+  return [...new Set([...text.matchAll(TEMPLATE_VAR_RE)].map((m) => m[0]))];
 }
 const INVISIBLE_CODES = [0x00AD, 0x061C, 0x180E, 0x200B, 0x200E, 0x200F,
   0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2060, 0x2061, 0x2062,
@@ -195,9 +229,32 @@ const httpTool = z.object({
   enabled: z.boolean(),
 });
 
-/* 工作时间/排班（v2.2.0）：weekday 0=周日..6=周六，时区 IANA 名称；
-   单日单时段且 start<end。抽成独立 schema 供 saveSettings 做可选兼容
-   （旧客户端不带 workHours 保存时保留原排班，不重置为默认）。 */
+/* 工作时间/排班（v2.2.0，跨夜班次 v4.1.1）：weekday 0=周日..6=周六，
+   时区 IANA 名称；单日单时段，班次归开始日——start<end 为当日班次，
+   start>end 为跨夜班次（如周五 20:00–02:00 指周五晚到周六凌晨 2 点），
+   start=end 含义不明（0 小时还是 24 小时）拒绝。抽成独立 schema 供
+   saveSettings 做可选兼容（旧客户端不带 workHours 保存时保留原排班，
+   不重置为默认）。 */
+/* 节假日/调休例外（v4.2.3）：按日期覆盖周排班——closed 为停业日
+   （春节/国庆等，访客留言走非工作时间转工单），open 为调休上班日
+   （周末补班，带当日时段，可跨夜）。班次归开始日与周排班同口径：
+   停业日取消当日开始的班次，前一日跨夜班次仍延续到次日凌晨结束。
+   日期须为真实日历日，同日只能一条（保存时校验）。 */
+const workHoursExceptionSchema = z.object({
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "例外日期格式应为 YYYY-MM-DD")
+    .refine((d) => {
+      const [y = 0, m = 0, day = 0] = d.split("-").map(Number);
+      const dt = new Date(Date.UTC(y, m - 1, day));
+      return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1
+        && dt.getUTCDate() === day;
+    }, "例外日期不是真实日历日，请检查年月日"),
+  type: z.enum(["closed", "open"]),
+  label: z.string().trim().max(30).default(""),
+  start: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "开始时间格式应为 HH:MM").default("09:00"),
+  end: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "结束时间格式应为 HH:MM").default("18:00"),
+}).refine((e) => e.type !== "open" || e.start !== e.end, {
+  message: "调休上班时段开始与结束时间不能相同（跨夜请填次日结束时间，如 20:00–02:00）",
+});
 const workHoursInnerSchema = z.object({
   enabled: z.boolean().default(false),
   timezone: z.string().trim().min(1).max(60).default("Asia/Shanghai"),
@@ -209,7 +266,11 @@ const workHoursInnerSchema = z.object({
     enabled: z.boolean(),
     start: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "开始时间格式应为 HH:MM"),
     end: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "结束时间格式应为 HH:MM"),
-  }).refine((d) => !d.enabled || d.start < d.end, { message: "工作时段开始时间须早于结束时间" })).length(7),
+  }).refine((d) => !d.enabled || d.start !== d.end, {
+    message: "工作时段开始与结束时间不能相同（跨夜班次请填次日结束时间，如 20:00–02:00）",
+  })).length(7),
+  // 节假日/调休例外（v4.2.3）：旧存量设置无此字段默认空，行为不变
+  exceptions: z.array(workHoursExceptionSchema).max(60).default([]),
 });
 const workHoursSchema = workHoursInnerSchema.default({
   enabled: false, timezone: "Asia/Shanghai",
@@ -218,11 +279,15 @@ const workHoursSchema = workHoursInnerSchema.default({
   days: [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({
     weekday, enabled: weekday >= 1 && weekday <= 5, start: "09:00", end: "18:00",
   })),
+  exceptions: [],
 });
 
-/* saveSettings 专用：旧客户端保存 workHours 时不带按语言提示，保留原值。 */
+/* saveSettings 专用：旧客户端保存 workHours 时不带按语言提示/节假日
+   例外，保留原值（v4.2.3 例外同口径，旧桌面/移动客户端保存排班
+   不得把已配的春节停业悄悄清掉）。 */
 const workHoursSaveSchema = workHoursInnerSchema.extend({
   offHoursMessageByLocale: z.partialRecord(visitorLocaleEnum, z.string().trim().max(300)).optional(),
+  exceptions: z.array(workHoursExceptionSchema).max(60).optional(),
 });
 
 /* 网站嵌入悬浮窗（/embed.js 一行接入）：样式/位置/主题色/文案/边距。
@@ -319,6 +384,13 @@ const settingsSchema = z.object({
      消息留「已按保留策略清理」占位；头像/知识库图片不在范围内。 */
   conversationRetentionDays: z.number().int().min(0).max(3650).default(0),
   attachmentRetentionDays: z.number().int().min(0).max(3650).default(0),
+  /* 闲置自动结束（v4.2.1）：0=关闭（默认，行为与旧版一致）。
+     >0 时，已回复（AI 接待认 AI 回答、人工会话认客服回复；
+     等待中 AI 转人工提示不算已回复）且超过该
+     分钟数无新消息的接待中/AI 接待/等待中会话自动结束并
+     释放接待容量；访客最后留言未回复、已暂停、演示、通话
+     中、待接手转接中的会话不自动结束，访客再发消息可重开。 */
+  idleAutoCloseMinutes: z.number().int().min(0).max(10080).default(0),
   /* 设置修订号（v2.7.4 乐观并发）：saveSettings 每次成功保存 +1，
      客户端保存时带回读到的修订号，与服务端不一致说明期间有人改过
      设置，拒绝整包覆盖（409）让客户端刷新重填；旧客户端不带此
@@ -458,8 +530,8 @@ const settingsSchema = z.object({
   // 工作时间/排班（v2.2.0）：按星期配置工作日时段（weekday 0=周日..6=周六，
   // 与 JS getDay 一致），时区为 IANA 名称；enabled 关闭时全天视为工作时间，
   // 行为与旧版一致。非工作时间访客端提示 + 留言自动转工单（见 visitorSend）。
-  // 单日只支持一个连续时段且 start<end（不支持跨夜班次，夜班请拆到次日凌晨段
-  // 或关闭工作时间改用坐席在线状态）。
+  // 单日一个连续时段，班次归开始日：start>end 为跨夜班次（如 20:00–02:00
+  // 到次日凌晨 2 点，v4.1.1），start=end 拒绝（含义不明）。
   workHours: workHoursSchema,
   // 授权（v2.1.0）：licenceCode 只存服务端，getSettings 清空不下发；
   // trialStartedAt 首次启动写入；licence 为每次读取时验签推导的只读状态，
@@ -523,6 +595,7 @@ const defaultSettings: Settings = {
   sensitiveMode: "confirm",
   conversationRetentionDays: 0,
   attachmentRetentionDays: 0,
+  idleAutoCloseMinutes: 0,
   settingsRevision: 0,
   quickButtons: ["怎么退款？", "查一下物流", "转人工客服"],
   channels: (["网站", "公众号", "小程序", "APP", "对话链接"] as const).map((name) => ({
@@ -609,6 +682,7 @@ const defaultSettings: Settings = {
     days: [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({
       weekday, enabled: weekday >= 1 && weekday <= 5, start: "09:00", end: "18:00",
     })),
+    exceptions: [],
   },
   licenceCode: "",
   hasLicenceCode: false,
@@ -761,14 +835,27 @@ type WorkHoursState = {
   message: string; todayLabel: string; nextOpenLabel: string;
   scheduleLabel: string;
 };
-function zonedParts(timezone: string, now: Date): { weekday: number; minutes: number } {
+function zonedParts(timezone: string, now: Date): {
+  weekday: number; minutes: number; date: string;
+} {
   const parts = new Intl.DateTimeFormat("en-US", {
     timeZone: timezone, weekday: "short", hour: "2-digit", minute: "2-digit",
-    hourCycle: "h23",
+    year: "numeric", month: "2-digit", day: "2-digit", hourCycle: "h23",
   }).formatToParts(now);
   const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
   const weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(get("weekday"));
-  return { weekday: Math.max(0, weekday), minutes: Number(get("hour")) * 60 + Number(get("minute")) };
+  return {
+    weekday: Math.max(0, weekday),
+    minutes: Number(get("hour")) * 60 + Number(get("minute")),
+    date: `${get("year")}-${get("month")}-${get("day")}`,
+  };
+}
+/* 日期串加减天（纯日历运算，用 UTC 正午避开时区/DST 边界）。 */
+function shiftDateStr(date: string, offset: number): string {
+  const [y = 0, m = 1, d = 1] = date.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + offset, 12));
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())}`;
 }
 function isValidTimezone(timezone: string): boolean {
   try { new Intl.DateTimeFormat("en-US", { timeZone: timezone }); return true; }
@@ -777,41 +864,91 @@ function isValidTimezone(timezone: string): boolean {
 function workHoursState(s: Settings, now = new Date(), locale: VisitorLocale = "zh-CN"): WorkHoursState {
   const wh = s.workHours;
   const dayOf = (weekday: number) => wh.days.find((d) => d.weekday === weekday);
-  const scheduleLabel = wh.days
+  const spanLabel = (d: { start: string; end: string }) =>
+    `${d.start}–${d.start > d.end ? "次日" : ""}${d.end}`;
+  const weeklyLabel = wh.days
     .filter((d) => d.enabled)
     .sort((a, b) => ((a.weekday + 6) % 7) - ((b.weekday + 6) % 7))
-    .map((d) => `${WEEKDAY_LABELS[d.weekday]} ${d.start}–${d.end}`)
+    .map((d) => `${WEEKDAY_LABELS[d.weekday]} ${spanLabel(d)}`)
     .join("；") || "未设置工作日";
   if (!wh.enabled) {
     return {
       enabled: false, inHours: true, timezone: wh.timezone,
-      message: "", todayLabel: "", nextOpenLabel: "", scheduleLabel,
+      message: "", todayLabel: "", nextOpenLabel: "", scheduleLabel: weeklyLabel,
     };
   }
   const tz = isValidTimezone(wh.timezone) ? wh.timezone : "Asia/Shanghai";
-  const { weekday, minutes } = zonedParts(tz, now);
+  const { weekday, minutes, date } = zonedParts(tz, now);
   const toMin = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
-  const today = dayOf(weekday);
-  const inHours = Boolean(today?.enabled
-    && minutes >= toMin(today.start) && minutes < toMin(today.end));
-  const todayLabel = today?.enabled
-    ? `今日（${WEEKDAY_LABELS[weekday]}）工作时间 ${today.start}–${today.end}`
-    : `今日（${WEEKDAY_LABELS[weekday]}）休息`;
+  /* 节假日/调休例外（v4.2.3）唯一判定口径 shiftOf：某日班次先看
+     例外——closed 当日无班次（周排班是工作日也停业），open 用例外
+     时段（周排班休息也上班）；无例外才看周排班。访客提示/留言转
+     工单/发图文件等所有 inHours 消费方共用本函数，不另写一份。
+     此前只有周排班，春节停业只能逐日改周排班、节后改回，漏改
+     就在停业日假报工作时间、访客留言不转工单干等。 */
+  const exceptionOf = (dateStr: string) =>
+    (wh.exceptions ?? []).find((e) => e.date === dateStr);
+  type Shift = { start: string; end: string };
+  const shiftOf = (dateStr: string, wd: number): Shift | null => {
+    const ex = exceptionOf(dateStr);
+    if (ex) return ex.type === "closed" ? null : { start: ex.start, end: ex.end };
+    const d = dayOf(wd);
+    return d?.enabled ? { start: d.start, end: d.end } : null;
+  };
+  const todayEx = exceptionOf(date);
+  const today = shiftOf(date, weekday);
+  /* 跨夜班次（v4.1.1）归开始日：今日班次 start>end 时今晚 start 起在
+     班内；昨日班次 start>end 且当前未到其 end 时，凌晨仍在昨夜班内
+     （昨日休息/当日班次则不延续）。节假日例外同归开始日：停业日
+     取消当日开始的班次，前一日夜班仍延续到凌晨结束不被腰斩。 */
+  const yesterday = shiftOf(shiftDateStr(date, -1), (weekday + 6) % 7);
+  const inYesterdayOvernight = Boolean(yesterday
+    && yesterday.start > yesterday.end && minutes < toMin(yesterday.end));
+  const inTodayShift = Boolean(today && (today.start < today.end
+    ? minutes >= toMin(today.start) && minutes < toMin(today.end)
+    : minutes >= toMin(today.start)));
+  const inHours = inTodayShift || inYesterdayOvernight;
+  const exLabel = todayEx?.label ? `（${todayEx.label}）` : "";
+  const todayLabel = inYesterdayOvernight && !inTodayShift
+    ? `今日（${WEEKDAY_LABELS[weekday]}）凌晨在昨日（${WEEKDAY_LABELS[(weekday + 6) % 7]}）夜班内 ${spanLabel(yesterday!)}`
+    : todayEx?.type === "closed"
+      ? `今日（${WEEKDAY_LABELS[weekday]}）停业${exLabel}`
+      : todayEx?.type === "open" && today
+        ? `今日（${WEEKDAY_LABELS[weekday]}）调休上班${exLabel} ${spanLabel(today)}`
+        : today
+          ? `今日（${WEEKDAY_LABELS[weekday]}）工作时间 ${spanLabel(today)}`
+          : `今日（${WEEKDAY_LABELS[weekday]}）休息`;
   let nextOpenLabel = "";
   if (!inHours) {
-    // 今天还没开始则下次即今天开始；否则往后找最近一个工作日（最多 7 天）
-    if (today?.enabled && minutes < toMin(today.start)) {
+    // 今天还没开始则下次即今天开始；否则往后找最近一个有班次的
+    // 日期（跳过停业例外、认调休上班，最多 31 天覆盖长假）
+    if (today && minutes < toMin(today.start)) {
       nextOpenLabel = `今日 ${today.start}`;
     } else {
-      for (let i = 1; i <= 7; i++) {
-        const d = dayOf((weekday + i) % 7);
-        if (d?.enabled) {
-          nextOpenLabel = `${i === 1 ? "明日" : WEEKDAY_LABELS[d.weekday]} ${d.start}`;
+      for (let i = 1; i <= 31; i++) {
+        const dateStr = shiftDateStr(date, i);
+        const wd = (weekday + i) % 7;
+        const shift = shiftOf(dateStr, wd);
+        if (shift) {
+          nextOpenLabel = i === 1
+            ? `明日 ${shift.start}`
+            : i < 7
+              ? `${WEEKDAY_LABELS[wd]} ${shift.start}`
+              : `${Number(dateStr.slice(5, 7))}月${Number(dateStr.slice(8, 10))}日（${WEEKDAY_LABELS[wd]}） ${shift.start}`;
           break;
         }
       }
     }
   }
+  /* 排班文案带今起最近 3 条例外，访客/客服一眼看到停业与调休，
+     不必等到当天才发现；过期例外不展示。 */
+  const upcoming = (wh.exceptions ?? [])
+    .filter((e) => e.date >= date)
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .slice(0, 3)
+    .map((e) => `${e.date} ${e.type === "closed" ? "停业" : `调休上班 ${spanLabel(e)}`}${e.label ? `（${e.label}）` : ""}`);
+  const scheduleLabel = upcoming.length
+    ? `${weeklyLabel}；例外：${upcoming.join("、")}` : weeklyLabel;
   return {
     enabled: true, inHours, timezone: tz,
     message: inHours ? "" : pickLocalizedText(wh.offHoursMessageByLocale, locale, wh.offHoursMessage),
@@ -1950,13 +2087,54 @@ const convOut = z.object({
      列表行与访客模式为 0，旧客户端忽略）。此前档案栏只数 200
      条窗口内同名会话，老客户次数少报。 */
   customerConversationCount: z.number().default(0),
+  /* v3.8.6：本会话客户会员等级随会话行下发（客服模式）。此前
+     等级只存 settings.memberLevels 且 getSettings 对普通客服
+     脱敏不下发全表，工作台徽标/档案等级选择只能按空表算出
+     「普通」——金卡客户在普通客服眼里是普通，选银卡以为升级
+     实为降级。只下发本客户一档、不下发全体名单；访客模式 0。 */
+  memberLevel: z.number().int().min(0).max(3).default(0),
+  /* v4.1.2：等待队列前面还有几位访客（详情下发，访客/客服模式
+     同见；列表行与非等待/演示会话为 null，旧客户端忽略）。
+     只报人数不编造预计等待时长，口径见 waitingQueueAhead。 */
+  queueAhead: z.number().int().min(0).nullable().default(null),
+  /* v4.1.3：对方正在输入感知（详情下发，列表行恒 false/空串）。
+     typingVisitor=访客正在输入（只给客服模式，访客模式清 false
+     不报自己）；typingAgent=正在输入的接待客服姓名（空串=无人
+     输入，访客/客服模式同见）。临时状态只存进程内存、6 秒过期、
+     不落库、不带草稿内容，口径见 typingStateOf。 */
+  typingVisitor: z.boolean().default(false),
+  typingAgent: z.string().default(""),
+  /* v4.1.9：双向已读回执水位（迁移 0048）。agentReadMessageId
+     =接待客服已读到的最大消息 id（访客据此看己方消息是否
+     已读），visitorReadMessageId=访客已读到的最大消息 id
+     （客服据此看己方回复是否已读）；只报消息 id 不报时刻，
+     访客/客服模式同下发（本会话双方的阅读进度，无内部信息）。 */
+  agentReadMessageId: z.number().int().min(0).default(0),
+  visitorReadMessageId: z.number().int().min(0).default(0),
+  /* v4.2.0：会话关注者名单与本人是否已关注（迁移 0049，
+     客服模式下发，访客模式清空）。关注是每位客服独立的
+     个人跟进标记，非接待人也可关注，访客新消息通知
+     关注者；与全会话共用的置顶/星标口径不同。 */
+  followers: z.array(z.string()).default([]),
+  followingByMe: z.boolean().default(false),
+  /* v4.2.2：本会话关联工单进度（详情下发最近 5 张，列表行恒
+     空数组防逐行查询）。只下发工单号/状态/更新时刻，不下发
+     标题/负责人/优先级/描述/处理备注等内部信息；演示工单
+     不下发，访客模式另排除低分评价内部跟进工单（客服模式
+     可见）。状态变更另落系统消息回流会话，见
+     notifyLinkedTicketStatus。 */
+  linkedTickets: z.array(z.object({
+    id: z.number(),
+    status: z.enum(["待处理", "处理中", "已解决", "已关闭"]),
+    updatedAt: z.string(),
+  })).default([]),
   lastMessage: z.string(), lastMessageSourceRef: z.string(), searchText: z.string(), createdAt: z.string(), updatedAt: z.string(),
 });
 type ConvRow = typeof schema.conversations.$inferSelect;
 type AwaitingInfo = { awaitingReply: boolean; waitingSinceMs: number | null };
 type KeyFields = { phone: string; email: string; orderNo: string };
 const EMPTY_KEY_FIELDS: KeyFields = { phone: "", email: "", orderNo: "" };
-function convToOut(r: ConvRow, lastMessage = "", openings: string[] = [], searchText = "", lastMessageSourceRef = "", occupancy: Occupancy | null = null, awaiting: AwaitingInfo = { awaitingReply: false, waitingSinceMs: null }, keyFields: KeyFields = EMPTY_KEY_FIELDS, customerConversationCount = 0): z.infer<typeof convOut> {
+function convToOut(r: ConvRow, lastMessage = "", openings: string[] = [], searchText = "", lastMessageSourceRef = "", occupancy: Occupancy | null = null, awaiting: AwaitingInfo = { awaitingReply: false, waitingSinceMs: null }, keyFields: KeyFields = EMPTY_KEY_FIELDS, customerConversationCount = 0, memberLevel = 0, queueAhead: number | null = null, typing: { visitor: boolean; agent: string } = { visitor: false, agent: "" }, follow: { followers: string[]; followingByMe: boolean } = { followers: [], followingByMe: false }, linkedTickets: { id: number; status: "待处理" | "处理中" | "已解决" | "已关闭"; updatedAt: string }[] = []): z.infer<typeof convOut> {
   return {
     id: r.id, visitorName: r.visitorName, contact: r.contact, channel: r.channel,
     status: r.status, priority: r.priority,
@@ -1984,7 +2162,12 @@ function convToOut(r: ConvRow, lastMessage = "", openings: string[] = [], search
       ? new Date(awaiting.waitingSinceMs).toISOString() : null,
     waitingSeconds: awaiting.awaitingReply && awaiting.waitingSinceMs != null
       ? Math.max(0, Math.floor((Date.now() - awaiting.waitingSinceMs) / 1000)) : 0,
-    keyFields, customerConversationCount,
+    keyFields, customerConversationCount, memberLevel, queueAhead,
+    typingVisitor: typing.visitor, typingAgent: typing.agent,
+    agentReadMessageId: r.agentReadMessageId,
+    visitorReadMessageId: r.visitorReadMessageId,
+    followers: follow.followers, followingByMe: follow.followingByMe,
+    linkedTickets,
     lastMessage, lastMessageSourceRef, searchText,
     createdAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString(),
   };
@@ -2115,7 +2298,11 @@ function cardKind(card: MessageCard): "product_card" | "order_card" {
 const msgOut = z.object({
   id: z.number(), conversationId: z.number(),
   sender: z.enum(["visitor", "ai", "agent", "system"]), body: z.string(),
-  kind: z.enum(["text", "image", "product_card", "order_card"]), imageUrl: z.string(),
+  kind: z.enum(["text", "image", "product_card", "order_card", "file"]), imageUrl: z.string(),
+  /* 文件消息（v4.1.8）：fileName 清洗后原文件名、fileSize 字节数、
+     fileUrl 现签下载地址（落库只存无签名路径，撤回/清理后为空）；
+     非文件消息三字段为空/0。 */
+  fileName: z.string(), fileSize: z.number(), fileUrl: z.string(),
   // 商品/订单卡片结构化快照（v2.8.5）；非卡片消息为 null
   card: messageCardSchema.nullable(),
   deliveryStatus: z.enum(["sent", "failed"]), failureReason: z.string(),
@@ -2131,7 +2318,28 @@ const msgOut = z.object({
   ocrText: z.string(),
   ocrStatus: z.enum(["", "skipped", "disabled", "not_configured", "pending", "done", "failed"]),
   ocrAt: z.string().nullable(),
+  /* AI 回答反馈（v4.1.7）：aiFeedback 为访客已点结果（空=未反馈，
+     访客/客服模式同下发，客服侧据此看访客是否认可这条回答）；
+     aiFeedbackEligible 由服务端按唯一口径判定（知识库/引导流程
+     AI 文本回答、已送达、未撤回、非演示），访客模式 sourceRef
+     已清零、前端只认此标记决定是否显示反馈按钮。 */
+  aiFeedback: z.enum(["", "helpful", "unhelpful"]),
+  aiFeedbackEligible: z.boolean(),
 });
+
+/* v4.1.7 AI 回答反馈资格唯一口径：只认带知识库/引导流程依据的
+   AI 文本回答——欢迎语/离线提示（sourceRef 空）、触发器自动回复
+   （sourceRef=触发器：…）、转接提示、FAQ 图片、客服/访客/系统
+   消息、未送达、已撤回、演示会话一律不可反馈，禁止各入口另判。 */
+function aiFeedbackEligibleOf(
+  m: { sender: string; kind: string; deliveryStatus: string;
+    recalledAt: Date | null; sourceRef: string },
+  isDemo: boolean,
+): boolean {
+  return !isDemo && m.sender === "ai" && m.kind === "text"
+    && m.deliveryStatus === "sent" && !m.recalledAt
+    && (m.sourceRef.startsWith("知识库：") || m.sourceRef.startsWith("引导流程："));
+}
 
 /* 实时访客监控（v1.7.0 Track 4）：在线访客行输出。
    staySeconds 为本页停留秒数（now - page_entered_at），totalSeconds 为本次
@@ -2181,7 +2389,10 @@ function classifyFailure(reason: string, stored = ""): {
 /* 待回复/等待起点批量计算（v2.7.13）：最后一封非系统、未撤回消息
    是访客发的，且会话在等待中/接待中 = 待回复。等待起点取首封未
    回复访客消息（最后一封客服/AI 消息之后的访客消息最早一封）；
-   等待中会话再与转人工时刻取较早者（客户从转人工起就在等）。 */
+   等待中会话再与转人工时刻取较早者（客户从转人工起就在等）。
+   v4.0.3：未送达（delivery_status='failed'）客服消息不算已回复
+   ——访客根本没收到，此前一发未送达待回复即被清掉、等待队列
+   里消失。listConversations 下推 SQL 同口径。 */
 async function awaitingInfoMap(ctx: Ctx, rows: ConvRow[]): Promise<Map<number, AwaitingInfo>> {
   const out = new Map<number, AwaitingInfo>();
   if (!rows.length) return out;
@@ -2190,12 +2401,13 @@ async function awaitingInfoMap(ctx: Ctx, rows: ConvRow[]): Promise<Map<number, A
     SELECT c.id AS cid,
       (SELECT sender FROM messages WHERE conversation_id = c.id
         AND sender <> 'system' AND recalled_at IS NULL
+        AND delivery_status <> 'failed'
         ORDER BY id DESC LIMIT 1) AS last_sender,
       (SELECT MIN(created_at) FROM messages WHERE conversation_id = c.id
         AND sender = 'visitor' AND recalled_at IS NULL
         AND id > COALESCE((SELECT MAX(id) FROM messages
           WHERE conversation_id = c.id AND sender IN ('agent', 'ai')
-          AND recalled_at IS NULL), 0)) AS first_unanswered_at
+          AND recalled_at IS NULL AND delivery_status <> 'failed'), 0)) AS first_unanswered_at
     FROM conversations c
     WHERE c.id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})`);
   const byId = new Map(found.map((r) => [Number(r.cid), r]));
@@ -2215,34 +2427,150 @@ async function awaitingInfoMap(ctx: Ctx, rows: ConvRow[]): Promise<Map<number, A
   return out;
 }
 
+/* v4.1.2：访客等待队列位置——此前访客转人工后只看到「正在为您
+   转接人工…」，前面排了多少人、是不是下一位一概不知（实测 3 位
+   访客同时等待，访客详情无任何队列字段），只能反复发消息催问
+   或直接离开，客服也无从解释。现详情下发 queueAhead=前面还有
+   几位访客在等待接入：只数非演示 waiting 会话，等待起点与工作
+   台「等待最久」同口径（转人工时刻与首封未回复访客消息取较
+   早者，两者皆无退回建会话时刻），同刻按会话 id 先后；非等待
+   /演示会话为 null。只报真实人数、不编造预计等待时长（接待速
+   度取决于坐席，估了就是假承诺）；只下发计数不下发他人身份。 */
+function queueStartSql(alias: "o" | "s") {
+  const a = sql.raw(alias);
+  const firstUnanswered = sql`(SELECT MIN(created_at) FROM messages
+    WHERE conversation_id = ${a}.id AND sender = 'visitor'
+      AND recalled_at IS NULL
+      AND id > COALESCE((SELECT MAX(id) FROM messages
+        WHERE conversation_id = ${a}.id AND sender IN ('agent', 'ai')
+          AND recalled_at IS NULL AND delivery_status <> 'failed'), 0))`;
+  return sql`COALESCE(min(${a}.handoff_at, ${firstUnanswered}),
+    ${a}.handoff_at, ${firstUnanswered}, ${a}.created_at)`;
+}
+function waitingQueueAhead(ctx: Ctx, row: ConvRow): number | null {
+  if (row.status !== "waiting" || row.isDemo === 1) return null;
+  const found = rawDb(ctx).all(sql`
+    SELECT COUNT(*) AS c FROM conversations o
+    WHERE o.is_demo = 0 AND o.status = 'waiting' AND o.id <> ${row.id}
+      AND (${queueStartSql("o")} < (SELECT ${queueStartSql("s")}
+             FROM conversations s WHERE s.id = ${row.id})
+        OR (${queueStartSql("o")} = (SELECT ${queueStartSql("s")}
+             FROM conversations s WHERE s.id = ${row.id})
+            AND o.id < ${row.id}))`);
+  return Number(found[0]?.c ?? 0);
+}
+
+/* v4.1.3：对方正在输入感知——此前访客与客服互相看不到对方在
+   输入（实测详情无任何输入状态字段、上报接口不存在）：客服打
+   长回复时访客以为没人理、反复催问或离开，访客打长问题时客服
+   以为已离开、抢着发催促或关会话。现唯一口径：输入状态是临时
+   感知，只存进程内存（不落库、不进搜索/统计/导出、重启即清），
+   上报后 6 秒过期（前端草稿非空时每 2.5 秒续报、清空/发送/
+   切会话即上报停止）；只传「在输入」布尔与接待客服姓名，绝不
+   传草稿内容。客服侧只认当前接待人（未接入先打草稿不报，免
+   访客误以为已接入；接待人已变更的存量状态按姓名对不上隐藏），
+   演示/已结束会话不报；访客侧 AI 接待/等待/接待/暂停均可报，
+   客服在详情副标题看到「访客正在输入…」。发送消息（文本/图片/
+   表情经 addMessage 落库）自动清本方状态，不等过期。 */
+const TYPING_TTL_MS = 6000;
+const typingState = new Map<number, {
+  visitorUntil: number; agentName: string; agentUntil: number;
+}>();
+function typingEntry(conversationId: number) {
+  let e = typingState.get(conversationId);
+  if (!e) {
+    e = { visitorUntil: 0, agentName: "", agentUntil: 0 };
+    typingState.set(conversationId, e);
+  }
+  return e;
+}
+function typingStateOf(row: ConvRow): { visitor: boolean; agent: string } {
+  if (row.isDemo === 1 || row.status === "closed") {
+    return { visitor: false, agent: "" };
+  }
+  const e = typingState.get(row.id);
+  if (!e) return { visitor: false, agent: "" };
+  const now = Date.now();
+  const visitor = e.visitorUntil > now;
+  const agent = e.agentUntil > now && row.status === "active"
+    && identityKey(e.agentName) === identityKey(row.assignee)
+    ? row.assignee : "";
+  if (!visitor && e.agentUntil <= now) typingState.delete(row.id);
+  return { visitor, agent };
+}
+function clearTyping(conversationId: number, party: "visitor" | "agent"): boolean {
+  const e = typingState.get(conversationId);
+  if (!e) return false;
+  const now = Date.now();
+  let changed = false;
+  if (party === "visitor" && e.visitorUntil > now) {
+    e.visitorUntil = 0; changed = true;
+  }
+  if (party === "agent" && e.agentUntil > now) {
+    e.agentUntil = 0; e.agentName = ""; changed = true;
+  }
+  if (e.visitorUntil <= now && e.agentUntil <= now) {
+    typingState.delete(conversationId);
+  }
+  return changed;
+}
+
 function addMessageTx(tx: AppTx, conversationId: number, sender: "visitor" | "ai" | "agent" | "system", body: string,
   delivery?: { deliveryStatus: "sent" | "failed"; failureReason: string; failureCategory?: string }, sourceRef = "",
-  image?: { kind: "image"; imageUrl: string }, sensitiveHits = "",
+  image?: { kind: "image"; imageUrl: string }
+    | { kind: "file"; fileName: string; fileSize: number; fileUrl: string },
+  sensitiveHits = "",
   quote?: { quotedMessageId: number; quotedBody: string; quotedSender: string },
   clientMsgId = "", card?: MessageCard): number {
   const inserted = tx.insert(schema.messages)
     .values({ conversationId, sender, body, sourceRef, sensitiveHits, clientMsgId, ...(delivery ?? {}), ...(image ?? {}), ...(quote ?? {}),
       ...(card ? { kind: cardKind(card), cardJson: JSON.stringify(card) } : {}) })
     .returning({ id: schema.messages.id }).all();
-  tx.update(schema.conversations).set({ updatedAt: new Date() })
-    .where(eq(schema.conversations.id, conversationId)).run();
-  return inserted[0]?.id ?? 0;
+  const newId = inserted[0]?.id ?? 0;
+  /* v4.1.9：发消息即证明本方已读到此处——访客发出新消息说明
+     已看到此前客服回复，客服发出回复说明已看到访客消息，
+     本方已读水位随消息同事务推进（只进不退）；AI/系统消息
+     不代表任何一方阅读，不推进。 */
+  tx.update(schema.conversations).set({ updatedAt: new Date(),
+    ...(sender === "visitor"
+      ? { visitorReadMessageId: sql`max(${schema.conversations.visitorReadMessageId}, ${newId})` }
+      : sender === "agent"
+        ? { agentReadMessageId: sql`max(${schema.conversations.agentReadMessageId}, ${newId})` }
+        : {}),
+  }).where(eq(schema.conversations.id, conversationId)).run();
+  return newId;
 }
 async function addMessage(ctx: Ctx, conversationId: number, sender: "visitor" | "ai" | "agent" | "system", body: string,
   delivery?: { deliveryStatus: "sent" | "failed"; failureReason: string; failureCategory?: string }, sourceRef = "",
-  image?: { kind: "image"; imageUrl: string }, sensitiveHits = "",
+  image?: { kind: "image"; imageUrl: string }
+    | { kind: "file"; fileName: string; fileSize: number; fileUrl: string },
+  sensitiveHits = "",
   quote?: { quotedMessageId: number; quotedBody: string; quotedSender: string },
   clientMsgId = "", card?: MessageCard) {
   // v2.7.5：消息落库与会话 updatedAt 同事务，不再出现消息在、列表不刷新的半截状态
   const messageId = withSyncTransaction(ctx, (tx) =>
     addMessageTx(tx, conversationId, sender, body, delivery, sourceRef, image, sensitiveHits, quote, clientMsgId, card));
+  /* v4.1.3：消息已发出即清本方「正在输入」，不等 6 秒过期——
+     否则对方在消息下方还看到输入提示、自相矛盾。未送达的客服
+     消息访客没收到，同样清（草稿已提交、前端不再续报）。 */
+  if (sender === "visitor" || sender === "agent") {
+    clearTyping(conversationId, sender);
+  }
   /* v2.8.9 离线推送回调：客服消息与带来源的 AI 回答（知识库/触发器，
      欢迎语 sourceRef 为空不推）已送达后异步通知管理员自备推送服务；
      未启用/未配置在 schedule 内直接返回，失败不影响消息本身。 */
   if ((sender === "agent" || (sender === "ai" && sourceRef))
     && delivery?.deliveryStatus !== "failed") {
     schedulePushCallback(ctx, conversationId, messageId, sender,
-      card ? cardKind(card) : image ? "image" : "text", body);
+      card ? cardKind(card) : image ? image.kind : "text", body);
+  }
+  /* v4.2.0：访客新消息（文本/卡片/图片/文件三入口都经
+     本函数落库）通知会话关注者——主管/协助同事关注后
+     不必反复翻列表。当前接待人不重复通知（已有未读
+     口径），同会话未读关注提醒合并一条防刷屏；通知
+     失败不回滚已落库的访客消息。 */
+  if (sender === "visitor") {
+    await notifyConversationFollowers(ctx, conversationId, body);
   }
   return messageId;
 }
@@ -2648,6 +2976,9 @@ async function resolveQuote(ctx: Ctx, conversationId: number, quotedId: number) 
   const target = (await db.select().from(schema.messages)
     .where(eq(schema.messages.id, quotedId)))[0];
   if (!target || target.conversationId !== conversationId) throw new Error("引用的消息不存在");
+  /* v4.0.3：未送达消息不能引用——引用快照会把访客没收到的
+     正文原样带进新消息下发访客，等于绕过未送达隔离。 */
+  if (target.deliveryStatus === "failed") throw new Error("引用的消息未送达，不能引用；请先重发成功后再引用");
   if (target.recalledAt) throw new Error("引用的消息已被撤回");
   if (target.sender === "system") throw new Error("系统消息不能引用");
   return {
@@ -3704,7 +4035,7 @@ function parseIdList(raw: string | null | undefined): number[] {
 }
 async function recordUnmatchedQuestion(
   ctx: Ctx, conversationId: number, question: string,
-  reason: "no_match" | "low_confidence" | "kb_empty",
+  reason: "no_match" | "low_confidence" | "kb_empty" | "ai_unhelpful",
 ): Promise<void> {
   try {
     const q = question.trim().slice(0, 500);
@@ -3887,12 +4218,17 @@ async function assertKnowledgeImageUsable(
    blobs。 */
 const BLOB_OWNED_RE =
   /^\/blobs\/(?:knowledge-images|chat-images|avatars)\/[A-Za-z0-9][A-Za-z0-9._/-]*\.(?:jpg|png|webp|gif)$/;
+/* v4.1.8 文件消息 blobs 同口径：chat-files 目录 + 文件白名单扩展名
+   才认自有文件，引用判定另查 messages.file_url（见下）。 */
+const BLOB_FILE_RE =
+  /^\/blobs\/chat-files\/[A-Za-z0-9][A-Za-z0-9._/-]*\.(?:pdf|txt|log|csv|doc|docx|xls|xlsx|ppt|pptx|zip)$/;
 async function deleteBlobIfUnreferenced(
   ctx: Ctx, imageUrlOrKey: string,
 ): Promise<void> {
   const path = imageUrlOrKey.startsWith("/blobs/")
     ? imageUrlOrKey : `/blobs/${imageUrlOrKey}`;
-  if (!BLOB_OWNED_RE.test(path) || path.includes("..")) return;
+  if ((!BLOB_OWNED_RE.test(path) && !BLOB_FILE_RE.test(path))
+    || path.includes("..")) return;
   const db = ctx.db<typeof schema>();
   const kbRefs = await db.select({ id: schema.knowledge.id })
     .from(schema.knowledge)
@@ -3902,6 +4238,12 @@ async function deleteBlobIfUnreferenced(
     .from(schema.messages)
     .where(eq(schema.messages.imageUrl, path)).limit(1);
   if (msgRefs.length) return;
+  /* v4.1.8：文件消息引用同判定——同文件被其它消息引用时保留，
+     最后一处解除（撤回/清演示/保留清理）才删文件。 */
+  const fileRefs = await db.select({ id: schema.messages.id })
+    .from(schema.messages)
+    .where(eq(schema.messages.fileUrl, path)).limit(1);
+  if (fileRefs.length) return;
   const key = blobKeyOf(path);
   const s = await loadSettings(ctx);
   if (Object.values(s.avatarOverrides).includes(key)) return;
@@ -3928,6 +4270,10 @@ async function scrubDeletedConversationRefs(
 ): Promise<void> {
   if (!convIds.length) return;
   const db = ctx.db<typeof schema>();
+  /* v4.2.0：会话被删（保留清理/清演示）连带删关注行，
+     不留指向不存在会话的关注与后续误通知。 */
+  await db.delete(schema.conversationFollowers)
+    .where(inArray(schema.conversationFollowers.conversationId, convIds));
   await db.update(schema.tickets).set({ conversationId: null })
     .where(inArray(schema.tickets.conversationId, convIds));
   await db.update(schema.visitorInvites).set({ conversationId: null })
@@ -4001,19 +4347,29 @@ export async function runRetentionCleanup(ctx: Ctx): Promise<{
     /* v2.9.5：分批排空——此前单轮 500/200，手动清理点一次只清
        一批却报完成、积压靠每小时慢慢追。处理后不再满足条件。 */
     for (let batch = 0; batch < 200; batch++) {
-    const rows = await db.select({ id: schema.messages.id, imageUrl: schema.messages.imageUrl })
+    const rows = await db.select({ id: schema.messages.id, kind: schema.messages.kind,
+        imageUrl: schema.messages.imageUrl, fileUrl: schema.messages.fileUrl })
       .from(schema.messages)
-      .where(and(eq(schema.messages.kind, "image"),
-        sql`${schema.messages.imageUrl} LIKE '/blobs/chat-images/%'`,
+      .where(and(or(
+          and(eq(schema.messages.kind, "image"),
+            sql`${schema.messages.imageUrl} LIKE '/blobs/chat-images/%'`),
+          /* v4.1.8：聊天文件与聊天图片同附件保留口径——此前只清
+             图片，文件消息上线后不接保留清理会永久占免费托管磁盘。 */
+          and(eq(schema.messages.kind, "file"),
+            sql`${schema.messages.fileUrl} LIKE '/blobs/chat-files/%'`)),
         lt(schema.messages.createdAt, cutoff)))
       .limit(500);
     for (const row of rows) {
       await db.update(schema.messages).set({
-        kind: "text", imageUrl: "", body: "[图片已按附件保留策略清理]",
-        ocrText: "", ocrStatus: "", ocrAt: null,
+        kind: "text", imageUrl: "",
+        body: row.kind === "file"
+          ? "[文件已按附件保留策略清理]" : "[图片已按附件保留策略清理]",
+        fileName: "", fileSize: 0, fileUrl: "",
+        ocrText: "", ocrStatus: "", ocrAt: null, updatedAt: new Date(),
       }).where(eq(schema.messages.id, row.id));
       /* v3.4.1：同一文件被其它未超期消息引用时保留，不破图 */
-      await deleteBlobIfUnreferenced(ctx, row.imageUrl);
+      await deleteBlobIfUnreferenced(ctx,
+        row.kind === "file" ? row.fileUrl : row.imageUrl);
       attachmentsRemoved++;
     }
     if (rows.length < 500) break;
@@ -4039,10 +4395,12 @@ export async function runRetentionCleanup(ctx: Ctx): Promise<{
       .limit(200);
     const removedIds: number[] = [];
     for (const { id } of rows) {
-      const imgs = await db.select({ imageUrl: schema.messages.imageUrl })
+      const imgs = await db.select({ imageUrl: schema.messages.imageUrl,
+          fileUrl: schema.messages.fileUrl })
         .from(schema.messages)
         .where(and(eq(schema.messages.conversationId, id),
-          sql`${schema.messages.imageUrl} LIKE '/blobs/chat-images/%'`));
+          or(sql`${schema.messages.imageUrl} LIKE '/blobs/chat-images/%'`,
+            sql`${schema.messages.fileUrl} LIKE '/blobs/chat-files/%'`)));
       // 通话信令按 call_id 关联、已有 7 天过期清理，不在此删
       await db.delete(schema.messages).where(eq(schema.messages.conversationId, id));
       await db.delete(schema.conversationEvents).where(eq(schema.conversationEvents.conversationId, id));
@@ -4056,7 +4414,9 @@ export async function runRetentionCleanup(ctx: Ctx): Promise<{
       await db.delete(schema.conversations).where(eq(schema.conversations.id, id));
       /* v3.4.1：消息行删完再按全站引用判定删文件（同图被其它
          会话引用时保留），不再无条件删破别人的图 */
-      for (const img of imgs) await deleteBlobIfUnreferenced(ctx, img.imageUrl);
+      for (const img of imgs) {
+        await deleteBlobIfUnreferenced(ctx, img.imageUrl || img.fileUrl);
+      }
       removedIds.push(id);
       conversationsRemoved++;
     }
@@ -4392,25 +4752,38 @@ async function runOcrWebhook(
 
 /* 提取结果落库：条件更新防撤回后回写（撤回已清 ocr 字段）；提取到
    文字后跑客户字段自动识别（手机号/邮箱/订单号，专业版口径同
-   文本消息，只填空字段）。 */
+   文本消息，只填空字段）。
+   v4.0.2：重新提取失败不得清掉此前已成功提取的文字——此前失败
+   一律写 ocrStatus=failed/ocrText=""，OCR 被停用、Webhook 临时
+   故障或原图不可读时点一次重新提取（或过期页面/直调），已提取的
+   订单号等文字与全文搜索命中一起丢失。现失败只在原本无文字时
+   记 failed；已有文字保留 done+原文字+原提取时间，成功重新提取
+   才覆盖。返回落库后真实状态供手动入口如实回报。 */
 async function finishOcr(
   ctx: Ctx, conversationId: number, messageId: number,
   result: { ok: boolean; text: string },
-): Promise<void> {
+): Promise<{ status: string; text: string } | null> {
   const db = ctx.db<typeof schema>();
   const changed = await db.update(schema.messages).set({
-    ocrStatus: result.ok ? "done" : "failed",
-    ocrText: result.ok ? result.text : "",
-    ocrAt: new Date(),
+    ocrStatus: result.ok ? "done"
+      : sql`case when ${schema.messages.ocrText} <> '' then 'done' else 'failed' end`,
+    ocrText: result.ok ? result.text : sql`${schema.messages.ocrText}`,
+    ocrAt: result.ok ? new Date()
+      : sql`case when ${schema.messages.ocrText} <> '' then ${schema.messages.ocrAt} else ${Date.now()} end`,
+    updatedAt: new Date(),
   }).where(and(eq(schema.messages.id, messageId), isNull(schema.messages.recalledAt)))
-    .returning({ id: schema.messages.id });
-  if (!changed.length || !result.ok || !result.text) return;
+    .returning({ id: schema.messages.id,
+      ocrStatus: schema.messages.ocrStatus, ocrText: schema.messages.ocrText });
+  const current = changed[0]
+    ? { status: changed[0].ocrStatus, text: changed[0].ocrText } : null;
+  if (!changed.length || !result.ok || !result.text) return current;
   const conv = (await db.select().from(schema.conversations)
     .where(eq(schema.conversations.id, conversationId)))[0];
   if (conv) {
     await applyDetectedCustomerFields(ctx, conv, result.text, await loadSettings(ctx));
   }
   ctx.invalidateQueries();
+  return current;
 }
 
 /* 访客发图后登记提取状态并异步提取：状态先落库（客服立刻能看到
@@ -4426,7 +4799,8 @@ async function initImageOcr(
   });
   const db = ctx.db<typeof schema>();
   await db.update(schema.messages)
-    .set({ ocrStatus: status, ocrAt: status === "pending" ? null : new Date() })
+    .set({ ocrStatus: status, ocrAt: status === "pending" ? null : new Date(),
+      updatedAt: new Date() })
     .where(eq(schema.messages.id, messageId));
   if (status === "pending") {
     void (async () => {
@@ -4807,6 +5181,58 @@ async function addTicketEvent(
   const db = ctx.db<typeof schema>();
   await db.insert(schema.ticketEvents).values({ ticketId, type, operator, detail });
 }
+/* v4.2.2 关联工单进度回流访客会话唯一口径：此前访客离线/
+   非工作时间留言生成工单后只收到一句工单号，客服在工单页
+   推进/解决/关闭，访客会话里没有任何进度（实测 v4.2.1 工单
+   已解决，访客详情无工单字段、消息流无新消息），只能反复
+   发消息问「处理好了吗」或以为没人管。现状态变更两入口
+   （updateTicketStatus、saveTicket 更新）统一经本助手落一条
+   系统消息回流关联会话，详情另下发 linkedTickets 供访客窗
+   常驻进度条；只报工单号与状态，不带标题/负责人/优先级/
+   处理备注。演示工单、低分评价内部跟进工单（source=
+   low_rating，客服回访用）不回流访客；无关联会话不发；
+   同状态重复保存不发；CSV 导入属数据迁移不逐张通知。
+   系统消息不计客服未读、不改会话状态（已结束会话仍已
+   结束，访客发消息走既有重开口径）、不算 SLA 首次响应。 */
+async function notifyLinkedTicketStatus(
+  ctx: Ctx,
+  ticket: { id: number; conversationId: number | null; isDemo: number; source: string },
+  from: TicketStatus, to: TicketStatus,
+): Promise<void> {
+  if (!ticket.conversationId || ticket.isDemo === 1
+    || ticket.source === "low_rating" || from === to) return;
+  const db = ctx.db<typeof schema>();
+  const conv = (await db.select({ isDemo: schema.conversations.isDemo })
+    .from(schema.conversations)
+    .where(eq(schema.conversations.id, ticket.conversationId)).limit(1))[0];
+  if (!conv || conv.isDemo === 1) return;
+  const body = to === "处理中"
+    ? `您的工单 #${ticket.id} 已开始处理，处理进展会在这里同步。`
+    : to === "已解决"
+      ? `您的工单 #${ticket.id} 已处理完成。如问题仍未解决，直接发送消息即可继续咨询。`
+      : to === "已关闭"
+        ? `您的工单 #${ticket.id} 已关闭。如需继续帮助，直接发送消息即可。`
+        : `您的工单 #${ticket.id} 状态已更新为「${to}」。`;
+  await addMessage(ctx, ticket.conversationId, "system", body);
+}
+/* v4.2.2 详情关联工单进度：最近 5 张非演示工单（id 倒序），
+   访客模式排除低分评价内部跟进；只取号/状态/更新时刻。 */
+async function linkedTicketsOf(
+  ctx: Ctx, conversationId: number, visitorMode: boolean,
+): Promise<{ id: number; status: TicketStatus; updatedAt: string }[]> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select({
+    id: schema.tickets.id, status: schema.tickets.status,
+    updatedAt: schema.tickets.updatedAt,
+  }).from(schema.tickets)
+    .where(and(eq(schema.tickets.conversationId, conversationId),
+      eq(schema.tickets.isDemo, 0),
+      ...(visitorMode ? [ne(schema.tickets.source, "low_rating")] : [])))
+    .orderBy(desc(schema.tickets.id)).limit(5);
+  return rows.map((r) => ({
+    id: r.id, status: r.status, updatedAt: r.updatedAt.toISOString(),
+  }));
+}
 async function getTicket(ctx: Ctx, id: number) {
   const db = ctx.db<typeof schema>();
   const rows = await db.select().from(schema.tickets).where(eq(schema.tickets.id, id));
@@ -4826,6 +5252,31 @@ function assertTicketOwnerAccess(
     || ticket.owner === authUser.agentName) return;
   throw new Error(`已被 ${ticket.owner} 认领，只有负责人或管理员可以处理这张工单`);
 }
+/* v4.0.0 会话内部整理字段编辑权限唯一口径：标签/备注/置顶/星标
+   （updateConversation）与 AI 摘要（updateAiSummary）此前任意
+   登录客服都能改——实测复现非接待客服覆盖接待人的标签与跟进
+   备注、把他人会话置顶星标（全局排序/筛选对全员生效）、改写
+   并清空 AI 摘要，而批量打标签（batchUpdateConversations）与
+   改指派/状态早已是接待人/管理员口径，单条入口漏守卫。内部
+   备注有作者归属可协作，单值标签/备注/摘要无历史、覆盖即
+   丢失（摘要还会被工单描述取首行、交接时作参考）。现与工单
+   负责人同口径：管理员、当前接待人（异写法同认）、无接待人
+   公共池（等待/AI/已关闭无人）可改；同请求把会话接入/指派
+   给自己时按新接待人放行（nextAssignee）。演示会话同口径，
+   自己接入练习后可整理。 */
+function assertCanEditConversationInternals(
+  authUser: AccountRow, conv: { assignee: string },
+  nextAssignee?: string,
+) {
+  if (authUser.role === "admin" || !conv.assignee
+    || identityKey(conv.assignee) === identityKey(authUser.agentName)
+    || (nextAssignee
+      && identityKey(nextAssignee) === identityKey(authUser.agentName))) {
+    return;
+  }
+  throw new Error(
+    `该会话由 ${conv.assignee} 接待，只有接待客服或管理员可以修改标签/备注/置顶/星标/AI 摘要`);
+}
 function assertTicketStatusForward(from: TicketStatus, to: TicketStatus) {
   if (TICKET_FLOW.indexOf(to) < TICKET_FLOW.indexOf(from)) {
     throw new Error(`工单状态只能向前流转（待处理→处理中→已解决→已关闭），不能从「${from}」回退到「${to}」`);
@@ -4833,9 +5284,9 @@ function assertTicketStatusForward(from: TicketStatus, to: TicketStatus) {
 }
 
 /* 工单 SLA：创建时按优先级与设置时限算首次响应/解决到期；
-   只有客服人工回复消息（关联对话里客服首次回复，含宏发送的回复）才记
-   sla_first_response_at，只记第一次。认领、转交、状态变更、备注都是内部动作，
-   不算首次响应。 */
+   只有客服人工回复消息（关联对话里客服首次回复，含宏发送的回复与
+   图片/表情回复，v3.9.3）才记 sla_first_response_at，只记第一次。
+   认领、转交、状态变更、备注都是内部动作，不算首次响应。 */
 type TicketPriority = "低" | "普通" | "高" | "紧急";
 function slaDueDates(s: Settings, priority: TicketPriority, from = new Date()) {
   const cfg = s.sla[priority];
@@ -4851,6 +5302,23 @@ async function markTicketFirstResponse(ctx: Ctx, ticketId: number) {
   await db.update(schema.tickets).set({ slaFirstResponseAt: new Date() })
     .where(and(eq(schema.tickets.id, ticketId),
       isNull(schema.tickets.slaFirstResponseAt)));
+}
+/* v3.9.3：关联工单首次响应统一入口——客服人工回复只有三条落库
+   路径（文本 agentSend、宏回复、图片/表情 sendImageMessage），
+   此前前两条各写一份补记、发图漏记：客服先发表情/图片接待，
+   工单详情仍显示「尚未响应」、SLA 按首次响应到期继续报临期/
+   逾期，文本对照却已标记。现三条路径共用本助手，只查未记
+   首次响应的关联工单全量补记（v3.0.0 去 20 截断口径不变），
+   禁止再在单条回复路径里另写一份。 */
+async function markLinkedTicketsFirstResponse(
+  ctx: Ctx, conversationId: number,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const linked = await db.select({ id: schema.tickets.id })
+    .from(schema.tickets)
+    .where(and(eq(schema.tickets.conversationId, conversationId),
+      isNull(schema.tickets.slaFirstResponseAt)));
+  for (const t of linked) await markTicketFirstResponse(ctx, t.id);
 }
 /* v3.3.3：工单首次进入已解决/已关闭的时刻单独落 sla_resolved_at，
    SLA 按时判定只认它。此前拿 updatedAt 当完成时刻——按时解决后
@@ -4936,6 +5404,94 @@ async function reflowExpiredSnoozesInner(ctx: Ctx) {
   }
 }
 
+/* v4.2.1 闲置自动结束唯一口径：此前访客问完、客服/AI
+   已回复后访客直接离开，会话永久停在接待中/AI 接待占用
+   接待容量与列表（实测回拨 2 小时仍 active、activeLoads
+   计 1），管理员没有任何自动结束设置（保存
+   idleAutoCloseMinutes 被静默丢弃），只能逐条手动关闭。
+   现管理员在设置「闲置自动结束（分钟）」开启（0=关闭
+   默认、存量行为不变，1–10080）：已回复、无待答问题
+   （AI 接待中最后一条非系统未撤回已送达消息为 AI 回答；
+   接待中/等待中须为客服回复——等待中最后一条 AI 消息
+   多为「已转人工」提示、访客问题还没人答，绝不误关）
+   且最后
+   消息与会话更新时刻都超过阈值的接待中/AI 接待/等待中
+   会话，读取列表（节流懒扫描）或打开详情（本会话直查）
+   时自动结束。访客最后留言未回复不关（不埋未答问题）、
+   已暂停不关（客服有意延后）、演示/通话中/待接手转接
+   中不关。关闭连带与手动关闭同口径：条件更新防并发覆
+   写、取消待接手转接、结束未结束通话、清未读、系统消
+   息明示可发消息重开、通知原接待人释放容量、跑关闭
+   AI 摘要/质检；单轮最多 50 条防批量烧额度，后续轮询
+   继续排空。访客再发消息走既有已结束重开口径。 */
+async function autoCloseIdleConversations(
+  ctx: Ctx, onlyId?: number,
+): Promise<number[]> {
+  if (onlyId) return autoCloseIdleConversationsInner(ctx, onlyId);
+  return throttledLazyScan("idleAutoClose",
+    () => autoCloseIdleConversationsInner(ctx), [] as number[]);
+}
+async function autoCloseIdleConversationsInner(
+  ctx: Ctx, onlyId?: number,
+): Promise<number[]> {
+  const minutes = (await loadSettings(ctx)).idleAutoCloseMinutes;
+  if (!minutes) return [];
+  const cutoff = Date.now() - minutes * 60000;
+  const lastMsg = sql`(SELECT m.sender FROM messages m
+    WHERE m.conversation_id = c.id AND m.sender <> 'system'
+      AND m.recalled_at IS NULL AND m.delivery_status <> 'failed'
+    ORDER BY m.id DESC LIMIT 1)`;
+  const lastMsgAt = sql`(SELECT MAX(m.created_at) FROM messages m
+    WHERE m.conversation_id = c.id AND m.sender <> 'system'
+      AND m.recalled_at IS NULL AND m.delivery_status <> 'failed')`;
+  const candidates = rawDb(ctx).all(sql`
+    SELECT c.id AS id FROM conversations c
+    WHERE c.status IN ('active', 'bot', 'waiting') AND c.is_demo <> 1
+      ${onlyId ? sql`AND c.id = ${onlyId}` : sql``}
+      AND c.updated_at <= ${cutoff}
+      AND ((c.status = 'bot' AND ${lastMsg} = 'ai')
+        OR (c.status IN ('active', 'waiting') AND ${lastMsg} = 'agent'))
+      AND ${lastMsgAt} <= ${cutoff}
+      AND NOT EXISTS (SELECT 1 FROM transfer_records t
+        WHERE t.conversation_id = c.id AND t.status = 'pending')
+      AND NOT EXISTS (SELECT 1 FROM call_sessions cs
+        WHERE cs.conversation_id = c.id
+          AND cs.status IN ('ringing', 'accepted'))
+    ORDER BY c.id LIMIT 50`) as { id: number }[];
+  const db = ctx.db<typeof schema>();
+  const closed: number[] = [];
+  for (const { id } of candidates) {
+    const conv = (await db.select().from(schema.conversations)
+      .where(eq(schema.conversations.id, id)))[0];
+    if (!conv || conv.isDemo === 1) continue;
+    const changed = await db.update(schema.conversations).set({
+      status: "closed", unread: 0, snoozedUntil: null,
+      handledAt: null, updatedAt: new Date(),
+    }).where(and(eq(schema.conversations.id, id),
+      inArray(schema.conversations.status, ["active", "bot", "waiting"]),
+      eq(schema.conversations.updatedAt, conv.updatedAt)))
+      .returning({ id: schema.conversations.id });
+    if (!changed.length) continue;
+    closed.push(id);
+    await cancelPendingTransfers(ctx, conv,
+      "会话因长时间无新消息自动结束，转接自动取消", "系统");
+    await endOpenCallsOnClose(ctx, id);
+    await addMessage(ctx, id, "system",
+      `因超过 ${minutes} 分钟无新消息，本次对话已自动结束。`
+      + "如需继续咨询，直接发送消息即可重新开启。");
+    try {
+      if (conv.assignee) {
+        await notifyAgent(ctx, conv.assignee, id, "system",
+          "会话已自动结束（长时间无新消息）",
+          `${conv.visitorName} 的会话已超过 ${minutes} 分钟无新消息，`
+          + "系统已自动结束并释放你的接待容量；访客再发消息会重新开启。");
+      }
+    } catch { /* 通知失败不回滚已自动结束的会话 */ }
+    await runCloseAi(ctx, id);
+  }
+  return closed;
+}
+
 /* ---- 会话占用 / 防冲突 / 抢接（v1.7.0 Track 2）----
    占用 = 会话进行中（active）且有接待客服，且该客服在线（presence 非 offline）
    且最近有真实操作（agent_activity，未超过 occupancyTimeoutMinutes）。
@@ -4947,6 +5503,36 @@ async function agentActivityMap(ctx: Ctx): Promise<Map<string, number>> {
   const db = ctx.db<typeof schema>();
   const rows = await db.select().from(schema.agentActivity); // v2.9.0 去 500 截断：改名累积行超限后活跃判定丢人
   return new Map(rows.map((r) => [r.agentName, r.lastActiveAt.getTime()]));
+}
+/* v3.8.7 新派单认活跃超时：与占用释放同一阈值
+   （occupancyTimeoutMinutes）——有活跃记录且超过此时长无真实
+   操作的客服视为已离开（关浏览器未退出 presence 仍 online），
+   自动分配/即时指派不再派新对话，禁止派完即被占用释放扫描
+   打回等待队列、访客先看到「已接入」再看到「回到等待队列」
+   的假接入。无活跃记录（旧客户端/纯坐席）不误判，与占用
+   判定同口径；本人正在操作自接不拦；待接手转接可指定等待
+   其回来接手（assertAssignable allowStale）。身份 identityKey
+   同认异写法存量活跃行。 */
+function staleAgentKeys(activity: Map<string, number>,
+  timeoutMinutes: number, now = Date.now()): Set<string> {
+  const latest = new Map<string, number>();
+  for (const [name, t] of activity) {
+    const key = identityKey(name);
+    if (key && t > (latest.get(key) ?? 0)) latest.set(key, t);
+  }
+  const stale = new Set<string>();
+  for (const [key, t] of latest) {
+    if (Math.floor((now - t) / 60000) > timeoutMinutes) stale.add(key);
+  }
+  return stale;
+}
+async function assertAgentRecentlyActive(ctx: Ctx, s: Settings,
+  agentName: string): Promise<void> {
+  const stale = staleAgentKeys(await agentActivityMap(ctx),
+    s.occupancyTimeoutMinutes);
+  if (stale.has(identityKey(agentName))) {
+    throw new Error(`客服 ${agentName} 已超过 ${s.occupancyTimeoutMinutes} 分钟无操作（可能已离开），不能分配新对话，请改派其他客服；待接手转接仍可指定，待其回来接手`);
+  }
 }
 async function touchActivity(ctx: Ctx, agentName: string): Promise<void> {
   if (!agentName) return;
@@ -4992,12 +5578,291 @@ async function addConversationEvent(ctx: Ctx, conversationId: number,
   });
 }
 async function notifyAgent(ctx: Ctx, agentName: string, conversationId: number | null,
-  type: "takeover" | "released", title: string, body = ""): Promise<void> {
+  type: "takeover" | "released" | "system", title: string, body = ""): Promise<void> {
   if (!agentName) return;
   const db = ctx.db<typeof schema>();
   await db.insert(schema.agentNotifications).values({
     agentName, conversationId, type, title, body, isRead: 0,
   });
+}
+/* v4.2.0 会话关注唯一口径：关注者名单按关注先后下发
+   （客服模式）；访客新消息通知关注者——排除当前接待人
+   （已有未读/横幅口径，不重复打扰）与已停用账号，同
+   会话已有未读关注提醒时只更新为最新一条摘要（合并
+   一条，不逐条刷屏，标已读后下一条重新提醒）。演示
+   会话不通知（演示不接受关注，存量行也不产生真实
+   通知）。通知失败不回滚访客消息。 */
+const FOLLOW_NOTICE_TITLE = "关注的会话有访客新消息";
+async function followersOf(ctx: Ctx, conversationId: number): Promise<string[]> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select({ agentName: schema.conversationFollowers.agentName })
+    .from(schema.conversationFollowers)
+    .where(eq(schema.conversationFollowers.conversationId, conversationId))
+    .orderBy(asc(schema.conversationFollowers.id));
+  return rows.map((r) => r.agentName);
+}
+async function followersByConversation(ctx: Ctx, convIds: number[],
+  me: string): Promise<Map<number, { followers: string[]; followingByMe: boolean }>> {
+  const out = new Map<number, { followers: string[]; followingByMe: boolean }>();
+  if (!convIds.length) return out;
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.conversationFollowers)
+    .where(inArray(schema.conversationFollowers.conversationId, convIds))
+    .orderBy(asc(schema.conversationFollowers.id));
+  for (const r of rows) {
+    const e = out.get(r.conversationId)
+      ?? { followers: [], followingByMe: false };
+    e.followers.push(r.agentName);
+    if (identityKey(r.agentName) === identityKey(me)) e.followingByMe = true;
+    out.set(r.conversationId, e);
+  }
+  return out;
+}
+async function notifyConversationFollowers(ctx: Ctx,
+  conversationId: number, body: string): Promise<void> {
+  try {
+    const db = ctx.db<typeof schema>();
+    const conv = (await db.select().from(schema.conversations)
+      .where(eq(schema.conversations.id, conversationId)))[0];
+    if (!conv || conv.isDemo === 1) return;
+    const followers = await followersOf(ctx, conversationId);
+    if (!followers.length) return;
+    const disabled = await disabledAccountNameKeys(ctx);
+    const excerpt = body.trim().slice(0, 80) || "（访客发来一条新消息）";
+    const noticeBody = `「${conv.visitorName}」在你关注的对话 #${conv.id}`
+      + `发来新消息：「${excerpt}」`
+      + `${conv.assignee ? `，当前由 ${conv.assignee} 接待` : "，当前无人接待"}`
+      + "。请到工作台打开该对话跟进（关注只提醒、不改变接待归属）。";
+    for (const name of followers) {
+      if (identityKey(name) === identityKey(conv.assignee)) continue;
+      if (disabled.has(identityKey(name))) continue;
+      const unread = (await db.select({ id: schema.agentNotifications.id })
+        .from(schema.agentNotifications)
+        .where(and(eq(schema.agentNotifications.agentName, name),
+          eq(schema.agentNotifications.conversationId, conversationId),
+          eq(schema.agentNotifications.title, FOLLOW_NOTICE_TITLE),
+          eq(schema.agentNotifications.isRead, 0)))
+        .orderBy(desc(schema.agentNotifications.id)).limit(1))[0];
+      if (unread) {
+        await db.update(schema.agentNotifications)
+          .set({ body: noticeBody, createdAt: new Date() })
+          .where(eq(schema.agentNotifications.id, unread.id));
+      } else {
+        await notifyAgent(ctx, name, conversationId, "system",
+          FOLLOW_NOTICE_TITLE, noticeBody);
+      }
+    }
+  } catch { /* 通知失败不回滚已落库的访客消息 */ }
+}
+/* v3.9.5 主动邀请接受通知邀请客服：此前访客接受邀请只建会话
+   （AI 先接待时 status=bot、无接待人、未读 0、等待队列 0），
+   邀请客服没有任何持久站内通知——离开访客监控页、关来访提醒
+   或免打扰时主动邀约转化直接落空。现接受成功（新建/复用进行
+   中会话两条路径）给邀请记录中的客服发一条未读系统通知带对话
+   号；只通知不自动指派，不绕 AI 模式/坐席容量/技能组口径。
+   通知写入失败不回滚已建会话（访客令牌只发一次，抛错会让访客
+   进不了已建对话）。 */
+async function notifyInviteAccepted(ctx: Ctx, agentName: string,
+  visitorName: string, conversationId: number, reused: boolean): Promise<void> {
+  try {
+    await notifyAgent(ctx, agentName, conversationId, "system",
+      "访客已接受主动邀请",
+      reused
+        ? `「${visitorName}」已接受你的主动邀请，已进入进行中的对话（对话 #${conversationId}），请到工作台及时跟进`
+        : `「${visitorName}」已接受你的主动邀请并开始对话（对话 #${conversationId}），请到工作台及时跟进`);
+  } catch { /* 通知失败不阻断访客进入对话 */ }
+}
+/* v3.9.7 待接手转接定向通知：此前转接指定客服/技能组只建
+   pending 记录、会话回 waiting 且未读清零，不给目标客服任何
+   持久站内通知——实测复现指定小王、只转技能组、触发器转组
+   三条路径目标客服通知列表 total 均为 0。待接手期间非指定
+   客服/组外客服被全面拦住、自动分配也不派单（v3.7.8/v3.4.7），
+   且转接无过期机制：目标客服不在等待列表页、关来访提醒或
+   免打扰时，访客无限期卡在等待且别人接不了。现唯一口径：
+   转接成功即给有权接手者发未读系统通知（指定客服只通知本人；
+   只转组通知组内未停用成员；空组进公共池无定向收件人）。
+   发起人/原接待人不通知自己；只通知不自动指派，不绕坐席
+   容量/技能组/待接手守卫；通知失败不回滚已成立的转接。 */
+async function notifyTransferPending(ctx: Ctx, input: {
+  conversationId: number; visitorName: string;
+  fromAgent: string; toGroup: string; toGroupId: number;
+  toAgent: string; reason: string; excludeNames: string[];
+}): Promise<void> {
+  try {
+    const exclude = new Set(input.excludeNames
+      .map((n) => identityKey(n)).filter(Boolean));
+    let recipients: string[] = [];
+    if (input.toAgent) {
+      recipients = [input.toAgent];
+    } else if (input.toGroupId > 0) {
+      const disabled = await disabledAccountNameKeys(ctx);
+      recipients = (await skillGroupMemberNames(
+        ctx, input.toGroup, input.toGroupId))
+        .filter((n) => !disabled.has(identityKey(n)));
+    }
+    const seen = new Set<string>();
+    const fromText = input.fromAgent
+      ? `由 ${input.fromAgent} 转接` : "由系统自动转接";
+    for (const name of recipients) {
+      const key = identityKey(name);
+      if (!key || seen.has(key) || exclude.has(key)) continue;
+      seen.add(key);
+      await notifyAgent(ctx, name, input.conversationId, "system",
+        input.toAgent
+          ? "有会话转接给你待接手"
+          : `有会话转接到技能组「${input.toGroup}」待接手`,
+        `「${input.visitorName}」的会话（对话 #${input.conversationId}）${fromText}`
+        + `${input.toAgent ? "给你" : `到技能组「${input.toGroup}」`}`
+        + `，原因：${input.reason || "未填写"}。待接手期间只有`
+        + `${input.toAgent ? "你" : "组内客服"}可接手，请到工作台打开该对话查看交接卡片并接手或拒绝。`);
+    }
+  } catch { /* 通知失败不回滚已成立的转接 */ }
+}
+/* v3.9.8 工单转交通知新负责人：此前 transferTicket 只改 owner
+   并记处理记录，不给新负责人任何持久站内通知——实测复现紧急
+   工单转交小王后其通知 total=0。工单负责人权限口径下他人已
+   认领时普通客服不能编辑/状态/备注（assertTicketOwnerAccess），
+   SLA 首次响应/解决到期又持续计时，新负责人不在工单页就没人
+   能处理、工单静默逾期。现转交成功即给新负责人发未读 system
+   通知（工单号/标题/优先级/状态，关联对话带 conversationId）；
+   操作人把他人所负责工单转给自己时不通知自己；只通知不改
+   负责人权限/SLA 口径，转交仍不算首次响应；通知失败不回滚
+   已成立的转交。演示工单转交仍在通知前拒绝，CSV 批量导入
+   属数据迁移不逐张发通知。 */
+async function notifyTicketTransferred(ctx: Ctx, input: {
+  ticketId: number; title: string; priority: string; status: string;
+  conversationId: number | null; fromOwner: string;
+  operator: string; toAgent: string;
+}): Promise<void> {
+  if (identityKey(input.toAgent) === identityKey(input.operator)) return;
+  try {
+    await notifyAgent(ctx, input.toAgent, input.conversationId, "system",
+      "有工单转交给你处理",
+      `${input.operator} 将工单 #${input.ticketId}「${input.title}」转交给你`
+      + `${input.fromOwner && identityKey(input.fromOwner) !== identityKey(input.operator) ? `（原负责人 ${input.fromOwner}）` : ""}`
+      + `，优先级「${input.priority}」、状态「${input.status}」`
+      + `${input.conversationId ? `，关联对话 #${input.conversationId}` : ""}`
+      + `。工单 SLA 正在计时，且只有负责人或管理员可处理，请到工单页及时跟进。`);
+  } catch { /* 通知失败不回滚已成立的转交 */ }
+}
+/* v3.9.9 即时指派通知新接待人：此前自动分配/手动改派/宏指派/
+   触发器指派只改 assignee 并把会话变接待中、未读清零、给访客
+   发「客服 X 已接入」，不给新接待人任何持久站内通知——实测
+   复现三入口指派小王后其通知 total 均为 0、会话 active 且
+   unread=0。新接待人不在工作台、关来访提醒或免打扰时，访客
+   以为客服已接入实际没人回复，未读角标也已被清掉。现四入口
+   即时指派成功（接待人变更或由非接待中变接待中）即给新接待
+   人发未读 system 通知带对话号；操作人指派/自动分配到自己
+   不通知自己，同人不变、关闭会话、演示会话不通知；只通知
+   不改分配/容量/技能组/待接手守卫，通知失败不回滚已成立
+   的指派。待接手转接仍走 notifyTransferPending 不重复。 */
+async function notifyConversationAssigned(ctx: Ctx, input: {
+  conversationId: number; visitorName: string;
+  fromAssignee: string; operator: string; toAgent: string;
+  sourceText: string;
+}): Promise<void> {
+  if (!input.toAgent
+    || identityKey(input.toAgent) === identityKey(input.operator)) return;
+  try {
+    await notifyAgent(ctx, input.toAgent, input.conversationId, "system",
+      "有会话指派给你接待",
+      `「${input.visitorName}」的会话（对话 #${input.conversationId}）${input.sourceText}`
+      + `${input.fromAssignee && identityKey(input.fromAssignee) !== identityKey(input.toAgent) ? `（原接待 ${input.fromAssignee}）` : ""}`
+      + `。访客已看到你接入的提示，请到工作台打开该对话及时回复。`);
+  } catch { /* 通知失败不回滚已成立的指派 */ }
+}
+/* v4.1.6 低分评价服务补救唯一口径：此前访客 1–2 分评价只落
+   satisfaction 字段进统计——会话已关闭、未读清零，接待客服与
+   管理员没有任何通知、也没有跟进工单（实测复现人工接待后
+   1 分带留言「问题还没解决」、AI 接待无人 2 分，工单与通知
+   均为 0），差评只能等管理员翻统计/客户画像才看得见，服务
+   补救窗口直接错过。现 1–2 分（非演示）自动生成跟进工单
+   （source=low_rating，1 分高优先级、2 分普通，按优先级算
+   SLA，描述带评分/留言/接待人/渠道/对话号，联系方式进
+   contact 供回访）：原接待人仍是启用坐席且账号未停用时归
+   其负责，否则未认领进公共池；同会话已有未关闭低分工单时
+   追加新一轮评价记录不重复建单（重开再评低分，1 分把优先
+   级抬到高并重算 SLA），上一张已解决/已关闭则新建。负责人
+   与全部启用管理员（去重）收未读站内通知。3–5 分不建单不
+   通知，演示会话不产生真实工单/通知；跟进失败不回滚已落
+   库的评价（访客重试只会撞「已评价过」）。 */
+async function lowRatingFollowUp(ctx: Ctx, conv: ConvRow,
+  score: number, comment: string): Promise<void> {
+  if (score > 2 || conv.isDemo === 1) return;
+  try {
+    const db = ctx.db<typeof schema>();
+    const s = await loadSettings(ctx);
+    const disabled = await disabledAccountNameKeys(ctx);
+    const seat = conv.assignee
+      ? s.agents.find((a) => a.enabled
+        && identityKey(a.name) === identityKey(conv.assignee)
+        && !disabled.has(identityKey(a.name)))
+      : undefined;
+    const owner = seat?.name ?? "";
+    const priority: TicketPriority = score === 1 ? "高" : "普通";
+    const detail = `访客给出 ${score}/5 分低分评价`
+      + `${comment ? `，留言：「${comment}」` : "（未填写留言）"}`
+      + `；原接待：${conv.assignee || "无人接待（AI/未接入）"}`
+      + `，渠道：${conv.channel || "未标注"}，对话 #${conv.id}。`
+      + "请回访访客核实问题是否已解决，处理结果记入本工单。";
+    const existing = (await db.select().from(schema.tickets)
+      .where(and(eq(schema.tickets.conversationId, conv.id),
+        eq(schema.tickets.source, "low_rating"),
+        inArray(schema.tickets.status, ["待处理", "处理中"])))
+      .orderBy(desc(schema.tickets.id)).limit(1))[0];
+    let ticketId = 0;
+    let ticketOwner = owner;
+    if (existing) {
+      ticketId = existing.id;
+      ticketOwner = existing.owner || owner;
+      const raise = score === 1
+        && (existing.priority === "低" || existing.priority === "普通");
+      const nextDesc = `${existing.description}\n[再次低分评价] ${detail}`;
+      await db.update(schema.tickets).set({
+        description: nextDesc.length <= 6000 ? nextDesc
+          : `（较早记录已省略）\n${nextDesc.slice(nextDesc.length - 5980)}`,
+        ...(existing.owner ? {} : { owner }),
+        ...(raise ? { priority: "高" as const, ...slaDueDates(s, "高") } : {}),
+        updatedAt: new Date(),
+      }).where(eq(schema.tickets.id, existing.id));
+      await addTicketEvent(ctx, existing.id, "note", "系统",
+        `访客再次给出 ${score}/5 分低分评价，已追加到本跟进工单`);
+    } else {
+      const inserted = await db.insert(schema.tickets).values({
+        title: `低分评价跟进 · ${conv.visitorName}（${score} 分）`,
+        description: detail, contact: conv.contact,
+        priority, status: "待处理", conversationId: conv.id,
+        owner, source: "low_rating", isDemo: 0,
+        ...slaDueDates(s, priority),
+      }).returning({ id: schema.tickets.id });
+      ticketId = inserted[0]?.id ?? 0;
+      if (ticketId) {
+        await addTicketEvent(ctx, ticketId, "create", "系统",
+          `访客 ${score}/5 分低分评价自动生成跟进工单`);
+      }
+    }
+    if (!ticketId) return;
+    const admins = await db.select({
+      agentName: schema.accounts.agentName, name: schema.accounts.name,
+    }).from(schema.accounts)
+      .where(and(eq(schema.accounts.role, "admin"),
+        eq(schema.accounts.enabled, 1)));
+    const recipients = new Map<string, string>();
+    if (ticketOwner) recipients.set(identityKey(ticketOwner), ticketOwner);
+    for (const a of admins) {
+      const name = a.agentName || a.name;
+      if (name) recipients.set(identityKey(name), name);
+    }
+    for (const name of recipients.values()) {
+      await notifyAgent(ctx, name, conv.id, "system",
+        "有低分评价待跟进",
+        `「${conv.visitorName}」给对话 #${conv.id} 打了 ${score}/5 分`
+        + `${comment ? `，留言：「${comment.slice(0, 120)}」` : ""}`
+        + `。已生成跟进工单 #${ticketId}`
+        + `${ticketOwner ? `，负责人 ${ticketOwner}` : "，尚未认领"}`
+        + "，请到工单页回访处理，避免差评无人跟进。");
+    }
+  } catch { /* 跟进失败不回滚已落库的评价 */ }
 }
 /* v3.5.6 内部备注 @提及识别：此前 body.includes(`@${name}`) 子串
    匹配——坐席 Ann356 与 Ann3562 并存时 @Ann3562 把 Ann356 一并
@@ -5046,6 +5911,15 @@ function parseNoteMentions(body: string, seatNames: string[],
    并给原接待客服留一条系统通知（他回来能在「我的」里看到）。 */
 async function releaseStaleForConversation(ctx: Ctx, conv: ConvRow, s: Settings,
   activity: Map<string, number>, now = Date.now()): Promise<boolean> {
+  /* v3.8.9：演示会话不进占用释放唯一口径——此前演示接待中会话
+     （种子李娜接待人是真实坐席「我」）与真实会话同扫：管理员
+     一离线/超时无操作，工作台刷新列表就把演示会话打回等待
+     队列、追加释放系统消息、给真实客服发「你处理的会话已
+     回到等待队列」未读通知，演示样子被自动改掉（接待量计数
+     activeLoadOf/autoAssign 早已排除演示，占用释放漏了）。
+     演示会话永不自动释放、不发释放消息/事件/通知；工作台内
+     演示接待展示不变，真实会话释放原路径不变。 */
+  if (conv.isDemo === 1) return false;
   if (conv.status !== "active" || !conv.assignee) return false;
   const agent = s.agents.find((a) => a.name === conv.assignee);
   const presence = agent?.presence ?? "online";
@@ -5101,6 +5975,7 @@ async function releaseStaleOccupancyInner(ctx: Ctx): Promise<number[]> {
   for (let batch = 0; batch < 100; batch++) {
     const rows = await db.select().from(schema.conversations)
       .where(and(eq(schema.conversations.status, "active"),
+        ne(schema.conversations.isDemo, 1), /* v3.8.9 演示不进占用释放，扫描不占轮转页 */
         inArray(schema.conversations.assignee, staleNames),
         ...(attempted.length
           ? [sql`${schema.conversations.id} NOT IN (${sql.join(attempted.map((id) => sql`${id}`), sql`, `)})`]
@@ -5620,8 +6495,288 @@ function assertCanAccept(s: Settings) {
 }
 /* 系统内置版本清单（自有文案）：当前版本、更新时间与历史更新记录。
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
-const CURRENT_VERSION_DATE = "2026-12-19";
+const CURRENT_VERSION_DATE = "2026-12-20";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "4.2.3", date: "2026-12-20",
+    notes: [
+      "节假日停业与调休上班例外：此前工作时间只有周一到周日周排班，春节、国庆停业与周末调休补班没有任何按日期配置入口——实测本地 v4.2.2 全周 00:00–23:59 时保存今日停业例外被静默丢弃、回读无该字段，状态仍判工作时间、访客留言不转工单，管理员只能节前逐日改周排班、节后改回，漏改就在停业日假报接待、访客干等。现唯一口径：设置「工作时间/排班」新增节假日/调休例外（最多 60 条，日期+停业/调休上班+名称，调休带当日时段可跨夜），服务端 workHoursState 的 shiftOf 按日期覆盖周排班——停业日取消当日开始的班次、访客提示明示停业名称且留言/发图/发文件走既有非工作时间自动转工单，调休日周排班休息也按例外时段接待；班次归开始日与跨夜夜班同口径，前一日夜班仍延续到停业日凌晨结束不被腰斩；下次工作时间跳过停业日、认调休日（往后找 31 天覆盖长假，跨周带月日），排班文案带今起最近3 条例外。同一天只能一条（停业与调休同日保存拒绝并指明日期）、非真实日历日（如 2 月 30 日）拒绝、调休开始等于结束拒绝；旧客户端保存排班不带例外字段时保留原值不被清空，存量设置无例外字段默认空、行为不变。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。无迁移（drizzle/0001–0049 不变）。回归 scripts/test-v423-audit-sales-ui.mjs。管理端登录页未动；微信/QQ 登录与在线支付未配置状态不变。",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.2.2", date: "2026-12-20",
+    notes: [
+      "关联工单进度回流访客会话：此前访客离线/非工作时间留言生成工单后只收到一句工单号，客服在工单页推进到处理中、已解决、已关闭，访客会话里没有任何进度——实测本地 v4.2.1 访客留言建工单后客服推进并解决，访客详情无工单字段、消息流只有开场白，工单实际已解决访客却只能反复发消息问「处理好了吗」或以为没人管、直接离开。现唯一口径：关联会话的工单状态变更两入口（工单页快捷改状态与编辑保存改状态）统一经 notifyLinkedTicketStatus 落一条系统消息回流访客会话（已开始处理/已处理完成/已关闭，只报工单号与状态，不带标题、负责人、优先级与处理备注），会话详情另下发 linkedTickets 最近 5 张（号/状态/更新时刻，列表行恒空防逐行查询），访客窗嵌入窗与访客端预览常驻工单进度条（8 种语言）、工作台详情副标题同显关联工单，随轮询实时更新。演示工单与低分评价内部跟进工单不回流访客（客服详情仍可见低分跟进进度）、无关联会话不发、同状态重复保存不重复发、CSV 导入属数据迁移不逐张通知；系统消息不计客服未读、不改会话状态（已结束会话仍已结束，访客发消息走既有重开口径）、不算工单 SLA 首次响应。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。无迁移（drizzle/0001–0049 不变）。回归 scripts/test-v422-audit-sales-ui.mjs。管理端登录页未动；微信/QQ 登录与在线支付未配置状态不变。",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.2.1", date: "2026-12-20",
+    notes: [
+      "闲置自动结束：此前访客问完、客服/AI 已回复后访客直接离开，会话永久停在接待中/AI 接待占用接待容量与列表（实测本地 v4.2.0 回拨消息与会话更新时刻 2 小时后仍为 active、activeLoads 计 1，设置里保存 idleAutoCloseMinutes 被静默丢弃、回读 undefined），只能逐条手动关闭，接满时新访客排队等一个早已离开的人。现唯一口径：管理员在设置「闲置自动结束（分钟）」开启（0=关闭默认、存量行为不变，1–10080 分钟），已回复、无待答问题（AI 接待认 AI 回答、接待中/等待中认客服回复；等待中最后一条 AI 消息多为转人工提示、问题还没人答，不算已回复）且最后消息与会话更新时刻都超过阈值的接待中/AI 接待/等待中会话，读取列表（节流懒扫描）或打开详情（本会话直查，访客窗轮询也能看到）时自动结束；访客最后留言未回复不关（不埋未答问题）、已暂停不关（客服有意延后）、演示/通话中/待接手转接中不关。关闭连带与手动关闭同口径：条件更新防并发覆写、取消待接手转接、结束未结束通话、清未读、系统消息明示「直接发送消息即可重新开启」、通知原接待人已释放接待容量、跑关闭 AI 摘要/质检，单轮最多 50 条防批量烧额度、后续轮询排空；访客再发消息走既有已结束重开口径（清旧评价等不变）。旧客户端保存设置不带该字段时保留原值。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。无迁移（drizzle/0001–0049 不变）。回归 scripts/test-v421-audit-sales-ui.mjs。管理端登录页未动；微信/QQ 登录与在线支付未配置状态不变。",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.2.0", date: "2026-12-20",
+    notes: [
+      "会话关注（协作者跟进）：此前置顶/星标是全会话共用标记且只有接待客服或管理员可改，主管/协助同事想持续跟进他人接待的会话没有任何入口——@备注只通知一次、转接/指派通知只给接待人，访客再发消息跟进者收不到任何通知（实测本地 v4.1.9 setConversationFollow 未知接口 400、非接待同事星标被拒、访客再发消息其通知为 0），只能反复翻列表。现唯一口径：每位客服独立关注/取消关注（迁移 0049 conversation_followers，同会话同客服唯一、幂等），非接待人也可关注，关注后访客发新消息（文本/卡片/图片/文件）经站内通知提醒关注者，同会话未读提醒合并一条更新为最新摘要、标已读后下一条重新提醒，当前接待人不重复通知、已停用账号不通知；关注不改变接待归属/未读/分配。工作台会话「更多」里关注按钮同显关注者人数与名单，列表行标「已关注」、筛选新增「我关注的」（服务端 followedOnly 下推 SQL、counts.followed 精确计数、增量同步同口径），详情/列表下发 followers 与 followingByMe、访客模式不下发内部协作者名单。演示会话不能关注（不产生真实通知），已结束会话可关注（访客留言重开时提醒）；改名连带关注行、移除成员删关注、保留清理/清演示删会话连带删关注。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。迁移 0049（drizzle/ 与 migrations/ 同步）。回归 scripts/test-v420-audit-sales-ui.mjs。管理端登录页未动；微信/QQ 登录与在线支付未配置状态不变。",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.1.9", date: "2026-12-20",
+    notes: [
+      "双向已读回执：此前访客发完消息不知客服看没看到、客服回复后不知访客看没看到（实测本地 v4.1.8 接待中会话双方详情均无已读字段、markConversationRead 未知接口 400），只能反复催问「在吗/看到了吗」或重复发送，客服也不知重要回复访客是否已读、要不要跟进。现唯一口径：会话双向已读水位落 conversations.agent_read_message_id/visitor_read_message_id（迁移 0048，存量会话按历史消息回填视为已读、旧消息不假报未读），双方打开会话且页面在前台时前端经 markConversationRead 上报推进己方水位（按新消息去重、切回前台补报、失败静默），对方在己方最后一条已送达未撤回消息下看到「已读」（访客窗嵌入窗与访客端预览 8 种语言，工作台标「访客已读」）；发消息本身同事务推进本方水位。安全口径：访客凭本对话令牌（带令牌一律按访客模式、同浏览器客服会话不串身份），客服只认当前接待人或有接待人时的管理员——等待队列无接待人时旁观/预览不报已读、不清队列未读，免访客误以为已接入；演示会话不接受；水位只进不退且服务端钳制到本会话真实可见最大消息 id（访客侧未送达消息不计，防预标未来消息、未送达重发成功假报已读）；客服读完最新访客消息同步清未读角标。只下发消息 id 水位、不报阅读时刻。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。迁移 0048（drizzle/ 与 migrations/ 同步）。回归 scripts/test-v419-audit-sales-ui.mjs。管理端登录页未动；微信/QQ 登录与在线支付未配置状态不变。",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.1.8", date: "2026-12-20",
+    notes: [
+      "文件消息：此前访客与客服只能发文本/图片/表情，发票、合同、日志、表格等文件没有任何发送入口——实测本地 v4.1.7 访客与客服 sendFileMessage 均 400 未知接口、PDF 冒充图片被魔数校验拒绝、消息无文件字段，客户只能截图或转外部渠道发文件，客服发合同/报价单同样无路。现唯一口径：访客窗（嵌入窗与访客端预览）与客服工作台输入区新增「文件」入口，双方可发 PDF/TXT/LOG/CSV/DOC/DOCX/XLS/XLSX/PPT/PPTX/ZIP 单个不超过 5MB，扩展名白名单+文件头魔数校验（可执行/脚本/网页类不收、改扩展名伪装拒绝），文件落 blobs/chat-files 随机名、原文件名只作展示（清洗防路径穿越），消息 kind=file、body 存「[文件] 文件名」供列表预览/全局搜索/导出/引用兜底，文件卡显示文件名与大小、签名地址附件下载（无签名/过期不可下），访客窗下载文案 8 种语言。状态机与发图同口径：访客凭本对话令牌、被拉黑拦截、AI 接待中发文件转人工等待（AI 读不了文件）、非工作时间无人接待自动转工单、已结束重开清旧评价、暂停唤醒、计未读/待回复、触发器按「[文件] 文件名」匹配；客服已结束拒绝、占用保护、非接待中按实际发送者新接入校验、记关联工单 SLA 首次响应；带 clientMessageId 重试幂等不重复存文件。访客发文件进 visitor-sensitive 限流防刷磁盘；撤回同步清文件字段并删文件，附件保留期与清演示连带清理聊天文件。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。迁移 0047（drizzle/ 与 migrations/ 同步）。回归 scripts/test-v418-audit-sales-ui.mjs。管理端登录页未动；微信/QQ 登录与在线支付未配置状态不变。",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.1.7", date: "2026-12-20",
+    notes: [
+      "AI 回答反馈闭环：此前访客对 AI 知识库/引导流程回答没有任何逐条反馈入口——实测本地 v4.1.6 AI 答完会话停在 AI 接待（bot）、消息无反馈字段、submitAiFeedback 未知接口、AI 洞察无反馈口径、未匹配问题 0 条，答案不对只能自己打字转人工或关单打低分，直接离开时 AI 独立解决率照样计解决、知识缺口无从发现。现唯一口径：访客窗（嵌入窗与访客端预览，8 种语言）每条知识库/引导流程 AI 回答下可点「有帮助/没解决」（资格由服务端 aiFeedbackEligibleOf 唯一判定，欢迎语/触发器自动回复/转接提示/图片/客服消息/演示会话不可反馈），反馈落 messages.ai_feedback（迁移 0046，同结果重复提交幂等、可改选，改选不撤销已发生的转人工/未匹配记录）；首次点「没解决」把对应访客原问题记入未匹配问题（reason=ai_unhelpful，知识闭环标「AI 没解决」），AI 接待中同时转人工等待并落交接摘要、计未读、跑转人工触发器，已在等待/接待中/暂停/已结束只记录不改状态不复活会话；客服侧消息旁标访客反馈结果，AI 洞察新增团队口径 AI 回答有帮助率（有帮助/没解决计数，演示不计）。访客凭本对话令牌提交、被拉黑不能借反馈转人工，反馈动作进 visitor-sensitive 限流。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。迁移 0046（drizzle/ 与 migrations/ 同步）。回归 scripts/test-v417-audit-sales-ui.mjs。管理端登录页未动；微信/QQ 登录与在线支付未配置状态不变。",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.1.6", date: "2026-12-20",
+    notes: [
+      "低分评价服务补救闭环：此前访客 1–2 分评价只落满意度字段进统计——会话已关闭、未读清零，接待客服与管理员没有任何通知、也没有跟进工单（实测本地 v4.1.5 人工接待后 1 分带留言「问题还没解决」、AI 接待无人 2 分，工单与通知均为 0），差评只能等管理员翻统计/客户画像才看得见，服务补救窗口直接错过。现唯一口径：1–2 分（非演示）自动生成跟进工单（来源 low_rating，工单列表/客户画像标「低分评价跟进」，1 分高优先级、2 分普通并按优先级算 SLA，描述带评分/评价留言/原接待人/渠道/对话号、联系方式供回访）；原接待人仍是启用坐席且账号未停用时归其负责，否则未认领进公共池；同会话已有未关闭低分工单时追加新一轮评价记录不重复建单（重开再评 1 分把优先级抬到高并重算 SLA），上一张已解决/已关闭则新建；负责人与全部启用管理员（去重）收未读站内通知「有低分评价待跟进」。3–5 分不建单不通知，演示会话不产生真实工单/通知，评价留言按落库口径进工单（打码模式不带敏感词原文），工单 CSV 来源「低分评价跟进」可整份导回。访客评价区明示低分会自动生成跟进工单并通知客服回访。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。无迁移（drizzle/0001–0045 不变）。回归 scripts/test-v416-audit-sales-ui.mjs。管理端登录页未动；微信/QQ 登录与在线支付未配置状态不变。",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.1.5", date: "2026-12-20",
+    notes: [
+      "复用文案变量统一替换：此前只有触发器建工单标题认 {访客}{渠道}{消息} 占位，快捷话术插入原样填进输入框、宏回复与触发器自动回复原样直发——实测本地 v4.1.4 宏「您好{访客名}，我是{客服名}，对话{对话号}」与触发器自动回复「您好{访客}，我是{客服}…订单{订单号}稍后同步」访客收到的全是字面占位符，未知占位也照样发出，管理员只能把称呼写死（换客户就叫错人）或每条手动改。现唯一口径：话术插入、宏回复、触发器自动回复/内部提醒/建工单标题与描述共用 {访客}/{访客名} {客服}/{客服名} {渠道} {对话号}（触发器建工单另认既有 {消息}，触发器 {客服} 无接待人时用 AI 名字），按当前会话自动替换；直发访客的宏回复/触发器自动回复替换后仍有未解析占位（如 {订单号}）一律不发送——宏整宏拒绝不半执行并指明占位、触发器动作记失败日志且不算已自动回复（AI/人工原路径继续），话术未知占位留在草稿里手填、发送前看得见，内部文案未知占位保留原文供核对；宏敏感词按替换后实际发送文案判定。欢迎语/离线/非工作时间提示不在本口径（开始前预览时尚无访客称呼），照原文发送。话术/宏/触发器设置区同步明示变量口径。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。无迁移（drizzle/0001–0045 不变）。回归 scripts/test-v415-audit-sales-ui.mjs。管理端登录页未动；微信/QQ 登录与在线支付未配置状态不变。",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.1.4", date: "2026-12-20",
+    notes: [
+      "客服回复草稿按会话保留：此前工作台全会话共用一个草稿、切会话即清空（实测本地 v4.1.3 两位访客同时等待时，源码单草稿状态+切会话 setDraft 清空、无按会话草稿存储与列表标记；工单备注早已按工单独立保存，回复草稿漏了），客服给甲写一半长回复、切去处理乙的紧急消息，回来草稿全没了只能重打；AI 润色/建议异步返回时若已切会话，结果还会填进当前会话输入框，有把甲的回复误发给乙的风险。现唯一口径：草稿按会话独立保留在本页内存（不落 localStorage、不上传服务端，草稿可能含客户信息，切到工单/知识页回来仍在，刷新即清、换账号登录看不到上一位客服的草稿），最多留 50 个会话、超限淘汰最旧（当前会话不淘汰），列表行标「草稿」（只标有草稿、不露正文）；发送/敏感词确认/润色/建议全部捕获发起会话，成功只清/只写回该会话草稿，发送或润色途中切走不影响新会话正在写的草稿，润色切走时明示已存回原会话；正在输入感知同步修订为草稿最近 12 秒有改动才上报，切回有旧草稿的会话停在那里看、或草稿放着不动不再假报正在输入。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.1.3", date: "2026-12-20",
+    notes: [
+      "双向正在输入感知：此前访客与客服互相看不到对方在输入（实测本地服务接待中会话详情无任何输入状态字段、上报接口不存在），客服打长回复时访客以为没人理、反复催问或离开，访客打长问题时客服以为已离开、抢着催促或关会话。现唯一口径：草稿非空时前端每 2.5 秒上报 setTyping、清空/发送/切会话即停止，服务端只存进程内存临时状态 6 秒过期（不落库、不进搜索/统计/导出、重启即清），只传在输入布尔与接待客服姓名、绝不传草稿内容；客服侧只认当前接待人（未接入先打草稿不报，免访客误以为已接入，接待人变更后存量状态按姓名对不上隐藏），访客侧 AI 接待/等待/接待/暂停均可报，演示/已结束不报。详情下发 typingVisitor/typingAgent（列表行恒空），访客窗副标题 8 种语言显示「X 正在输入…」、工作台副标题显示「访客正在输入…」，发送消息自动清本方状态不等过期；访客凭本对话令牌、客服凭登录会话上报，访客上报进高频限流桶且不占会话锁。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.1.2", date: "2026-12-20",
+    notes: [
+      "访客等待队列位置提示：此前访客转人工后只看到「正在为您转接人工…」，前面排了多少人、是不是下一位一概不知（实测 3 位访客同时等待，访客详情无任何队列字段），只能反复发消息催问或直接离开。现等待中会话详情下发 queueAhead（前面还有几位访客在等待接入，只数非演示 waiting 会话，等待起点与工作台「等待最久」同口径——转人工时刻与首封未回复访客消息取较早者、同刻按会话先后），访客窗副标题 8 种语言明示「您是下一位」或「前面还有 X 位访客在等待，请稍候」（99+ 封顶展示），随轮询实时递减；只报真实人数、不编造预计等待时长，只下发计数不下发他人身份，非等待/演示会话为 null 回退原转接文案。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.1.1", date: "2026-12-20",
+    notes: [
+      "工作时间支持跨夜夜班：此前排班硬校验开始须早于结束，夜班客服 20:00–次日 02:00 根本配不进去（实测保存直接被拒），只能拆成今晚段加明晨段或关掉工作时间——拆段后明晨会被误报成今日班次、休息日凌晨也分不清是昨夜班延续还是今日上班，访客留言该不该转工单全靠猜。现班次归开始日：结束早于开始即跨夜班次（如周五 20:00–02:00 指周五晚到周六凌晨 2 点，周六凌晨仍算工作时间、留言照常接待不转工单），排班与今日文案明示「次日」与「凌晨在昨日夜班内」，下次工作时间按下一班次开始时刻算；开始与结束相同含义不明（0 小时还是全天）仍拒绝并指明改法。普通白天班次、休息日、非工作时间留言转工单原路径不变，设置页同步明示跨夜口径。无迁移。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.1.0", date: "2026-12-20",
+    notes: [
+      "全文检索补内部备注与工单处理备注：此前全局搜索只索引会话消息/工单/知识库，客服在内部备注里记的订单号与跟进要点、工单处理记录里记的批次与核查结论搜索恒 0 条（实测复现三条全 0），只能逐个会话/工单翻备注区，交接同事更无从按关键词找跟进记录。现内部备注（note）与工单备注（ticketNote，只认处理记录 type=note，认领/转交/状态事件不进索引防刷屏）进全文检索（迁移 0045 建增删改触发器、清旧编码索引全量回填，kind 编码扩到 5 类 rowid 改 ref_id*8），结果标内部备注/工单备注、带作者与访客不可见明示，点击直达所属会话（无关联会话的工单备注去工单页）；删备注/删工单/清演示/保留清理连带删原文后索引同步撤下，演示备注仍标演示。内部备注仍只对登录客服可搜，访客端永不下发。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.0.9", date: "2026-12-20",
+    notes: [
+      "访客投诉/明确要求人工强制转人工：此前投诉判定只用于不抢答引导流程、不记未匹配与交接原因文案，不强制转人工——未配置大模型降级关键词时访客投诉命中退款知识只回政策、会话停在 AI 接待无未读无交接，客服看不到投诉；英文要求人工、繁体投訴、日文苦情等说法只认中文词被当普通咨询（实测复现四条全停 bot）。现投诉与明确要求人工统一经 visitorHandoffIntent 判定（认访客窗 8 种语言明确说法），投诉强制进人工队列，可先给知识答案再转，交接原因明示、计未读、不记未匹配；配置大模型时模型回不转也强制转，普通咨询仍由 AI 回答。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.0.8", date: "2026-12-20",
+    notes: [
+      "已评价会话重新开启清旧评价：满意度是本次已结束接待的评价，此前访客结束对话打 1 分并留言后继续留言重新开启同一会话，旧评分与留言残留进新一轮接待的档案、统计与客户画像，客服第二次解决并结束时访客再评价被「已评价过」拒绝（实测复现重开后仍挂 1 分、第二次评价 500、统计停在 1 分），第二次接待永远评不了。现全部重开路径（访客文本/卡片留言、访客发图/表情、非工作时间留言、客服显式改回非关闭）统一经 REOPEN_CLEAR_RATING 随重开清除旧评分与留言，再次结束可重新评价，统计预聚合随字段变更同步；同一轮结束仍只能评一次，客服仍不能代评，只改标签/备注等整理不清评价。访客窗本地已评价标记随状态离开已结束复位，评价区明示口径。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.0.7", date: "2026-12-20",
+    notes: [
+      "访客侧内部字段下发收口：访客凭本对话令牌读自己的对话此前只清备注/标签/交接与 AI 摘要，仍下发触发器设的会话优先级、指定技能组、客服未读数、暂停回流时刻、接待时刻与预览来源（实测访客直调读到紧急优先级、售后组、未读 1、暂停时刻，AI 回复预览来源漏出知识库问题名）；未登录公开配置同样下发每渠道 AI 接待模式与嵌入域名白名单全表。现访客模式内部字段一律归一默认值，公开配置渠道 aiMode 归一 inherit、嵌入白名单回空数组；访客只保留状态/接待客服/本人满意度与消息，服务端判定仍读原设置，客服模式不变。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.0.6", date: "2026-12-20",
+    notes: [
+      "访客发真实图片低频敏感限流：访客每张图片 ≤5MB 落盘 blobs（附件保留默认永久），配了 OCR 时还自动调用管理员自备 OCR Webhook，此前 sendImageMessage 整入口同走 visitor 3000 次/分钟/IP 高频桶（实测敏感限流设为 5 次/分钟时访客连发 8 张真实图片全成功、落盘 8 份），单个访客令牌即可高速刷满免费托管磁盘与 OCR 外部服务成本。现访客真实图片（非表情）与建会话/翻译/发起通话同进 visitor-sensitive 限流（默认 30 次/分钟/IP，可经 RATE_LIMIT_VISITOR_SENSITIVE_PER_MIN 调整）；访客模式判定认 senderRole=visitor 与 visitorToken，塞伪造 sessionToken 不能绕回高频桶。表情不落盘不提取、客服发图、访客发消息/心跳原路径不变。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.0.5", date: "2026-12-20",
+    notes: [
+      "访客翻译/发起通话低频敏感限流：访客模式 translateMessage 每次真实调用管理员自备的翻译 Webhook、startCall 每次建响铃记录与系统消息并弹全局来电，此前两入口同走 general 3000 次/分钟/IP 限流（实测敏感限流设为 5 次/分钟时访客翻译 8 次、发起通话 8 次全成功，敏感桶只记建会话），访客可高速刷翻译外部服务成本与响铃弹窗。现访客模式翻译/发起通话与建会话/留言工单同进 visitor-sensitive 限流（默认 30 次/分钟/IP，可经 RATE_LIMIT_VISITOR_SENSITIVE_PER_MIN 调整）；访客模式判定认 visitorToken，塞伪造 sessionToken 不能绕回 general。客服带登录会话翻译/发起通话、通话信令与轮询、访客发消息/心跳原路径不变。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.0.4", date: "2026-12-20",
+    notes: [
+      "已停用管理员可降级、重复停用自愈不被保底误拦：「至少保留一个启用的管理员」保底此前只看启用管理员总数、不看目标本身是否启用——唯一启用管理员在场时，已停用的副管理员降为普通客服被误拦（只能先启用再降级，中间窗口对方能登录），已停用管理员重复停用也被误拦，既定的幂等重跑连带释放自愈存量卡死归属走不通，存量会话接待人卡在停用管理员名下释放不了（实测复现两条均被拒、会话接待人未释放）。现保底只认目标本身启用：已停用管理员可直接降级、重复停用幂等放行并重跑释放连带；唯一启用管理员本人降级/停用仍拒绝。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.0.3", date: "2026-12-20",
+    notes: [
+      "未送达消息访客不可见、不算已回复：客服消息标记未送达（内容被拦截/平台不可用）后，此前访客端照样能看到正文与内部失败原因、会话预览也露正文，访客还能引用它把快照带出来、翻译它；工作台待回复同时被清掉、关联工单 SLA 首次响应被记上——实测复现访客读到未送达正文与「内容被拦截」原因、引用快照原文、待回复消失、工单 slaFirstResponseAt 已标记，而访客实际什么都没收到。现唯一口径：访客模式不下发未送达消息（全量/增量/预览/消息计数同口径，存量引用快照指向未送达消息时访客侧清空），未送达消息不能引用、不能翻译，待回复与等待起点只认已送达客服/AI 消息，agentSend 未送达不记工单 SLA 首次响应、retryMessage 重发成功才补记；客服侧仍可见未送达正文与失败分类并可重发，重发成功后访客增量同步可见。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.0.2", date: "2026-12-20",
+    notes: [
+      "图片已提取文字不被重新提取失败清掉：访客图片此前成功提取出订单号等文字后，只要 OCR 被停用、Webhook 地址被清空、Webhook 临时失败或原图不可读，再点一次重新提取（过期页面/直调同样）就会把已提取文字清空、状态打回未提取/失败，全文搜索也搜不到——实测三条路径提取文字与搜索命中（1 条）全部变空。现已有成功提取文字时本次未提取/失败保留原文字与已提取状态并明示原因，只有成功重新提取才覆盖；原本无文字时未启用/未配置/失败如实回报不变，撤回与附件保留策略清理仍同步清空。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.0.1", date: "2026-12-20",
+    notes: [
+      "AI 辅助演示/已关闭会话不烧额度：AI 建议与 AI 润色此前在演示会话、已关闭会话照样调用模型扣付费 AI 额度——实测演示会话点建议余额 10000→9999、润色再降、已关闭会话点建议再扣，而演示练习与已结束会话的回复根本发不出去。现演示/已关闭会话 AI 建议不调模型、不扣额度，只回本地话术/知识建议并如实标记非 AI 生成；润色带会话上下文时演示/已关闭原样返回不调模型，前端润色按钮禁用明示、AI 建议按钮明示不扣额度；真实进行中会话建议/润色照常。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "4.0.0", date: "2026-12-20",
+    notes: [
+      "会话内部整理字段编辑权限收口：标签/备注/置顶/星标与 AI 摘要此前任意登录客服都能改——实测复现非接待客服覆盖接待人的标签与跟进备注、把他人会话置顶星标（全局排序与筛选对全员生效）、改写并清空 AI 摘要，而批量打标签与改指派/状态早已是接待人/管理员口径。现只有接待客服或管理员可改，无接待人公共池可整理，同请求接入或指派给自己按新接待人放行，宏追加标签同口径整宏拒绝不半执行；前端资料区、置顶/星标按钮与 AI 摘要卡同口径禁用明示。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.9.9", date: "2026-12-20",
+    notes: [
+      "即时指派通知新接待人：自动分配/手动改派/宏指派/触发器指派此前只改接待人并把会话变接待中、未读清零、给访客发已接入提示，不给新接待人任何持久站内通知——实测复现三入口指派后新接待人通知列表均为空、会话接待中且未读为 0；新接待人不在工作台、关来访提醒或免打扰时访客以为客服已接入实际没人回复。现四入口即时指派成功（接待人变更或由非接待中变接待中）即给新接待人发未读站内系统通知（访客名/对话号/指派来源，工作台重要横幅与角标展示）；操作人指派或自动分配到自己不通知自己，同人不变、关闭会话、演示会话不通知，只通知不改分配/容量/技能组/待接手守卫，待接手转接仍走原通知不重复。自动分配按钮与宏说明同步明示。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.9.8", date: "2026-12-20",
+    notes: [
+      "工单转交通知新负责人：工单转交此前只改负责人并记处理记录，不给新负责人任何持久站内通知——实测复现紧急工单转交后新负责人通知列表为空；工单负责人权限下他人已认领时普通客服不能编辑/改状态/备注，SLA 首次响应与解决到期又持续计时，新负责人不在工单页工单就没人能处理、静默逾期。现转交成功即给新负责人发未读站内系统通知（工单号/标题/优先级/状态，关联对话带对话号，工作台重要横幅与角标展示）；操作人把他人所负责工单转给自己不通知自己，只通知不改负责人权限与 SLA 口径，转交仍不算首次响应，演示工单转交仍拒绝且不通知，CSV 批量导入属数据迁移不逐张通知。工单页副标题与转交提示同步明示。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.9.7", date: "2026-12-20",
+    notes: [
+      "待接手转接定向通知有权接手者：转接指定客服/技能组此前只建待接手记录、会话回等待且未读清零，不给目标客服任何持久站内通知——实测复现指定客服、只转技能组、触发器转组三条路径目标客服通知列表均为空；待接手期间非指定/组外客服被全面拦住、自动分配也不派单且转接无过期，目标客服不在等待列表页、关来访提醒或免打扰时访客无限期卡在等待且别人接不了。现转接成功即给有权接手者发未读站内系统通知（指定客服只通知本人、只转组通知组内未停用成员、空组公共池无定向收件人，通知含访客名/对话号/原因，工作台重要横幅与角标展示）；只通知不自动指派，不绕坐席容量/技能组/待接手守卫，发起人不通知自己，演示转接仍拒绝且不通知。转接面板同步明示会通知目标客服。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.9.6", date: "2026-12-20",
+    notes: [
+      "详情增量同步带旧消息变更，撤回不再残留：对话详情增量此前只按消息 id 下发新消息，撤回（正文清空）、引用快照清空、未送达重发成功、OCR 提取落库、附件保留清理等改旧消息的变更不进增量响应——实测复现客服撤回误发消息后客服与访客两端增量轮询都回空数组，客户端缓存里的旧正文残留到 30 秒全量校准才消失，撤回等于没撤干净；重发成功同样在增量里看不见、界面仍显示未送达。现 messages 新增 updated_at 记变更时刻（迁移 0044，存量回填 created_at），全部改旧消息路径统一更新，详情增量另带近 2 分钟内变更的旧消息、客户端按 id 覆盖缓存；游标与列表预览仍只认新消息，全量协议与旧客户端不变。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.9.5", date: "2026-12-20",
+    notes: [
+      "主动邀请被接受后通知邀请客服：访客接受主动邀请此前只建会话、不给邀请客服任何持久站内通知——实测复现 AI 先接待口径下接受后会话为 AI 接待中、无接待人、未读 0、等待队列 0，邀请客服通知列表为空，客服离开访客监控页、关来访提醒或免打扰时主动邀约转化落空。现接受成功（新建对话与复用已有进行中对话两条路径）即给邀请客服发一条未读站内通知（访客名+对话号，工作台重要横幅与角标展示）；只通知不自动指派，不绕 AI 模式/坐席容量/技能组口径，拒绝/忽略/过期不通知、其他客服不收到。访客监控页与邀请提示同步明示访客接受后会通知邀请客服。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.9.4", date: "2026-12-20",
+    notes: [
+      "未匹配问题不能加为已停用条目的问法假报已解决：访客 AI 与辅助回复只检索启用中的知识条目，但知识闭环把未匹配问题加为别名问法时此前不查条目启停——实测复现把问题加为已停用旧政策条目的别名，系统回已解决并报「已加为别名问法」，访客再问同一问题仍转人工、未匹配问题随即重开计数，管理员以为闭环实际没闭环。现加问法前先判目标条目启用状态，已停用明确拒绝且不落任何记录（未匹配保持待处理、别名不动），不自动启用以免把管理员故意下线的旧答案重新发给访客；须先确认答案无误并启用条目再加问法，或改选启用中的条目、新建 FAQ。知识闭环下拉中已停用条目禁用并明示，启用条目加问法、新建 FAQ、忽略/找回原路径不变。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.9.3", date: "2026-12-20",
+    notes: [
+      "客服图片/表情首回复记工单 SLA 首次响应：工单首次响应此前只有文本回复与宏回复会标记，客服先发表情或图片接待时关联工单仍显示「尚未响应」、SLA 继续按首次响应到期报临期/逾期（实测复现：同一口径下表情首回复 slaFirstResponseAt 为空、文本首回复已标记）。现三条客服人工回复路径（文本/宏/图片表情）共用 markLinkedTicketsFirstResponse 统一补记，只记第一次，认领/转交/状态/备注等内部动作仍不算首次响应；工单详情 SLA 区明示该口径。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.9.2", date: "2026-12-20",
+    notes: [
+      "演示不派真活给同事：v3.9.1 已禁演示转接/备注@通知，但自动分配、宏指派、手动改派与演示工单转交仍是漏网派单入口——实测复现演示等待会话（种子张小明）点自动分配真派给真实客服小王变接待中，宏「指派给小王」在演示接待中会话（种子李娜）真改派小王，演示工单认领后真能转交同事，假客户进真实同事的接待/工单队列。现唯一口径：演示会话不能自动分配、宏不能指派给执行者以外的客服（整宏在发送回复前拒绝、不半执行）、手动改派不能把演示会话派给他人、演示工单不能转交；自己接入/认领演示、宏指派自己等练习原样保留，真实会话自动分配/宏/改派/工单转交原路径不变。工作台自动分配按钮与演示工单转交下拉禁用明示。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.9.1", date: "2026-12-20",
+    notes: [
+      "演示会话不产生真实协作派单/通知：演示接待中会话（种子李娜）此前与真实会话同走转接/内部备注 @ 入口——实测复现把演示会话转给真实客服小王，真建待接手记录、会话打回等待、追加转接系统消息并生成交接摘要（配模型时白烧 AI 额度），小王还能接手假客户变接待中；演示备注 @小王 同样给小王发未读站内通知。现唯一口径：演示会话不能转接（服务端拒绝、不建记录、不生成摘要），存量演示待接手不能接手只能拒绝结案或一键清演示且拒绝不发真实通知，演示备注照常练习保存但 @同事不通知；工作台转接入口与交接卡片接手按钮在演示会话禁用明示。演示练习与真实会话转接/接手/拒绝/@通知原路径不变。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.9.0", date: "2026-12-20",
+    notes: [
+      "演示会话不产生真实资金/通话记录：演示接待中会话（种子李娜）此前与真实会话同走通话/转账入口——实测复现配置支付渠道后在演示会话发红包 ¥1，真建待付款记录与资金账本并进资金汇总，点语音通话真建响铃通话记录；随后一键清演示又因含转账/通话记录保账跳过该会话（skippedConversations=1、李娜残留），演示数据永远清不干净。现唯一口径：演示会话不能发起通话、不能发送转账/红包（服务端明确拒绝、不建任何记录）；存量演示转账不能确认收款/领取/打款，只能由发起人退回或到期自动取消/退回清理；工作台通话/转账/红包入口在演示会话禁用并明示，存量转账卡片隐藏确认/领取/打款。演示练习回复不变，真实会话通话/资金原路径不变。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.8.9", date: "2026-12-20",
+    notes: [
+      "演示会话不进占用管理：演示接待中会话（种子李娜接待人是真实坐席「我」）此前与真实会话同进占用一览、同被占用释放懒扫描——实测复现载入演示后占用一览把李娜报成真实占用（已处理 180 分钟、无演示标记），管理员一离线再刷新对话列表，演示会话就被打回等待队列、追加释放系统消息、给真实客服发「你处理的会话已回到等待队列」未读通知，演示样子被自动改掉；其他客服还能抢接演示会话给原接待人发真实通知。接待量计数与自动分配早已排除演示，占用管理漏了。现唯一口径：演示会话不计入占用一览、永不自动释放（不发释放消息/事件/通知，扫描查询同步排除不占轮转页）、不能抢接（与批量操作/拉黑/质检拒绝演示同口径），工作台内演示接待展示不变，真实会话占用一览/离线释放/抢接原路径不变。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.8.8", date: "2026-12-20",
+    notes: [
+      "演示会话不进触发器自动化：触发器等待超时懒扫描此前不分演示/真实会话——实测复现载入演示数据后配一条「等待超过 1 分钟自动回复+打标签」规则，工作台一刷新对话列表，演示等待会话（种子时间 1 小时前）就真执行：自动回复落进演示会话、标签加上、执行日志记成功；规则带指派/转组/建工单时还会把假客户派给真客服、建待接手转接，与演示数据不计入统计与客户汇总、演示不进质检口径对不上。现唯一口径：演示会话不进触发器——执行入口统一拦截全部事件（收到访客消息/新会话创建/转人工/等待超时），等待超时扫描查询同步排除演示行不占轮转页，真实会话触发器原路径不变，触发器设置页说明同步明示。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.8.7", date: "2026-12-20",
+    notes: [
+      "新派单认活跃超时：客服关浏览器未退出时坐席仍显示在线，自动分配此前只看在线状态选人——实测复现客服乙 30 分钟无操作（默认占用超时 10 分钟）、客服甲正在岗接待中，自动分配仍派给乙并报已分配，会话随即被占用释放打回等待队列，访客先看到「已接入」再看到「回到等待队列」的假接入，在岗的甲反被跳过；直调指派给乙同样照单全收。现新派单与占用释放共用同一活跃阈值：超过占用超时无真实操作的客服自动分配排除（分配详情明示长时间无操作）、直调/宏/触发器即时指派明确拒绝；无活跃记录不误判、本人自接不拦、待接手转接仍可指定等待回来接手。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.8.6", date: "2026-12-20",
+    notes: [
+      "普通客服看得见客户会员等级：会员等级此前只存设置 memberLevels 全表，且 getSettings 对普通客服脱敏不下发全表（防全体客户等级名单外泄），但工作台会话徽标、档案等级选择、客户页徽标与等级选择都按这张表算——实测复现管理员给客户授金卡后，普通客服设置里 memberLevels 为空、工作台与客户页一律显示「普通」（客户列表服务端其实已回 memberLevel=2，前端没用），客服选银卡以为升级实为把金卡降级。现唯一口径：只下发当前客户一档、不下发全表——listConversations/getConversation 会话行新增 memberLevel（访客模式恒 0 不下发内部等级），前端徽标/档案/客户页一律认服务端随行等级（客户页认 listCustomers 已有 memberLevel），管理员原路径不变，普通客服 getSettings 仍不下发全表。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.8.5", date: "2026-12-19",
+    notes: [
+      "定时更新认维护期门控：在线更新维护期门控此前只拦手动检查与立即更新，部署版定时检查（启动 60 秒后首次、之后每 6 小时）不查授权——维护期/试用到期后手动检查明示「在线更新已停止」，定时检查却照常向更新服务查询、下载，开自动安装时凌晨还会自动装，维护费停缴照样升级（实测复现：试用过期手动检查被拒、更新服务零请求，定时窗口内收到 1 次查询）。现手动检查、立即更新、定时检查共用唯一判定 licenceAllowsOnlineUpdate（维护期内或试用中才可更新），定时检查先按部署库授权状态判定，不在维护期/试用中直接跳过不发请求不下载不安装，续费或录入授权码后下一轮自动恢复；设置页自动安装说明同步明示。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
+    version: "3.8.4", date: "2026-12-19",
+    notes: [
+      "多设备退出不误下线：同一账号在两台设备登录时，任一设备退出此前无条件把坐席置离线——实测复现另一设备仍登录接待中（成员页 loggedIn=true）却被判离线、忙碌状态丢失、上下线记录误记退出，自动分配不再派单，且坐席位被腾出、他人占位后两边可同时接待绕过坐席上限。现退出只删本会话，同账号仍有未过期会话时保留原在线/忙碌坐席状态，最后一个会话退出才离线腾位；已过期残留会话不算仍在登录。强制下线/停用/重置密码删全部会话后离线原路径不变。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）",
+      "管理端登录页未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
   {
     version: "3.8.3", date: "2026-12-19",
     notes: [
@@ -6733,7 +7888,8 @@ async function disabledAccountNameKeys(ctx: Ctx): Promise<Set<string>> {
   }
   return keys;
 }
-async function assertAssignable(ctx: Ctx, assignee: string, conversationId: number, selfAccept = false) {
+async function assertAssignable(ctx: Ctx, assignee: string, conversationId: number, selfAccept = false,
+  opts: { allowStale?: boolean } = {}) {
   const s = await loadSettings(ctx);
   const agent = s.agents.find(
     (a) => identityKey(a.name) === identityKey(assignee));
@@ -6753,6 +7909,10 @@ async function assertAssignable(ctx: Ctx, assignee: string, conversationId: numb
     }
     const load = await activeLoadOf(ctx, account.agentName || assignee, conversationId);
     if (load >= 5) throw new Error(`坐席 ${assignee} 接待已满（当前接待 ${load}/5），不能分配新对话`);
+    /* v3.8.7：无坐席行同样认活跃超时（见 staleAgentKeys） */
+    if (!selfAccept && !opts.allowStale) {
+      await assertAgentRecentlyActive(ctx, s, account.agentName || assignee);
+    }
     return;
   }
   if (!agent.enabled) throw new Error(`坐席 ${assignee} 已停用，不能分配新对话`);
@@ -6765,6 +7925,12 @@ async function assertAssignable(ctx: Ctx, assignee: string, conversationId: numb
     throw new Error(`客服 ${assignee} 账号已停用，不能分配新对话，请改派其他客服或先由管理员启用该成员`);
   }
   if (!selfAccept && agent.presence === "offline") throw new Error(`坐席 ${assignee} 当前离线，不能分配新对话`);
+  /* v3.8.7：在线但超过占用超时无操作同样不派新对话（关浏览器
+     未退出 presence 仍 online，此前直调/宏/触发器指派照单全收，
+     变接待中后立即被占用释放打回等待、访客看到假接入） */
+  if (!selfAccept && !opts.allowStale) {
+    await assertAgentRecentlyActive(ctx, s, agent.name);
+  }
   const load = await activeLoadOf(ctx, agent.name, conversationId);
   if (load >= agent.capacity) throw new Error(`坐席 ${assignee} 接待已满（当前接待 ${load}/${agent.capacity}），不能分配新对话`);
 }
@@ -6802,6 +7968,15 @@ function assignPatch(reason: string, detail: string) {
   return { assignReason: reason, assignDetail: detail.slice(0, 500), assignedAt: new Date() };
 }
 const CLEAR_ASSIGN = { assignReason: "", assignDetail: "", assignedAt: null } as const;
+/* v4.0.8 重开清旧评价唯一口径：满意度是「本次已结束接待」的评价，
+   已评价会话被重新开启（访客再留言/发图、非工作时间留言、客服
+   显式改回非关闭）即进入新一轮接待，旧评分与留言必须随重开一并
+   清除——此前旧 1 分与留言残留进新一轮接待的档案/统计/客户画像，
+   再次结束时访客评价又被「已评价过」拒绝，第二次接待永远评不了、
+   统计停在旧分。全部重开路径统一展开本常量，禁止各入口自写一份；
+   未重开的已结束会话评价保留，同一轮结束仍只能评一次，客服仍
+   不能代评（updateConversation 客服侧满意度拒绝口径不变）。 */
+const REOPEN_CLEAR_RATING = { satisfaction: null, satisfactionComment: "" } as const;
 
 /* ================= 技能组与分级转接 =================
 技能组按问题类型分工（售前/售后/技术/投诉等），管理员维护、全员只读；
@@ -7158,6 +8333,18 @@ async function renameAgentIdentity(
         AND g2.agent_name = ${newName} AND g2.id < group_members.id)`);
   await db.update(schema.agentNotifications).set({ agentName: newName })
     .where(keyIn(schema.agentNotifications.agentName));
+  /* v4.2.0：关注行同改名连带——此前不改则改名后关注
+     停在旧名，访客新消息通知发给不存在的旧身份、本人
+     followingByMe 恒 false。异写法同会话双行改名后
+     去重保最早一行（唯一索引兜底）。 */
+  await db.update(schema.conversationFollowers).set({ agentName: newName })
+    .where(keyIn(schema.conversationFollowers.agentName));
+  rawDb(ctx).run(sql`DELETE FROM conversation_followers
+    WHERE agent_name = ${newName} AND EXISTS (
+      SELECT 1 FROM conversation_followers f2
+      WHERE f2.conversation_id = conversation_followers.conversation_id
+        AND f2.agent_name = ${newName}
+        AND f2.id < conversation_followers.id)`);
   /* v3.2.9 改名连带补齐：此前系统通知已读按旧名记、改名后
      已读通知整批复活未读（角标/横幅误报）；抽检「指定客服」
      规则仍指旧名、会话接待人已改新名后永远抽不到该客服；
@@ -7718,6 +8905,53 @@ function assertImageMagic(bytes: Uint8Array, mimeType: string): void {
     : false;
   if (!ok) throw new Error("图片格式与文件内容不一致，请重新选择 JPG/PNG/WebP/GIF 图片");
 }
+/* v4.1.8 文件消息白名单与魔数校验：只收办公/文档类文件
+   （pdf/txt/log/csv/doc/docx/xls/xlsx/ppt/pptx/zip，≤5MB），
+   可执行/脚本/网页类（exe/html/svg/js 等）一律不收——下载走
+   blobs 签名地址且非图片扩展名恒以附件方式下发（runner 口径），
+   不在本站域名内联渲染，防存储型 XSS 与木马直链。声明扩展名
+   必须与文件头一致，改扩展名伪装的拒绝。 */
+const FILE_MESSAGE_TYPES: Record<string, string> = {
+  pdf: "application/pdf", txt: "text/plain", log: "text/plain",
+  csv: "text/csv", doc: "application/msword",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xls: "application/vnd.ms-excel",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ppt: "application/vnd.ms-powerpoint",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  zip: "application/zip",
+};
+const FILE_MESSAGE_HINT =
+  "仅支持 PDF、TXT、LOG、CSV、DOC、DOCX、XLS、XLSX、PPT、PPTX、ZIP 文件（单个不超过 5MB）";
+function cleanFileMessageName(raw: string): { name: string; ext: string } {
+  /* 原文件名只作展示/下载名：剥目录段与控制字符，防路径穿越与
+     换行注入下载头；扩展名小写归一并认白名单。 */
+  const base = raw.split(/[\\/]/).pop() ?? "";
+  const cleaned = base.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 120);
+  const dot = cleaned.lastIndexOf(".");
+  const ext = dot > 0 ? cleaned.slice(dot + 1).toLowerCase() : "";
+  if (!cleaned || dot <= 0 || !(ext in FILE_MESSAGE_TYPES)) {
+    throw new Error(FILE_MESSAGE_HINT);
+  }
+  return { name: `${cleaned.slice(0, dot)}.${ext}`, ext };
+}
+function assertFileMessageMagic(bytes: Uint8Array, ext: string): void {
+  const starts = (...sig: number[]) => sig.every((b, i) => bytes[i] === b);
+  let ok = false;
+  if (ext === "pdf") ok = starts(0x25, 0x50, 0x44, 0x46, 0x2d); // %PDF-
+  else if (["zip", "docx", "xlsx", "pptx"].includes(ext)) {
+    ok = starts(0x50, 0x4b, 0x03, 0x04) || starts(0x50, 0x4b, 0x05, 0x06);
+  } else if (["doc", "xls", "ppt"].includes(ext)) {
+    ok = starts(0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1); // OLE
+  } else {
+    /* txt/log/csv：纯文本不含 NUL（GBK 编码的中文表格同样放行，
+       只拦二进制伪装）；空文件在调用处已拒。 */
+    ok = !bytes.includes(0);
+  }
+  if (!ok) {
+    throw new Error(`文件内容与扩展名不一致，请重新选择文件（${FILE_MESSAGE_HINT}）`);
+  }
+}
 /* 解析通话/转账的发起方身份：role=agent 必须登录（身份以账号为准）；
    role=visitor 走访客口径；未传 role 时有有效登录会话按客服、否则按访客。 */
 async function resolvePartyRole(
@@ -7814,6 +9048,34 @@ async function expireChatTransferIfNeeded(ctx: Ctx, row: ChatTransferRow): Promi
     });
     return true;
   });
+}
+
+/* v3.9.0：演示会话不产生真实资金/通话记录唯一口径——此前演示
+   接待中会话（种子李娜）与真实会话同走通话/转账入口：支付渠道
+   一配置，客服在演示会话点发红包就真建待付款记录+资金账本、
+   进资金汇总，点语音通话就真建响铃通话记录；之后一键清演示
+   又因含转账/通话记录保账跳过该会话，演示数据永远清不干净
+   （改前实测：演示红包 ¥1 待付款+账本 pending、演示通话
+   ringing，清演示 skippedConversations=1、李娜残留）。演示访客
+   不是真实收款人/通话对方：新建通话/转账一律明确拒绝，存量
+   演示转账不能确认收款/领取/打款（防假客户资金流继续走完），
+   只能由发起人退回或到期自动取消/退回清理；演示会话内回复/
+   标签/备注等练习操作不变，真实会话通话/资金原路径不变。 */
+function assertConvNotDemoForFundsCall(
+  conv: { isDemo: number }, actionLabel: string,
+): void {
+  if (conv.isDemo === 1) {
+    throw new Error(`演示会话不能${actionLabel}：演示访客不是真实收款人或通话对方，操作会生成真实资金/通话记录并让一键清演示保账跳过该会话；请在真实会话里操作，存量演示转账只能由发起人退回或到期自动取消/退回`);
+  }
+}
+async function assertNotDemoConversationForFundsCall(
+  ctx: Ctx, conversationId: number, actionLabel: string,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const conv = (await db.select({ isDemo: schema.conversations.isDemo })
+    .from(schema.conversations)
+    .where(eq(schema.conversations.id, conversationId)))[0];
+  if (conv) assertConvNotDemoForFundsCall(conv, actionLabel);
 }
 
 /* ---- 订单 / 售后 / 账本 ---- */
@@ -8224,7 +9486,8 @@ function parseTicketsCsv(csv: string): { entries: TicketCsvEntry[]; invalid: num
     const status = (["待处理", "处理中", "已解决", "已关闭"] as const)
       .find((x) => x === statusText) ?? (statusText === "" ? "待处理" as const : null);
     const source = sourceText === "" || sourceText === "普通" ? ""
-      : sourceText === "off_hours" || sourceText === "非工作时间留言" ? "off_hours" : null;
+      : sourceText === "off_hours" || sourceText === "非工作时间留言" ? "off_hours"
+      : sourceText === "low_rating" || sourceText === "低分评价跟进" ? "low_rating" : null;
     if (!title || title.length > 200 || description.length > 3000
       || contact.length > 80 || owner.length > 30
       || priority === null || status === null || source === null) {
@@ -8647,7 +9910,19 @@ const fresh = (await db.select().from(schema.conversations)
 if (!fresh) throw new Error("对话不存在");
 switch (a.type) {
 case "auto_reply": {
-const replyBody = pickLocalizedText(a.bodiesByLocale, normalizeVisitorLocale(fresh.locale), a.body);
+/* v4.1.5：自动回复先填变量（{客服} 无接待人时用 AI 名字），
+   仍有未解析占位不发送、动作记失败日志，didAutoReply 不置位，
+   AI/人工原路径继续，禁止把 {订单号} 之类字面发给访客。 */
+const rawReply = pickLocalizedText(a.bodiesByLocale, normalizeVisitorLocale(fresh.locale), a.body);
+const replyBody = fillTemplateVars(rawReply, {
+  visitorName: fresh.visitorName,
+  agentName: fresh.assignee || (await loadSettings(ctx)).aiName,
+  channel: fresh.channel, conversationId: fresh.id,
+});
+const unresolved = unresolvedTemplateVars(replyBody);
+if (unresolved.length) {
+  throw new Error(`自动回复含未解析占位 ${unresolved.join("、")}，已不发送，请管理员改用 {访客} {客服} {渠道} {对话号} 或删掉占位`);
+}
 await addMessage(ctx, fresh.id, "ai", replyBody, undefined, `触发器：${ruleName}`);
 return { ok: true, detail: `已自动回复：${replyBody.slice(0, 60)}`};
 }
@@ -8686,6 +9961,15 @@ assignee: agentName, status: "active", unread: 0, snoozedUntil: null, updatedAt:
 ...assignPatch("trigger", `触发器「${ruleName}」自动指派给 ${agentName}`),
 }).where(eq(schema.conversations.id, fresh.id));
 await addMessage(ctx, fresh.id, "system", `客服 ${agentName} 已接入`);
+/* v3.9.9：触发器指派通知新接待人（同人已接待中不变不重复）。 */
+if (identityKey(fresh.assignee) !== identityKey(agentName)
+  || fresh.status !== "active") {
+  await notifyConversationAssigned(ctx, {
+    conversationId: fresh.id, visitorName: fresh.visitorName,
+    fromAssignee: fresh.assignee, operator: "", toAgent: agentName,
+    sourceText: `已由触发器「${ruleName}」自动指派给你接待`,
+  });
+}
 return { ok: true, detail: `已指派给 ${agentName}`};
 }
 case "assign_group": {
@@ -8734,6 +10018,13 @@ handoffSummarySource: generated.source,
 handoffSummaryConfirmedBy: "", handoffSummaryConfirmedAt: null,
 }).where(eq(schema.conversations.id, fresh.id));
 await addMessage(ctx, fresh.id, "system", `已为您转接至${group.name}，请稍候`);
+/* v3.9.7：触发器转组同口径通知组内未停用成员（原接待人不通知自己）。 */
+await notifyTransferPending(ctx, {
+conversationId: fresh.id, visitorName: fresh.visitorName,
+fromAgent: fresh.assignee, toGroup: group.name, toGroupId: group.id,
+toAgent: "", reason: `触发器「${ruleName}」自动转组`,
+excludeNames: [fresh.assignee],
+});
 return { ok: true, detail: `已转组至 ${group.name}（转接记录 ${inserted[0]?.id?? ""} 待接手）`};
 }
 case "create_ticket": {
@@ -8741,12 +10032,19 @@ const s = await loadSettings(ctx);
 const lastVisitor = (await db.select().from(schema.messages)
 .where(and(eq(schema.messages.conversationId, fresh.id), eq(schema.messages.sender, "visitor")))
 .orderBy(desc(schema.messages.id)).limit(1))[0];
-const title = a.title
-.replaceAll("{访客}", fresh.visitorName)
-.replaceAll("{渠道}", fresh.channel)
-.replaceAll("{消息}", (lastVisitor?.body?? "").slice(0, 100));
+/* v4.1.5：建工单标题/描述与自动回复同变量口径，标题既有
+   {访客}{渠道}{消息} 不变，另认 {客服}{对话号}；内部文案
+   未知占位保留原文供管理员核对，不拦截建单。 */
+const ticketVars = {
+  visitorName: fresh.visitorName, agentName: fresh.assignee,
+  channel: fresh.channel, conversationId: fresh.id,
+  message: (lastVisitor?.body ?? "").slice(0, 100),
+};
+const title = fillTemplateVars(a.title, ticketVars);
 const inserted = await db.insert(schema.tickets).values({
-title, description: a.description || `由触发器「${ruleName}」自动创建`,
+title, description: a.description
+  ? fillTemplateVars(a.description, ticketVars)
+  : `由触发器「${ruleName}」自动创建`,
 contact: fresh.contact, priority: a.priority, status: "待处理",
 conversationId: fresh.id, isDemo: fresh.isDemo === 1? 1: 0,
 ...slaDueDates(s, a.priority),
@@ -8763,11 +10061,16 @@ return { ok: true, detail: `已设优先级为 ${a.priority}`};
 case "internal_note": {
 // 内部提醒只写会话备注（仅客服侧可见），访客看不到；同时记在执行日志里。
       const stamp = new Date().toISOString().slice(0, 16).replace("T", " ");
-      const line = `[触发器 ${ruleName} ${stamp}]${a.text}`;
+      /* v4.1.5：内部提醒同变量口径，未知占位保留原文。 */
+      const noteText = fillTemplateVars(a.text, {
+        visitorName: fresh.visitorName, agentName: fresh.assignee,
+        channel: fresh.channel, conversationId: fresh.id,
+      });
+      const line = `[触发器 ${ruleName} ${stamp}]${noteText}`;
 const note = fresh.note? `${fresh.note}\n${line}`: line;
 await db.update(schema.conversations).set({ note: note.slice(-1000), updatedAt: new Date()})
 .where(eq(schema.conversations.id, fresh.id));
-return { ok: true, detail: `已记内部提醒：${a.text.slice(0, 60)}`};
+return { ok: true, detail: `已记内部提醒：${noteText.slice(0, 60)}`};
 }
 }
 }
@@ -8777,6 +10080,17 @@ const triggerRunningKeys = new Set<string>();
 
 async function runTriggerRules(ctx: Ctx, event: TriggerEvent, conv: ConvRow, tctx: TriggerContext = {},
 preloadedRules?: TriggerRuleRow[]): Promise<{ fired: boolean; didAutoReply: boolean; firedRules: string[]}> {
+/* v3.8.8：演示会话不进触发器唯一口径——此前等待超时懒扫描
+   不分演示/真实，载入演示数据后只要配了等待超时规则，工作台
+   一刷新列表，演示等待会话（种子时间 1 小时前）就真执行：
+   自动回复落进演示会话、打标签、写成功执行日志；规则带指派/
+   转组/建工单时还会把假客户派给真客服、建待接手转接（与
+   v3.6.2 演示不进质检、统计/客户汇总排除演示同口径，演示
+   只是给人看的样子，不产生自动化副作用）。执行入口统一拦截
+   全部事件，等待扫描查询同步排除演示行不占轮转页。 */
+if (conv.isDemo === 1) {
+  return { fired: false, didAutoReply: false, firedRules: [] };
+}
 /* v2.9.2 售卖：自动化触发器为专业版功能，此前只拦规则增改删，降档/试用到期后
    存量启用规则仍在访客消息/建会话/转人工/等待超时时照常执行（自动回复/指派/
    转组/建工单），等于标准版白用。现执行入口统一拦截，规则数据保留待升级恢复。 */
@@ -8869,6 +10183,7 @@ if (!hasWaitRule) return;
    轮转，每轮扫一页，扫完回绕，保证全部等待会话最终被检查。 */
 const waiting = await db.select().from(schema.conversations)
 .where(and(eq(schema.conversations.status, "waiting"),
+  ne(schema.conversations.isDemo, 1), /* v3.8.8 演示会话不进触发器，扫描不占轮转页 */
   sql`${schema.conversations.id} > ${waitScanCursor}`))
 .orderBy(asc(schema.conversations.id)).limit(200);
 waitScanCursor = waiting.length < 200 ? 0 : (waiting[waiting.length - 1]?.id ?? 0);
@@ -8953,7 +10268,7 @@ async function validateTriggerRuleInput(
    故索引文本先在 JS 层分词再喂 FTS5 unicode61：中文/假名/韩文按相邻
    双字（bigram）+ 单字切分，英文/数字按词。查询同样切分后 AND 匹配，
    再用原文子串校验过滤 bigram 散布造成的误报，排序用 bm25（标题加权）。
-   维护：迁移 0023 的触发器把消息/工单/知识库的增删改登记进 search_dirty
+   维护：迁移 0023/0045 的触发器把消息/工单/知识库/内部备注/工单备注的增删改登记进 search_dirty
    队列（任何写路径不漏），drainSearchIndexDb 分词写入 search_fts；
    搜索动作查询前先排空，运行器启动后后台排空历史回填并定期排空。 */
 type RawDb = {
@@ -8963,7 +10278,12 @@ type RawDb = {
 function rawDb(ctx: Ctx): RawDb {
   return ctx.db() as unknown as RawDb;
 }
-const SEARCH_KIND_CODE: Record<string, number> = { message: 0, ticket: 1, knowledge: 2 };
+/* v4.1.0：内部备注（note）与工单处理备注（ticketNote）进全文检索，
+   kind 编码扩到 5 类，rowid 编码随之由 ref_id*4 改为 ref_id*8
+   （迁移 0045 清旧索引并全量登记回填，旧编码行不残留）。 */
+const SEARCH_KIND_CODE: Record<string, number> = {
+  message: 0, ticket: 1, knowledge: 2, note: 3, ticketNote: 4,
+};
 const CJK_RUN_RE = /[぀-ヿ㐀-䶿一-鿿豈-﫿가-힯]+/g;
 function tokenizeForSearch(text: string): string {
   const tokens: string[] = [];
@@ -9000,7 +10320,7 @@ function parseSearchQuery(keyword: string): { ftsQuery: string; segments: string
 }
 /* 排空 search_dirty 队列：认领（DELETE ... RETURNING 原子取走）后按 kind
    批量回查原文、分词写入 search_fts；原文已删的只删索引行。FTS rowid
-   编码为 ref_id*4+kindCode，删除/替换走 rowid 直达，不全表扫描。
+   编码为 ref_id*8+kindCode（v4.1.0 起，迁移 0045 全量重索引），删除/替换走 rowid 直达，不全表扫描。
    返回本次处理条数；limit 满额说明可能还有积压，调用方可继续排。 */
 export function drainSearchIndexDb(
   db: RawDb, limit = 2000, newestFirst = false,
@@ -9026,7 +10346,7 @@ export function drainSearchIndexDb(
       for (let i = 0; i < ids.length; i += 500) {
         const chunk = ids.slice(i, i + 500);
         db.run(sql`DELETE FROM search_fts
-          WHERE rowid IN (${idList(chunk.map((id) => id * 4 + code))})`);
+          WHERE rowid IN (${idList(chunk.map((id) => id * 8 + code))})`);
       }
       const insertRows = (
         rows: { rowid: number; refId: number; convId: number | null; title: string; body: string }[],
@@ -9043,7 +10363,7 @@ export function drainSearchIndexDb(
         insertRows(db.all(sql`
           SELECT id, conversation_id, body, ocr_text FROM messages WHERE id IN (${idList(ids)})`)
           .map((r) => ({
-            rowid: Number(r.id) * 4 + code, refId: Number(r.id),
+            rowid: Number(r.id) * 8 + code, refId: Number(r.id),
             convId: Number(r.conversation_id), title: "",
             body: tokenizeForSearch(`${r.body} ${r.ocr_text ?? ""}`),
           })));
@@ -9052,7 +10372,7 @@ export function drainSearchIndexDb(
           SELECT id, conversation_id, title, description, contact, owner
           FROM tickets WHERE id IN (${idList(ids)})`)
           .map((r) => ({
-            rowid: Number(r.id) * 4 + code, refId: Number(r.id),
+            rowid: Number(r.id) * 8 + code, refId: Number(r.id),
             convId: r.conversation_id == null ? null : Number(r.conversation_id),
             title: tokenizeForSearch(String(r.title)),
             body: tokenizeForSearch(`${r.description} ${r.contact} ${r.owner}`),
@@ -9065,9 +10385,39 @@ export function drainSearchIndexDb(
         insertRows(db.all(sql`
           SELECT id, question, answer, category, aliases FROM knowledge WHERE id IN (${idList(ids)})`)
           .map((r) => ({
-            rowid: Number(r.id) * 4 + code, refId: Number(r.id), convId: null,
+            rowid: Number(r.id) * 8 + code, refId: Number(r.id), convId: null,
             title: tokenizeForSearch(String(r.question)),
             body: tokenizeForSearch(`${r.answer} ${r.category} ${parseAliases(String(r.aliases ?? "[]")).join(" ")}`),
+          })));
+      } else if (kind === "note") {
+        /* v4.1.0：内部备注进索引——此前客服在备注里记的订单号/
+           跟进要点全局搜索恒 0 条（实测复现），只能逐个会话翻
+           备注区。作者作标题（加权）、正文作 body；备注删除/
+           会话删除连带删备注时触发器登记，原文已删只删索引行。 */
+        insertRows(db.all(sql`
+          SELECT id, conversation_id, author, body FROM internal_notes
+          WHERE id IN (${idList(ids)})`)
+          .map((r) => ({
+            rowid: Number(r.id) * 8 + code, refId: Number(r.id),
+            convId: Number(r.conversation_id),
+            title: tokenizeForSearch(String(r.author)),
+            body: tokenizeForSearch(String(r.body)),
+          })));
+      } else if (kind === "ticketNote") {
+        /* v4.1.0：工单处理备注（ticket_events type=note）进索引
+           ——此前处理记录里记的批次/核查结论搜不到，工单本体
+           只索引标题/描述/联系方式/负责人。只认 note 事件，
+           认领/转交/状态事件不进索引防刷屏；工单删除连带删
+           事件后 join 无原文，只删索引行。 */
+        insertRows(db.all(sql`
+          SELECT e.id, e.operator, e.detail, t.conversation_id
+          FROM ticket_events e JOIN tickets t ON t.id = e.ticket_id
+          WHERE e.type = 'note' AND e.id IN (${idList(ids)})`)
+          .map((r) => ({
+            rowid: Number(r.id) * 8 + code, refId: Number(r.id),
+            convId: r.conversation_id == null ? null : Number(r.conversation_id),
+            title: tokenizeForSearch(String(r.operator)),
+            body: tokenizeForSearch(String(r.detail)),
           })));
       }
     }
@@ -9202,6 +10552,36 @@ function qaRuleProblem(
     ? "" : `指定的标签「${rule.tag}」不是单个标签`;
 }
 
+/* v4.0.9 投诉/要求人工强制转人工唯一口径：访客明确要求人工
+   或投诉/情绪激动时必须进人工队列，禁止只靠模型自觉 transfer
+   或知识库命中就停在 AI 接待——此前 isComplaint 只用于不抢答
+   引导流程、不记未匹配与交接原因文案，未配置大模型降级关键词
+   时投诉命中退款知识只回政策、会话停在 bot 无未读无交接，
+   英文/繁体/日文等说法更因只认中文词被当普通咨询。判定认
+   访客窗 8 种语言的明确说法（全角/零宽先 foldFullWidth），
+   投诉可先给知识答案再转，交接原因明示，不记未匹配问题。 */
+function visitorHandoffIntent(bodyText: string): {
+  wantHuman: boolean; isComplaint: boolean;
+} {
+  const text = foldFullWidth(bodyText);
+  const lower = text.toLowerCase();
+  const wantHuman = /转人工|轉人工|人工客服|真人客服|找客服|真人/.test(text)
+    || /\b(human agent|real human|live agent|live person|talk to a human|speak to a human|talk to someone real)\b/.test(lower)
+    || /担当者につないで|担当者と話したい|オペレーターにつないで|人間の対応/.test(text)
+    || /상담원 연결|상담원과 상담|담당자 연결|사람과 상담/.test(text)
+    || /\b(agente humano|persona real|hablar con una persona)\b/.test(lower)
+    || /\b(agent humain|vraie personne|parler à quelqu'un)\b/.test(lower)
+    || /\b(menschlicher mitarbeiter|echte person|mit einem menschen sprechen)\b/.test(lower);
+  const isComplaint = /投诉|投訴|举报|檢舉|差评|差評|维权|維權|生气|生氣|愤怒|憤怒|太差|垃圾|骗人|騙人|欺骗|欺騙/.test(text)
+    || /\b(complaint|complain|complaining)\b/.test(lower)
+    || /苦情|クレーム/.test(text)
+    || /불만|민원/.test(text)
+    || /\b(queja|reclamación|reclamacion)\b/.test(lower)
+    || /\b(plainte|réclamation|reclamation)\b/.test(lower)
+    || /\b(beschwerde|reklamation)\b/.test(lower);
+  return { wantHuman, isComplaint };
+}
+
 /* v3.5.2 访客首条消息唯一口径：visitorSend 与 visitorStart
    带卡片/说明开场共用同一处理核心。此前开场卡片只落一条
    消息：AI 接待中带「这款有货吗/转人工」说明不跑 AI、不转
@@ -9244,7 +10624,8 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
   // 访客消息命中敏感词：记到消息上（客服侧标红提醒）并写日志；提醒不打断访客
   if (visitorHits.length) {
     await db.update(schema.messages)
-      .set({ sensitiveHits: visitorHits.map((w) => w.word).join("、") })
+      .set({ sensitiveHits: visitorHits.map((w) => w.word).join("、"),
+        updatedAt: new Date() })
       .where(eq(schema.messages.id, visitorMsgId));
     await logSensitiveHits(ctx, conv.id, visitorMsgId, "visitor", visitorHits,
       visitorMasked ? "masked" : "flagged");
@@ -9271,6 +10652,7 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
     const { ticketId, created } = await offHoursTicket(ctx, conv, queryText, whSettings);
     await db.update(schema.conversations).set({
       status: "waiting", snoozedUntil: null, handledAt: null,
+      ...(conv.status === "closed" ? REOPEN_CLEAR_RATING : {}),
       unread: sql`${schema.conversations.unread} + 1`, updatedAt: new Date(),
       ...(conv.handoffQuestion ? {} : {
         handoffQuestion: queryText.slice(0, 2000),
@@ -9291,7 +10673,7 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
     await cancelPendingTransfers(ctx, conv,
       "会话已结束，转接自动取消（访客留言重新开启）");
     const handoff = await buildHandoff(ctx, conv.id, queryText, "访客在已结束对话中继续留言，重新转人工");
-    await db.update(schema.conversations).set({ status: "waiting", snoozedUntil: null, unread: sql`${schema.conversations.unread} + 1`, handledAt: null, updatedAt: new Date(), ...handoff })
+    await db.update(schema.conversations).set({ status: "waiting", snoozedUntil: null, unread: sql`${schema.conversations.unread} + 1`, handledAt: null, updatedAt: new Date(), ...handoff, ...REOPEN_CLEAR_RATING })
       .where(eq(schema.conversations.id, conv.id));
     await addMessage(ctx, conv.id, "system", "对话已重新开启，等待客服接入");
     // 触发器：收到访客消息事件（已重新开启的会话上跑）
@@ -9356,14 +10738,18 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
   // AI 接待
   const s = await loadSettings(ctx);
   const channelAiMode = effectiveAiMode(s, conv.channel);
-  const wantHuman = channelAiMode === "off" || /转人工|人工客服|找客服|真人/.test(foldFullWidth(bodyText));
+  const intent = visitorHandoffIntent(bodyText);
+  const wantHuman = channelAiMode === "off" || intent.wantHuman;
+  const isComplaint = intent.isComplaint;
   const kb = await db.select().from(schema.knowledge).where(eq(schema.knowledge.enabled, 1)) /* v2.9.1 去 500 截断：条目超 500 后靠后的启用条目 AI 永远检索不到 */;
   let reply = "";
   // AI 依据来源：命中知识条目且实际作答时写「知识库：{条目标题}」，否则留空不编造
   let sourceRef = "";
-  let transfer = wantHuman;
-  let handoffReason = channelAiMode === "off" ? "AI 已关闭，转人工" : "访客要求转人工";
-  const isComplaint = /投诉|举报|差评|维权|生气|愤怒|太差|垃圾|骗人|欺骗/.test(foldFullWidth(bodyText));
+  /* v4.0.9：投诉强制转人工——知识答案照常先给（下方检索不
+     因投诉跳过），但结果必须进人工队列，不停在 AI 接待。 */
+  let transfer = wantHuman || isComplaint;
+  let handoffReason = channelAiMode === "off" ? "AI 已关闭，转人工"
+    : isComplaint && !intent.wantHuman ? "访客投诉或情绪激动" : "访客要求转人工";
   // v2.7.12 知识闭环：AI 未命中/低置信问题记入未匹配工作流；
   // 访客主动转人工、投诉、触发器已自动回复的不记（不是知识缺口）
   let unmatchedReason: "no_match" | "low_confidence" | "kb_empty" | null = null;
@@ -9488,7 +10874,8 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
         { schema: z.object({ reply: z.string().max(800), transfer: z.boolean() }) },
       );
       reply = result.reply;
-      transfer = result.transfer || Boolean(toolFailureReason);
+      /* v4.0.9：投诉不靠模型自觉，模型回 transfer=false 也强制转人工。 */
+      transfer = result.transfer || Boolean(toolFailureReason) || isComplaint;
       if (transfer) {
         handoffReason = toolFailureReason
           || (isComplaint ? "访客投诉或情绪激动" : "AI 答不上来（知识库无相关内容）");
@@ -9499,8 +10886,9 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
         // 已作答但依据弱：记低置信供管理员补 FAQ/问法，不打扰访客
         unmatchedReason = relevant.length === 0 ? "no_match" : "low_confidence";
       }
-      if (!transfer) {
-        // 来源只写实际检索命中的最相关条目；无相关条目时不编造来源
+      if (!transfer || isComplaint) {
+        // 来源只写实际检索命中的最相关条目；无相关条目时不编造来源。
+        // 投诉先给知识答案再转人工，答案实际发出，命中照常计数。
         const hit = relevant[0];
         if (hit) {
           sourceRef = `知识库：${hit.question}`;
@@ -9919,16 +11307,32 @@ export const Actions = {
   }),
 
   logout: defineAction({
-    description: "退出登录：会话真实失效，坐席下线腾出位置",
+    description: "退出登录：本会话真实失效；同一账号在其他设备仍有未过期会话时保留坐席在线/忙碌状态不误下线（v3.8.4），最后一个会话退出才坐席下线腾出位置",
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       const account = await optionalAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
       if (args.sessionToken) {
-        const db = ctx.db<typeof schema>();
         await db.delete(schema.sessions).where(eq(schema.sessions.id, await sha256Hex(args.sessionToken)));
       }
-      if (account) await setSeatPresence(ctx, account.agentName, "offline", "logout");
+      if (account) {
+        /* v3.8.4 多设备退出不误下线：此前任一设备退出就无条件
+           把坐席置离线——同一账号另一设备仍登录接待中却被
+           判离线（忙碌状态丢失、自动分配不再派单、上下线记录
+           误记退出），且坐席位被腾出、他人可占位后两边同时
+           接待绕过坐席上限。现删本会话后查同账号未过期会话，
+           仍有则保留原坐席状态，最后一个退出才离线腾位；
+           已过期残留会话不算仍在登录。 */
+        const remaining = await db.select({ id: schema.sessions.id })
+          .from(schema.sessions)
+          .where(and(eq(schema.sessions.accountId, account.id),
+            gt(schema.sessions.expiresAt, new Date())))
+          .limit(1);
+        if (!remaining.length) {
+          await setSeatPresence(ctx, account.agentName, "offline", "logout");
+        }
+      }
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -10078,7 +11482,7 @@ export const Actions = {
   }),
 
   updateAccount: defineAction({
-    description: "管理员修改成员姓名/角色/手机号/邮箱；改名按身份归一（大小写/全角异写法同认）同步 agentName、会话接待人、工单负责人、坐席与技能组成员、宏/触发器指派客服、系统通知已读、抽检指定客服、内部备注作者、待回应邀请与未结聊天转账/红包收发人等当前归属（历史事件保留原名，v3.5.5）；至少保留一个启用的管理员",
+    description: "管理员修改成员姓名/角色/手机号/邮箱；改名按身份归一（大小写/全角异写法同认）同步 agentName、会话接待人、工单负责人、坐席与技能组成员、宏/触发器指派客服、系统通知已读、抽检指定客服、内部备注作者、待回应邀请与未结聊天转账/红包收发人等当前归属（历史事件保留原名，v3.5.5）；至少保留一个启用的管理员（已停用管理员可直接降为普通客服，不减少启用管理员数，v4.0.4）",
     request: z.object({
       sessionToken: sessionTokenField,
       id: z.number().int().positive(),
@@ -10111,7 +11515,12 @@ export const Actions = {
           throw new Error("该手机号/邮箱已被其他账号使用");
         }
       }
-      if (target.role === "admin" && args.role !== "admin"
+      /* v4.0.4：保底只认目标本身启用——已停用管理员降为普通
+         客服不减少启用管理员数，此前按启用总数 <=1 一律拦，
+         唯一启用管理员在场时已停用的副管理员永远降不了级
+         （实测复现），只能先启用再降级、中间窗口对方能登录。
+         唯一启用管理员本人降级仍拦。 */
+      if (target.role === "admin" && target.enabled === 1 && args.role !== "admin"
         && (await db.select({ id: schema.accounts.id }).from(schema.accounts)
           .where(and(eq(schema.accounts.role, "admin"),
             eq(schema.accounts.enabled, 1)))).length <= 1) {
@@ -10213,7 +11622,7 @@ export const Actions = {
   }),
 
   setAccountEnabled: defineAction({
-    description: "管理员停用/启用成员：停用后立即登不进去且现有会话失效，当前工作同步释放回公共队列（未结束会话接待人清空回等待、待接手转接解除指定客服与发起人、未完工单负责人清空可重新认领、待回应邀请过期、待领取聊天转账/红包收款人转公共队列，v3.8.1）；坐席/技能组/个人话术等身份与配置保留，重新启用可继续工作、已释放归属不自动恢复；至少保留一个启用的管理员",
+    description: "管理员停用/启用成员：停用后立即登不进去且现有会话失效，当前工作同步释放回公共队列（未结束会话接待人清空回等待、待接手转接解除指定客服与发起人、未完工单负责人清空可重新认领、待回应邀请过期、待领取聊天转账/红包收款人转公共队列，v3.8.1）；坐席/技能组/个人话术等身份与配置保留，重新启用可继续工作、已释放归属不自动恢复；至少保留一个启用的管理员（已停用管理员重复停用幂等自愈存量归属，v4.0.4）",
     request: z.object({
       sessionToken: sessionTokenField,
       id: z.number().int().positive(),
@@ -10228,7 +11637,12 @@ export const Actions = {
       if (!target) throw new Error("成员不存在");
       if (!args.enabled) {
         if (target.id === me.id) throw new Error("不能停用自己的账号");
-        if (target.role === "admin"
+        /* v4.0.4：同上，已停用管理员重复停用不减少启用管理
+           员数，必须放行幂等重跑连带释放自愈存量卡死归属
+           （v3.8.1 既定口径）——此前唯一启用管理员在场时
+           重复停用被保底误拦，存量会话接待人卡在停用管理
+           员名下释放不了（实测复现）。 */
+        if (target.role === "admin" && target.enabled === 1
           && (await db.select({ id: schema.accounts.id }).from(schema.accounts)
             .where(and(eq(schema.accounts.role, "admin"),
               eq(schema.accounts.enabled, 1)))).length <= 1) {
@@ -10389,6 +11803,10 @@ export const Actions = {
         keyIn(schema.phrases.owner)));
       await db.delete(schema.agentNotifications)
         .where(keyIn(schema.agentNotifications.agentName));
+      /* v4.2.0：移除成员连带删其关注行，不留幽灵关注
+         继续收访客消息通知。 */
+      await db.delete(schema.conversationFollowers)
+        .where(keyIn(schema.conversationFollowers.agentName));
       await db.delete(schema.systemNoticeReads)
         .where(keyIn(schema.systemNoticeReads.agentName));
       await db.delete(schema.agentActivity)
@@ -10498,7 +11916,7 @@ export const Actions = {
   /* 嵌入访客窗公开配置：只下发展示字段（品牌/欢迎语/主题色/快捷按钮/
      渠道开关/悬浮样式），不含任何密钥与内部设置，访客 iframe 未登录可读。 */
   getVisitorConfig: defineAction({
-    description: "嵌入访客窗公开配置（品牌、按访客语言的欢迎语/离线提示、AI 名字、主题色、快捷按钮、渠道开关与渠道级窗口配置、悬浮按钮样式、翻译开关状态），无密钥、未登录可读；locale 传访客语言时 welcome/offlineMessage 按该语言下发，channel 传渠道时窗口标题/主题色/欢迎语/离线提示按该渠道独立配置下发，未配回退全局",
+    description: "嵌入访客窗公开配置（品牌、按访客语言的欢迎语/离线提示、AI 名字、主题色、快捷按钮、渠道开关与渠道级窗口配置、悬浮按钮样式、翻译开关状态），无密钥、未登录可读；渠道分配技能组/AI 接待模式与嵌入域名白名单为内部路由/安全配置，不下发公开配置（v4.0.7，分配组归一 inherit/空、白名单回空数组，服务端判定不受影响）；locale 传访客语言时 welcome/offlineMessage 按该语言下发，channel 传渠道时窗口标题/主题色/欢迎语/离线提示按该渠道独立配置下发，未配回退全局",
     request: z.object({
       locale: z.string().max(20).default(""),
       channel: z.string().max(20).default(""),
@@ -10533,9 +11951,19 @@ export const Actions = {
         widgetColor: channelCfg?.widgetColor || s.widgetColor,
         quickButtons: s.quickButtons,
         /* v3.3.1：渠道分配技能组是内部路由信息，公开配置不
-           下发（访客端只用名称/开关/窗口文案）。 */
-        channels: s.channels.map((c) => ({ ...c, assignGroup: "" })),
-        channelId: s.channelId, embed: s.embed,
+           下发（访客端只用名称/开关/窗口文案）。
+           v4.0.7：同口径补齐渠道 AI 接待模式与嵌入域名白名单
+           ——此前未登录直调 getVisitorConfig 即可读到每渠道
+           aiMode（always/offline/off）与 allowedOrigins 全表
+           （哪些站点被允许嵌入），访客端只用渠道名称/开关/
+           窗口文案与悬浮样式，两项一律归一不下发；服务端
+           effectiveAiMode 与 frame-ancestors 判定仍读原设置，
+           不受公开下发归一影响。 */
+        channels: s.channels.map((c) => ({
+          ...c, assignGroup: "", aiMode: "inherit" as const,
+        })),
+        channelId: s.channelId,
+        embed: { ...s.embed, allowedOrigins: [] },
       };
     },
   }),
@@ -10547,7 +11975,7 @@ export const Actions = {
      AI HTTP 工具：https、公网解析、不跟随重定向、13 秒超时、
      响应限 64KB），失败回 failed 不编造译文。 */
   translateMessage: defineAction({
-    description: "翻译本会话一条文本消息到目标语言：翻译开关未开回 disabled、开启未配 Webhook 回 not_configured（译文为空、显示原文），配置后经管理员自备公网 https Webhook 真实翻译，失败回 failed 不编造",
+    description: "翻译本会话一条文本消息到目标语言：翻译开关未开回 disabled、开启未配 Webhook 回 not_configured（译文为空、显示原文），配置后经管理员自备公网 https Webhook 真实翻译，失败回 failed 不编造；未送达消息不可翻译（v4.0.3）；访客模式翻译按低频敏感动作限流（默认 30 次/分钟/IP，与建会话同桶，客服翻译不受影响，v4.0.5）",
     request: z.object({
       sessionToken: sessionTokenField, visitorToken: visitorTokenField,
       conversationId: z.number().int().positive(),
@@ -10569,7 +11997,8 @@ export const Actions = {
       const msg = (await db.select().from(schema.messages)
         .where(and(eq(schema.messages.id, args.messageId),
           eq(schema.messages.conversationId, args.conversationId))))[0];
-      if (!msg || msg.kind !== "text" || !msg.body.trim() || msg.recalledAt) {
+      if (!msg || msg.kind !== "text" || !msg.body.trim() || msg.recalledAt
+        || msg.deliveryStatus === "failed") {
         throw new Error("这条消息不可翻译");
       }
       const s = await loadSettings(ctx);
@@ -10717,6 +12146,8 @@ export const Actions = {
         sensitiveMode: z.enum(["confirm", "mask"]).optional(),
         conversationRetentionDays: z.number().int().min(0).max(3650).optional(),
         attachmentRetentionDays: z.number().int().min(0).max(3650).optional(),
+        // v4.2.1 闲置自动结束：旧客户端不带时保留原值
+        idleAutoCloseMinutes: z.number().int().min(0).max(10080).optional(),
         // v2.8.0 多语言/翻译：旧客户端不带时保留原值，不被默认清空
         welcomeByLocale: z.partialRecord(visitorLocaleEnum, z.string().trim().max(300)).optional(),
         offlineByLocale: z.partialRecord(visitorLocaleEnum, z.string().trim().max(300)).optional(),
@@ -10777,6 +12208,10 @@ export const Actions = {
           ...args.settings.workHours,
           offHoursMessageByLocale: cleanLocalizedText(
             args.settings.workHours.offHoursMessageByLocale ?? prev.workHours.offHoursMessageByLocale),
+          // v4.2.3：旧客户端不带节假日例外时保留原值，不被清空
+          exceptions: [...(args.settings.workHours.exceptions
+            ?? prev.workHours.exceptions ?? [])]
+            .sort((a, b) => a.date.localeCompare(b.date)),
         } : prev.workHours,
         // embed 整体缺失保留原样式；带了但缺主动邀请字段（旧客户端）
         // 时只补那两个字段的原值，其余按提交值
@@ -10790,6 +12225,7 @@ export const Actions = {
         sensitiveMode: args.settings.sensitiveMode ?? prev.sensitiveMode,
         conversationRetentionDays: args.settings.conversationRetentionDays ?? prev.conversationRetentionDays,
         attachmentRetentionDays: args.settings.attachmentRetentionDays ?? prev.attachmentRetentionDays,
+        idleAutoCloseMinutes: args.settings.idleAutoCloseMinutes ?? prev.idleAutoCloseMinutes,
         hasWechatSecret: false,
         wechatAppSecret: args.settings.wechatAppSecret || prev.wechatAppSecret || "",
         hasQqAppKey: false,
@@ -11004,6 +12440,16 @@ export const Actions = {
       // 工作日去重校验：7 天各出现一次（zod 只保证条数）
       if (new Set(merged.workHours.days.map((d) => d.weekday)).size !== 7) {
         throw new Error("工作时间需包含周一到周日共 7 天的配置");
+      }
+      // 节假日例外同日只能一条：停业与调休同日自相矛盾，拒绝并指明日期
+      {
+        const seen = new Set<string>();
+        for (const e of merged.workHours.exceptions ?? []) {
+          if (seen.has(e.date)) {
+            throw new Error(`节假日例外 ${e.date} 重复：同一天只能设置一条停业或调休，请删除重复项后再保存`);
+          }
+          seen.add(e.date);
+        }
       }
       merged.agents = merged.agents.map((a) => ({ ...a, online: a.enabled && a.presence !== "offline" }));
       /* v3.4.3 渠道分配组引用完整：此前 assignGroup 自由文本原样
@@ -11550,7 +12996,7 @@ export const Actions = {
   }),
 
   checkUpdate: defineAction({
-    description: "检查更新（管理员）：未配置更新服务时明确提示；已配置时向更新服务查询新版（含强制标记与更新包校验信息）",
+    description: "检查更新（管理员）：维护期内或试用中才可检查（与立即更新、定时检查同口径 licenceAllowsOnlineUpdate，v3.8.5），维护/试用到期明示在线更新已停止；未配置更新服务时明确提示；已配置时向更新服务查询新版（含强制标记与更新包校验信息）",
     privileged: [updateContracts.updateHostInfo],
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
@@ -11567,7 +13013,7 @@ export const Actions = {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       try {
         const s = await loadSettings(ctx);
-        if (!s.licence.maintenanceActive && s.licence.status !== "trial") {
+        if (!licenceAllowsOnlineUpdate(s.licence)) {
           return {
             status: "error" as const, currentVersion: CURRENT_VERSION,
             latestVersion: CURRENT_VERSION, notes: [], forced: false,
@@ -11623,7 +13069,7 @@ export const Actions = {
   }),
 
   applyUpdate: defineAction({
-    description: "立即更新（管理员）：重新检查防撤回，下载更新包并验 SHA-256 与 Ed25519 签名，部署版备份后替换文件并重启，托管环境如实说明无法自动安装",
+    description: "立即更新（管理员）：维护期内或试用中才可更新（与检查更新、定时检查同口径，v3.8.5）；重新检查防撤回，下载更新包并验 SHA-256 与 Ed25519 签名，部署版备份后替换文件并重启，托管环境如实说明无法自动安装",
     privileged: [updateContracts.updateHostInfo, updateContracts.updateInstallPackage],
     request: z.object({
       sessionToken: sessionTokenField, version: z.string().max(30).default("") }),
@@ -11632,7 +13078,7 @@ export const Actions = {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       try {
         const s = await loadSettings(ctx);
-        if (!s.licence.maintenanceActive && s.licence.status !== "trial") {
+        if (!licenceAllowsOnlineUpdate(s.licence)) {
           return { ok: false, message: "维护期已到期，在线更新已停止（系统继续可用），续费后恢复更新" };
         }
         const config = await hostUpdateConfig(ctx, s);
@@ -11725,7 +13171,7 @@ export const Actions = {
   }),
 
   listConversations: defineAction({
-    description: "列出对话（含最后一条消息预览、分配详情、待回复与等待时长），默认按最近更新倒序、sort=waiting_longest 按等待最久在前，awaitingOnly 只看待回复；bucket 可筛 mine 我负责的/waiting 等待中/all 全部/snoozed 已暂停/closed 已关闭，tag 按标签筛选；已暂停到期的会话读取时自动回流等待中。v1.8.0 增量同步：传 sinceUpdatedAt（上次响应的 sync.serverTime）只返回此后变更的对话与移出当前筛选的 removedIds，客户端本地合并；不传或传 0 为全量（旧客户端行为不变）",
+    description: "列出对话（含最后一条消息预览、分配详情、待回复与等待时长、客户会员等级 memberLevel 随行下发普通客服同见 v3.8.6），默认按最近更新倒序、sort=waiting_longest 按等待最久在前，awaitingOnly 只看待回复；bucket 可筛 mine 我负责的/waiting 等待中/all 全部/snoozed 已暂停/closed 已关闭，tag 按标签筛选；已暂停到期的会话读取时自动回流等待中。v1.8.0 增量同步：传 sinceUpdatedAt（上次响应的 sync.serverTime）只返回此后变更的对话与移出当前筛选的 removedIds，客户端本地合并；不传或传 0 为全量（旧客户端行为不变）；followedOnly 只看我关注的会话（v4.2.0，行下发 followers/followingByMe、counts.followed 精确计数）",
     request: z.object({
       sessionToken: sessionTokenField,
       bucket: z.enum(["mine", "waiting", "all", "snoozed", "closed"]).default("all"),
@@ -11734,6 +13180,10 @@ export const Actions = {
       // 增量客户端可关掉 searchText（本地保留旧值拼接），省下每行最多 4000 字
       includeSearchText: z.boolean().default(true),
       starredOnly: z.boolean().default(false),
+      /* v4.2.0：只看我关注的会话（个人跟进标记，非接待
+         人也可关注）；下推 SQL EXISTS，增量 matches 同
+         口径。不带参旧口径兼容。 */
+      followedOnly: z.boolean().default(false),
       // 待回复筛选（v2.7.13）：最后一封非系统消息是访客发的等待中/
       // 接待中会话；sort=waiting_longest 按等待时长从长到短（置顶仍
       // 在前），默认 recent 按最近更新。旧客户端不传行为不变。
@@ -11769,11 +13219,13 @@ export const Actions = {
           active: z.number(), snoozed: z.number(), closed: z.number() })
           .default({ bot: 0, waiting: 0, active: 0, snoozed: 0, closed: 0 }),
         demoTotal: z.number().default(0),
+        /* v4.2.0：我关注的非演示会话精确计数（筛选角标） */
+        followed: z.number().default(0),
         tags: z.record(z.string(), z.number()).default({}),
       }).default({ waiting: 0, unread: 0, activeLoads: {},
         buckets: { mine: 0, waiting: 0, all: 0, snoozed: 0, closed: 0 },
         awaiting: 0, statuses: { bot: 0, waiting: 0, active: 0, snoozed: 0, closed: 0 },
-        demoTotal: 0, tags: {} }),
+        demoTotal: 0, followed: 0, tags: {} }),
     }),
     async handler(ctx, args) {
       const authUser = await requireAuth(ctx, args.sessionToken);
@@ -11782,6 +13234,8 @@ export const Actions = {
       await checkWaitTimeouts(ctx);
       // 占用过期懒释放：离线/超时无操作的接待人先释放，会话回等待队列再列出
       await releaseStaleOccupancy(ctx);
+      // v4.2.1 闲置自动结束懒扫描（设置开启时；已回复且超阈值无新消息）
+      await autoCloseIdleConversations(ctx);
       const db = ctx.db<typeof schema>();
       const incremental = args.sinceUpdatedAt > 0;
       // serverTime 在查询前取：查询期间发生的变更 updatedAt >= serverTime，
@@ -11801,11 +13255,16 @@ export const Actions = {
         fullConds.push(eq(cv.status, args.bucket));
       }
       if (args.starredOnly) fullConds.push(eq(cv.starred, 1));
+      if (args.followedOnly) fullConds.push(sql`EXISTS (
+        SELECT 1 FROM conversation_followers
+        WHERE conversation_id = ${cv.id}
+          AND agent_name = ${authUser.agentName})`);
       /* v2.7.13 待回复下推 SQL（与 awaitingInfoMap 同口径）：状态
          等待中/接待中且最后一封非系统未撤回消息是访客发的。 */
       const awaitingCond = sql`${cv.status} IN ('waiting', 'active')
         AND (SELECT sender FROM messages WHERE conversation_id = ${cv.id}
           AND sender <> 'system' AND recalled_at IS NULL
+          AND delivery_status <> 'failed'
           ORDER BY id DESC LIMIT 1) = 'visitor'`;
       if (args.awaitingOnly) fullConds.push(awaitingCond);
       /* 等待起点表达式（与 awaitingInfoMap 同口径）：首封未回复访客
@@ -11817,18 +13276,18 @@ export const Actions = {
             AND sender = 'visitor' AND recalled_at IS NULL
             AND id > COALESCE((SELECT MAX(id) FROM messages
               WHERE conversation_id = ${cv.id} AND sender IN ('agent', 'ai')
-              AND recalled_at IS NULL), 0))`} IS NULL
+              AND recalled_at IS NULL AND delivery_status <> 'failed'), 0))`} IS NULL
             OR ${cv.handoffAt} < ${sql`(SELECT MIN(created_at) FROM messages WHERE conversation_id = ${cv.id}
               AND sender = 'visitor' AND recalled_at IS NULL
               AND id > COALESCE((SELECT MAX(id) FROM messages
                 WHERE conversation_id = ${cv.id} AND sender IN ('agent', 'ai')
-                AND recalled_at IS NULL), 0))`})
+                AND recalled_at IS NULL AND delivery_status <> 'failed'), 0))`})
         THEN ${cv.handoffAt}
         ELSE ${sql`(SELECT MIN(created_at) FROM messages WHERE conversation_id = ${cv.id}
           AND sender = 'visitor' AND recalled_at IS NULL
           AND id > COALESCE((SELECT MAX(id) FROM messages
             WHERE conversation_id = ${cv.id} AND sender IN ('agent', 'ai')
-            AND recalled_at IS NULL), 0))`}
+            AND recalled_at IS NULL AND delivery_status <> 'failed'), 0))`}
         END`;
       if (args.tag) {
         fullConds.push(sql`instr(',' || lower(replace(replace(replace(replace(replace(${foldWidthSql(sql`${cv.tags}`)}, '，', ','), '、', ','), ' ', ''), char(9), ','), char(10), ',')) || ',', ${`,${identityKey(args.tag).replace(/\s+/g, "")},`}) > 0`);
@@ -11892,6 +13351,16 @@ export const Actions = {
               AND instr(lower(body), ${searchNeedle}) > 0`)
             .map((r) => Number(r.id)))
         : null;
+      /* v4.2.0：增量模式 followedOnly 判定集合一次查出
+         （关注切换会 touch 会话 updatedAt，变更行必进
+         增量，removedIds 口径与全量一致）。 */
+      const changedFollowed = incremental && args.followedOnly && changed.length
+        ? new Set(rawDb(ctx).all(sql`
+            SELECT conversation_id AS id FROM conversation_followers
+            WHERE agent_name = ${authUser.agentName}
+              AND conversation_id IN (${sql.join(changed.map((r) => sql`${r.id}`), sql`, `)})`)
+            .map((r) => Number(r.id)))
+        : null;
       const matches = (r: ConvRow) => {
         if (args.awaitingOnly && changedAwaiting
           && !changedAwaiting.get(r.id)?.awaitingReply) return false;
@@ -11901,6 +13370,7 @@ export const Actions = {
         if (args.bucket === "closed" && r.status !== "closed") return false;
         if (args.tag && !r.tags.split(/[,，、\s]+/).map((x) => identityKey(x)).includes(identityKey(args.tag))) return false;
         if (args.starredOnly && r.starred !== 1) return false;
+        if (args.followedOnly && incremental && !changedFollowed?.has(r.id)) return false;
         if (!args.includeDemo && r.isDemo === 1) return false;
         if (args.channel !== "all" && !(args.channel === "微信"
           ? ["微信", "公众号", "小程序"].includes(r.channel)
@@ -11972,6 +13442,7 @@ export const Actions = {
       const activity = await agentActivityMap(ctx);
       const awaitingMap = await awaitingInfoMap(ctx, rows);
       const keyFieldsMap = await keyFieldsByConversation(ctx, rows);
+      const followMap = await followersByConversation(ctx, rowIds, authUser.agentName);
       const sortedRows = [...rows].sort((a, b) => {
         if (b.pinned !== a.pinned) return b.pinned - a.pinned;
         if (args.sort === "waiting_longest") {
@@ -12039,7 +13510,7 @@ export const Actions = {
         }
       }
       return {
-        conversations: sortedRows.map((r) => convToOut(r, last.get(r.id) ?? "", [s.welcome, s.offlineMessage, ...Object.values(s.welcomeByLocale), ...Object.values(s.offlineByLocale)], args.includeSearchText ? (searchParts.get(r.id) ?? []).join(" ") : "", lastSource.get(r.id) ?? "", occupancyOf(r, s, activity), awaitingMap.get(r.id), keyFieldsMap.get(customerKeyOf(r)) ?? EMPTY_KEY_FIELDS)),
+        conversations: sortedRows.map((r) => convToOut(r, last.get(r.id) ?? "", [s.welcome, s.offlineMessage, ...Object.values(s.welcomeByLocale), ...Object.values(s.offlineByLocale)], args.includeSearchText ? (searchParts.get(r.id) ?? []).join(" ") : "", lastSource.get(r.id) ?? "", occupancyOf(r, s, activity), awaitingMap.get(r.id), keyFieldsMap.get(customerKeyOf(r)) ?? EMPTY_KEY_FIELDS, 0, memberLevelOf(s.memberLevels, r.visitorName), null, { visitor: false, agent: "" }, followMap.get(r.id) ?? { followers: [], followingByMe: false })),
         removedIds,
         sync: { serverTime, full: !incremental, truncated: incremental ? truncated : filteredTotal > 200 },
         total: filteredTotal, limit: 200,
@@ -12063,6 +13534,11 @@ export const Actions = {
             closed: Number(countRow?.closed ?? 0),
           },
           demoTotal,
+          followed: Number(rawDb(ctx).all(sql`
+            SELECT COUNT(*) AS c FROM conversation_followers f
+            JOIN conversations c ON c.id = f.conversation_id
+            WHERE f.agent_name = ${authUser.agentName}
+              AND c.is_demo = 0`)[0]?.c ?? 0),
           tags: tagCounts,
         },
       };
@@ -12070,7 +13546,7 @@ export const Actions = {
   }),
 
   getConversation: defineAction({
-    description: "读取单个对话及其全部消息；latestTransfer 为最近一条待接手转接的交接卡片（原因/摘要/待办/转出方/目标组或人/客户标签），无待接手转接时为 null；events 为会话占用/抢接事件时间线（接入/抢接/释放），按时间倒序。v1.8.0 增量同步：传 sinceMessageId/sinceEventId 只返回更新的消息/事件（响应 sync 给出最新游标），不传为全量（旧客户端不变）；访客可凭 visitorToken（与对话绑定的通话令牌）读自己的对话，此时不下发内部字段/事件/交接卡片",
+    description: "读取单个对话及其全部消息；latestTransfer 为最近一条待接手转接的交接卡片（原因/摘要/待办/转出方/目标组或人/客户标签），无待接手转接时为 null；events 为会话占用/抢接事件时间线（接入/抢接/释放），按时间倒序。v1.8.0 增量同步：传 sinceMessageId/sinceEventId 只返回更新的消息/事件（响应 sync 给出最新游标），不传为全量（旧客户端不变）；v3.9.6 增量另带近 2 分钟内变更的旧消息（撤回/引用快照清空/重发成功/OCR 落库/附件清理，认 messages.updated_at），客户端按 id 覆盖，撤回内容不再残留到 30 秒全量校准；访客可凭 visitorToken（与对话绑定的通话令牌）读自己的对话，此时不下发内部字段（标签/备注/交接与 AI 摘要/优先级/指定技能组/客服未读数/暂停与接待时刻/预览来源引用/置顶星标/重点字段/会员等级，v4.0.7 补齐此前漏清的优先级、技能组、未读、暂停/接待时刻与 lastMessageSourceRef）/事件/交接卡片，也不下发未送达消息正文与失败原因（v4.0.3，重发成功后增量可见）；访客只保留状态/接待客服/本人满意度与消息本身；v4.1.2 等待中会话另下发 queueAhead（前面还有几位访客在等待接入，非演示 waiting 按等待起点与工作台等待最久同口径计数，非等待/演示为 null，只报人数不估时长，访客/客服模式同见）；v4.1.3 另下发正在输入感知 typingVisitor/typingAgent（临时状态只存内存 6 秒过期、不带草稿内容，客服只认当前接待人、演示/已结束不报，访客模式 typingVisitor 恒 false 只看客服在输入）；逐条消息另下发 aiFeedback/aiFeedbackEligible（v4.1.7，知识库/引导流程 AI 回答可点有帮助/没解决，访客/客服同见反馈结果）；会话另下发双向已读回执水位 agentReadMessageId/visitorReadMessageId（v4.1.9，访客/客服同见，只报消息 id）；客服模式另下发关注者 followers 与本人 followingByMe（v4.2.0，访客模式不下发协作者名单）；详情另下发关联工单进度 linkedTickets 最近 5 张（v4.2.2，只号/状态/更新时刻，演示不下发、访客模式排除低分评价内部跟进工单，列表行恒空）",
     request: z.object({
       sessionToken: sessionTokenField, id: z.number().int().positive(),
       visitorToken: visitorTokenField,
@@ -12092,12 +13568,18 @@ export const Actions = {
       // 鉴权：带会话令牌走客服登录校验（含强制改密拦截，报错口径不变）；
       // 无会话时访客凭与对话绑定的令牌读自己的对话
       const visitorMode = !args.sessionToken;
+      let authUser: AccountRow | null = null;
       if (visitorMode) await requireVisitorToken(ctx, args.id, args.visitorToken);
-      else await requireAuth(ctx, args.sessionToken);
+      else authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.conversations).where(eq(schema.conversations.id, args.id));
       let row = rows[0];
       if (!row) return { conversation: null, messages: [], latestTransfer: null, events: [], sync: { lastMessageId: 0, lastEventId: 0, full: args.sinceMessageId === 0, messagesTotal: 0, messagesTruncated: false, eventsTotal: 0, eventsTruncated: false } };
+      // v4.2.1 打开会话先查本会话闲置自动结束（访客窗轮询
+      // 详情也能看到自动结束，不必等客服列表扫描）
+      if (await autoCloseIdleConversations(ctx, args.id).then((r) => r.length)) {
+        row = (await db.select().from(schema.conversations).where(eq(schema.conversations.id, args.id)))[0] ?? row;
+      }
       // 打开会话时先做本会话的占用过期检查，过期占用释放后再读
       const s = await loadSettings(ctx);
       const activity = await agentActivityMap(ctx);
@@ -12105,28 +13587,70 @@ export const Actions = {
         row = (await db.select().from(schema.conversations).where(eq(schema.conversations.id, args.id)))[0] ?? row;
       }
       const incremental = args.sinceMessageId > 0;
+      /* v4.0.3：访客模式不下发未送达消息——此前客服消息被
+         拦截/平台不可用标 failed 后，访客照样读到正文与内部
+         失败原因/处理建议，会话预览也露正文。过滤下推 SQL
+         （全量窗口/增量/变更/预览/计数同口径），游标仍按
+         真实最大 id 推进，重发成功靠 updated_at 变更增量
+         补发访客。客服模式原样可见可重发。 */
+      const visibleCond = visitorMode
+        ? ne(schema.messages.deliveryStatus, "failed") : undefined;
       /* 全量取最近 500 条再正序（v1.8.0 修正：原实现正序 limit 500，
          超过 500 条的对话永远看不到最新消息） */
-      const msgs = incremental
+      const newMsgs = incremental
         ? await db.select().from(schema.messages)
-          .where(and(eq(schema.messages.conversationId, args.id), gt(schema.messages.id, args.sinceMessageId)))
+          .where(and(eq(schema.messages.conversationId, args.id), gt(schema.messages.id, args.sinceMessageId), visibleCond))
           .orderBy(asc(schema.messages.id)).limit(500)
         : (await db.select().from(schema.messages)
-          .where(eq(schema.messages.conversationId, args.id)).orderBy(desc(schema.messages.id)).limit(500)).reverse();
+          .where(and(eq(schema.messages.conversationId, args.id), visibleCond)).orderBy(desc(schema.messages.id)).limit(500)).reverse();
+      /* v3.9.6 增量带旧消息变更：此前只按 id 下发新消息，撤回/
+         引用快照清空/重发成功/OCR 落库/附件清理等改旧消息不进
+         增量响应，客户端缓存里的旧正文/旧状态残留到 30 秒全量
+         校准（实测撤回后客服/访客增量都回空数组）。现增量另带
+         近 2 分钟内变更的旧消息（updated_at，迁移 0044；轮询
+         最长 30 秒、全量校准 30 秒，窗口覆盖两轮轮询），客户端
+         按 id 覆盖缓存；游标与列表预览仍只认新消息，不被旧
+         消息变更带偏。 */
+      const mutatedMsgs = incremental
+        ? await db.select().from(schema.messages)
+          .where(and(eq(schema.messages.conversationId, args.id),
+            lte(schema.messages.id, args.sinceMessageId), visibleCond,
+            gt(schema.messages.updatedAt, new Date(Date.now() - 120_000))))
+          .orderBy(asc(schema.messages.id)).limit(500)
+        : [];
+      const msgs = mutatedMsgs.length
+        ? [...mutatedMsgs, ...newMsgs].sort((a, b) => a.id - b.id)
+        : newMsgs;
       // 增量时新消息可能为空，预览取真实最后一条；游标取当前最大消息 id
-      let lastBody = msgs[msgs.length - 1]?.recalledAt ? "[已撤回]" : (msgs[msgs.length - 1]?.body ?? "");
-      let lastSource = msgs[msgs.length - 1]?.sourceRef ?? "";
-      let lastMessageId = msgs[msgs.length - 1]?.id ?? args.sinceMessageId;
-      if (incremental && msgs.length === 0) {
+      let lastBody = newMsgs[newMsgs.length - 1]?.recalledAt ? "[已撤回]" : (newMsgs[newMsgs.length - 1]?.body ?? "");
+      let lastSource = newMsgs[newMsgs.length - 1]?.sourceRef ?? "";
+      let lastMessageId = newMsgs[newMsgs.length - 1]?.id ?? args.sinceMessageId;
+      /* v4.0.3：全量访客读的游标同样推进到真实最大 id（含
+         未送达），后续增量不重复扫、重发成功靠变更补发。 */
+      if (!incremental && visitorMode) {
+        const realMax = Number(rawDb(ctx).all(sql`
+          SELECT COALESCE(MAX(id), 0) AS m FROM messages
+          WHERE conversation_id = ${args.id}`)[0]?.m ?? 0);
+        lastMessageId = Math.max(lastMessageId, realMax);
+      }
+      if (incremental && newMsgs.length === 0) {
         const latest = (await db.select({
             id: schema.messages.id, body: schema.messages.body, sourceRef: schema.messages.sourceRef,
+            recalledAt: schema.messages.recalledAt,
           }).from(schema.messages)
-          .where(eq(schema.messages.conversationId, args.id))
+          .where(and(eq(schema.messages.conversationId, args.id), visibleCond))
           .orderBy(desc(schema.messages.id)).limit(1))[0];
+        /* v4.0.3：访客增量只有未送达新消息时游标也要推进到
+           真实最大 id，否则每轮轮询重复扫同一条；预览仍只
+           认可见消息（上方 latest 已过滤）。 */
+        const realMaxId = visitorMode ? Number(rawDb(ctx).all(sql`
+          SELECT COALESCE(MAX(id), 0) AS m FROM messages
+          WHERE conversation_id = ${args.id}`)[0]?.m ?? 0) : 0;
         /* v3.2.7：游标只进不退——增量无新消息时真实最大 id 可能
            小于客户端游标（消息已删/游标来自更新的库），此前回
            更小游标会让按协议推进的客户端倒退重拉。 */
-        if (latest) { lastBody = latest.body; lastSource = latest.sourceRef; lastMessageId = Math.max(args.sinceMessageId, latest.id); }
+        if (latest) { lastBody = latest.recalledAt ? "[已撤回]" : latest.body; lastSource = latest.sourceRef; lastMessageId = Math.max(args.sinceMessageId, latest.id, realMaxId); }
+        else if (realMaxId) lastMessageId = Math.max(args.sinceMessageId, realMaxId);
       }
       /* v3.2.7 增量事件分页边界：此前增量也倒序取 100 条，两次
          轮询间新增事件超 100（批量转交/占用释放）时只回最新
@@ -12170,9 +13694,38 @@ export const Actions = {
         }, false)}`)[0]?.c ?? 0);
       const conv = convToOut(row, lastBody, [s.welcome, s.offlineMessage, ...Object.values(s.welcomeByLocale), ...Object.values(s.offlineByLocale)], "", lastSource,
         visitorMode ? null : occupancyOf(row, s, activity), convAwaiting, convKeyFields,
-        customerConversationCount);
+        customerConversationCount,
+        visitorMode ? 0 : memberLevelOf(s.memberLevels, row.visitorName),
+        /* v4.1.2：队列位置访客/客服模式同下发（只计数、无他人
+           身份），访客模式内部字段清理不清它。 */
+        waitingQueueAhead(ctx, row),
+        /* v4.1.3：正在输入感知详情下发（列表行恒空，见
+           typingStateOf）；访客模式下方清 typingVisitor 不报自己。 */
+        typingStateOf(row),
+        /* v4.2.0：关注者名单客服模式下发；访客模式传空
+           （内部协作者名单不下发访客）。 */
+        visitorMode || !authUser
+          ? { followers: [], followingByMe: false }
+          : (await followersByConversation(ctx, [row.id], authUser.agentName))
+            .get(row.id) ?? { followers: [], followingByMe: false },
+        /* v4.2.2：关联工单进度详情下发（访客排除低分内部
+           跟进、演示不下发；列表行恒空）。 */
+        await linkedTicketsOf(ctx, row.id, visitorMode));
       if (visitorMode) {
         // 访客只看自己的对话：内部备注/标签/转人工摘要/AI 摘要/联系方式不下发
+        /* v4.0.7：内部字段清理补齐——此前只清备注/标签/摘要等，
+           访客直调详情仍读到触发器设的优先级（紧急）、渠道/
+           访客指定的技能组 routingGroup（v3.3.1 已明示分配组
+           是内部路由不下发公开配置，详情却漏清）、客服未读数、
+           暂停回流时刻 snoozedUntil、接待时刻 handledAt 与
+           预览来源 lastMessageSourceRef（逐条消息 sourceRef
+           已清、预览却把「知识库：某问题/引导流程：某名」漏
+           出）。访客界面只用状态/接待客服/满意度/访客名，
+           内部字段一律归一默认值，客服模式原样不变。 */
+        conv.priority = "普通"; conv.routingGroup = "";
+        conv.unread = 0; conv.snoozedUntil = null;
+        conv.handledAt = null; conv.lastMessageSourceRef = "";
+        conv.isDemo = false;
         conv.note = ""; conv.tags = ""; conv.contact = ""; conv.memberId = "";
         conv.handoffQuestion = ""; conv.handoffAiAnswer = ""; conv.handoffReason = "";
         conv.assignReason = ""; conv.assignDetail = ""; conv.assignedAt = null;
@@ -12181,8 +13734,24 @@ export const Actions = {
         conv.handoffSummary = null; conv.handoffSummarySource = "";
         conv.handoffSummaryConfirmedBy = ""; conv.handoffSummaryConfirmedAt = null;
         conv.pinned = false; conv.starred = false;
+        conv.followers = []; conv.followingByMe = false;
         conv.keyFields = { ...EMPTY_KEY_FIELDS };
+        conv.memberLevel = 0;
+        /* v4.1.3：访客模式只看接待客服在输入，不回自己的输入
+           状态（typingAgent 保留、内部字段清理不清它）。 */
+        conv.typingVisitor = false;
+        /* v4.1.9：已读水位访客模式不清——访客要靠
+           agentReadMessageId 看己方消息是否已被接待客服读到，
+           visitorReadMessageId 是访客自己的阅读进度。 */
       }
+      /* v4.0.3：存量引用快照指向未送达消息时访客侧清空快照
+         （新引用已在 resolveQuote 拒绝），防旧数据把未送达
+         正文经 quotedBody 漏给访客。 */
+      const failedIds = visitorMode ? new Set((await db.select({ id: schema.messages.id })
+        .from(schema.messages)
+        .where(and(eq(schema.messages.conversationId, args.id),
+          eq(schema.messages.deliveryStatus, "failed")))).map((r) => r.id))
+        : new Set<number>();
       return {
         /* v3.4.8：已结束会话不下发待接手交接卡（存量 pending
            靠重开/接手/拒绝自愈取消，卡片按钮点下去必被拦）。 */
@@ -12205,26 +13774,43 @@ export const Actions = {
               } catch { return ""; }
             })()
             : m.imageUrl,
-          deliveryStatus: m.deliveryStatus, failureReason: m.failureReason,
+          deliveryStatus: m.deliveryStatus,
+          failureReason: visitorMode ? "" : m.failureReason,
           ...(() => { const f = classifyFailure(
-            m.deliveryStatus === "failed" ? m.failureReason : "", m.failureCategory);
+            !visitorMode && m.deliveryStatus === "failed" ? m.failureReason : "",
+            visitorMode ? "" : m.failureCategory);
             return { failureCategory: f.category, failureLabel: f.label,
               failureHint: f.hint, failureRetryable: f.retryable }; })(),
           sourceRef: visitorMode ? "" : m.sourceRef,
           sensitiveHits: visitorMode ? "" : m.sensitiveHits,
           createdAt: m.createdAt.toISOString(),
-          quotedMessageId: m.quotedMessageId, quotedBody: m.quotedBody,
+          quotedMessageId: m.quotedMessageId,
+          quotedBody: m.quotedMessageId && failedIds.has(m.quotedMessageId) ? "" : m.quotedBody,
           quotedSender: m.quotedSender,
           recalledAt: m.recalledAt ? m.recalledAt.toISOString() : null,
           ocrText: visitorMode || m.recalledAt ? "" : m.ocrText,
           ocrStatus: visitorMode ? "" as const
             : (m.ocrStatus as "" | "skipped" | "disabled" | "not_configured" | "pending" | "done" | "failed"),
           ocrAt: visitorMode || !m.ocrAt ? null : m.ocrAt.toISOString(),
+          /* v4.1.8 文件消息：fileUrl 落库无签名路径、读时现签下载
+             地址（签名过期刷新对话重新签发）；撤回后字段已清为空。 */
+          fileName: m.recalledAt ? "" : m.fileName,
+          fileSize: m.recalledAt ? 0 : m.fileSize,
+          fileUrl: !m.recalledAt && m.fileUrl.startsWith("/blobs/")
+            ? await (async () => {
+              try {
+                return await ctx.blobs.getUrl(
+                  decodeURIComponent(m.fileUrl.slice("/blobs/".length).split("?")[0] ?? ""));
+              } catch { return ""; }
+            })()
+            : "",
+          aiFeedback: m.aiFeedback,
+          aiFeedbackEligible: aiFeedbackEligibleOf(m, row.isDemo === 1),
         }))),
         events,
         sync: { lastMessageId, lastEventId, full: !incremental,
-          messagesTotal: Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM messages WHERE conversation_id = ${args.id}`)[0]?.c ?? msgs.length),
-          messagesTruncated: !incremental && Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM messages WHERE conversation_id = ${args.id}`)[0]?.c ?? 0) > msgs.length,
+          messagesTotal: Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM messages WHERE conversation_id = ${args.id} ${visitorMode ? sql`AND delivery_status <> 'failed'` : sql``}`)[0]?.c ?? msgs.length),
+          messagesTruncated: !incremental && Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM messages WHERE conversation_id = ${args.id} ${visitorMode ? sql`AND delivery_status <> 'failed'` : sql``}`)[0]?.c ?? 0) > msgs.length,
           eventsTotal: visitorMode ? 0 : Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM conversation_events WHERE conversation_id = ${args.id}`)[0]?.c ?? events.length),
           eventsTruncated: !visitorMode && !incremental && args.sinceEventId === 0
             && Number(rawDb(ctx).all(sql`SELECT COUNT(*) AS c FROM conversation_events WHERE conversation_id = ${args.id}`)[0]?.c ?? 0) > events.length,
@@ -12349,9 +13935,12 @@ export const Actions = {
 
   /* 手动重新提取（客服）：只认访客真实图片；未启用/未配置如实回
      状态不发请求；已配置读回原图真实调用 OCR Webhook，结果落库
-     并跑客户字段识别。原图已被保留策略清理时回 failed 明示。 */
+     并跑客户字段识别。原图已被保留策略清理时回 failed 明示。
+     v4.0.2：已有成功提取文字时，本次未启用/未配置/原图不可读/
+     Webhook 失败一律保留原文字与 done 状态并在 message 明示，
+     禁止把已提取证据清掉；只有成功重新提取才覆盖。 */
   extractImageText: defineAction({
-    description: "重新提取访客图片文字（客服）：OCR 未启用/未配置如实回 disabled/not_configured 不发请求；已配置读回原图调用管理员自备 OCR Webhook，提取文字落库并识别手机号/邮箱/订单号，失败回 failed 不编造",
+    description: "重新提取访客图片文字（客服）：OCR 未启用/未配置如实回 disabled/not_configured 不发请求；已配置读回原图调用管理员自备 OCR Webhook，提取文字落库并识别手机号/邮箱/订单号，失败回 failed 不编造；已有成功提取文字时本次未提取/失败保留原文字与 done 状态并明示，成功重新提取才覆盖（v4.0.2）",
     request: z.object({
       sessionToken: sessionTokenField,
       conversationId: z.number().int().positive(),
@@ -12374,8 +13963,21 @@ export const Actions = {
       const s = await loadSettings(ctx);
       const status = integrationStatus(s.ocrEnabled, s.ocrWebhookUrl);
       if (status !== "configured") {
+        /* v4.0.2：已有提取文字只自愈状态为 done、保留原文与
+           提取时间，禁止未启用/未配置把已提取文字清掉。 */
+        if (msg.ocrText) {
+          await db.update(schema.messages)
+            .set({ ocrStatus: "done", updatedAt: new Date() })
+            .where(and(eq(schema.messages.id, msg.id),
+              isNull(schema.messages.recalledAt)));
+          return { status: "done" as const, ocrText: msg.ocrText,
+            message: status === "disabled"
+              ? "图片文字提取未启用，本次未重新提取，已保留此前提取的文字"
+              : "图片文字提取未配置 OCR Webhook 地址，本次未重新提取，已保留此前提取的文字" };
+        }
         await db.update(schema.messages)
-          .set({ ocrStatus: status, ocrText: "", ocrAt: new Date() })
+          .set({ ocrStatus: status, ocrText: "", ocrAt: new Date(),
+            updatedAt: new Date() })
           .where(eq(schema.messages.id, msg.id));
         return { status, ocrText: "", message: status === "disabled"
           ? "图片文字提取未启用，未提取（设置「渠道」启用并配置 OCR Webhook 后可提取）"
@@ -12384,7 +13986,12 @@ export const Actions = {
       const key = blobKeyOf(msg.imageUrl);
       const bytes = key ? await ctx.blobs.get(key) : null;
       if (!bytes?.length) {
-        await finishOcr(ctx, args.conversationId, msg.id, { ok: false, text: "" });
+        const cur = await finishOcr(ctx, args.conversationId, msg.id,
+          { ok: false, text: "" });
+        if (cur?.text) {
+          return { status: "done" as const, ocrText: cur.text,
+            message: "原图已不可读（可能已被附件保留策略清理），本次未重新提取，已保留此前提取的文字" };
+        }
         return { status: "failed" as const, ocrText: "",
           message: "原图已不可读（可能已被附件保留策略清理），无法提取" };
       }
@@ -12400,11 +14007,18 @@ export const Actions = {
         imageBase64: btoa(binary), mimeType,
         conversationId: args.conversationId, messageId: msg.id,
       });
-      await finishOcr(ctx, args.conversationId, msg.id, r);
-      return r.ok
-        ? { status: "done" as const, ocrText: r.text,
-            message: r.text ? "图片文字已提取" : "提取完成，图中未识别到文字" }
-        : { status: "failed" as const, ocrText: "", message: `提取失败：${r.message}` };
+      const cur = await finishOcr(ctx, args.conversationId, msg.id, r);
+      if (r.ok) {
+        return { status: "done" as const, ocrText: r.text,
+          message: r.text ? "图片文字已提取" : "提取完成，图中未识别到文字" };
+      }
+      /* v4.0.2：Webhook 失败保留此前文字（如实明示失败原因）。 */
+      if (cur?.text) {
+        return { status: "done" as const, ocrText: cur.text,
+          message: `重新提取失败：${r.message}，已保留此前提取的文字` };
+      }
+      return { status: "failed" as const, ocrText: "",
+        message: `提取失败：${r.message}` };
     },
   }),
 
@@ -12667,7 +14281,7 @@ export const Actions = {
   }),
 
   inviteVisitor: defineAction({
-    description: "客服主动邀请在线访客对话：仅对在线、当前无进行中对话（关联会话已结束或已被清理删除的可再邀约，v3.5.7）、无待回应邀请的访客可发；邀请记进访客时间线，访客端下次心跳收到后弹出邀请卡片",
+    description: "客服主动邀请在线访客对话：仅对在线、当前无进行中对话（关联会话已结束或已被清理删除的可再邀约，v3.5.7）、无待回应邀请的访客可发；邀请记进访客时间线，访客端下次心跳收到后弹出邀请卡片，访客接受后给邀请客服发站内通知（v3.9.5）",
     request: z.object({ sessionToken: sessionTokenField, visitorId: z.string().trim().min(1).max(80) }),
     response: z.object({ inviteId: z.number(), alreadyInvited: z.boolean() }),
     async handler(ctx, args) {
@@ -12713,7 +14327,7 @@ export const Actions = {
   }),
 
   respondInvite: defineAction({
-    description: "访客回应主动邀请：接受则直接新建对话进等待队列并关联访客行（同时签发与该对话绑定的访客令牌，明文只返回这一次，访客端须与 visitorStart 同口径保存后凭它读会话/发消息，v3.8.3；复用已有进行中会话时 visitorToken 回 null，访客端保留本地原令牌），拒绝/忽略只记时间线；超过 120 秒未回应的邀请已过期，回应会被拒绝",
+    description: "访客回应主动邀请：接受则新建对话（按 AI 模式/工作时间进 AI 接待或等待队列，不自动指派邀请客服）或复用已有进行中对话，并给邀请客服发未读站内通知带对话号（v3.9.5），同时关联访客行（同时签发与该对话绑定的访客令牌，明文只返回这一次，访客端须与 visitorStart 同口径保存后凭它读会话/发消息，v3.8.3；复用已有进行中会话时 visitorToken 回 null，访客端保留本地原令牌），拒绝/忽略只记时间线；超过 120 秒未回应的邀请已过期，回应会被拒绝",
     request: z.object({
       inviteId: z.number().int().positive(),
       visitorId: z.string().trim().min(1).max(80),
@@ -12777,6 +14391,8 @@ export const Actions = {
             throw new Error("邀请已过期");
           }
           await addVisitorEvent(ctx, invite.visitorId, "invite_accepted", invite.agentName);
+          await notifyInviteAccepted(ctx, invite.agentName,
+            session.visitorName || "访客", session.conversationId, true);
           ctx.invalidateQueries();
           return { ok: true, conversationId: session.conversationId, visitorToken: null };
         }
@@ -12807,6 +14423,8 @@ export const Actions = {
         await db.update(schema.visitorSessions).set({ conversationId: id }).where(eq(schema.visitorSessions.id, session.id));
         await addVisitorEvent(ctx, invite.visitorId, "invite_accepted", invite.agentName);
         await addVisitorEvent(ctx, invite.visitorId, "conversation_started", `对话 #${id}`);
+        await notifyInviteAccepted(ctx, invite.agentName,
+          session.visitorName || "访客", id, false);
         ctx.invalidateQueries();
         return { ok: true, conversationId: id, visitorToken };
       }
@@ -12864,7 +14482,7 @@ export const Actions = {
   }),
 
   visitorSend: defineAction({
-    description: "访客发送消息（须带与对话绑定的 visitorToken，凭 conversationId 不能冒充他人访客发言）；AI 按知识库回复，答不了或要求人工时转待接入队列。带上下文咨询（v2.8.5）：可带 card 商品/订单卡片（body 可空，服务端用卡片摘要作正文），卡片上下文进 AI/转人工摘要/客户字段识别",
+    description: "访客发送消息（须带与对话绑定的 visitorToken，凭 conversationId 不能冒充他人访客发言）；AI 按知识库回复，答不了、明确要求人工或投诉时转待接入队列（投诉可先给知识答案再转，多语言判定 v4.0.9）。带上下文咨询（v2.8.5）：可带 card 商品/订单卡片（body 可空，服务端用卡片摘要作正文），卡片上下文进 AI/转人工摘要/客户字段识别",
     request: z.object({
       conversationId: z.number().int().positive(),
       body: z.string().trim().max(2000).default(""),
@@ -12890,6 +14508,99 @@ export const Actions = {
         quotedMessageId: args.quotedMessageId,
         clientMessageId: args.clientMessageId,
       });
+    },
+  }),
+
+  submitAiFeedback: defineAction({
+    description: "访客对一条 AI 知识库/引导流程回答点「有帮助/没解决」（v4.1.7，须带本对话 visitorToken）：此前 AI 回答没有任何逐条反馈入口，答案不对只能自己打字转人工或关单打低分，直接离开时 AI 独立解决率照样计解决、知识缺口无从发现。现反馈落 messages.ai_feedback（同结果重复提交幂等、可改选，改选不撤销已发生的转人工/未匹配记录）；首次点「没解决」把该回答对应的访客原问题记入未匹配问题（reason=ai_unhelpful，进知识闭环待处理），AI 接待中（bot）同时转人工等待并落交接摘要、计未读、跑转人工触发器，已在等待/接待中/暂停/已结束只记录不改状态不复活会话。欢迎语/触发器自动回复/转接提示/图片/客服消息/未送达/已撤回/演示会话不可反馈；被拉黑访客不能借反馈转人工骚扰。AI 洞察另下发团队口径反馈计数与有帮助率（演示不计）",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      conversationId: z.number().int().positive(),
+      messageId: z.number().int().positive(),
+      visitorToken: visitorTokenField,
+      feedback: z.enum(["helpful", "unhelpful"]),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      feedback: z.enum(["helpful", "unhelpful"]),
+      status: statusEnum,
+      transferred: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      await requireVisitorToken(ctx, args.conversationId, args.visitorToken);
+      const db = ctx.db<typeof schema>();
+      const conv = (await db.select().from(schema.conversations)
+        .where(eq(schema.conversations.id, args.conversationId)))[0];
+      if (!conv) throw new Error("对话不存在");
+      if (conv.isDemo === 1) {
+        throw new Error("演示会话不能提交 AI 回答反馈，请在真实会话里反馈");
+      }
+      await assertVisitorNotBlocked(ctx, {
+        memberId: conv.memberId, contact: conv.contact,
+        visitorName: conv.visitorName,
+      });
+      const msg = (await db.select().from(schema.messages)
+        .where(and(eq(schema.messages.id, args.messageId),
+          eq(schema.messages.conversationId, args.conversationId))))[0];
+      if (!msg || !aiFeedbackEligibleOf(msg, false)) {
+        throw new Error("这条消息不是可反馈的 AI 知识库/引导流程回答");
+      }
+      /* 同结果重复提交幂等：不重复记未匹配、不重复转人工/计未读。 */
+      if (msg.aiFeedback === args.feedback) {
+        return { ok: true, feedback: args.feedback,
+          status: conv.status, transferred: false };
+      }
+      const firstUnhelpful = args.feedback === "unhelpful"
+        && msg.aiFeedback !== "unhelpful";
+      const now = new Date();
+      await db.update(schema.messages).set({
+        aiFeedback: args.feedback, aiFeedbackAt: now, updatedAt: now,
+      }).where(eq(schema.messages.id, msg.id));
+      let transferred = false;
+      if (firstUnhelpful) {
+        /* 原问题 = 该 AI 回答之前最近一条访客文本消息（未撤回）；
+           记入未匹配问题进知识闭环，管理员可据此改答案/加问法。 */
+        const question = (await db.select().from(schema.messages)
+          .where(and(eq(schema.messages.conversationId, conv.id),
+            eq(schema.messages.sender, "visitor"),
+            eq(schema.messages.kind, "text"),
+            lt(schema.messages.id, msg.id),
+            sql`${schema.messages.recalledAt} IS NULL`))
+          .orderBy(desc(schema.messages.id)).limit(1))[0];
+        if (question?.body.trim()) {
+          await recordUnmatchedQuestion(
+            ctx, conv.id, question.body, "ai_unhelpful");
+        }
+        if (conv.status === "bot") {
+          const handoff = await buildHandoff(ctx, conv.id,
+            question?.body ?? msg.body,
+            "访客反馈 AI 回答没解决", msg.body);
+          const changed = await db.update(schema.conversations).set({
+            status: "waiting",
+            unread: sql`${schema.conversations.unread} + 1`,
+            updatedAt: new Date(), ...handoff,
+          }).where(and(eq(schema.conversations.id, conv.id),
+            eq(schema.conversations.status, "bot")))
+            .returning({ id: schema.conversations.id });
+          if (changed.length) {
+            transferred = true;
+            await addMessage(ctx, conv.id, "system", "已转人工，等待客服接入");
+            const handoffConv = (await db.select().from(schema.conversations)
+              .where(eq(schema.conversations.id, conv.id)))[0];
+            if (handoffConv) {
+              await runTriggerRules(ctx, "handoff", handoffConv, {
+                handoffAtMs: handoffConv.handoffAt?.getTime() ?? Date.now(),
+              });
+            }
+          }
+        }
+      }
+      ctx.invalidateQueries();
+      const cur = (await db.select({ status: schema.conversations.status })
+        .from(schema.conversations)
+        .where(eq(schema.conversations.id, conv.id)))[0];
+      return { ok: true, feedback: args.feedback,
+        status: cur?.status ?? conv.status, transferred };
     },
   }),
 
@@ -13004,13 +14715,12 @@ export const Actions = {
         .returning({ id: schema.conversations.id });
       // 回复即接入：接待人变更（无人/原接待人→发送者）记接入事件
       if (assigneeChanges && acceptChanged.length) await addConversationEvent(ctx, conv.id, "accept", agentName, conv.assignee, agentName, `客服 ${agentName} 接入会话`);
-      // 关联工单的首次客服回复记 SLA 首次响应（只记第一次）
-      /* v3.0.0 去 20 截断：关联工单超 20 张时靠后工单永不记首次
-         响应、SLA 误报逾期；只查未记首次响应的，全量补记。 */
-      const linked = await db.select({ id: schema.tickets.id }).from(schema.tickets)
-        .where(and(eq(schema.tickets.conversationId, conv.id),
-          isNull(schema.tickets.slaFirstResponseAt)));
-      for (const t of linked) await markTicketFirstResponse(ctx, t.id);
+      // 关联工单的首次客服回复记 SLA 首次响应（只记第一次，
+      // 与宏回复/图片表情共用 markLinkedTicketsFirstResponse）
+      /* v4.0.3：未送达不记首次响应——访客没收到回复，SLA
+         此前照样标记已响应、临期/逾期提醒消失；重发成功
+         时 retryMessage 补记。 */
+      if (!failureReason) await markLinkedTicketsFirstResponse(ctx, conv.id);
       ctx.invalidateQueries();
       const failInfo = classifyFailure(failureReason, failureCategory);
       return { ok: true, delivered: !failureReason, failureReason,
@@ -13020,7 +14730,7 @@ export const Actions = {
   }),
 
   retryMessage: defineAction({
-    description: "重试发送一条未送达消息；模拟失败时仍未送达并更新原因，正常时标记已送达",
+    description: "重试发送一条未送达消息；模拟失败时仍未送达并更新原因，正常时标记已送达并补记关联工单 SLA 首次响应（v4.0.3，未送达期间不算已回复）",
     request: z.object({
       sessionToken: sessionTokenField,
       messageId: z.number().int().positive(),
@@ -13056,9 +14766,14 @@ export const Actions = {
       const failureCategory = args.simulateFailure === "blocked" ? "blocked_content"
         : args.simulateFailure === "platform" ? "platform_unavailable" : "";
       await db.update(schema.messages).set(failureReason
-        ? { deliveryStatus: "failed", failureReason, failureCategory }
-        : { deliveryStatus: "sent", failureReason: "", failureCategory: "" })
+        ? { deliveryStatus: "failed" as const, failureReason, failureCategory,
+            updatedAt: new Date() }
+        : { deliveryStatus: "sent" as const, failureReason: "", failureCategory: "",
+            updatedAt: new Date() })
         .where(eq(schema.messages.id, args.messageId));
+      /* v4.0.3：重发成功才补记关联工单 SLA 首次响应（与
+         agentSend 未送达不记同口径，只记第一次）。 */
+      if (!failureReason) await markLinkedTicketsFirstResponse(ctx, msg.conversationId);
       ctx.invalidateQueries();
       const failInfo = classifyFailure(failureReason, failureCategory);
       return { ok: true, delivered: !failureReason, failureReason,
@@ -13067,19 +14782,27 @@ export const Actions = {
   }),
 
   autoAssign: defineAction({
-    description: "按分配策略自动分配对话：轮流分配按最大接待数比例摊、优先分配按名单顺序；排队开启时接满不派单；回头客可优先派给上次客服（同一客户认会员标识/联系方式、换访客名也算，同名不同会员不算，演示会话不算上次接待 v3.7.5）；已有待接手转接时不派单并明示等待接手/拒绝、暂停中拒绝分配（v3.4.7）",
+    description: "按分配策略自动分配对话：轮流分配按最大接待数比例摊、优先分配按名单顺序；排队开启时接满不派单；在线但超过占用超时无操作的客服不派单（v3.8.7，与占用释放同一阈值，无活跃记录不误判）；回头客可优先派给上次客服（同一客户认会员标识/联系方式、换访客名也算，同名不同会员不算，演示会话不算上次接待 v3.7.5）；已有待接手转接时不派单并明示等待接手/拒绝、暂停中拒绝分配（v3.4.7）；演示会话不能自动分配（v3.9.2，自己接入练习不受影响）；分配成功给被分配客服发未读站内通知提醒接待，分配到操作人自己不通知自己（v3.9.9）",
     request: z.object({
       sessionToken: sessionTokenField, conversationId: z.number().int().positive() }),
     response: z.object({ assigned: z.string(), message: z.string(),
       assignReason: z.string(), assignDetail: z.string() }),
     async handler(ctx, args) {
-      await requireAuth(ctx, args.sessionToken);
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       const conv = (await db.select().from(schema.conversations)
         .where(eq(schema.conversations.id, args.conversationId)))[0];
       if (!conv) throw new Error("对话不存在");
       // v2.7.11：已结束会话不自动分配（此前会静默复活为接待中）
       if (conv.status === "closed") throw new Error("对话已结束，不能自动分配");
+      /* v3.9.2：演示会话不能自动分配——此前演示等待会话点
+         自动分配真按策略派给真实客服变接待中（实测种子
+         张小明派给小王），假客户进真实同事接待队列，与
+         v3.9.1 演示不产生真实协作派单口径对不上。自己点
+         「接入」练习不受影响。 */
+      if (conv.isDemo === 1) {
+        throw new Error("演示会话不能自动分配：演示访客不是真实客户，自动分配会把假客户派给真实客服；请自己接入练习");
+      }
       if (conv.status === "active" && conv.assignee) {
         return { assigned: conv.assignee, message: `对话已由 ${conv.assignee} 接待`,
           assignReason: conv.assignReason, assignDetail: conv.assignDetail };
@@ -13130,9 +14853,17 @@ export const Actions = {
       /* v3.8.1：账号停用同样不派——存量坐席在线但账号已停用时
          此前照常派单给登不进来的人，与 assertAssignable 同口径。 */
       const disabledKeys = await disabledAccountNameKeys(ctx);
+      /* v3.8.7：候选认活跃超时——在线但超过占用超时无真实操作
+         （关浏览器未退出）不派单，与占用释放同一阈值；此前只看
+         presence，派给已离开的人后会话立即被释放打回等待队列，
+         访客先看到「已接入」再看到「回到等待队列」。无活跃
+         记录不误判（旧客户端/纯坐席）。 */
+      const staleKeys = staleAgentKeys(await agentActivityMap(ctx),
+        settings.occupancyTimeoutMinutes);
       let candidates = settings.agents.filter((a) => a.enabled
         && a.presence === "online"
-        && !disabledKeys.has(identityKey(a.name)));
+        && !disabledKeys.has(identityKey(a.name))
+        && !staleKeys.has(identityKey(a.name)));
       if (settings.queueEnabled) {
         candidates = candidates.filter((a) => loadOf(a.name) < a.capacity);
       }
@@ -13161,7 +14892,7 @@ export const Actions = {
             (a) => memberNames.has(identityKey(a.name)));
           if (inGroup.length === 0) {
             return { assigned: "", assignReason: "", assignDetail: "",
-              message: `会话指定技能组「${conv.routingGroup}」，组内暂无可分配客服（无人在线或已接满），客户等待组内客服接入` };
+              message: `会话指定技能组「${conv.routingGroup}」，组内暂无可分配客服（无人在线、长时间无操作或已接满），客户等待组内客服接入` };
           }
           candidates = inGroup;
           groupNote = `；已按技能组「${conv.routingGroup}」在组内分配`;
@@ -13170,8 +14901,8 @@ export const Actions = {
       if (candidates.length === 0) {
         return { assigned: "", assignReason: "", assignDetail: "",
           message: settings.queueEnabled
-          ? "暂无可分配坐席（在线客服已接满或无人在线），客户排队等待中"
-          : "暂无可分配坐席（无人在线），客户等待中" };
+          ? "暂无可分配坐席（在线客服已接满、长时间无操作或无人在线），客户排队等待中"
+          : "暂无可分配坐席（无人在线或在线客服长时间无操作），客户等待中" };
       }
       let chosen = candidates[0] as (typeof candidates)[number];
       /* v3.7.5 回头客判定与客户身份唯一口径 sameCustomerCond
@@ -13219,12 +14950,13 @@ export const Actions = {
       }
       /* 分配详情（v2.7.13）：把判定依据写成人话落库——策略、候选
          与排除人数、被选者当前接待量、技能组是否对口。排除口径：
-         停用/忙碌/离线不派，排队开启时接满也不派。 */
+         停用/忙碌/离线/长时间无操作不派，排队开启时接满也不派。 */
       const excluded = settings.agents.filter((a) => !candidates.includes(a));
       const excludedText = excluded.length
         ? `，另有 ${excluded.length} 人未参与（${excluded.map((a) =>
             `${a.name}${!a.enabled || disabledKeys.has(identityKey(a.name)) ? "已停用" : a.presence === "busy" ? "忙碌"
-              : a.presence === "offline" ? "离线" : "接待已满"}`).join("、")}）`
+              : a.presence === "offline" ? "离线"
+              : staleKeys.has(identityKey(a.name)) ? "长时间无操作" : "接待已满"}`).join("、")}）`
         : "";
       const loadText = `当前接待 ${loadOf(chosen.name)}/${chosen.capacity}`;
       const groupText = groupNote || (conv.routingGroup
@@ -13247,6 +14979,13 @@ export const Actions = {
       /* v2.7.4：轮流分配指针走最小变更——本动作带 conversationId 只
          占会话锁，与管理员保存设置并行时整包回写会覆盖新设置。 */
       await mutateSettings(ctx, (cur) => ({ ...cur, avatarUrls: {}, lastAssignedAgent: chosen.name }));
+      /* v3.9.9：自动分配通知被分配客服（分配到操作人自己不通知）。 */
+      await notifyConversationAssigned(ctx, {
+        conversationId: conv.id, visitorName: conv.visitorName,
+        fromAssignee: conv.assignee, operator: authUser.agentName,
+        toAgent: chosen.name,
+        sourceText: `已由 ${authUser.agentName} 自动分配给你接待`,
+      });
       ctx.invalidateQueries();
       return { assigned: chosen.name, message: `已分配给 ${chosen.name}：${assignDetail}`,
         assignReason, assignDetail };
@@ -13254,7 +14993,7 @@ export const Actions = {
   }),
 
   updateConversation: defineAction({
-    description: "更新对话状态、接待客服、标签、备注、置顶/星标或满意度评分（客服接入或结束对话时清零未读，点开预览不清）；变接待中/改派他人受账号到期/坐席已满拦截（直调与转交同口径 v3.4.4，已接待同人整理不拦），接待中无人假状态拒绝；snoozeUntil 传 ISO 时间暂停会话、传 null 取消暂停恢复等待中。访客凭 visitorToken 只能结束自己的对话或提交满意度评分与留言（评价留言须与评分同交、被拉黑访客不能评价、敏感词与访客消息同口径打码/记日志 v3.5.3），其余字段一律拒绝",
+    description: "更新对话状态、接待客服、标签、备注、置顶/星标或满意度评分（客服接入或结束对话时清零未读，点开预览不清）；变接待中/改派他人受账号到期/坐席已满拦截（直调与转交同口径 v3.4.4，已接待同人整理不拦），接待中无人假状态拒绝；snoozeUntil 传 ISO 时间暂停会话、传 null 取消暂停恢复等待中。演示会话不能手动改派给他人（自己接入练习不受影响，v3.9.2）；标签/备注/置顶/星标只有接待客服或管理员可改，无接待人公共池可整理（v4.0.0，与批量打标签同口径）；改派他人或沿用原接待人变接待中时给新接待人发未读站内通知提醒接待，自接/指派自己不通知（v3.9.9）。访客凭 visitorToken 只能结束自己的对话或提交满意度评分与留言（评价留言须与评分同交、被拉黑访客不能评价、敏感词与访客消息同口径打码/记日志 v3.5.3），其余字段一律拒绝；已评价会话被重新开启（访客再留言/发图或客服改回非关闭）时旧评分与留言随重开清除、再次结束可重新评价（v4.0.8），同一轮结束仍只能评一次；访客 1–2 分低分评价（非演示）自动生成跟进工单（source=low_rating，1 分高优先级、2 分普通，原接待人仍可用则归其负责否则未认领，同会话未关闭低分工单追加不重复建单）并通知负责人与启用管理员，3–5 分不建单（v4.1.6）",
     request: z.object({
       sessionToken: sessionTokenField,
       visitorToken: visitorTokenField,
@@ -13349,6 +15088,13 @@ export const Actions = {
           await addMessage(ctx, args.id, "system", "对话已结束，感谢您的咨询");
           await runCloseAi(ctx, args.id);
         }
+        /* v4.1.6：1–2 分低分评价生成跟进工单并通知负责人与
+           管理员（见 lowRatingFollowUp），留言用落库口径
+           （打码模式已打码）不把敏感词原文带进工单/通知。 */
+        if (args.satisfaction !== undefined) {
+          await lowRatingFollowUp(ctx, prevRow, args.satisfaction,
+            storedRatingComment);
+        }
         ctx.invalidateQueries();
         return { ok: true };
       }
@@ -13375,6 +15121,25 @@ export const Actions = {
       if (args.intent === "accept") args = { ...args, assignee: authUser.agentName };
       else if (args.assignee) {
         args = { ...args, assignee: await canonicalAgentName(ctx, args.assignee) };
+      }
+      /* v3.9.2：演示会话不能手动改派给他人（含 intent=transfer
+         直调）——此前不带转接记录直调 assignee 就能把演示
+         会话派给真实同事，绕过 v3.9.1 演示不能转接。指派
+         给自己接入练习、回显原接待人不改派、清空接待人
+         整理不受影响。 */
+      if (curRow.isDemo === 1 && args.assignee
+        && identityKey(args.assignee) !== identityKey(authUser.agentName)
+        && identityKey(args.assignee) !== identityKey(curRow.assignee)) {
+        throw new Error("演示会话不能改派给其他客服：演示访客不是真实客户，请自己接入练习或一键清演示");
+      }
+      /* v4.0.0：标签/备注/置顶/星标与批量打标签同口径——只有
+         接待客服/管理员可改，无接待人公共池可整理，同请求接入
+         或指派给自己按新接待人放行；此前单条入口漏守卫，非
+         接待客服可覆盖接待人的标签与跟进备注、全局置顶星标。 */
+      if (args.tags !== undefined || args.note !== undefined
+        || args.pinned !== undefined || args.starred !== undefined) {
+        assertCanEditConversationInternals(authUser, curRow,
+          args.intent === "accept" ? authUser.agentName : args.assignee);
       }
       if (args.intent === "accept") {
         const existing = (await db.select().from(schema.conversations)
@@ -13483,6 +15248,13 @@ export const Actions = {
          只认同时传 assignee，未读残留进角标）。 */
       if (becomesActive) patch.unread = 0;
       if (patch.status === "closed") patch.unread = 0;
+      /* v4.0.8：客服显式把已评价的已结束会话改回非关闭=新一轮
+         接待，旧评分与留言随重开清除（与访客留言重开同口径），
+         再次结束时访客可重新评价；只改标签/备注等整理不重开、
+         不清评价。 */
+      if (curRow.status === "closed" && patch.status && patch.status !== "closed") {
+        Object.assign(patch, REOPEN_CLEAR_RATING);
+      }
       const prev = (await db.select().from(schema.conversations)
         .where(eq(schema.conversations.id, args.id)))[0];
       // 2026-12-17 审计：会话不存在不报假成功（此前 update 空转仍 ok）
@@ -13561,6 +15333,17 @@ export const Actions = {
       if (becomesActive && !(prev?.status === "closed" && !args.assignee)) {
         await addMessage(ctx, args.id, "system", `客服 ${nextAssignee} 已接入`);
       }
+      /* v3.9.9：手动改派/直调转交/沿用原接待人变接待中通知新
+         接待人（自接、指派自己、同人整理、关闭、演示不通知）。 */
+      if ((becomesActive || reassigns) && nextAssignee
+        && prev.isDemo !== 1) {
+        await notifyConversationAssigned(ctx, {
+          conversationId: args.id, visitorName: prev.visitorName,
+          fromAssignee: prev.assignee, operator: authUser.agentName,
+          toAgent: nextAssignee,
+          sourceText: `已由 ${authUser.agentName} 指派给你接待`,
+        });
+      }
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -13599,10 +15382,15 @@ export const Actions = {
         if (msg.sender !== "visitor") throw new Error("只能撤回自己发送的消息");
       }
       const recalledImageUrl = msg.imageUrl;
+      const recalledFileUrl = msg.fileUrl;
       const needles = recalledNeedles(msg.body, msg.cardJson);
       await db.update(schema.messages)
         .set({ recalledAt: new Date(), body: "", imageUrl: "", kind: "text", cardJson: "",
-          ocrText: "", ocrStatus: "", ocrAt: null, sensitiveHits: "" })
+          /* v4.1.8：撤回文件消息同步清文件名/大小/路径并删文件，
+             已下发签名地址过期前也打不开被撤回的文件。 */
+          fileName: "", fileSize: 0, fileUrl: "",
+          ocrText: "", ocrStatus: "", ocrAt: null, sensitiveHits: "",
+          updatedAt: new Date() })
         .where(eq(schema.messages.id, msg.id));
       /* v3.4.1：撤回图片同步删文件——此前只清 imageUrl，文件
          还在 blobs/备份里，已下发的签名地址过期前仍能打开
@@ -13611,8 +15399,12 @@ export const Actions = {
       if (recalledImageUrl) {
         await deleteBlobIfUnreferenced(ctx, recalledImageUrl);
       }
+      if (recalledFileUrl) {
+        await deleteBlobIfUnreferenced(ctx, recalledFileUrl);
+      }
       // 引用过它的消息快照同步清空，不留已撤回内容
-      await db.update(schema.messages).set({ quotedBody: "[已撤回]" })
+      await db.update(schema.messages)
+        .set({ quotedBody: "[已撤回]", updatedAt: new Date() })
         .where(eq(schema.messages.quotedMessageId, msg.id));
       /* v3.5.4 撤回连带：派生副本（交接/摘要/待接手快照/夜间
          工单/未匹配问题）同步撤下原文，见 scrubRecalledDerived。 */
@@ -13867,7 +15659,7 @@ export const Actions = {
   }),
 
   addInternalNote: defineAction({
-    description: "给会话加一条内部备注（仅客服可见）；正文里 @客服姓名 会给对方发站内通知（只认坐席名单里的姓名、最长匹配防前缀同名误通知、异写法同认，@自己不通知，v3.5.6）；提及通知与备注关联，删备注时同步撤下",
+    description: "给会话加一条内部备注（仅客服可见）；正文里 @客服姓名 会给对方发站内通知（只认坐席名单里的姓名、最长匹配防前缀同名误通知、异写法同认，@自己不通知，v3.5.6）；提及通知与备注关联，删备注时同步撤下。演示会话备注只作练习、@同事不发真实通知（v3.9.1）",
     request: z.object({
       sessionToken: sessionTokenField,
       conversationId: z.number().int().positive(),
@@ -13882,8 +15674,13 @@ export const Actions = {
       if (!conv) throw new Error("对话不存在");
       const s = await loadSettings(ctx);
       /* v3.5.6 提及识别走 parseNoteMentions（最长匹配+延续字符
-         守卫），禁止子串 includes 把前缀同名/不存在长名误通知。 */
-      const mentions = parseNoteMentions(args.body,
+         守卫），禁止子串 includes 把前缀同名/不存在长名误通知。
+         v3.9.1：演示会话备注只作练习——此前在演示会话 @真实
+         同事照样给对方发未读站内通知（实测复现：演示李娜备注
+         @小王，小王通知角标多一条指向假客户），与抢接/批量/
+         拉黑拒绝演示产生真实连带同口径；备注本身照常保存，
+         提及不解析、不通知，mentions 回空前端不假报已通知。 */
+      const mentions = conv.isDemo === 1 ? [] : parseNoteMentions(args.body,
         s.agents.map((a) => a.name), authUser.agentName);
       const inserted = await db.insert(schema.internalNotes).values({
         conversationId: args.conversationId, author: authUser.agentName,
@@ -14472,7 +16269,7 @@ export const Actions = {
   }),
 
   getWorkHoursStatus: defineAction({
-    description: "当前工作时间状态（访客端公开读取）：是否启用、现在是否工作时间、非工作时间提示语、今日时段与下次工作时间",
+    description: "当前工作时间状态（访客端公开读取）：是否启用、现在是否工作时间、非工作时间提示语、今日时段与下次工作时间；节假日停业/调休上班例外按日期覆盖周排班（v4.2.3），下次工作时间跳过停业日、认调休日",
     request: z.object({ sessionToken: sessionTokenField, locale: z.string().max(20).default("") }),
     response: z.object({ workHours: workHoursOut }),
     async handler(ctx, args) {
@@ -14969,7 +16766,7 @@ export const Actions = {
 
   /* ---- 分级 / 跨组转接 ---- */
   transferConversation: defineAction({
-    description: "把会话转接给目标技能组和/或目标客服：同时指定技能组与客服时该客服必须是组内成员（成员表与坐席所属组并集，v3.8.0），不能转回当前接待客服；转接原因必填，一句话摘要/待办可选（留空自动生成结构化交接摘要：诉求/已尝试/情绪意图/关键信息/待办，无模型时本地规则提炼并标注）；会话回到等待中并向访客发系统消息说明，返回待接手的转接记录",
+    description: "把会话转接给目标技能组和/或目标客服：同时指定技能组与客服时该客服必须是组内成员（成员表与坐席所属组并集，v3.8.0），不能转回当前接待客服；转接原因必填，一句话摘要/待办可选（留空自动生成结构化交接摘要：诉求/已尝试/情绪意图/关键信息/待办，无模型时本地规则提炼并标注）；会话回到等待中并向访客发系统消息说明，返回待接手的转接记录；转接成功给有权接手者发未读站内系统通知（指定客服只通知本人、只转组通知组内未停用成员、空组公共池无定向收件人，v3.9.7）。演示会话不能转接（v3.9.1，不建待接手记录、不生成交接摘要）",
     request: z.object({
       sessionToken: sessionTokenField,
       conversationId: z.number().int().positive(),
@@ -14990,6 +16787,16 @@ export const Actions = {
       const conv = (await db.select().from(schema.conversations)
         .where(eq(schema.conversations.id, args.conversationId)))[0];
       if (!conv) throw new Error("对话不存在");
+      /* v3.9.1：演示会话不能转接——此前演示接待中会话转给
+         真实客服照样建待接手记录、会话打回等待、追加转接
+         系统消息并生成交接摘要（配模型时白烧 AI 额度），
+         指定客服还能接手假客户进真实工作队列（实测复现：
+         演示李娜转小王 pending 落库、小王接手成功变接待中），
+         与抢接/批量/拉黑/质检拒绝演示产生真实连带同口径。
+         拒绝在占用校验与摘要生成之前，不建任何记录。 */
+      if (conv.isDemo === 1) {
+        throw new Error("演示会话不能转接：演示访客不是真实客户，转接会给真实客服建待接手记录；请在真实会话里转接");
+      }
       if (conv.status === "closed") throw new Error("对话已结束，不能转接");
       // 防冲突：正被其他客服占用的会话，只有接待客服本人或管理员能转接
       await assertNotOccupiedByOther(ctx, conv, authUser.agentName, { allowAdmin: true, account: authUser });
@@ -15037,7 +16844,8 @@ export const Actions = {
         }
       }
       // 指定目标客服时沿用坐席分配校验：客服不存在/离线/停用/接待已满不转过去
-      if (toAgent) await assertAssignable(ctx, toAgent, conv.id);
+      // v3.8.7：待接手是等待接手，长时间无操作可指定（回来再接手），不按即时指派拦截
+      if (toAgent) await assertAssignable(ctx, toAgent, conv.id, false, { allowStale: true });
       const fromAgent = conv.assignee || authUser.agentName;
       // 交接摘要自动生成（v2.8.1）：随转接记录与会话各存一份，
       // 接手客服一屏看全、可编辑确认，上下文不丢
@@ -15067,6 +16875,14 @@ export const Actions = {
         : toGroup || `客服${toAgent}`;
       await addMessage(ctx, conv.id, "system",
         `已为您转接至${target}，原因：${args.reason}，请稍候`);
+      /* v3.9.7：给有权接手者发定向未读通知（见
+         notifyTransferPending）；发起人/原接待人不通知自己。 */
+      await notifyTransferPending(ctx, {
+        conversationId: conv.id, visitorName: conv.visitorName,
+        fromAgent, toGroup, toGroupId: toGroupId ?? 0, toAgent,
+        reason: args.reason,
+        excludeNames: [authUser.agentName, fromAgent],
+      });
       const record = (await db.select().from(schema.transferRecords)
         .where(eq(schema.transferRecords.id, recordId)))[0];
       if (!record) throw new Error("创建转接记录失败");
@@ -15076,7 +16892,7 @@ export const Actions = {
   }),
 
   acceptTransfer: defineAction({
-    description: "接手一条待接手转接：当前登录客服成为接待客服，会话置为进行中并向访客发系统消息；待接手期间会话已被其他客服接待时拒绝直接接手不抢走（占用已过期释放后可接手），已被本人接待时只把转接记录收尾为已接手、不重复发消息（v3.4.7）；只指定技能组时组内成员认成员表与坐席所属组并集（v3.7.6）",
+    description: "接手一条待接手转接：当前登录客服成为接待客服，会话置为进行中并向访客发系统消息；待接手期间会话已被其他客服接待时拒绝直接接手不抢走（占用已过期释放后可接手），已被本人接待时只把转接记录收尾为已接手、不重复发消息（v3.4.7）；只指定技能组时组内成员认成员表与坐席所属组并集（v3.7.6）。演示会话的存量待接手转接不能接手，只能拒绝结案或一键清演示（v3.9.1）",
     request: z.object({
       sessionToken: sessionTokenField,
       recordId: z.number().int().positive(),
@@ -15096,6 +16912,12 @@ export const Actions = {
       let conv = (await db.select().from(schema.conversations)
         .where(eq(schema.conversations.id, record.conversationId)))[0];
       if (!conv) throw new Error("对话不存在");
+      /* v3.9.1：存量演示待接手不能接手（旧版在演示会话建的
+         记录），假客户不进真实客服接待队列；拒绝结案与一键
+         清演示是清理路径不拦（拒绝不发真实通知，见下）。 */
+      if (conv.isDemo === 1) {
+        throw new Error("演示会话的待接手转接不能接手：演示访客不是真实客户，请拒绝这条转接结案，或一键清除演示数据");
+      }
       if (conv.status === "closed") {
         /* v3.4.8：存量已结束+待接手自愈取消，不留无从结案。 */
         await cancelPendingTransfers(ctx, conv,
@@ -15184,7 +17006,7 @@ export const Actions = {
   }),
 
   rejectTransfer: defineAction({
-    description: "拒绝一条待接手转接（须写拒绝原因）：原客服仍可接待时回落原客服继续处理（fallback=agent）；账号到期/坐席已满或原客服离线/停用/接满/不存在时拒绝照常生效、会话回等待队列不假装已回落（fallback=waiting）；会话已被其他客服接待时不抢走（fallback=kept）。向访客发系统消息说明实际去向",
+    description: "拒绝一条待接手转接（须写拒绝原因）：原客服仍可接待时回落原客服继续处理（fallback=agent）；账号到期/坐席已满或原客服离线/停用/接满/不存在时拒绝照常生效、会话回等待队列不假装已回落（fallback=waiting）；会话已被其他客服接待时不抢走（fallback=kept）。向访客发系统消息说明实际去向。演示会话存量待接手拒绝为清理路径、不给原客服发真实通知（v3.9.1）",
     request: z.object({
       sessionToken: sessionTokenField,
       recordId: z.number().int().positive(),
@@ -15295,7 +17117,9 @@ export const Actions = {
            他要知道会话回来了；回等待队列他要知道没回落到他
            名下（原因只进站内通知，不下发访客）。幽灵 fromAgent
            （存量「触发器」等）不发通知，防同名新账号继承。 */
-        if (rawFrom && fromAgentExists
+        /* v3.9.1：演示会话拒绝只结案清理，不给原客服发真实
+           未读通知（假客户去向不进真实通知角标）。 */
+        if (rawFrom && fromAgentExists && conv.isDemo !== 1
           && identityKey(fallbackAgent) !== identityKey(authUser.agentName)) {
           await notifyAgent(ctx, fallbackAgent, conv.id, "released",
             fallback === "agent"
@@ -15426,6 +17250,184 @@ export const Actions = {
     },
   }),
 
+  setTyping: defineAction({
+    description: "上报/停止「正在输入」感知（v4.1.3）：访客凭本对话 visitorToken、客服凭登录会话且须为当前接待人（未接入先打草稿不报，免访客误以为已接入）；typing=true 记 6 秒临时状态（前端草稿非空时每 2.5 秒续报），typing=false 立即停止。只存进程内存不落库、不传草稿内容，演示/已结束会话不接受（accepted=false 不报错打扰输入）；详情 getConversation 下发 typingVisitor/typingAgent，列表不下发",
+    request: z.object({
+      sessionToken: sessionTokenField, visitorToken: visitorTokenField,
+      conversationId: z.number().int().positive(),
+      typing: z.boolean().default(true),
+    }),
+    response: z.object({ ok: z.boolean(), accepted: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const conv = (await db.select().from(schema.conversations)
+        .where(eq(schema.conversations.id, args.conversationId)))[0];
+      if (!conv) throw new Error("对话不存在");
+      const now = Date.now();
+      if (args.sessionToken) {
+        const authUser = await requireAuth(ctx, args.sessionToken);
+        if (!args.typing) {
+          const e = typingState.get(conv.id);
+          const changed = e && identityKey(e.agentName)
+            === identityKey(authUser.agentName)
+            ? clearTyping(conv.id, "agent") : false;
+          if (changed) ctx.invalidateQueries();
+          return { ok: true, accepted: changed };
+        }
+        if (conv.isDemo === 1 || conv.status !== "active"
+          || identityKey(conv.assignee) !== identityKey(authUser.agentName)) {
+          return { ok: true, accepted: false };
+        }
+        const e = typingEntry(conv.id);
+        const wasTyping = e.agentUntil > now
+          && identityKey(e.agentName) === identityKey(authUser.agentName);
+        e.agentName = authUser.agentName;
+        e.agentUntil = now + TYPING_TTL_MS;
+        /* 只在开始输入时推 SSE 失效，续报不推——否则每 2.5 秒
+           全员重拉列表；停止/发送清状态同样推，轮询兜底过期。 */
+        if (!wasTyping) ctx.invalidateQueries();
+        return { ok: true, accepted: true };
+      }
+      await requireVisitorToken(ctx, args.conversationId, args.visitorToken);
+      if (!args.typing) {
+        if (clearTyping(conv.id, "visitor")) ctx.invalidateQueries();
+        return { ok: true, accepted: true };
+      }
+      if (conv.isDemo === 1 || conv.status === "closed") {
+        return { ok: true, accepted: false };
+      }
+      const e = typingEntry(conv.id);
+      const wasTyping = e.visitorUntil > now;
+      e.visitorUntil = now + TYPING_TTL_MS;
+      if (!wasTyping) ctx.invalidateQueries();
+      return { ok: true, accepted: true };
+    },
+  }),
+
+  /* 双向已读回执（v4.1.9，迁移 0048）：此前访客发完消息不知
+     客服看没看到、客服回复后不知访客看没看到（实测 v4.1.8
+     详情无已读字段、markConversationRead 未知接口），只能反复
+     催问或重复发。现双方打开会话且页面在前台时前端上报本
+     动作推进己方水位，对方在己方最后一条消息下看到「已读」。
+     口径：带 visitorToken 一律按访客模式认本对话令牌（访客端
+     预览同浏览器带客服会话也不串身份）；客服模式只认当前
+     接待人（异写法同认）或有接待人时的管理员——等待队列无
+     接待人时旁观/预览不报已读、不清未读，免访客误以为已
+     接入、队列未读被旁观清掉。演示会话不接受。水位只进
+     不退且钳制到本会话真实可见最大消息 id（访客侧未送达
+     消息不计，防把未来/未送达消息预标已读、重发成功假报
+     已读）；upToMessageId=0 表示读到最新。客服水位追平
+     最新访客消息时同步清未读角标。发消息本身经 addMessageTx
+     同步推进本方水位。 */
+  markConversationRead: defineAction({
+    description: "上报已读回执（v4.1.9）：访客凭本对话 visitorToken、客服凭登录会话且须为当前接待人（或有接待人时的管理员）推进己方已读水位到 upToMessageId（0=最新，服务端钳制到本会话真实可见消息、只进不退）；等待无接待人时旁观不报已读，演示会话不接受（accepted=false 不报错）；详情下发 agentReadMessageId/visitorReadMessageId，双方在己方最后一条消息下显示已读；客服读完最新访客消息同步清未读",
+    request: z.object({
+      sessionToken: sessionTokenField, visitorToken: visitorTokenField,
+      conversationId: z.number().int().positive(),
+      upToMessageId: z.number().int().min(0).default(0),
+    }),
+    response: z.object({ ok: z.boolean(), accepted: z.boolean(),
+      agentReadMessageId: z.number(), visitorReadMessageId: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const conv = (await db.select().from(schema.conversations)
+        .where(eq(schema.conversations.id, args.conversationId)))[0];
+      if (!conv) throw new Error("对话不存在");
+      const visitorMode = Boolean(args.visitorToken) || !args.sessionToken;
+      if (visitorMode) {
+        await requireVisitorToken(ctx, args.conversationId, args.visitorToken);
+      }
+      const out = (accepted: boolean, a = conv.agentReadMessageId,
+        v = conv.visitorReadMessageId) => ({ ok: true, accepted,
+        agentReadMessageId: a, visitorReadMessageId: v });
+      if (conv.isDemo === 1) return out(false);
+      if (!visitorMode) {
+        const authUser = await requireAuth(ctx, args.sessionToken);
+        const isAssignee = Boolean(conv.assignee)
+          && identityKey(conv.assignee) === identityKey(authUser.agentName);
+        if (!isAssignee && !(authUser.role === "admin" && conv.assignee)) {
+          return out(false);
+        }
+      }
+      /* 钳制上限：本会话真实最大消息 id；访客侧排除未送达
+         （访客没见过，重发成功后须重新上报才算已读）。 */
+      const maxVisible = Number(rawDb(ctx).all(sql`
+        SELECT COALESCE(MAX(id), 0) AS m FROM messages
+        WHERE conversation_id = ${conv.id}
+        ${visitorMode ? sql`AND delivery_status <> 'failed'` : sql``}`)[0]?.m ?? 0);
+      const target = Math.min(
+        args.upToMessageId > 0 ? args.upToMessageId : maxVisible, maxVisible);
+      if (visitorMode) {
+        const next = Math.max(conv.visitorReadMessageId, target);
+        if (next === conv.visitorReadMessageId) return out(true, conv.agentReadMessageId, next);
+        await db.update(schema.conversations)
+          .set({ visitorReadMessageId: next })
+          .where(eq(schema.conversations.id, conv.id));
+        ctx.invalidateQueries();
+        return out(true, conv.agentReadMessageId, next);
+      }
+      const next = Math.max(conv.agentReadMessageId, target);
+      const latestVisitor = Number(rawDb(ctx).all(sql`
+        SELECT COALESCE(MAX(id), 0) AS m FROM messages
+        WHERE conversation_id = ${conv.id} AND sender = 'visitor'`)[0]?.m ?? 0);
+      const clearUnread = next >= latestVisitor && conv.unread > 0;
+      if (next === conv.agentReadMessageId && !clearUnread) return out(true, next);
+      await db.update(schema.conversations).set({
+        agentReadMessageId: next, ...(clearUnread ? { unread: 0 } : {}),
+      }).where(eq(schema.conversations.id, conv.id));
+      ctx.invalidateQueries();
+      return out(true, next);
+    },
+  }),
+
+  /* 会话关注（v4.2.0，迁移 0049）：此前置顶/星标全会话
+     共用且只有接待客服/管理员可改，主管/协助同事想跟进
+     他人接待的会话无入口，@备注只通知一次，访客再发
+     消息跟进者收不到通知（实测 v4.1.9 setConversationFollow
+     未知接口 400、非接待同事星标被拒、访客再发其通知 0）。
+     现每位客服独立关注/取消（幂等），非接待人也可关注，
+     访客新消息通知关注者（未读合并一条、接待人不重复）；
+     关注不改接待归属/未读/分配。演示会话拒绝（不产生
+     真实通知）；已结束可关注（访客留言重开时提醒）。
+     切换 touch 会话 updatedAt 与星标/置顶同口径，保证
+     列表增量同步即时刷新 followingByMe/我关注筛选。 */
+  setConversationFollow: defineAction({
+    description: "关注/取消关注会话（v4.2.0）：每位客服独立的个人跟进标记，非接待人也可关注（与全会话共用、只有接待客服/管理员可改的置顶/星标不同）；关注后访客发新消息（文本/图片/文件/卡片）经站内通知提醒关注者，同会话未读提醒合并一条、当前接待人不重复通知；关注不改变接待归属与未读口径。演示会话不能关注，已结束会话可关注（访客留言重开时提醒）。列表 followedOnly 只看我关注的，详情/列表下发 followers 与 followingByMe（访客模式不下发）",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      conversationId: z.number().int().positive(),
+      following: z.boolean(),
+    }),
+    response: z.object({ ok: z.boolean(), following: z.boolean(),
+      followers: z.array(z.string()) }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const conv = (await db.select().from(schema.conversations)
+        .where(eq(schema.conversations.id, args.conversationId)))[0];
+      if (!conv) throw new Error("对话不存在");
+      if (conv.isDemo === 1) {
+        throw new Error("演示会话不能关注：演示访客不是真实客户，关注会产生真实通知；请在真实会话里跟进");
+      }
+      if (args.following) {
+        await db.insert(schema.conversationFollowers)
+          .values({ conversationId: conv.id, agentName: authUser.agentName })
+          .onConflictDoNothing();
+      } else {
+        await db.delete(schema.conversationFollowers)
+          .where(and(
+            eq(schema.conversationFollowers.conversationId, conv.id),
+            eq(schema.conversationFollowers.agentName, authUser.agentName)));
+      }
+      await db.update(schema.conversations)
+        .set({ updatedAt: new Date() })
+        .where(eq(schema.conversations.id, conv.id));
+      ctx.invalidateQueries();
+      return { ok: true, following: args.following,
+        followers: await followersOf(ctx, conv.id) };
+    },
+  }),
+
   setDoNotDisturb: defineAction({
     description: "设置/取消本人免打扰（v2.7.13）：until 传未来 ISO 时间开启（最长 7 天）、传 null 关闭。免打扰只静音本人工作台的来访/新消息横幅与提示音，不改变在线状态、不影响自动分配，也不是真实推送（当前未提供）；到期自动恢复提醒",
     request: z.object({
@@ -15457,7 +17459,7 @@ export const Actions = {
   }),
 
   takeoverConversation: defineAction({
-    description: "抢接他人正在处理的会话：两步走。confirmed=false 时只返回预览（原处理人、接手时间、已处理分钟数），不改任何数据；confirmed=true 时二次确认后真正抢接：原客服收系统通知、写抢接事件、访客收到转接系统消息。占用已过期时直接提示已释放、请直接接入",
+    description: "抢接他人正在处理的真实会话（演示会话不能抢接，v3.8.9）：两步走。confirmed=false 时只返回预览（原处理人、接手时间、已处理分钟数），不改任何数据；confirmed=true 时二次确认后真正抢接：原客服收系统通知、写抢接事件、访客收到转接系统消息。占用已过期时直接提示已释放、请直接接入",
     request: z.object({
       sessionToken: sessionTokenField,
       conversationId: z.number().int().positive(),
@@ -15475,6 +17477,13 @@ export const Actions = {
       const conv = (await db.select().from(schema.conversations)
         .where(eq(schema.conversations.id, args.conversationId)))[0];
       if (!conv) throw new Error("对话不存在");
+      /* v3.8.9：演示会话不能抢接——此前其他客服可抢接演示
+         接待中会话，原接待人收真实系统通知、演示会话追加
+         「已为您转接」系统消息，演示数据产生真实连带（与
+         批量操作/拉黑/质检拒绝演示同口径）。 */
+      if (conv.isDemo === 1) {
+        throw new Error("演示会话不能抢接：演示访客不是真实客户，抢接会给原接待人发真实通知；请在真实会话里接手");
+      }
       if (conv.status === "closed") throw new Error("对话已结束，不能抢接");
       if (conv.status !== "active" || !conv.assignee) {
         throw new Error("该会话当前没有其他客服在处理，无需抢接");
@@ -15555,7 +17564,7 @@ export const Actions = {
   }),
 
   listOccupancy: defineAction({
-    description: "管理端会话占用一览（仅管理员）：全部进行中的会话、处理人、接手时间、已处理时长、处理人在线状态与最后操作时间、闲置分钟数",
+    description: "管理端会话占用一览（仅管理员）：全部进行中的真实会话（演示会话不计入占用，v3.8.9）、处理人、接手时间、已处理时长、处理人在线状态与最后操作时间、闲置分钟数",
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
       timeoutMinutes: z.number(),
@@ -15576,6 +17585,7 @@ export const Actions = {
          条再过滤，无接待人的进行中会话占满窗口时占用一览漏报。 */
       const rows = await db.select().from(schema.conversations)
         .where(and(eq(schema.conversations.status, "active"),
+          ne(schema.conversations.isDemo, 1), /* v3.8.9 演示不计入真实占用一览 */
           ne(schema.conversations.assignee, "")))
         .orderBy(desc(schema.conversations.updatedAt), desc(schema.conversations.id)); /* v3.2.7 同刻 id 次序键 */
       const now = Date.now();
@@ -15599,7 +17609,7 @@ export const Actions = {
   }),
 
   listNotifications: defineAction({
-    description: "列出当前客服的未读系统通知（抢接、占用释放），最新在前，最多 50 条；已读的不再返回",
+    description: "列出当前客服的未读系统通知（抢接、占用释放、主动邀请被接受、待接手转接、工单转交、即时指派、低分评价待跟进），最新在前，最多 50 条；已读的不再返回",
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
       total: z.number(), truncated: z.boolean(), limit: z.number(),
@@ -16689,7 +18699,7 @@ export const Actions = {
     response: z.object({
       items: z.array(z.object({
         id: z.number(), question: z.string(),
-        reason: z.enum(["no_match", "low_confidence", "kb_empty"]),
+        reason: z.enum(["no_match", "low_confidence", "kb_empty", "ai_unhelpful"]),
         status: z.enum(["pending", "ignored", "resolved"]),
         count: z.number(), firstAt: z.string(), lastAt: z.string(),
         relatedConversationIds: z.array(z.number()),
@@ -16749,7 +18759,7 @@ export const Actions = {
   }),
 
   resolveUnmatchedQuestion: defineAction({
-    description: "处理一条未匹配问题：新建 FAQ 入知识库 / 加为已有条目的别名问法（最多 5 条，挂到模板问答时该条目转为自己的数据、清演示不删，v3.6.3）/ 忽略 / 找回待处理（仅管理员）",
+    description: "处理一条未匹配问题：新建 FAQ 入知识库 / 加为已有条目的别名问法（最多 5 条，挂到模板问答时该条目转为自己的数据、清演示不删，v3.6.3；已停用条目不能加问法，AI 只检索启用条目、加了也不会命中，须先启用该条目或新建 FAQ，v3.9.4）/ 忽略 / 找回待处理（仅管理员）",
     request: z.object({
       sessionToken: sessionTokenField,
       id: z.number().int().positive(),
@@ -16818,6 +18828,20 @@ export const Actions = {
       const target = (await db.select().from(schema.knowledge)
         .where(eq(schema.knowledge.id, args.knowledgeId)))[0];
       if (!target) throw new Error("选择的知识条目不存在，请刷新后重试");
+      /* v3.9.4：已停用条目不能加问法假报已解决——访客 AI 与
+         辅助回复只检索启用条目（enabled=1），此前把未匹配
+         问题加为停用条目（如下线旧政策）的别名照样回
+         resolved 并报「已加为别名问法」，访客再问同一问题
+         仍转人工、未匹配问题随即重开计数（实测复现）。
+         不自动启用：停用多是管理员故意下线旧答案，擅自
+         启用会把旧政策重新发给访客。须先在知识库确认
+         答案无误并启用该条目，再加问法；或改选启用中的
+         条目、新建 FAQ。拒绝在任何落库之前，未匹配问题
+         保持待处理、条目别名与演示标记都不动。问法已在
+         该停用条目中的存量情形同口径拒绝，不假报处理。 */
+      if (target.enabled !== 1) {
+        throw new Error(`「${target.question}」已停用，加为问法后 AI 也不会命中，不能标记已解决；请先在知识库确认答案无误并启用该条目再加问法，或选择启用中的条目、新建 FAQ`);
+      }
       const aliasText = (args.question || row.question).trim();
       if (!normalizeQuestion(aliasText)) {
         throw new Error("问法只有标点符号，请填写实际问法");
@@ -17627,7 +19651,7 @@ export const Actions = {
   }),
 
   saveTicket: defineAction({
-    description: "新建或更新工单（访客留言也可生成工单，被拉黑访客留言表单同样拒绝、敏感词与访客消息同口径打码/记日志 v3.5.2）；状态只能向前流转，变更会留处理记录；新建带 clientRequestId 时同一次提交重试幂等返回原工单，不重复建单（v3.2.6）",
+    description: "新建或更新工单（访客留言也可生成工单，被拉黑访客留言表单同样拒绝、敏感词与访客消息同口径打码/记日志 v3.5.2）；状态只能向前流转，变更会留处理记录；新建带 clientRequestId 时同一次提交重试幂等返回原工单，不重复建单（v3.2.6）；更新时状态变更同步回流关联会话访客可见（v4.2.2）",
     request: z.object({
       sessionToken: sessionTokenField,
       visitorToken: visitorTokenField,
@@ -17710,6 +19734,11 @@ export const Actions = {
             args.agentName || existing.owner || "客服",
             `状态由「${existing.status}」变更为「${args.status}」`);
           // 状态变更是内部动作，不记 SLA 首次响应
+          /* v4.2.2：进度回流关联会话（演示转正同批生效；
+             低分内部跟进/演示不回流，见助手口径）。 */
+          await notifyLinkedTicketStatus(ctx,
+            { ...existing, isDemo: adopted ? 0 : existing.isDemo },
+            existing.status, args.status);
         }
         ctx.invalidateQueries();
         return { id: args.id };
@@ -17849,7 +19878,7 @@ export const Actions = {
   }),
 
   transferTicket: defineAction({
-    description: "负责人或管理员把工单转交给团队成员中的另一位客服（已被他人认领时普通客服不能转交；账号已停用的客服不能接工单，v3.8.1，离线但未停用可转交异步处理）",
+    description: "负责人或管理员把工单转交给团队成员中的另一位客服（已被他人认领时普通客服不能转交；账号已停用的客服不能接工单，v3.8.1，离线但未停用可转交异步处理；演示工单不能转交，v3.9.2，自己认领练习不受影响；转交成功给新负责人发未读站内通知提醒处理，操作人转给自己不通知自己，v3.9.8）",
     request: z.object({
       sessionToken: sessionTokenField,
       id: z.number().int().positive(),
@@ -17871,6 +19900,13 @@ export const Actions = {
         throw new Error(`客服 ${args.toAgent} 账号已停用，不能把工单转交给他；请转交其他客服，或先由管理员启用该成员`);
       }
       const ticket = await getTicket(ctx, args.id);
+      /* v3.9.2：演示工单不能转交——此前演示工单认领后真能
+         转交真实同事，假工单进真实工单队列，与演示不派
+         真活口径对不上。自己认领/处理演示工单练习不受
+         影响，清演示一并删除。 */
+      if (ticket.isDemo === 1) {
+        throw new Error("演示工单不能转交：演示工单不是真实客户的工单，请自己认领练习或一键清演示");
+      }
       if (!ticket.owner) throw new Error("工单还没被认领，请先认领再转交");
       assertTicketOwnerAccess(authUser, ticket);
       if (args.toAgent === ticket.owner) throw new Error("已经是负责人，不用转交");
@@ -17883,6 +19919,15 @@ export const Actions = {
         .returning({ id: schema.tickets.id });
       if (!moved.length) throw new Error("工单刚被他人处理，请刷新后重试");
       await addTicketEvent(ctx, args.id, "transfer", args.agentName, `将工单转交给 ${args.toAgent}`);
+      /* v3.9.8：通知新负责人（演示已在上方拒绝；转给自己
+         不通知自己，见 notifyTicketTransferred）。 */
+      await notifyTicketTransferred(ctx, {
+        ticketId: ticket.id, title: ticket.title,
+        priority: ticket.priority, status: ticket.status,
+        conversationId: ticket.conversationId,
+        fromOwner: ticket.owner, operator: args.agentName,
+        toAgent: args.toAgent,
+      });
       // 转交是内部动作，不记 SLA 首次响应
       ctx.invalidateQueries();
       return { ok: true, owner: args.toAgent };
@@ -17890,7 +19935,7 @@ export const Actions = {
   }),
 
   updateTicketStatus: defineAction({
-    description: "变更工单状态（待处理→处理中→已解决→已关闭单向流转，不可回退），并留处理记录",
+    description: "变更工单状态（待处理→处理中→已解决→已关闭单向流转，不可回退），并留处理记录；关联会话的工单状态变更同步落系统消息回流访客会话（只报工单号与状态，演示/低分评价内部跟进工单不回流，v4.2.2）",
     request: z.object({
       sessionToken: sessionTokenField,
       id: z.number().int().positive(),
@@ -17917,6 +19962,9 @@ export const Actions = {
       await addTicketEvent(ctx, args.id, "status", args.agentName,
         `状态由「${ticket.status}」变更为「${args.status}」`);
       // 状态变更是内部动作，不记 SLA 首次响应
+      /* v4.2.2：进度回流关联会话访客可见（低分内部跟进/
+         演示不回流，见 notifyLinkedTicketStatus 口径）。 */
+      await notifyLinkedTicketStatus(ctx, ticket, ticket.status, args.status);
       ctx.invalidateQueries();
       return { ok: true, status: args.status };
     },
@@ -17997,7 +20045,8 @@ export const Actions = {
         lines.push([
           String(r.id), csvCell(r.title), csvCell(r.description),
           csvCell(r.contact), r.priority, r.status, csvCell(r.owner),
-          r.source === "off_hours" ? "非工作时间留言" : "普通",
+          r.source === "off_hours" ? "非工作时间留言"
+            : r.source === "low_rating" ? "低分评价跟进" : "普通",
           r.conversationId ? String(r.conversationId) : "",
           r.createdAt.toISOString(), r.updatedAt.toISOString(),
         ].join(","));
@@ -18164,7 +20213,7 @@ export const Actions = {
   }),
 
   executeMacro: defineAction({
-    description: "对一条对话执行宏：依次发送回复、合并追加标签（去重）、指派客服、改状态，返回执行结果摘要；存量异写法指派人执行时归一、接待新会话受账号到期/坐席已满拦截、标签合并超限在发送回复前拒绝不半执行（v3.4.2）；非接待中保留原接待人时宏回复按实际执行者接入校验并归属执行者、只有改接待中步则校验恢复原接待人（v3.4.6）",
+    description: "对一条对话执行宏：依次发送回复（回复文案变量 {访客}/{客服}/{渠道}/{对话号} 执行时按当前会话替换，未解析占位整宏拒绝不发送，v4.1.5）、合并追加标签（去重）、指派客服、改状态，返回执行结果摘要；存量异写法指派人执行时归一、接待新会话受账号到期/坐席已满拦截、标签合并超限在发送回复前拒绝不半执行（v3.4.2）；非接待中保留原接待人时宏回复按实际执行者接入校验并归属执行者、只有改接待中步则校验恢复原接待人（v3.4.6）；演示会话宏不能指派给执行者以外的客服，整宏在发送回复前拒绝不半执行（v3.9.2，指派自己练习不受影响）；宏追加标签只有接待客服或管理员可执行（回复接入/指派给自己按新接待人放行，v4.0.0）；宏指派他人成功给新接待人发未读站内通知提醒接待，指派自己不通知（v3.9.9）",
     request: z.object({
       sessionToken: sessionTokenField,
       conversationId: z.number().int().positive(),
@@ -18198,6 +20247,15 @@ export const Actions = {
          离线拦截。归一后指派/自接入/接待判定全用同一写法。 */
       const macroAssignee = macro.assignee
         ? await canonicalAgentName(ctx, macro.assignee) : "";
+      /* v3.9.2：演示会话宏不能指派给执行者以外的客服——
+         此前带「指派给小王」的宏在演示会话真改派真实同事
+         （实测种子李娜被宏派给小王），绕过 v3.9.1 演示不
+         能转接。整宏在发送回复前拒绝、不半执行；宏指派
+         自己、只回复/打标签/改状态练习不受影响。 */
+      if (conv.isDemo === 1 && macroAssignee
+        && identityKey(macroAssignee) !== identityKey(authUser.agentName)) {
+        throw new Error(`演示会话不能用宏指派给 ${macroAssignee}：演示访客不是真实客户，本次宏未执行（回复也未发送）；请自己接入练习`);
+      }
       /* v2.7.10：宏指派/状态/敏感词先全部校验再执行任一步——此前
          指派给不存在/离线客服照单全收（会话变无人能接），回复含
          敏感词绕过 agentSend 的确认拦截直接发出，且校验失败时
@@ -18243,6 +20301,13 @@ export const Actions = {
       const macroReassigns = Boolean(macroAssignee)
         && identityKey(macroAssignee) !== identityKey(conv.assignee)
         && macro.setStatus !== "closed";
+      /* v4.0.0：宏追加标签与单条/批量打标签同口径——只有接待
+         客服/管理员可给他人接待会话打标签（宏回复接入或指派
+         给执行者本人时按新接待人放行），整宏在发送回复前
+         拒绝不半执行；无标签步的宏原路径不变。 */
+      if (splitTagList(macro.addTags).length) {
+        assertCanEditConversationInternals(authUser, conv, macroNextAssignee);
+      }
       /* v3.7.8：宏同认待接手指定——宏指派非指定客服、宏回复
          由非指定客服发出（回复即接入或只发回复不改状态都算
          对访客说话）、宏改接待中恢复非指定原接待人，一律在
@@ -18277,14 +20342,25 @@ export const Actions = {
       if (macroMergedTags.join(",").length > 200) {
         throw new Error("宏追加后标签总长度超过 200 字，请先删减会话标签或修改宏后重试（本次未发送回复）");
       }
-      let macroReply = macro.replyBody;
+      /* v4.1.5：宏回复先填变量再查敏感词（替换结果才是访客
+         实际收到的文案）；仍有未解析占位整宏拒绝不半执行，
+         禁止把 {订单号} 之类字面直发访客，需要手填的内容
+         请改用快捷话术插入后手动补齐。 */
+      let macroReply = fillTemplateVars(macro.replyBody, {
+        visitorName: conv.visitorName, agentName: authUser.agentName,
+        channel: conv.channel, conversationId: conv.id,
+      });
       let macroHits: SensitiveWordRow[] = [];
       if (macro.replyBody.trim()) {
-        macroHits = matchSensitiveWords(await loadSensitiveWords(ctx), macro.replyBody);
+        const unresolved = unresolvedTemplateVars(macroReply);
+        if (unresolved.length) {
+          throw new Error(`宏回复含未解析占位 ${unresolved.join("、")}，本次宏未执行（回复未发送）；可用变量 {访客} {客服} {渠道} {对话号}，需要手填的内容请改用快捷话术`);
+        }
+        macroHits = matchSensitiveWords(await loadSensitiveWords(ctx), macroReply);
         if (macroHits.length) {
           // v2.8.8 打码模式：宏回复打码后发送；confirm 模式维持阻止
           if ((await loadSettings(ctx)).sensitiveMode === "mask") {
-            macroReply = maskSensitiveText(macro.replyBody, macroHits);
+            macroReply = maskSensitiveText(macroReply, macroHits);
           } else {
             throw new Error(`宏回复命中敏感词（${macroHits.map((w) => w.word).join("、")}），已阻止发送，请管理员修改宏回复或敏感词库后重试`);
           }
@@ -18299,12 +20375,9 @@ export const Actions = {
           undefined, "", undefined, macroHits.map((w) => w.word).join("、"));
         if (macroHits.length) await logSensitiveHits(ctx, conv.id, macroMsgId,
           "agent", macroHits, "masked", authUser.agentName);
-        // 宏回复也是客服人工回复消息：关联工单记 SLA 首次响应（只记第一次）
-        /* v3.0.0 去 20 截断：同 agentSend，只查未记首次响应的全量补记。 */
-        const linked = await db.select({ id: schema.tickets.id }).from(schema.tickets)
-          .where(and(eq(schema.tickets.conversationId, conv.id),
-            isNull(schema.tickets.slaFirstResponseAt)));
-        for (const t of linked) await markTicketFirstResponse(ctx, t.id);
+        // 宏回复也是客服人工回复消息：关联工单记 SLA 首次响应
+        // （只记第一次，与文本/图片表情共用统一入口）
+        await markLinkedTicketsFirstResponse(ctx, conv.id);
         applied.push("已发送回复");
         if (!macroAssignee && !macro.setStatus) {
           patch.status = "active";
@@ -18388,6 +20461,19 @@ export const Actions = {
       // 已关闭会话在上方已被拒绝，能走到这里必为本次关闭）
       if (patch.status === "closed") {
         await runCloseAi(ctx, conv.id);
+      }
+      /* v3.9.9：宏指派通知新接待人（指派自己、同人已接待中
+         不变、宏同时关闭会话、演示不通知）。 */
+      if (macroAssignee && macroNextStatus !== "closed"
+        && conv.isDemo !== 1
+        && (identityKey(macroAssignee) !== identityKey(conv.assignee)
+          || (macroNextStatus === "active" && conv.status !== "active"))) {
+        await notifyConversationAssigned(ctx, {
+          conversationId: conv.id, visitorName: conv.visitorName,
+          fromAssignee: conv.assignee, operator: authUser.agentName,
+          toAgent: macroAssignee,
+          sourceText: `已由 ${authUser.agentName} 执行宏「${macro.name}」指派给你接待`,
+        });
       }
       ctx.invalidateQueries();
       return {
@@ -18690,7 +20776,7 @@ export const Actions = {
      模型一律走 ctx.inference.complete；失败时静默退化为真实内容或原样返回并标记，
      绝不编造、绝不假装 AI 在工作。 */
   updateAiSummary: defineAction({
-    description: "客服手动编辑会话的 AI 摘要（可清空），保存后更新摘要时间",
+    description: "客服手动编辑会话的 AI 摘要（可清空），保存后更新摘要时间；只有接待客服或管理员可编辑，无接待人公共池可补写（v4.0.0，与标签/备注/置顶/星标同口径，非接待客服不能改写或清空他人摘要）",
     request: z.object({
       sessionToken: sessionTokenField,
       conversationId: z.number().int().positive(),
@@ -18698,15 +20784,19 @@ export const Actions = {
     }),
     response: z.object({ ok: z.boolean(), aiSummary: z.string(), aiSummaryUpdatedAt: z.string() }),
     async handler(ctx, args) {
-      await requireAuth(ctx, args.sessionToken);
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       const conv = (await db.select().from(schema.conversations)
         .where(eq(schema.conversations.id, args.conversationId)))[0];
       if (!conv) throw new Error("对话不存在");
+      /* v4.0.0：AI 摘要编辑权限与标签/备注同口径——此前任意
+         客服可改写/清空他人接待会话的摘要（工单描述取摘要
+         首行、交接作参考，覆盖即污染后续跟进）。 */
+      assertCanEditConversationInternals(authUser, conv);
       const now = new Date();
       const aiSummary = args.summary.trim();
       await db.update(schema.conversations)
-        .set({ aiSummary, aiSummaryUpdatedAt: now })
+        .set({ aiSummary, aiSummaryUpdatedAt: now, updatedAt: now })
         .where(eq(schema.conversations.id, args.conversationId));
       ctx.invalidateQueries();
       return { ok: true, aiSummary, aiSummaryUpdatedAt: now.toISOString() };
@@ -18714,7 +20804,7 @@ export const Actions = {
   }),
 
   suggestReply: defineAction({
-    description: "AI 辅助回复：结合最近对话与最相关知识条目生成 2-3 条候选回复（可带客服草稿）；模型失败时退化为匹配的话术/知识答案并标记 aiGenerated=false，无匹配返回空列表",
+    description: "AI 辅助回复：结合最近对话与最相关知识条目生成 2-3 条候选回复（可带客服草稿）；模型失败时退化为匹配的话术/知识答案并标记 aiGenerated=false，无匹配返回空列表；演示/已关闭会话不调用模型、不扣 AI 额度，只回本地话术/知识建议（v4.0.1，与演示关闭不跑摘要/质检同口径，防练习/已结束会话白烧付费额度）",
     request: z.object({
       sessionToken: sessionTokenField,
       conversationId: z.number().int().positive(),
@@ -18739,7 +20829,13 @@ export const Actions = {
       const kb = await db.select().from(schema.knowledge)
         .where(eq(schema.knowledge.enabled, 1)) /* v2.9.1 去 500 截断，同访客 AI 检索口径 */;
       const relevant = query ? rankKnowledge(kb, query, 5) : [];
-      try {
+      /* v4.0.1：演示/已关闭会话不调模型——此前在演示会话点
+         「AI 建议」照样扣 1 条付费额度（实测余额 10000→9999、
+         流水 suggest_reply），已关闭会话点建议同样扣费而回复
+         根本发不出去，与 v3.6.2 演示关闭不跑摘要/质检「配了
+         模型白烧额度」同类漏网。现跳过模型走下方本地话术/
+         知识降级，练习与查看仍可用、aiGenerated=false 不假装。 */
+      if (conv.isDemo !== 1 && conv.status !== "closed") try {
         const transcript = msgs
           .map((m) => `${m.sender === "visitor" ? "访客" : m.sender === "ai" ? "AI" : "客服"}：${m.body.slice(0, 500)}`)
           .join("\n");
@@ -18762,7 +20858,8 @@ export const Actions = {
           .map((text) => ({ text, sourceRef: "AI 生成" }));
         if (suggestions.length) return { suggestions, aiGenerated: true };
         throw new Error("模型未返回候选回复");
-      } catch {
+      } catch { /* 模型失败落到下方本地降级 */ }
+      {
         // 退化：返回真实匹配的话术（团队+本人个人）与知识答案，不编造
         /* v2.7.12：可见话术下推 SQL，不被他人个人话术占满窗口 */
         /* v2.9.6：去 300 截断——话术超 300 后更早的话术在降级建议里
@@ -18801,14 +20898,31 @@ export const Actions = {
   }),
 
   polishReply: defineAction({
-    description: "AI 润色客服回复草稿：保持原意改得更礼貌通顺，不添加新事实或承诺；模型失败时原样返回并标记 polished=false",
+    description: "AI 润色客服回复草稿：保持原意改得更礼貌通顺，不添加新事实或承诺；模型失败时原样返回并标记 polished=false；带 conversationId 且为演示/已关闭会话时不调用模型、不扣 AI 额度，原样返回（v4.0.1，与 AI 建议同口径）",
     request: z.object({
       sessionToken: sessionTokenField,
       text: z.string().trim().min(1).max(2000),
+      conversationId: z.number().int().positive().optional(),
     }),
     response: z.object({ text: z.string(), polished: z.boolean() }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken);
+      /* v4.0.1：润色此前无会话上下文，演示会话回复框点润色
+         照样扣 1 条付费额度（实测余额再降、流水 polish_reply）。
+         前端现传 conversationId，演示/已关闭原样返回不调模型；
+         不带 conversationId 的旧调用保持原路径。 */
+      if (args.conversationId) {
+        const db = ctx.db<typeof schema>();
+        const conv = (await db.select({
+          isDemo: schema.conversations.isDemo,
+          status: schema.conversations.status,
+        }).from(schema.conversations)
+          .where(eq(schema.conversations.id, args.conversationId)))[0];
+        if (!conv) throw new Error("对话不存在");
+        if (conv.isDemo === 1 || conv.status === "closed") {
+          return { text: args.text, polished: false };
+        }
+      }
       try {
         const result = await aiComplete(ctx, "polish_reply",
           `润色下面这条客服回复：保持原意与全部事实，改得更礼貌、通顺、简洁。不要添加原文没有的政策、价格、时效或承诺，不要改变数字与专有名词。只输出润色后的回复正文。\n\n原文：${args.text}`,
@@ -18866,7 +20980,7 @@ export const Actions = {
   }),
 
   getAiInsights: defineAction({
-    description: "AI 数据洞察（全部按真实数据计算，无数据返回空列表与 0）：高频问题排行（知识命中）、知识缺口（AI 答不上来转人工的问题）、AI 独立解决率、平均服务评分、情绪分布；演示数据不计入，普通客服的知识缺口/评分/情绪只看自己的对话，AI 独立解决率是团队口径（分子=已结束且无接待人、从未转人工/无客服回复，分母=团队全部已结束，v3.7.0）。v1.9.0 改为 SQL/预聚合表聚合，不再受旧版 2000 条拉取上限截断",
+    description: "AI 数据洞察（全部按真实数据计算，无数据返回空列表与 0）：高频问题排行（知识命中）、知识缺口（AI 答不上来转人工的问题）、AI 独立解决率、平均服务评分、情绪分布、AI 回答反馈有帮助率（v4.1.7，团队口径）；演示数据不计入，普通客服的知识缺口/评分/情绪只看自己的对话，AI 独立解决率是团队口径（分子=已结束且无接待人、从未转人工/无客服回复，分母=团队全部已结束，v3.7.0）。v1.9.0 改为 SQL/预聚合表聚合，不再受旧版 2000 条拉取上限截断",
     request: z.object({ sessionToken: sessionTokenField }),
     response: z.object({
       topQuestions: z.array(z.object({
@@ -18877,6 +20991,12 @@ export const Actions = {
       avgQualityScore: z.number(), qualityCount: z.number(),
       sentimentDistribution: z.object({
         positive: z.number(), neutral: z.number(), negative: z.number(),
+      }),
+      /* v4.1.7：访客对 AI 回答的逐条反馈（团队口径、演示不计；
+         AI 回答无个人归属，不按 ownOnly 过滤，与 AI 独立解决率同口径） */
+      aiFeedback: z.object({
+        helpful: z.number(), unhelpful: z.number(),
+        total: z.number(), helpfulRate: z.number(),
       }),
     }),
     async handler(ctx, args) {
@@ -18933,6 +21053,16 @@ export const Actions = {
         negative: qSum("sentiment_negative"),
       };
       const qualityCount = Number(qualityRow?.scored ?? 0);
+      const feedbackRow = db.all(sql`
+        SELECT
+          SUM(CASE WHEN m.ai_feedback = 'helpful' THEN 1 ELSE 0 END) AS helpful,
+          SUM(CASE WHEN m.ai_feedback = 'unhelpful' THEN 1 ELSE 0 END) AS unhelpful
+        FROM messages m
+        JOIN conversations c ON c.id = m.conversation_id
+        WHERE c.is_demo = 0 AND m.ai_feedback <> ''`)[0];
+      const fbHelpful = Number(feedbackRow?.helpful ?? 0);
+      const fbUnhelpful = Number(feedbackRow?.unhelpful ?? 0);
+      const fbTotal = fbHelpful + fbUnhelpful;
       return {
         topQuestions,
         knowledgeGaps,
@@ -18947,6 +21077,10 @@ export const Actions = {
           positive: Number(qualityRow?.positive ?? 0),
           neutral: Number(qualityRow?.neutral ?? 0),
           negative: Number(qualityRow?.negative ?? 0),
+        },
+        aiFeedback: {
+          helpful: fbHelpful, unhelpful: fbUnhelpful, total: fbTotal,
+          helpfulRate: fbTotal ? Math.round((fbHelpful / fbTotal) * 100) : 0,
         },
       };
     },
@@ -20064,12 +22198,12 @@ export const Actions = {
   }),
 
   searchAll: defineAction({
-    description: "全文检索（v1.9.0）：跨全部会话消息（含图片 OCR 提取文字）、工单、知识库（含别名问法，v3.6.6）按关键词搜索，走 FTS5 索引（自研中文二元分词，2 字中文词可查；英文词前缀匹配），多词空格分隔为 AND，bm25 相关性排序（标题加权），结果带命中片段。替代旧版仅在已加载对话最近约 4000 字 searchText 里本地过滤。须登录；演示数据一并返回并以 isDemo 标记",
+    description: "全文检索（v1.9.0）：跨全部会话消息（含图片 OCR 提取文字）、工单、知识库（含别名问法，v3.6.6）、内部备注与工单处理备注（v4.1.0，此前备注里记的订单号/跟进要点搜不到）按关键词搜索，走 FTS5 索引（自研中文二元分词，2 字中文词可查；英文词前缀匹配），多词空格分隔为 AND，bm25 相关性排序（标题加权），结果带命中片段。替代旧版仅在已加载对话最近约 4000 字 searchText 里本地过滤。须登录；演示数据一并返回并以 isDemo 标记",
     request: z.object({
       sessionToken: sessionTokenField,
       keyword: z.string().trim().min(1).max(100),
-      kinds: z.array(z.enum(["message", "ticket", "knowledge"])).max(3)
-        .default(["message", "ticket", "knowledge"]),
+      kinds: z.array(z.enum(["message", "ticket", "knowledge", "note", "ticketNote"])).max(5)
+        .default(["message", "ticket", "knowledge", "note", "ticketNote"]),
       limit: z.number().int().min(1).max(50).default(20),
     }),
     response: z.object({
@@ -20082,7 +22216,7 @@ export const Actions = {
       returned: z.number(),
       truncated: z.boolean(),
       items: z.array(z.object({
-        kind: z.enum(["message", "ticket", "knowledge"]),
+        kind: z.enum(["message", "ticket", "knowledge", "note", "ticketNote"]),
         id: z.number(),
         conversationId: z.number().nullable(),
         title: z.string(),
@@ -20143,6 +22277,26 @@ export const Actions = {
           originals.set(`ticket:${r.id}`, r);
         }
       }
+      const noteIds = idsOf("note");
+      if (noteIds.length) {
+        for (const r of db.all(sql`
+          SELECT n.id, n.conversation_id, n.author, n.body, n.created_at,
+            c.visitor_name, c.is_demo
+          FROM internal_notes n JOIN conversations c ON c.id = n.conversation_id
+          WHERE n.id IN (${idList(noteIds)})`)) {
+          originals.set(`note:${r.id}`, r);
+        }
+      }
+      const ticketNoteIds = idsOf("ticketNote");
+      if (ticketNoteIds.length) {
+        for (const r of db.all(sql`
+          SELECT e.id, e.ticket_id, e.operator, e.detail, e.created_at,
+            t.title AS ticket_title, t.conversation_id, t.is_demo
+          FROM ticket_events e JOIN tickets t ON t.id = e.ticket_id
+          WHERE e.type = 'note' AND e.id IN (${idList(ticketNoteIds)})`)) {
+          originals.set(`ticketNote:${r.id}`, r);
+        }
+      }
       const kbIds = idsOf("knowledge");
       if (kbIds.length) {
         for (const r of db.all(sql`
@@ -20167,16 +22321,17 @@ export const Actions = {
         return `${from > 0 ? "…" : ""}${text.slice(from, to)}${to < text.length ? "…" : ""}`;
       };
       const items: {
-        kind: "message" | "ticket" | "knowledge"; id: number;
+        kind: "message" | "ticket" | "knowledge" | "note" | "ticketNote"; id: number;
         conversationId: number | null; title: string; snippet: string;
         meta: string; isDemo: boolean; createdAt: string;
       }[] = [];
       for (const cand of candidates) {
-        const kind = String(cand.kind) as "message" | "ticket" | "knowledge";
+        const kind = String(cand.kind) as "message" | "ticket" | "knowledge" | "note" | "ticketNote";
         const row = originals.get(`${kind}:${cand.ref_id}`);
         if (!row) continue; // 原文已删/所属会话已删，索引残留不下发
-        const title = kind === "message" ? String(row.visitor_name)
-          : kind === "ticket" ? String(row.title) : String(row.question);
+        const title = kind === "message" || kind === "note" ? String(row.visitor_name)
+          : kind === "ticket" ? String(row.title)
+          : kind === "ticketNote" ? String(row.ticket_title) : String(row.question);
         /* v3.6.6：知识原文校验与命中片段同认别名问法——只改
            索引不改这里，候选会被子串精确校验过滤掉照样 0 条；
            片段明示命中的别名，客服知道为什么搜到这条。 */
@@ -20186,6 +22341,8 @@ export const Actions = {
           ? `${row.body}${row.ocr_text ? ` ${row.ocr_text}` : ""}`
           : kind === "ticket"
             ? `${row.description} ${row.contact} ${row.owner}`
+            : kind === "note" ? `${row.body} ${row.author}`
+            : kind === "ticketNote" ? `${row.detail} ${row.operator}`
             : `${row.answer} ${row.category}${kbAliases.length ? ` 别名问法：${kbAliases.join("、")}` : ""}`;
         // 原文子串精确校验：过滤 bigram 散布在不同位置造成的误报
         const haystack = foldFullWidth(`${title} ${body}`).toLowerCase();
@@ -20200,6 +22357,8 @@ export const Actions = {
             ? `${senderLabel[String(row.sender)] ?? row.sender}消息`
             : kind === "ticket"
               ? `工单 · ${row.status}${row.owner ? ` · ${row.owner}` : ""}`
+              : kind === "note" ? `内部备注 · ${row.author}（访客不可见）`
+              : kind === "ticketNote" ? `工单备注 · ${row.operator}`
               : `知识库 · ${row.category}${row.enabled === 1 ? "" : " · 已停用"}`,
           isDemo: row.is_demo === 1,
           createdAt: new Date(Number(row.created_at)).toISOString(),
@@ -20605,11 +22764,17 @@ export const Actions = {
       if (convIds.length) {
         const msgs = await db.select({
           id: schema.messages.id, imageUrl: schema.messages.imageUrl,
+          fileUrl: schema.messages.fileUrl,
         }).from(schema.messages)
           .where(inArray(schema.messages.conversationId, convIds));
         messages = msgs.length;
-        const demoImageUrls = [...new Set(msgs.map((m) => m.imageUrl)
-          .filter((u) => u.startsWith("/blobs/chat-images/")))];
+        const demoImageUrls = [...new Set([
+          ...msgs.map((m) => m.imageUrl)
+            .filter((u) => u.startsWith("/blobs/chat-images/")),
+          /* v4.1.8：演示会话文件消息同清，不留孤儿文件占磁盘/备份 */
+          ...msgs.map((m) => m.fileUrl)
+            .filter((u) => u.startsWith("/blobs/chat-files/")),
+        ])];
         /* v3.5.7：关联摘除走唯一辅助，与保留策略清理同口径。 */
         await scrubDeletedConversationRefs(ctx, convIds);
         await db.delete(schema.messages).where(inArray(schema.messages.conversationId, convIds));
@@ -20653,7 +22818,7 @@ export const Actions = {
   }),
 /* ---- 图片消息与小聚表情（v1.6.0 前端第二批） ---- */
 sendImageMessage: defineAction({
-  description: "发送图片消息：访客与客服都可发（senderRole=agent 须登录且受抢接保护，非接待中保留原接待人时按实际发送者新接入校验并归属发送者 v3.4.6，访客凭 conversationId）；上传图片存入 blobs（JPG/PNG/WebP/GIF，最大 5MB），或传 sticker 发小聚表情；消息 kind=image、body 为「[图片]」/「[表情]」。访客发图/表情与文本留言同口径（v3.4.9）：已结束会话重开先取消存量待接手转接、非工作时间无人接待自动转工单、AI 接待中发真实图片转人工等待（AI 看不了图片，表情不转）。带 clientMessageId 时同一次发送重试幂等返回原消息，不重复落库/计未读（v3.2.5）",
+  description: "发送图片消息：访客与客服都可发（senderRole=agent 须登录且受抢接保护，非接待中保留原接待人时按实际发送者新接入校验并归属发送者 v3.4.6，访客凭 conversationId）；上传图片存入 blobs（JPG/PNG/WebP/GIF，最大 5MB），或传 sticker 发小聚表情；消息 kind=image、body 为「[图片]」/「[表情]」。访客发图/表情与文本留言同口径（v3.4.9）：已结束会话重开先取消存量待接手转接、非工作时间无人接待自动转工单、AI 接待中发真实图片转人工等待（AI 看不了图片，表情不转）。带 clientMessageId 时同一次发送重试幂等返回原消息，不重复落库/计未读（v3.2.5）。客服发送图片/表情与文本/宏回复同口径记关联工单 SLA 首次响应（只记第一次，v3.9.3）。访客发真实图片（非表情）按低频敏感动作限流（默认 30 次/分钟/IP，与建会话同桶，防刷磁盘与 OCR 成本；表情与客服发图不受影响，v4.0.6）",
   request: z.object({
     sessionToken: sessionTokenField,
     visitorToken: visitorTokenField,
@@ -20778,6 +22943,10 @@ sendImageMessage: defineAction({
         eq(schema.conversations.status, conv.status)))
         .returning({ id: schema.conversations.id });
       if (assigneeChanges && acceptChanged.length) await addConversationEvent(ctx, conv.id, "accept", agentName, conv.assignee, agentName, `客服 ${agentName} 接入会话`);
+      /* v3.9.3：客服图片/表情也是人工回复——此前只有文本与宏
+         回复记关联工单 SLA 首次响应，先发表情/图片接待的工单
+         仍显示「尚未响应」并按首次响应到期误报临期/逾期。 */
+      await markLinkedTicketsFirstResponse(ctx, conv.id);
       const ocrStatus = await initImageOcr(ctx, conv.id, messageId, "agent",
         Boolean(args.sticker), "", args.mimeType);
       ctx.invalidateQueries();
@@ -20810,6 +22979,7 @@ sendImageMessage: defineAction({
         ctx, conv, ticketBody, imgSettings);
       await db.update(schema.conversations).set({
         status: "waiting", snoozedUntil: null, handledAt: null,
+        ...(conv.status === "closed" ? REOPEN_CLEAR_RATING : {}),
         unread: sql`${schema.conversations.unread} + 1`, updatedAt: new Date(),
         ...(conv.handoffQuestion ? {} : {
           handoffQuestion: ticketBody,
@@ -20825,7 +22995,7 @@ sendImageMessage: defineAction({
       await cancelPendingTransfers(ctx, conv,
         "会话已结束，转接自动取消（访客留言重新开启）");
       const handoff = await buildHandoff(ctx, conv.id, body, "访客在已结束对话中继续留言，重新转人工");
-      await db.update(schema.conversations).set({ status: "waiting", snoozedUntil: null, unread: sql`${schema.conversations.unread} + 1`, handledAt: null, updatedAt: new Date(), ...handoff })
+      await db.update(schema.conversations).set({ status: "waiting", snoozedUntil: null, unread: sql`${schema.conversations.unread} + 1`, handledAt: null, updatedAt: new Date(), ...handoff, ...REOPEN_CLEAR_RATING })
         .where(eq(schema.conversations.id, conv.id));
       await addMessage(ctx, conv.id, "system", "对话已重新开启，等待客服接入");
       const reopened = (await db.select().from(schema.conversations)
@@ -20891,6 +23061,220 @@ sendImageMessage: defineAction({
   },
 }),
 
+/* ---- 文件消息（v4.1.8） ----
+   此前访客与客服只能发文本/图片/表情，发票、合同、日志、表格
+   无发送入口（实测 v4.1.7 两侧 sendFileMessage 均 400 未知
+   接口、PDF 冒充图片被魔数拒绝），只能截图或转外部渠道。现与
+   图片消息同状态机口径：访客凭本对话令牌、被拉黑拦截、非工作
+   时间无人接待转工单、已结束重开清旧评价、AI 接待中转人工
+   （AI 读不了文件）、暂停唤醒、计未读、触发器 message_received
+   按「[文件] 文件名」匹配；客服须登录、已结束拒绝、占用保护、
+   非接待中按实际发送者新接入校验、记关联工单 SLA 首次响应。
+   文件白名单+魔数校验（cleanFileMessageName/assertFileMessageMagic），
+   ≤5MB 落 blobs/chat-files/<会话>/<随机名>.<扩展名>，原文件名
+   只存展示字段不进存储路径；下载走签名地址附件下发。访客发
+   文件进 visitor-sensitive 限流（runner 口径，防刷磁盘）。 */
+sendFileMessage: defineAction({
+  description: "发送文件消息（v4.1.8）：访客与客服都可发（senderRole=agent 须登录且受抢接保护，非接待中按实际发送者新接入校验，访客凭本对话令牌且被拉黑拦截）；仅收 PDF/TXT/LOG/CSV/DOC/DOCX/XLS/XLSX/PPT/PPTX/ZIP 单个不超过 5MB，扩展名与文件头魔数须一致，可执行/脚本/网页类不收；文件存 blobs/chat-files 随机名、原文件名只作展示，消息 kind=file、body 为「[文件] 文件名」，下载走签名地址附件下发。访客发文件与发图同口径：已结束会话重开、非工作时间无人接待自动转工单、AI 接待中转人工等待（AI 读不了文件）、暂停唤醒、计未读；客服发文件记关联工单 SLA 首次响应。带 clientMessageId 重试幂等回原消息。访客发文件按低频敏感动作限流（默认 30 次/分钟/IP）",
+  request: z.object({
+    sessionToken: sessionTokenField,
+    visitorToken: visitorTokenField,
+    conversationId: z.number().int().positive(),
+    senderRole: z.enum(["visitor", "agent"]).optional(),
+    fileName: z.string().trim().min(1).max(200),
+    dataBase64: z.string().max(7200000).default(""),
+    clientMessageId: z.string().trim().max(64).default(""),
+  }),
+  response: z.object({ ok: z.boolean(), messageId: z.number(),
+    fileName: z.string(), fileSize: z.number(), fileUrl: z.string() }),
+  async handler(ctx, args) {
+    const db = ctx.db<typeof schema>();
+    const conv = (await db.select().from(schema.conversations)
+      .where(eq(schema.conversations.id, args.conversationId)))[0];
+    if (!conv) throw new Error("对话不存在");
+    const { role, authUser } = await resolvePartyRole(ctx, args.sessionToken, args.senderRole);
+    if (role === "visitor") {
+      await requireVisitorToken(ctx, args.conversationId, args.visitorToken);
+    }
+    /* 幂等与图片同口径：同键已落库回原消息，不重复存文件/计
+       未读；放在黑名单/占用/已关闭拦截之前，已发出的文件重试
+       不因状态变化被误拒。 */
+    const dupFile = await findDuplicateMessage(
+      ctx, conv.id, args.clientMessageId, role);
+    if (dupFile) {
+      if (dupFile.kind !== "file") {
+        throw new Error("消息标识已被其它消息占用，请重新发送");
+      }
+      let dupUrl = "";
+      if (dupFile.fileUrl.startsWith("/blobs/")) {
+        try {
+          dupUrl = await ctx.blobs.getUrl(
+            decodeURIComponent(dupFile.fileUrl.slice("/blobs/".length).split("?")[0] ?? ""));
+        } catch { /* 文件缺失时回空，界面按不可下载处理 */ }
+      }
+      return { ok: true, messageId: dupFile.id, fileName: dupFile.fileName,
+        fileSize: dupFile.fileSize, fileUrl: dupUrl };
+    }
+    if (role === "visitor") {
+      await assertVisitorNotBlocked(ctx, {
+        memberId: conv.memberId, contact: conv.contact,
+        visitorName: conv.visitorName,
+      });
+    }
+    let fileResuming = false;
+    if (role === "agent") {
+      if (conv.status === "closed") {
+        throw new Error("对话已结束，不能直接发送；访客再发消息会自动重新开启，或先把会话状态改回等待中");
+      }
+      await assertNotOccupiedByOther(ctx, conv, authUser?.agentName ?? "客服");
+      const freshConv = (await db.select().from(schema.conversations)
+        .where(eq(schema.conversations.id, conv.id)))[0];
+      if (!freshConv) throw new Error("对话不存在");
+      if (freshConv.status === "closed") {
+        throw new Error("对话已结束，不能直接发送；访客再发消息会自动重新开启，或先把会话状态改回等待中");
+      }
+      Object.assign(conv, freshConv);
+      /* 接入校验放上传之前，被拒不产生孤儿文件（与发图同口径） */
+      fileResuming = await assertResumeAccept(
+        ctx, conv, authUser?.agentName ?? "客服", authUser ?? undefined);
+    }
+    if (!args.dataBase64) throw new Error("请选择要发送的文件");
+    const { name: fileName, ext } = cleanFileMessageName(args.fileName);
+    let binary: string;
+    try { binary = atob(args.dataBase64); }
+    catch { throw new Error("文件数据无效，请重新选择文件"); }
+    if (binary.length > 5 * 1024 * 1024) {
+      throw new Error("文件不能超过 5MB，请换一个较小的文件");
+    }
+    if (binary.length === 0) throw new Error("文件为空，请重新选择文件");
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    assertFileMessageMagic(bytes, ext);
+    const key = `chat-files/${args.conversationId}/${Date.now()}-${bytesToHex(crypto.getRandomValues(new Uint8Array(6)))}.${ext}`;
+    await ctx.blobs.put(key, bytes, { contentType: FILE_MESSAGE_TYPES[ext] });
+    const storedFileUrl = `/blobs/${key}`;
+    const fileUrl = await ctx.blobs.getUrl(key);
+    const body = `[文件] ${fileName}`;
+    const filePart = { kind: "file" as const, fileName,
+      fileSize: bytes.length, fileUrl: storedFileUrl };
+    if (role === "agent") {
+      const agentName = authUser?.agentName ?? "客服";
+      const assigneeChanges = fileResuming
+        && identityKey(conv.assignee) !== identityKey(agentName);
+      const messageId = await addMessage(ctx, conv.id, "agent", body, undefined, "", filePart, "", undefined, scopedClientMsgId("agent", args.clientMessageId));
+      await touchActivity(ctx, agentName);
+      const acceptChanged = await db.update(schema.conversations).set({
+        status: "active", assignee: fileResuming ? agentName : conv.assignee,
+        unread: 0, snoozedUntil: null,
+        handledAt: assigneeChanges ? new Date() : conv.handledAt ?? new Date(),
+        updatedAt: new Date(),
+        ...(assigneeChanges ? assignPatch("self_accept",
+          `${agentName} 发送文件并接入该会话${conv.assignee ? `（原接待 ${conv.assignee}）` : ""}`) : {}),
+      }).where(and(eq(schema.conversations.id, conv.id),
+        eq(schema.conversations.assignee, conv.assignee),
+        eq(schema.conversations.status, conv.status)))
+        .returning({ id: schema.conversations.id });
+      if (assigneeChanges && acceptChanged.length) await addConversationEvent(ctx, conv.id, "accept", agentName, conv.assignee, agentName, `客服 ${agentName} 接入会话`);
+      await markLinkedTicketsFirstResponse(ctx, conv.id);
+      ctx.invalidateQueries();
+      return { ok: true, messageId, fileName, fileSize: bytes.length, fileUrl };
+    }
+    const messageId = await addMessage(ctx, conv.id, "visitor", body, undefined, "", filePart, "", undefined, scopedClientMsgId("visitor", args.clientMessageId));
+    /* 访客发文件与发图同序判定：非工作时间（接待中豁免）→已
+       结束重开→AI 中转人工→其余唤醒/未读，触发器
+       message_received 同跑（关键词按「[文件] 文件名」匹配）。 */
+    const fileSettings = await loadSettings(ctx);
+    const fileWh = workHoursState(fileSettings);
+    if (fileWh.enabled && !fileWh.inHours && conv.status !== "active") {
+      if (conv.status === "closed") {
+        await cancelPendingTransfers(ctx, conv,
+          "会话已结束，转接自动取消（访客留言重新开启）");
+      }
+      const ticketBody = `[文件] ${fileName} 访客在非工作时间发送了文件，请在会话中下载查看`;
+      const { ticketId, created } = await offHoursTicket(
+        ctx, conv, ticketBody, fileSettings);
+      await db.update(schema.conversations).set({
+        status: "waiting", snoozedUntil: null, handledAt: null,
+        ...(conv.status === "closed" ? REOPEN_CLEAR_RATING : {}),
+        unread: sql`${schema.conversations.unread} + 1`, updatedAt: new Date(),
+        ...(conv.handoffQuestion ? {} : {
+          handoffQuestion: ticketBody,
+          handoffAiAnswer: "未给出答案",
+          handoffReason: "非工作时间留言，已自动转工单",
+          handoffAt: new Date(),
+        }),
+      }).where(eq(schema.conversations.id, conv.id));
+      await addMessage(ctx, conv.id, "system", created
+        ? `已收到您的留言，并为您生成工单 #${ticketId}。${fileWh.nextOpenLabel ? `下次工作时间：${fileWh.nextOpenLabel}，` : ""}我们会尽快处理并回复。`
+        : `留言已追加到工单 #${ticketId}，我们会在工作时间一并处理。`);
+    } else if (conv.status === "closed") {
+      await cancelPendingTransfers(ctx, conv,
+        "会话已结束，转接自动取消（访客留言重新开启）");
+      const handoff = await buildHandoff(ctx, conv.id, body, "访客在已结束对话中继续留言，重新转人工");
+      await db.update(schema.conversations).set({ status: "waiting", snoozedUntil: null, unread: sql`${schema.conversations.unread} + 1`, handledAt: null, updatedAt: new Date(), ...handoff, ...REOPEN_CLEAR_RATING })
+        .where(eq(schema.conversations.id, conv.id));
+      await addMessage(ctx, conv.id, "system", "对话已重新开启，等待客服接入");
+      const reopened = (await db.select().from(schema.conversations)
+        .where(eq(schema.conversations.id, conv.id)))[0];
+      if (reopened) {
+        await runTriggerRules(ctx, "message_received", reopened, {
+          messageId, messageBody: body,
+        });
+      }
+    } else if (conv.status === "bot") {
+      const triggerRun = await runTriggerRules(ctx, "message_received", conv, {
+        messageId, messageBody: body,
+      });
+      const afterTrigger = (await db.select().from(schema.conversations)
+        .where(eq(schema.conversations.id, conv.id)))[0];
+      if (afterTrigger && afterTrigger.status === "bot") {
+        const handoff = await buildHandoff(ctx, conv.id, body,
+          "访客发送文件，AI 无法读取文件内容，转人工");
+        if (!triggerRun.didAutoReply) {
+          await addMessage(ctx, conv.id, "ai",
+            "文件已收到，正在为您转接人工客服，请稍候。");
+        }
+        await db.update(schema.conversations).set({
+          status: "waiting", snoozedUntil: null,
+          unread: sql`${schema.conversations.unread} + 1`,
+          updatedAt: new Date(), ...handoff,
+        }).where(eq(schema.conversations.id, conv.id));
+        await addMessage(ctx, conv.id, "system", "已转人工，等待客服接入");
+        const handoffConv = (await db.select().from(schema.conversations)
+          .where(eq(schema.conversations.id, conv.id)))[0];
+        if (handoffConv) {
+          await runTriggerRules(ctx, "handoff", handoffConv, {
+            handoffAtMs: handoffConv.handoffAt?.getTime() ?? Date.now(),
+          });
+        }
+      } else {
+        await db.update(schema.conversations).set({
+          unread: sql`${schema.conversations.unread} + 1`, updatedAt: new Date(),
+        }).where(eq(schema.conversations.id, conv.id));
+      }
+    } else {
+      const wake = conv.status === "snoozed" ? { status: "waiting" as const, snoozedUntil: null, handledAt: null } : {};
+      const fillHandoff = conv.status === "waiting" && !conv.handoffQuestion ? {
+        handoffQuestion: body,
+        handoffAiAnswer: normalizeHandoffAnswer(conv.handoffAiAnswer) || "未给出答案",
+        handoffReason: conv.handoffReason || "直接转人工队列",
+        handoffAt: conv.handoffAt ?? new Date(),
+      } : {};
+      await db.update(schema.conversations).set({ unread: sql`${schema.conversations.unread} + 1`, updatedAt: new Date(), ...fillHandoff, ...wake })
+        .where(eq(schema.conversations.id, conv.id));
+      const freshFile = (await db.select().from(schema.conversations)
+        .where(eq(schema.conversations.id, conv.id)))[0];
+      if (freshFile) {
+        await runTriggerRules(ctx, "message_received", freshFile, {
+          messageId, messageBody: body,
+        });
+      }
+    }
+    ctx.invalidateQueries();
+    return { ok: true, messageId, fileName, fileSize: bytes.length, fileUrl };
+  },
+}),
+
 getPayStatus: defineAction({
   description: "读取支付渠道是否已配置（访客端转账/红包入口置灰判断用，只回是否配置与渠道名，不回商户号与密钥）",
   request: z.object({ sessionToken: sessionTokenField }),
@@ -20903,7 +23287,7 @@ getPayStatus: defineAction({
 
 /* ---- 音视频通话（WebRTC 信令轮询） ---- */
 startCall: defineAction({
-description: "发起语音/视频通话：建 ringing 通话并追加系统消息；同一会话已有响铃中或进行中的通话时拒绝新建（响铃超过 90 秒未接听服务端自动记未接听、发起方关页面留下的死响铃不堵再发起，v3.7.4）。访客侧凭本对话令牌发起且与文本/发图同口径（v3.5.0）：被拉黑拒绝、非工作时间无人接待自动转工单不建响铃、AI 接待中先转人工等待并落交接摘要、暂停中唤醒回等待队列、等待/暂停计未读。客服侧须登录：非接待中（等待/AI/暂停/接待中无人）发起即按新接入校验（账号状态+坐席容量/停用）并归属发起者，接待中他人占用拦截（管理员介入保持原接待人）",
+description: "发起语音/视频通话：建 ringing 通话并追加系统消息；同一会话已有响铃中或进行中的通话时拒绝新建（响铃超过 90 秒未接听服务端自动记未接听、发起方关页面留下的死响铃不堵再发起，v3.7.4）。访客侧凭本对话令牌发起且与文本/发图同口径（v3.5.0）：被拉黑拒绝、非工作时间无人接待自动转工单不建响铃、AI 接待中先转人工等待并落交接摘要、暂停中唤醒回等待队列、等待/暂停计未读。客服侧须登录：非接待中（等待/AI/暂停/接待中无人）发起即按新接入校验（账号状态+坐席容量/停用）并归属发起者，接待中他人占用拦截（管理员介入保持原接待人）。演示会话不能发起通话（v3.9.0，不生成真实通话记录）；访客模式发起通话按低频敏感动作限流（默认 30 次/分钟/IP，与建会话同桶，客服发起与通话信令/轮询不受影响，v4.0.5）",
 request: z.object({
 sessionToken: sessionTokenField,
 visitorToken: visitorTokenField,
@@ -20921,6 +23305,12 @@ if (!conv) throw new Error("对话不存在");
 if (conv.status === "closed") throw new Error("对话已结束，无法发起通话");
 const { role, authUser} = await resolvePartyRole(ctx, args.sessionToken, args.callerRole);
 const callLabel = args.type === "video" ? "视频通话" : "语音通话";
+/* v3.9.0：演示会话不能发起通话（访客先验令牌再判演示，
+   不凭 conversationId 探演示标记；客服已登录直接判）。 */
+if (role === "visitor") {
+  await requireVisitorToken(ctx, args.conversationId, args.visitorToken);
+}
+assertConvNotDemoForFundsCall(conv, "发起通话");
 if (role === "visitor") {
 await requireVisitorToken(ctx, args.conversationId, args.visitorToken);
 /* v3.5.0：被拉黑访客此前只有文本/发图被拦，换通话入口
@@ -21434,7 +23824,7 @@ return { items: rows.map((r) => callToOut(r.call)), total,
 
 /* ---- 聊天内转账与红包 ---- */
 createChatTransfer: defineAction({
-description: "聊天内发转账/红包（amount 为元、至少 0.01 元且最多两位小数，红包单笔上限 200 元、转账单笔上限 5000 元）：支付渠道未配置时直接报错且不建任何记录；已配置时建待付款记录（awaiting_payment），管理员确认收款后才可领取，杜绝只打款不收款。带 clientRequestId 时同一次确认重试幂等返回原转账，不重复建记录/账本/消息（v3.2.5）。访客侧与文本/发图/通话同口径（v3.5.1）：被拉黑拒绝、非工作时间无人接待自动转工单、AI 接待中先转人工等待并落交接摘要、暂停中唤醒回等待队列、未读+1，非接待中收款人记「客服」进公共队列不挂保留接待人。客服侧非接待中（等待/AI/暂停/接待中无人）发送即按新接入校验（账号状态+坐席容量/停用）并归属发送者，校验/渠道/金额任一不过不建记录也不改会话状态",
+description: "聊天内发转账/红包（amount 为元、至少 0.01 元且最多两位小数，红包单笔上限 200 元、转账单笔上限 5000 元）：支付渠道未配置时直接报错且不建任何记录；已配置时建待付款记录（awaiting_payment），管理员确认收款后才可领取，杜绝只打款不收款。带 clientRequestId 时同一次确认重试幂等返回原转账，不重复建记录/账本/消息（v3.2.5）。访客侧与文本/发图/通话同口径（v3.5.1）：被拉黑拒绝、非工作时间无人接待自动转工单、AI 接待中先转人工等待并落交接摘要、暂停中唤醒回等待队列、未读+1，非接待中收款人记「客服」进公共队列不挂保留接待人。客服侧非接待中（等待/AI/暂停/接待中无人）发送即按新接入校验（账号状态+坐席容量/停用）并归属发送者，校验/渠道/金额任一不过不建记录也不改会话状态。演示会话不能发送转账/红包（v3.9.0，不建待付款记录与资金账本）",
 request: z.object({
 sessionToken: sessionTokenField,
 visitorToken: visitorTokenField,
@@ -21456,6 +23846,10 @@ const { role, authUser} = await resolvePartyRole(ctx, args.sessionToken, args.se
 if (role === "visitor") {
 await requireVisitorToken(ctx, args.conversationId, args.visitorToken);
 }
+/* v3.9.0：演示会话不能发送转账/红包——放在幂等/渠道校验
+   之前，演示发送一律明确拒绝、不建任何资金记录（存量演示
+   转账同键重试也不再回原记录，退回/过期清理路径不变）。 */
+assertConvNotDemoForFundsCall(conv, "发送转账/红包");
 /* v3.2.5 幂等：转账/红包此前无幂等键，确认后响应丢失再点
    确认会建第二笔待付款记录+账本+聊天消息，资金待办翻倍。
    同一 clientRequestId 已建=重试，直接回原转账；放在已关闭/
@@ -21728,7 +24122,7 @@ truncated: total > rows.length, limit: LIMIT};
 }),
 
 claimChatTransfer: defineAction({
-description: "领取转账/红包：置 claimed（已领取待打款）并写账本待处理记录；发起人不能领取自己的，客服领取须登录；超过 24 小时未领取自动过期退回。客服领取访客转账时会话非接待中（等待/AI/暂停/接待中无人）按新接入校验并归属领取者（v3.5.1），接待中他人占用时普通客服不能抢领公共收款人记录（管理员介入保持原接待人）；指定收款人已不存在（存量幽灵收款人）时按公共队列放行并把收款人改记领取者（v3.5.5），收款人异写法与本人同认；会话已结束的存量待领取仍可领取结案、不复活会话。访客领取客服转账计未读、暂停/AI 中唤醒回等待队列",
+description: "领取转账/红包：置 claimed（已领取待打款）并写账本待处理记录；发起人不能领取自己的，客服领取须登录；超过 24 小时未领取自动过期退回。客服领取访客转账时会话非接待中（等待/AI/暂停/接待中无人）按新接入校验并归属领取者（v3.5.1），接待中他人占用时普通客服不能抢领公共收款人记录（管理员介入保持原接待人）；指定收款人已不存在（存量幽灵收款人）时按公共队列放行并把收款人改记领取者（v3.5.5），收款人异写法与本人同认；会话已结束的存量待领取仍可领取结案、不复活会话。访客领取客服转账计未读、暂停/AI 中唤醒回等待队列。演示会话的存量转账/红包不能领取（v3.9.0，只能退回/到期清理）",
 request: z.object({
 sessionToken: sessionTokenField,
 visitorToken: visitorTokenField,
@@ -21830,6 +24224,10 @@ if (claimConv && claimConv.status !== "closed") {
   }
 }
 }
+/* v3.9.0：存量演示转账不能领取（鉴权与接待校验之后、
+   领取落库之前判，被拒不改转账状态、不写账本）。 */
+await assertNotDemoConversationForFundsCall(
+  ctx, row.conversationId, "领取转账/红包");
 // v2.7.5：条件领取+出账账本+系统消息同事务
 const updated = withSyncTransaction(ctx, (tx) => {
   const rows = tx.update(schema.chatTransfers)
@@ -21957,7 +24355,7 @@ return { transfer: chatTransferToOut(updated) };
 }),
 
 confirmChatTransferCollection: defineAction({
-description: "管理员确认转账/红包已收款（填渠道收款交易号 collectionRef）：awaiting_payment 置 pending 待领取、入账账本置 completed；未确认收款不可领取、不可打款",
+description: "管理员确认转账/红包已收款（填渠道收款交易号 collectionRef）：awaiting_payment 置 pending 待领取、入账账本置 completed；未确认收款不可领取、不可打款。演示会话的存量转账/红包不能确认收款（v3.9.0，只能退回/到期清理）",
 request: z.object({
 sessionToken: sessionTokenField,
 transferId: z.number().int().positive(),
@@ -21973,6 +24371,9 @@ const row = (await db.select().from(schema.chatTransfers)
 if (!row) throw new Error("转账记录不存在");
 const label = row.kind === "redpacket"? "红包": "转账";
 if (await expireChatTransferIfNeeded(ctx, row)) throw new Error(`${label}已过期取消，无法确认收款`);
+/* v3.9.0：存量演示转账不能确认收款，假客户资金流不继续走。 */
+await assertNotDemoConversationForFundsCall(
+  ctx, row.conversationId, "确认收款");
 if (row.status!== "awaiting_payment") throw new Error(`${label}状态已变化，无法确认收款`);
 // v2.7.5：收款交易号防重+置待领取+入账账本完成+系统消息同事务。
 // 同一渠道收款交易号只能确认一笔，防一笔收款反复确认多笔转账再打款
@@ -22012,7 +24413,7 @@ return { transfer: chatTransferToOut(updated) };
 }),
 
 executeTransferPayout: defineAction({
-description: "管理员对已领取的转账/红包执行渠道打款（支付宝填收款方支付宝账号、微信填收款方 openid 于 payeeAccount）：成功置 paid 写渠道交易号与账本已完成，失败置 failed 写明原因；未配置渠道明确报错不伪造到账",
+description: "管理员对已领取的转账/红包执行渠道打款（支付宝填收款方支付宝账号、微信填收款方 openid 于 payeeAccount）：成功置 paid 写渠道交易号与账本已完成，失败置 failed 写明原因；未配置渠道明确报错不伪造到账。演示会话的存量转账/红包不能执行打款（v3.9.0）",
 request: z.object({
 sessionToken: sessionTokenField,
 transferId: z.number().int().positive(),
@@ -22022,6 +24423,18 @@ response: z.object({ ok: z.boolean(), transfer: chatTransferOut, message: z.stri
 async handler(ctx, args) {
 const authUser = await requireAuth(ctx, args.sessionToken, { admin: true});
       await requirePro(ctx, "funds"); // 授权档位拦截（标准版置灰的服务端对应）
+/* v3.9.0：存量演示转账不能打款——渠道调用与账本 processing
+   之前先判演示，假收款人不进真实打款。 */
+{
+  const db0 = ctx.db<typeof schema>();
+  const row0 = (await db0.select({
+    conversationId: schema.chatTransfers.conversationId,
+  }).from(schema.chatTransfers)
+    .where(eq(schema.chatTransfers.id, args.transferId)))[0];
+  if (!row0) throw new Error("转账记录不存在");
+  await assertNotDemoConversationForFundsCall(
+    ctx, row0.conversationId, "执行打款");
+}
 const pay = await loadPayConfig(ctx);
 if (!payConfigured(pay)) throw new Error(PAY_NOT_CONFIGURED);
 // v2.7.5：打款前置校验+账本 processing 同事务，渠道调用在事务外，

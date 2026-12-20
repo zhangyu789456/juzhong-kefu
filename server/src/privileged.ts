@@ -15,6 +15,10 @@ CURRENT_VERSION, UPDATE_KEY_ID, UPDATE_MAX_PACKAGE_BYTES, UPDATE_PUBLIC_KEY_PEM,
 fetchUpdateCheck, validateUpdateUrl,
 type AvailableUpdate, type UpdateSettingsFields,
 } from "./update-core";
+import {
+  deriveLicenceState, licenceAllowsOnlineUpdate,
+} from "./licence-core";
+import { decryptSecret } from "./secret-core";
 
 export const updateContracts = definePrivilegedContracts({
   updateHostInfo: {
@@ -703,11 +707,31 @@ function updateFieldsFromRaw(raw: Record<string, unknown>): UpdateSettingsFields
 }
 
 /* 定时检查：有更新先下载校验；仅当开启自动安装、无进行中对话、本地 03:00–05:00
-   且版本不在黑名单（含失败记录）时才安装，其余只下载不安装。异常只记日志。 */
+   且版本不在黑名单（含失败记录）时才安装，其余只下载不安装。异常只记日志。
+   v3.8.5 授权门控与手动检查/立即更新同口径（licenceAllowsOnlineUpdate）：
+   此前定时检查不查授权——维护期/试用到期后手动检查明示「在线更新已
+   停止」，定时检查却照常向更新服务查询、下载，开自动安装时凌晨还会
+   自动装，等于维护费停缴照样升级。现不在维护期且不在试用中时直接
+   跳过，不发请求、不下载、不安装（系统继续可用，续费/录入授权码后
+   下一轮自动恢复）。授权码在库中为密文，先 decryptSecret 再验签推导；
+   定时检查无请求域名，域名绑定不在此处判定（激活与手动检查仍按
+   访问域名校验）。 */
 async function runScheduledUpdateCheck(root: string): Promise<void> {
   try {
     const state = readDeployState(root);
     if (!state) return;
+    const licence = deriveLicenceState({
+      licenceCode: typeof state.raw.licenceCode === "string"
+        ? decryptSecret(state.raw.licenceCode) : "",
+      trialStartedAt: typeof state.raw.trialStartedAt === "string"
+        ? state.raw.trialStartedAt : "",
+      host: "",
+    });
+    if (!licenceAllowsOnlineUpdate(licence)) {
+      console.log(
+        `[update] 当前未在维护期/试用中（${licence.status}），定时检查已跳过，在线更新停止`);
+      return;
+    }
     const fields = updateFieldsFromRaw(state.raw);
     const config = await getUpdateConfig(fields);
     if (!config.serverUrl || !validateUpdateUrl(config.serverUrl).ok) return;
@@ -742,14 +766,19 @@ async function runScheduledUpdateCheck(root: string): Promise<void> {
   }
 }
 
-/* 定时检查只在部署布局下启动（启动 60 秒后首次，之后每 6 小时）；
+/* 定时检查只在部署布局下启动（启动 60 秒后首次，之后每 6 小时；
+   UPDATE_CHECK_INITIAL_DELAY_MS 可调首次延迟 1–60 秒，供部署验证/
+   回归测试缩短等待，缺省与旧版一致 60 秒）；
    托管环境绝不启动，任何异常都不能拖垮服务。 */
 function startUpdateScheduler(): void {
   try {
     const root = getDeployRoot();
     if (!root) return;
     const run = () => { void runScheduledUpdateCheck(root); };
-    const first = setTimeout(run, 60_000);
+    const delayMs = Number(updateEnv("UPDATE_CHECK_INITIAL_DELAY_MS"));
+    const first = setTimeout(run,
+      Number.isFinite(delayMs) && delayMs > 0
+        ? Math.min(60_000, Math.max(1_000, delayMs)) : 60_000);
     const timer = setInterval(run, 6 * 60 * 60 * 1000);
     first.unref?.();
     timer.unref?.();

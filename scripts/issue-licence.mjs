@@ -8,7 +8,7 @@
        --domain kefu.example.com --months 12 [--seats 8] [--key /path/key.pem]
    tier: standard(5坐席) / professional(20) / enterprise(不限)
    --seats 覆盖默认坐席（超席加购，只能加不能减：标准版≥5、专业版≥20、
-   企业版固定不限；非企业版上限 50，与系统坐席硬上限一致，防误发）；
+   企业版固定不限；非企业版上限 500，与系统坐席硬上限一致，防误发）；
    --months 维护期月数（默认12）；--domain 可用 *.example.com 通配子域名，
    只填主机名（不要带 https://、端口或路径），留空不绑域名（慎用）；
    --from YYYY-MM-DD 维护期起算日（默认今天）：续费重签时填旧码维护到期日，

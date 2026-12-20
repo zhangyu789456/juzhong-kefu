@@ -35,6 +35,13 @@ export const conversations = sqliteTable("conversations", {
   assignDetail: text("assign_detail").notNull().default(""),
   assignedAt: integer("assigned_at", { mode: "timestamp_ms" }),
   unread: integer("unread").notNull().default(0),
+  // 双向已读回执水位（迁移 0048，v4.1.9）：agent_read_message_id
+  // =接待客服已读到的最大消息 id，visitor_read_message_id=访客
+  // 已读到的最大消息 id；只进不退、服务端钳制到真实可见消息，
+  // 对方据此在己方最后一条消息下显示「已读」。存量会话迁移时
+  // 按历史消息回填（视为已读，不让旧消息上线即假报未读）。
+  agentReadMessageId: integer("agent_read_message_id").notNull().default(0),
+  visitorReadMessageId: integer("visitor_read_message_id").notNull().default(0),
   tags: text("tags").notNull().default(""),
   note: text("note").notNull().default(""),
   satisfaction: integer("satisfaction"),
@@ -79,8 +86,16 @@ export const messages = sqliteTable("messages", {
   body: text("body").notNull(),
   // 消息类型（迁移 0015）：text 文本 / image 图片（含小聚表情，image_url 为
   // blobs 可访问地址或 sticker:<表情名>，body 为「[图片]」/「[表情]」预览文案）
-  kind: text("kind", { enum: ["text", "image", "product_card", "order_card"] }).notNull().default("text"),
+  kind: text("kind", { enum: ["text", "image", "product_card", "order_card", "file"] }).notNull().default("text"),
   imageUrl: text("image_url").notNull().default(""),
+  // 文件消息（迁移 0047，v4.1.8）：kind=file 时 file_url 存无签名
+  // /blobs/chat-files/<会话>/<随机名>.<扩展名>（读时现签下载地址，
+  // 原文件名不进存储路径防路径穿越/重名覆盖），file_name 为清洗后
+  // 原文件名（展示/下载名），file_size 字节数；body 存「[文件] 文件名」
+  // 摘要供列表预览/搜索/导出/旧客户端兜底。
+  fileName: text("file_name").notNull().default(""),
+  fileSize: integer("file_size").notNull().default(0),
+  fileUrl: text("file_url").notNull().default(""),
   // 商品/订单卡片快照（迁移 0035，v2.8.5）：访客侧卡片协议校验后的
   // JSON；body 同步存文本摘要，旧客户端/列表预览/搜索按摘要兜底
   cardJson: text("card_json").notNull().default(""),
@@ -112,7 +127,18 @@ export const messages = sqliteTable("messages", {
   ocrText: text("ocr_text").notNull().default(""),
   ocrStatus: text("ocr_status").notNull().default(""),
   ocrAt: integer("ocr_at", { mode: "timestamp_ms" }),
+  // AI 回答反馈（迁移 0046，v4.1.7）：访客对知识库/引导流程 AI
+  // 回答点「有帮助/没解决」；空=未反馈。没解决在 AI 接待中转人工
+  // 并把原问题记入未匹配问题（reason=ai_unhelpful）进知识闭环。
+  aiFeedback: text("ai_feedback", { enum: ["", "helpful", "unhelpful"] })
+    .notNull().default(""),
+  aiFeedbackAt: integer("ai_feedback_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  // 消息变更时刻（迁移 0044，v3.9.6）：撤回/引用快照清空/送达重发/
+  // OCR 状态落库/附件清理等改旧消息时更新；详情增量同步据此把
+  // 近期变更的旧消息一并下发，禁止只按 id 增量（撤回内容会在
+  // 对方屏幕残留到 30 秒全量校准）。新建消息与 createdAt 同刻。
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 
 export const knowledge = sqliteTable("knowledge", {
@@ -177,7 +203,7 @@ export const unmatchedQuestions = sqliteTable("unmatched_questions", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   question: text("question").notNull(),
   normalized: text("normalized").notNull().unique(),
-  reason: text("reason", { enum: ["no_match", "low_confidence", "kb_empty"] })
+  reason: text("reason", { enum: ["no_match", "low_confidence", "kb_empty", "ai_unhelpful"] })
     .notNull().default("no_match"),
   status: text("status", { enum: ["pending", "ignored", "resolved"] })
     .notNull().default("pending"),
@@ -252,7 +278,7 @@ export const tickets = sqliteTable("tickets", {
   conversationId: integer("conversation_id"),
   // 负责人姓名（团队成员之一），空字符串 = 未认领
   owner: text("owner").notNull().default(""),
-  // 工单来源（迁移 0026）：'' 普通 / off_hours 非工作时间留言自动转工单
+  // 工单来源（迁移 0026）：'' 普通 / off_hours 非工作时间留言自动转工单 / low_rating 低分评价跟进（v4.1.6）
   source: text("source").notNull().default(""),
   // 演示标记：1=演示工单，工单列表默认隐藏、不进统计
   isDemo: integer("is_demo").notNull().default(0),
@@ -672,6 +698,18 @@ export const agentNotifications = sqliteTable("agent_notifications", {
   title: text("title").notNull(),
   body: text("body").notNull().default(""),
   isRead: integer("is_read").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 会话关注（迁移 0049，v4.2.0）：每位客服独立关注某会话
+// （主管/协助同事跟进他人接待的会话），访客新消息经
+// agent_notifications 提醒关注者（未读合并一条）。与全会话
+// 共用的置顶/星标不同：关注是个人标记，非接待人也可关注/
+// 取消，不改接待归属与未读口径；演示会话不接受关注。
+export const conversationFollowers = sqliteTable("conversation_followers", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  conversationId: integer("conversation_id").notNull(),
+  agentName: text("agent_name").notNull(),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 

@@ -92,8 +92,11 @@ export type { ApiRequest, ApiResponse } from "./sdk-client";
    轮询不再每次全量拉取：对话列表带 sinceUpdatedAt 只收变更行，
    对话详情带 sinceMessageId/sinceEventId 只收新消息/新事件，
    本地按 id 合并后返回与全量相同的形状，页面代码无感知。
-   每 30 秒强制全量校准一次（覆盖删除、占用状态随时间变化、消息状态编辑等
-   增量带不到的变更）；老服务端不返回 sync 字段时自动退回全量行为。 */
+   v3.9.6 起详情增量另带近 2 分钟内变更的旧消息（撤回/引用快照
+   清空/重发成功/OCR 落库/附件清理），按 id 覆盖缓存，撤回内容
+   不再残留到全量校准。每 30 秒强制全量校准一次（覆盖删除、
+   占用状态随时间变化等增量带不到的变更）；老服务端不返回
+   sync 字段时自动退回全量行为。 */
 type ConvListResult = ApiResponse<typeof api, "listConversations">;
 type ConvDetailResult = ApiResponse<typeof api, "getConversation">;
 const FULL_REFRESH_MS = 30000;
@@ -117,6 +120,8 @@ function capCache<K, V>(map: Map<K, V>, max: number) {
 export async function listConversationsSync(
   args: { bucket?: "mine" | "waiting" | "all" | "snoozed" | "closed"; tag?: string;
     starredOnly?: boolean; awaitingOnly?: boolean;
+    /* v4.2.0：只看我关注的会话（服务端 followedOnly） */
+    followedOnly?: boolean;
     sort?: "recent" | "waiting_longest";
     /* v3.0.6 搜索/渠道/演示开关服务端筛选，缓存键含三参 */
     search?: string; channel?: string; includeDemo?: boolean } = {},
@@ -127,12 +132,13 @@ export async function listConversationsSync(
   const search = args.search ?? "";
   const channel = args.channel ?? "all";
   const includeDemo = args.includeDemo ?? true;
-  const key = `${storedSessionToken()}|${bucket}|${tag}|${args.starredOnly ? "starred" : ""}|${args.awaitingOnly ? "awaiting" : ""}|${sort}|${search}|${channel}|${includeDemo ? "demo" : ""}`;
+  const key = `${storedSessionToken()}|${bucket}|${tag}|${args.starredOnly ? "starred" : ""}|${args.awaitingOnly ? "awaiting" : ""}|${args.followedOnly ? "followed" : ""}|${sort}|${search}|${channel}|${includeDemo ? "demo" : ""}`;
   let cache = listCaches.get(key);
   const full = !cache || Date.now() - cache.lastFull > FULL_REFRESH_MS;
   const res = await api.listConversations({
     bucket, tag, starredOnly: args.starredOnly ?? false,
-    awaitingOnly: args.awaitingOnly ?? false, sort,
+    awaitingOnly: args.awaitingOnly ?? false,
+    followedOnly: args.followedOnly ?? false, sort,
     search, channel, includeDemo,
     sinceUpdatedAt: full ? 0 : (cache?.since ?? 0),
     includeSearchText: full,
