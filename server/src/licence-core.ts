@@ -238,6 +238,9 @@ export const PRO_FEATURES = [
   // 标准版保留基础客户列表/会员等级/标签，存量字段值只读可见不扣数据。
   // 工作时间/排班与会话批量操作为基础运营能力，全档位可用。
   "customerFields",
+  // v4.4.9：周期工单属自动化能力（同触发器），归专业版；
+  // 标准版/试用到期存量计划保留不生成，升级后恢复。
+  "recurringTickets",
 ] as const;
 export type ProFeature = (typeof PRO_FEATURES)[number];
 export const PRO_FEATURE_LABELS: Record<ProFeature, string> = {
@@ -248,6 +251,7 @@ export const PRO_FEATURE_LABELS: Record<ProFeature, string> = {
   visitorMonitor: "实时访客监控",
   aiQa: "AI 质检与洞察",
   customerFields: "客户自定义字段与深度画像",
+  recurringTickets: "周期工单自动化",
 };
 /* 在线更新唯一门控口径（v3.8.5）：维护期内或试用中才可检查/下载/
    安装更新；维护到期、试用到期、授权无效/域名不符一律停止在线

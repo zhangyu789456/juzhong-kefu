@@ -10,6 +10,13 @@
  *   data-label="在线客服"  胶囊/图标+文字的文案
  *   data-offset-x / data-offset-y  距边距离 px（0–80）
  *   data-visitor-name / data-member-id / data-contact / data-routing
+ *   data-identity-timestamp / data-identity-signature
+ *     访客身份签名（v4.4.0）：商家服务端对
+ *     "juzhong-identity-v1\n<memberId>\n<visitorName>\n<contact>\n<unix秒>"
+ *     做 HMAC-SHA256 hex，开启身份验证后带会员标识建
+ *     会话必填（5 分钟窗口）；也可运行时
+ *     jz.identify({id, profile:{name, contact}, signature, timestamp})。
+ *     签名密钥只放商家服务端，绝不写进页面。
  *   data-language="zh-CN|en|zh-TW|ja|ko|es|fr|de"  data-form="1"（先填表单再开聊，默认点开直聊）
  *   data-presend="预填消息"  data-auto-open="1"（进页自动展开）
  *   data-hide="1"（不显示悬浮按钮，只留 window.juzhong 命令）
@@ -135,6 +142,8 @@ export function embedScript(defaults: EmbedDefaults): string {
     visitorName: ds.visitorName || "",
     memberId: ds.memberId || "",
     contact: ds.contact || "",
+    identityTimestamp: ds.identityTimestamp || "",
+    identitySignature: ds.identitySignature || "",
     routing: ds.routing || "",
     presend: ds.presend || "",
     proactiveDelay: clampDelay(ds.proactiveDelay, DEFAULTS.proactiveDelaySec),
@@ -255,6 +264,8 @@ export function embedScript(defaults: EmbedDefaults): string {
   if (cfg.visitorName) params.set("name", cfg.visitorName);
   if (cfg.memberId) params.set("memberId", cfg.memberId);
   if (cfg.contact) params.set("contact", cfg.contact);
+  if (cfg.identityTimestamp) params.set("identityTimestamp", cfg.identityTimestamp);
+  if (cfg.identitySignature) params.set("identitySignature", cfg.identitySignature);
   if (cfg.routing) params.set("routing", cfg.routing);
   if (cfg.language) params.set("locale", cfg.language);
   if (cfg.color) params.set("color", cfg.color);
@@ -394,7 +405,11 @@ export function embedScript(defaults: EmbedDefaults): string {
   /* ---------- window.juzhong 命令对象（与站内 SDK 同契约） ---------- */
   var jz = {
     identify: function (a) {
-      postToFrame({ event: "identify", id: (a && a.id) || "", name: (a && a.profile && a.profile.name) || "" });
+      postToFrame({ event: "identify", id: (a && a.id) || "",
+        name: (a && a.profile && a.profile.name) || "",
+        contact: (a && a.profile && a.profile.contact) || "",
+        signature: (a && a.signature) || "",
+        timestamp: (a && a.timestamp) || 0 });
       emit("user:identified", (a && a.id) || "");
     },
     reset: function () { postToFrame({ event: "reset" }); emit("user:reset", ""); },

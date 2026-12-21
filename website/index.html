@@ -481,7 +481,7 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
 <div class="hero">
   <div class="wrap hero-grid">
     <div>
-      <span class="eyebrow">当前版本 v4.2.3 · 独立部署 · 一客一套</span>
+      <span class="eyebrow">当前版本 v4.6.4 · 独立部署 · 一客一套</span>
       <h1>把客服系统<br>装进<span class="hl">自己的服务器</span></h1>
       <p class="hero-sub">聚众客服是为中小团队准备的独立部署智能客服：装在自己的服务器上，AI 知识库先接待并标注出处，答不上来转人工；访客聊天、工作台、工单、质检、资金与数据统计在一套系统里，聊天记录与客户资料不进第三方平台。</p>
       <div class="hero-cta">
@@ -550,12 +550,12 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
 <div class="databand">
   <div class="wrap">
     <div class="grid">
-      <div><div class="num">v4.2<em>.3</em></div><div class="lbl">当前正式版本</div></div>
+      <div><div class="num">v4.6<em>.4</em></div><div class="lbl">当前正式版本</div></div>
       <div><div class="num">3<em> 端</em></div><div class="lbl">Web · 桌面客户端 · 安卓 App</div></div>
       <div><div class="num">L1–L3</div><div class="lbl">三级技能组转接</div></div>
       <div><div class="num">8<em> 种</em></div><div class="lbl">访客窗语言（中英繁日韩西法德）</div></div>
     </div>
-    <p class="band-note">不走 SaaS 多租户：每个客户一套独立部署，访客数据、聊天记录与知识库全部留在自己的服务器上。授权离线校验、到期停更不停系统；试用 7 天全功能，到期降标准版不锁数据。当前正式版 v4.2.3。</p>
+    <p class="band-note">不走 SaaS 多租户：每个客户一套独立部署，访客数据、聊天记录与知识库全部留在自己的服务器上。授权离线校验、到期停更不停系统；试用 7 天全功能，到期降标准版不锁数据。当前正式版 v4.6.4。</p>
   </div>
 </div>
 
@@ -600,6 +600,31 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
           <div class="mini-row"><div class="grow"><div class="t">「发票抬头写错了能改吗？」</div><div class="d">AI 回复 · 依据《发票政策》第 3 节 · 已附操作入口</div></div><span class="pill blue">带出处</span></div>
           <div class="mini-row"><div class="grow"><div class="t">「我的情况比较特殊……」</div><div class="d">知识库无匹配答案 · 自动转售后组人工接待</div></div><span class="pill amber">转人工</span></div>
           <div class="mini-row"><div class="grow"><div class="t">未匹配问题自动收集</div><div class="d">答不上来的问题按次数汇总，管理员一键新建 FAQ 或加为问法；历史对话可提炼候选，审核后入知识库</div></div><span class="pill blue">知识闭环</span></div>
+          <div class="mini-row"><div class="grow"><div class="t">客服登录 IP 白名单</div><div class="d">开启后管理员与客服只能从名单内 IP 登录和使用工作台（单个 IP/CIDR 网段，已登录会话换到名单外网络立即失效），访客咨询不受影响；保存须含当前 IP 防自锁（默认关闭）</div></div><span class="pill teal">登录面收窄</span></div>
+          <div class="mini-row"><div class="grow"><div class="t">保存筛选视图</div><div class="d">把分桶/渠道/关键词/标签/待回复/排序整组存成视图，个人视图仅本人可见、团队共享视图主管维护全员一键应用，换电脑与交接班不用逐项重设筛选</div></div><span class="pill teal">一键分诊</span></div>
+          <div class="mini-row"><div class="grow"><div class="t">客服定时发送</div><div class="d">非工作时间先写好回复约到明早 9 点，到点自动送达访客、客服离线也发；到点会话已结束或已由他人接待则不发出并站内通知客服，不静默丢失</div></div><span class="pill teal">不错过承诺</span></div>
+          <div class="mini-row"><div class="grow"><div class="t">访客会员身份签名验证</div><div class="d">开启后带会员标识咨询须商家服务端签名，访客不能手填他人会员标识冒充 VIP 继承等级；已验证会话徽标明示，未验证不继承等级（默认关闭）</div></div><span class="pill teal">防冒充</span></div>
+          <div class="mini-row"><div class="grow"><div class="t">访客自助问答（帮助中心）</div><div class="d">管理员开启后，访客在聊天窗里先按分类/关键词搜常见问题自助看答案，没解决再进聊天，简单问题不占客服量（默认关闭，仅内部条目不公开）</div></div><span class="pill teal">自助分流</span></div>
+        <div class="mini-row"><div class="grow"><div class="t">访客公告横幅</div><div class="d">停业、维护、活动口径在设置里填一次，访客窗顶部横幅展示，可设起止时间定时上下线；未到开始不提前泄露、到期自动下线，不用改欢迎语凑数</div></div><span class="pill teal">定时公告</span></div>
+        <div class="mini-row"><div class="grow"><div class="t">工单 SLA 工作时间计时</div><div class="d">开启后工单首响/解决到期只累计工作时间，周末与节假日停业顺延、调休上班计入，周五下班前建单不再周末逾期；设置页可先试算到期再开启（默认关闭）</div></div><span class="pill teal">时钟暂停</span></div>
+        <div class="mini-row"><div class="grow"><div class="t">来源活动归因</div><div class="d">投放链接带 utm 参数进来咨询，统计页按活动与投放来源算量、客服资料区一眼看到访客冲哪个活动来的；长投放链接也能正常开聊，不再被来源页长度拦下</div></div><span class="pill teal">投放归因</span></div>
+        <div class="mini-row"><div class="grow"><div class="t">工单子工单</div><div class="d">复杂售后在父工单下拆子工单给仓库/财务/开票协作，各自认领跟进、父单看完成进度；子工单全部完成前父单不能解决/关闭，全部完成通知负责人，访客只看父单进度</div></div><span class="pill teal">拆分协作</span></div>
+        <div class="mini-row"><div class="grow"><div class="t">工单处理工时登记</div><div class="d">排查、电话回访、远程协助实际花了多久逐条登记（可补记过去）：工单总工时一眼可见，客服绩效按实际工作时刻按人汇总，售后按工时向客户对账有账可查；合并重复工单时工时迁入保留单。</div></div></div>
+        <div class="mini-row"><div class="grow"><div class="t">工单等待客户回复</div><div class="d">已请客户补资料/确认、等客户回复时标记等待：SLA 计时暂停、不发逾期提醒，「等待客户」页签集中看卡在客户那边的单；客户在会话回复或邮件回信自动恢复，暂停时长顺延到期，等待时长不算客服逾期</div></div><span class="pill teal">SLA 公平计时</span></div>
+        <div class="mini-row"><div class="grow"><div class="t">新网络地址登录提醒</div><div class="d">账号从没见过的新 IP 登录成功，本人与管理员立即收到站内通知并留成员操作记录（同一地址只提醒一次、首个常用地址不刷屏）：密码泄露异地登录不再静默成功，提醒是事后告知，真正拦截靠双重认证或登录 IP 白名单</div></div><span class="pill teal">账号安全</span></div>
+        <div class="mini-row"><div class="grow"><div class="t">知识库内部可见性</div><div class="d">底价、审批门槛等内部口径标为「仅内部」：只供客服 AI 建议与工作台搜索参考，访客 AI 与自助问答不检索、不下发，内部口径不再被访客搜到或被 AI 原文发出</div></div><span class="pill teal">内部隔离</span></div>
+        <div class="mini-row"><div class="grow"><div class="t">邮件转工单</div><div class="d">客户发到客服邮箱的邮件自动生成工单：邮件服务商入站转发到本站，凭密钥鉴权建单，客户回信自动归并原工单、已解决工单回信重新打开，进工单队列与 SLA 统一处理；本系统不内置邮箱服务器，回复仍在你的邮箱发送</div></div><span class="pill teal">邮箱渠道</span></div>
+        <div class="mini-row"><div class="grow"><div class="t">账号密码策略</div><div class="d">管理员可配密码最少位数与复杂度（字母+数字/大小写/符号）、有效期与不得复用最近几次旧密码：建号、改密、重置统一校验，常见弱口令始终拦截，密码超期登录后先改密才能进工作台，满足企业安全合规要求</div></div><span class="pill teal">账号安全</span></div>
+        <div class="mini-row"><div class="grow"><div class="t">团队事件通知（群机器人）</div><div class="d">新访客咨询、新工单、预约回访、低分评价自动推送到钉钉 / 企业微信 / 飞书群机器人，客服没打开工作台也不漏单；地址加密保存、投递成败如实显示，推送不带客户联系方式</div></div><span class="pill teal">团队提醒</span></div>
+        <div class="mini-row"><div class="grow"><div class="t">客户组织（公司）管理</div><div class="d">同一家公司的多位联系人归到一个组织：客户页按公司筛选名单，看整家公司的联系人数、会话、未读与满意度合计，名单 CSV 带组织列可整份导回，不再靠自定义字段手填公司名</div></div><span class="pill teal">客户资产</span></div>
+        <div class="mini-row"><div class="grow"><div class="t">访客预约回访</div><div class="d">排队久、非工作时间不用干等：访客在聊天窗留联系方式与期望时刻预约，客服在工单页回访队列认领后按时回访并记录结果，逾期未处理自动站内提醒，不再靠聊天正文记承诺</div></div><span class="pill teal">不错过承诺</span></div>
+        <div class="mini-row"><div class="grow"><div class="t">消息编辑留痕</div><div class="d">发错报价、打错问题 5 分钟内直接改，不用撤回重发；双方气泡标「已编辑」，首次原文只对客服留痕可查，客服承诺与访客诉求改口有据可核</div></div><span class="pill teal">协作审计</span></div>
+        <div class="mini-row"><div class="grow"><div class="t">客服消息署名</div><div class="d">每条客服回复记实际发送者：转接后前任客服的话仍署原名，访客与工作台分得清谁说的，导出聊天记录带姓名，质检与售后举证认得原话</div></div><span class="pill teal">协作审计</span></div>
+        <div class="mini-row"><div class="grow"><div class="t">语音消息</div><div class="d">访客与客服录一段语音直接发：录完先试听再发送、对方气泡里直接播放，打字慢、描述故障不用再转外部渠道；未配置语音转文字时 AI 不编造文字稿、自动转人工</div></div><span class="pill teal">聊天体验</span></div>
+        <div class="mini-row"><div class="grow"><div class="t">开放 API 密钥</div><div class="d">给自有 CRM/ERP 一把只读密钥同步工单、会话与统计：范围与有效期可选、明文只显示一次、随时吊销，不用共用客服账号或人工导 CSV</div></div><span class="pill teal">系统集成</span></div>
+        <div class="mini-row"><div class="grow"><div class="t">工单附件</div><div class="d">发票、破损照片、检测报告挂工单跟进：上传/下载/删除、单工单最多 20 个、合并重复单时附件迁入保留单，证据不再散在聊天记录里</div></div><span class="pill teal">证据随单</span></div>
+        <div class="mini-row"><div class="grow"><div class="t">重复工单合并</div><div class="d">同一客户重复建单并成一张跟进：描述与处理记录迁入保留单、子工单改挂、优先级取高、SLA 到期取早，重复单关闭只作历史、不算办结，不再手动关单丢记录</div></div><span class="pill teal">去重跟进</span></div>
+        <div class="mini-row"><div class="grow"><div class="t">知识使用统计</div><div class="d">AI 作答与自助问答展开查看统一记命中与最近命中时刻，知识库页看累计命中、近 30 天有命中、从未命中与长期未用，按命中排序清理死知识</div></div><span class="pill blue">知识运营</span></div>
         </div>
         <ul class="feat-list">
           <li><span><b>文档导入</b>，txt / md / docx / pdf 预览去重</span></li>
@@ -811,7 +836,7 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
       <div><span class="c"># 首次部署</span></div>
       <div><span class="p">$</span> git clone https://github.com/zhangyu789456/juzhong-kefu</div>
       <div><span class="p">$</span> 安装依赖 &amp;&amp; 构建 &amp;&amp; 启动服务</div>
-      <div><span class="ok">✓ 聚众客服 v4.2.3 已启动</span></div>
+      <div><span class="ok">✓ 聚众客服 v4.6.4 已启动</span></div>
       <div style="margin-top:10px"><span class="c"># 日常升级（数据目录不动，迁移自动执行）</span></div>
       <div><span class="p">$</span> git pull &amp;&amp; 安装依赖 &amp;&amp; 构建 &amp;&amp; 重启</div>
     </div>
@@ -916,7 +941,7 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
         <ul>
           <li>标准版全部功能</li>
           <li>技能组 L1–L3 转接</li>
-          <li>触发器自动化 + 实时访客邀约</li>
+          <li>触发器自动化 + 周期工单 + 实时访客邀约</li>
           <li>AI 质检与洞察（摘要/回复建议标准版也有）</li>
           <li>语音 / 视频通话 + 转账红包与交易资金</li>
           <li>客户自定义字段与深度画像</li>
@@ -1050,7 +1075,7 @@ footer{background:var(--navy);color:var(--dark-body);padding:84px 0 0}
         <a href="#/cases">客户案例</a><a href="#/solutions">解决方案</a>
         <a href="https://github.com/zhangyu789456/juzhong-kefu" target="_blank" rel="noopener">GitHub 仓库</a></div>
       <div class="foot-col"><h4>联系方式</h4>
-        <p>部署与试用：GitHub 仓库<br>商务咨询：lux-3557@muse.ai（标准版 ¥9,800 起，购买流程见价格页）<br>当前版本：v4.2.3</p></div>
+        <p>部署与试用：GitHub 仓库<br>商务咨询：lux-3557@muse.ai（标准版 ¥9,800 起，购买流程见价格页）<br>当前版本：v4.6.4</p></div>
     </div>
     <div class="foot-base">
       <span>© 聚众客服 · 独立部署 · 数据自有</span>
@@ -1254,6 +1279,7 @@ var PRICE_COMPARE=[
   ['转账红包与交易资金',0,1,1],
  ['自动化与质检',null,null,null],
  ['触发器自动化',0,1,1],
+ ['周期工单自动化（巡检/对账/回访）',0,1,1],
  ['实时访客监控与邀约',0,1,1],
  ['AI 摘要 / 回复建议',1,1,1],
  ['AI 质检与洞察',0,1,1],

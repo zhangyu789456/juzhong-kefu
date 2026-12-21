@@ -43,6 +43,9 @@ export interface Ctx {
   inference: Inference;
   /** 当前请求域名（Host 头），授权域名绑定校验用；无则为空。 */
   requestHost?: string;
+  /** 当前请求来源 IP（runner 按可信代理口径识别，v4.4.3
+      客服登录 IP 白名单保存校验与当前 IP 展示用）；无则为空。 */
+  requestIp?: string;
   /** 独立部署无跨客户端推送通道，前端靠轮询刷新；保留为空操作。 */
   invalidateQueries(): void;
   /** 执行本动作声明过的特权契约（未声明的契约会被拒绝）。 */
