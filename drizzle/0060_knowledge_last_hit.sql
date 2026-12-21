@@ -1,0 +1,15 @@
+-- v4.4.4 知识使用统计：此前知识只有累计命中数 hits，
+-- 没有最近命中时刻——实测本地 v4.4.3 访客自助问答搜到
+-- 并展开答案后 hits 仍为 0（recordHelpCenterView 400
+-- 未知接口，自助分流不计数、常用问题排序只认 AI 聊天
+-- 命中），listKnowledge 无 lastHitAt/usage、传 sort=
+-- hits_desc 被静默忽略仍按更新时间排，管理员看不出哪
+-- 条知识在真正分流、哪条启用后长期没人用。本迁移给
+-- knowledge 加 last_hit_at（空=升级前未记录，hits>0 的
+-- 存量条目为历史命中时刻未知，不冒充从未命中）：访客
+-- AI 实际作答命中与自助问答展开查看统一经
+-- recordKnowledgeHit 递增 hits 并写最近命中，知识库页
+-- 可按命中最多/最少/长期未用排序筛选并看使用汇总。
+-- ALTER TABLE ADD COLUMN 在 SQLite 无 IF NOT EXISTS，靠
+-- __migrations 记录保证只执行一次。
+ALTER TABLE knowledge ADD COLUMN last_hit_at INTEGER;

@@ -47,6 +47,20 @@ APP 内 WebView 打开客服访客窗页面，或加载一行嵌入脚本 `embed
 - 发送重试带同一 `clientMessageId`，服务端去重不会重复落消息。
 - 访客模式读会话不下发内部备注/标签/交接摘要等客服内部字段。
 
+- **访客会员身份签名验证（v4.4.0，默认关闭）**：管理员在
+  「设置 → 基础与聊天窗口」填签名密钥并开启后，带 `memberId`
+  的 `visitorStart` 必须同时带 `identityTimestamp`（unix 秒）
+  与 `identitySignature`：商家服务端对
+  `juzhong-identity-v1\n<memberId>\n<visitorName>\n<contact>\n<unix秒>`
+  做 HMAC-SHA256 取 hex 小写，时间戳 5 分钟内有效。无签名/
+  过期/篡改会被拒绝建会话（不落数据），访客可去掉 `memberId`
+  匿名咨询；匿名咨询不受影响。网页嵌入可用
+  `data-identity-timestamp` / `data-identity-signature`，或
+  `jz.identify({id, profile:{name, contact}, signature, timestamp})`。
+  **签名密钥只放商家服务端，绝不写进 APP 包或网页前端**
+  （签名本身 5 分钟过期）。校验通过的会话工作台明示
+  「身份已验证」；开启后未验证会话不继承会员等级。
+
 ## 离线推送回调配置
 
 后台「设置 → 渠道 → APP 离线推送回调」：启用 + 填回调地址（公网

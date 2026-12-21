@@ -63,11 +63,25 @@ function viewerTimeZone(): string {
 }
 
 type Settings = ApiResponse<typeof api, "getSettings">["settings"];
+/* v4.5.9 密码策略提示文案（设置面板/成员建号重置/本人
+   改密共用一份口径，服务端 assertPasswordPolicy 为准，
+   前端只提示不替代校验）。 */
+function passwordPolicyHint(policy: Settings["passwordPolicy"]): string {
+  const parts = [`至少 ${policy.minLength} 位`, "非常见弱口令"];
+  if (policy.requireLetterAndDigit) parts.push("同时含字母和数字");
+  if (policy.requireMixedCase) parts.push("同时含大写和小写字母");
+  if (policy.requireSymbol) parts.push("含至少一个符号");
+  if (policy.historyCount > 0) {
+    parts.push(`不得与最近 ${policy.historyCount} 次用过的密码相同`);
+  }
+  return parts.join("、");
+}
 type Conv = ApiResponse<typeof api, "listConversations">["conversations"][number];
 type Msg = ApiResponse<typeof api, "getConversation">["messages"][number];
 type Kb = ApiResponse<typeof api, "listKnowledge">["items"][number];
 type Phrase = ApiResponse<typeof api, "listPhrases">["items"][number];
 type Ticket = ApiResponse<typeof api, "listTickets">["items"][number];
+type RecurringTicket = ApiResponse<typeof api, "listRecurringTickets">["items"][number];
 type SkillGroup = ApiResponse<typeof api, "listSkillGroups">["items"][number];
 type View = "workbench" | "visitor" | "visitors" | "knowledge" | "tickets" | "customers" | "stats" | "docs" | "settings" | "mine" | "login" | "account" | "funds" | "qa";
 /* v2.7.5 路由历史：主页面写入地址栏 #/页面，可收藏/分享深链、刷新
@@ -234,6 +248,87 @@ function visitorQueueLabel(
    多张时同显其余张数；只报工单号与状态（服务端 linkedTickets
    不下发标题/负责人/处理备注），状态变更另有系统消息回流
    消息流。无关联工单不渲染、不占位。 */
+/* 访客公告横幅（v4.4.6）：嵌入窗认服务端 getVisitorConfig
+   当前生效文案（未到开始/已过结束服务端不下发），访客端
+   预览认设置三字段同口径本地判定（activeAnnouncementOf
+   与服务端 activeVisitorAnnouncement 同一 [开始,结束)
+   口径，预览不提前展示未来公告）。访客可关闭本次打开的
+   横幅（只记组件内存、不落存储，公告文案变更后新公告
+   重新出现），关闭不影响咨询与留言。 */
+function activeAnnouncementOf(s: Pick<Settings,
+  "visitorAnnouncementText" | "visitorAnnouncementStartsAt"
+  | "visitorAnnouncementEndsAt">, now = Date.now()): string {
+  const text = (s.visitorAnnouncementText ?? "").trim();
+  if (!text) return "";
+  const start = s.visitorAnnouncementStartsAt
+    ? Date.parse(s.visitorAnnouncementStartsAt) : null;
+  const end = s.visitorAnnouncementEndsAt
+    ? Date.parse(s.visitorAnnouncementEndsAt) : null;
+  if (Number.isNaN(start) || Number.isNaN(end)) return "";
+  if (start != null && now < start) return "";
+  if (end != null && now >= end) return "";
+  return text;
+}
+/* 设置页公告起止时间：表单存 ISO 时刻（与服务端落库同
+   口径），datetime-local 输入按管理员浏览器时区展示/填写，
+   保存时转 ISO，换时区打开自动换算不串时刻。 */
+function isoToLocalInput(iso: string): string {
+  const ms = iso ? Date.parse(iso) : NaN;
+  if (!Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+    + `T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+function localInputToIso(v: string): string {
+  if (!v) return "";
+  const ms = Date.parse(v);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : v;
+}
+function announcementStatusText(s: Pick<Settings,
+  "visitorAnnouncementText" | "visitorAnnouncementStartsAt"
+  | "visitorAnnouncementEndsAt">): string {
+  const text = (s.visitorAnnouncementText ?? "").trim();
+  const fmt = (iso: string) => {
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms)
+      ? new Date(ms).toLocaleString("zh-CN", { hour12: false }) : iso;
+  };
+  if (!text) return "当前未发布公告：访客窗不展示横幅。填写文案后保存即发布（开始时间留空立即生效）。";
+  const now = Date.now();
+  const start = s.visitorAnnouncementStartsAt
+    ? Date.parse(s.visitorAnnouncementStartsAt) : null;
+  const end = s.visitorAnnouncementEndsAt
+    ? Date.parse(s.visitorAnnouncementEndsAt) : null;
+  if (Number.isNaN(start) || Number.isNaN(end)) {
+    return "起止时间格式不对，保存会被拒绝：请用日期时间选择器重新填写或清空。";
+  }
+  if (end != null && now >= end) {
+    return `公告已于 ${fmt(s.visitorAnnouncementEndsAt)} 过期下线，访客窗不再展示；改文案/时间重新发布，或清空文案与时间。`;
+  }
+  if (start != null && now < start) {
+    return `公告待生效：将 ${fmt(s.visitorAnnouncementStartsAt)} 起在访客窗展示${end != null ? `，${fmt(s.visitorAnnouncementEndsAt)} 自动下线` : "，手动清空文案前一直展示"}；生效前访客看不到文案。`;
+  }
+  return `公告展示中：访客窗顶部横幅可见${end != null ? `，${fmt(s.visitorAnnouncementEndsAt)} 自动下线` : "，手动清空文案前一直展示"}。`;
+}
+function AnnouncementBanner({ vt, text, dark }: {
+  vt: (typeof VISITOR_STRINGS)[VisitorLocale];
+  text: string; dark?: boolean;
+}) {
+  const [dismissed, setDismissed] = useState("");
+  if (!text || dismissed === text) return null;
+  return (
+    <div role="status" className={`flex shrink-0 items-start gap-2 border-b px-4 py-2 text-xs leading-relaxed ${dark ? "border-amber-300/20 bg-amber-400/10 text-amber-100" : "border-amber-200 bg-amber-50 text-amber-800"}`}>
+      <span className="mt-px shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 font-semibold">
+        {vt.announcementLabel}
+      </span>
+      <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{text}</span>
+      <button aria-label={vt.announcementClose} title={vt.announcementClose}
+        className="shrink-0 rounded-full px-1 text-sm leading-none opacity-70 hover:opacity-100"
+        onClick={() => setDismissed(text)}>×</button>
+    </div>
+  );
+}
 function LinkedTicketBanner({ vt, tickets, dark }: {
   vt: (typeof VISITOR_STRINGS)[VisitorLocale];
   tickets: { id: number; status: string }[] | undefined;
@@ -248,6 +343,200 @@ function LinkedTicketBanner({ vt, tickets, dark }: {
     <div role="status" className={`shrink-0 border-b px-4 py-2 text-xs leading-relaxed ${dark ? "border-white/10 bg-white/5 text-white/85" : "border-[var(--border)] bg-[var(--surface2)]/70 text-[var(--dim)]"}`}>
       {vt.ticketProgress(latest.id, statusLabel(latest.status))}
       {tickets.length > 1 ? ` · ${tickets.slice(1).map((x) => `#${x.id} ${statusLabel(x.status)}`).join(" · ")}` : ""}
+    </div>
+  );
+}
+
+/* 访客预约回访条（v4.5.6）：嵌入访客窗与访客端预览共用。
+   无预约时一行入口（排队久/非工作时间不用干等），展开
+   留联系方式+期望时刻+主题提交；已有预约明示状态
+   （待认领/客服已认领+时刻）并可取消后重新预约。联系
+   方式只提交给本系统客服回访用，访客侧只见脱敏。 */
+function CallbackBar({ vt, dark, color, conversationId, current,
+  defaultContact, toast, invalidate }: {
+  vt: (typeof VISITOR_STRINGS)[VisitorLocale];
+  dark?: boolean; color: string; conversationId: number;
+  current: { status: string; claimedBy: string; preferredAt: string } | null | undefined;
+  defaultContact: string;
+  toast: (msg: string) => void; invalidate: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [contact, setContact] = useState(defaultContact);
+  const [topic, setTopic] = useState("");
+  const [when, setWhen] = useState(() => {
+    const d = new Date(Date.now() + 3600000);
+    d.setMinutes(0, 0, 0);
+    return isoToLocalInput(d.toISOString());
+  });
+  const [busy, setBusy] = useState(false);
+  const fmt = (iso: string) => new Date(iso)
+    .toLocaleString(undefined, { hour12: false });
+  const submit = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await api.requestCallback({
+        conversationId, visitorToken: storedVisitorToken(conversationId),
+        contact: contact.trim(), topic: topic.trim(),
+        preferredAt: localInputToIso(when),
+      });
+      setOpen(false); toast(vt.callbackDone); invalidate();
+    } catch (e) {
+      toast(e instanceof Error && e.message ? e.message : vt.callbackFail);
+    } finally { setBusy(false); }
+  };
+  const cancel = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await api.cancelCallbackRequest({
+        conversationId, visitorToken: storedVisitorToken(conversationId),
+      });
+      invalidate();
+    } catch (e) {
+      toast(e instanceof Error && e.message ? e.message : vt.callbackFail);
+    } finally { setBusy(false); }
+  };
+  const barCls = `shrink-0 border-b px-4 py-2 text-xs leading-relaxed ${dark ? "border-white/10 bg-white/5 text-white/85" : "border-[var(--border)] bg-[var(--surface2)]/70 text-[var(--dim)]"}`;
+  if (current && !open) {
+    return (
+      <div role="status" className={`${barCls} flex items-center gap-2`}>
+        <span className="min-w-0 flex-1">
+          {current.status === "claimed"
+            ? vt.callbackClaimed(current.claimedBy, fmt(current.preferredAt))
+            : vt.callbackPending(fmt(current.preferredAt))}
+        </span>
+        <button className="shrink-0 font-medium underline" disabled={busy}
+          onClick={() => void cancel()}>{vt.callbackCancelBtn}</button>
+      </div>
+    );
+  }
+  return (
+    <div className={barCls}>
+      {!open ? (
+        <button className="font-medium underline" aria-expanded={false}
+          onClick={() => setOpen(true)}>
+          {vt.callback} · {vt.callbackHint}
+        </button>
+      ) : (
+        <div className="space-y-2" role="form" aria-label={vt.callback}>
+          <p>{vt.callbackHint}</p>
+          <input aria-label={vt.contactLabel} className={`${inputCls} w-full ${dark ? "!bg-[#27334d] !text-white" : ""}`}
+            value={contact} placeholder={vt.contactPh} maxLength={80}
+            onChange={(e) => setContact(e.target.value)} />
+          <label className="block">
+            <span className="mb-1 block">{vt.callbackTime}</span>
+            <input aria-label={vt.callbackTime} type="datetime-local"
+              className={`${inputCls} w-full ${dark ? "!bg-[#27334d] !text-white" : ""}`}
+              value={when} onChange={(e) => setWhen(e.target.value)} />
+          </label>
+          <input aria-label={vt.callbackTopicPh} className={`${inputCls} w-full ${dark ? "!bg-[#27334d] !text-white" : ""}`}
+            value={topic} placeholder={vt.callbackTopicPh} maxLength={200}
+            onChange={(e) => setTopic(e.target.value)} />
+          <div className="flex gap-2">
+            <button className={btnCls} style={{ background: color, color: onColor(color) }}
+              disabled={busy || !contact.trim() || !when}
+              onClick={() => void submit()}>{vt.callbackSubmit}</button>
+            <button className={ghostCls} disabled={busy}
+              onClick={() => setOpen(false)}>{vt.editCancel}</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+/* 访客自助问答/帮助中心面板（v4.3.9）：嵌入访客窗与访客端
+   预览共用。管理员开启后访客可先搜常见问题自助看答案，
+   没解决点「没解决，问客服」回聊天。搜索按提交触发（回车/
+   点搜索/切分类），不逐字请求，配合服务端 visitor-sensitive
+   限流；答案折叠展开，分类与常用问题来自 searchHelpCenter
+   同一口径（启用且未过期、非演示）。 */
+function HelpCenterPanel({ vt, dark, color, onClose }: {
+  vt: (typeof VISITOR_STRINGS)[VisitorLocale];
+  dark?: boolean; color: string; onClose: () => void;
+}) {
+  const [draftQ, setDraftQ] = useState("");
+  const [query, setQuery] = useState("");
+  const [category, setCategory] = useState("");
+  const [openId, setOpenId] = useState<number | null>(null);
+  /* v4.4.4：展开答案记一次知识命中（自助分流进使用
+     统计），同一条目本次打开只上报一次，失败静默不
+     打扰访客看答案。 */
+  const viewedRef = useRef<Set<number>>(new Set());
+  const toggleArticle = (id: number) => {
+    if (openId !== id && !viewedRef.current.has(id)) {
+      viewedRef.current.add(id);
+      void api.recordHelpCenterView({ id }).catch(() => { /* 计数失败不影响看答案 */ });
+    }
+    setOpenId(openId === id ? null : id);
+  };
+  const helpQ = useQuery({
+    queryKey: ["helpCenter", query, category],
+    queryFn: () => api.searchHelpCenter({ query, category }),
+    placeholderData: keepPreviousData,
+  });
+  const data = helpQ.data;
+  const chip = (active: boolean) =>
+    `shrink-0 rounded-full border px-2.5 py-1 text-xs ${active
+      ? "text-white" : dark ? "border-white/25 text-white/85" : "border-gray-200 text-gray-600"}`;
+  return (
+    <div className="flex min-h-0 flex-1 flex-col" role="region" aria-label={vt.helpCenter}>
+      <div className={`shrink-0 space-y-2 border-b p-3 ${dark ? "border-white/10" : "border-gray-100"}`}>
+        <div className="flex items-center gap-2">
+          <p className="flex-1 text-sm font-semibold">{vt.helpCenter}</p>
+          <button className="text-xs opacity-70" onClick={onClose}>{vt.helpBack}</button>
+        </div>
+        <div className="flex gap-2">
+          <input aria-label={vt.helpCenter} className={`${inputCls} flex-1 ${dark ? "!bg-[#27334d] !text-white" : ""}`}
+            value={draftQ} placeholder={vt.helpSearchPh} maxLength={100}
+            onChange={(e) => setDraftQ(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) { setQuery(draftQ.trim()); setOpenId(null); } }} />
+          <button className={btnCls} style={{ background: color, color: onColor(color) }}
+            onClick={() => { setQuery(draftQ.trim()); setOpenId(null); }}>{vt.helpSearch}</button>
+        </div>
+        {(data?.categories.length ?? 0) > 0 && (
+          <div className="scrollx-hide flex flex-nowrap gap-1.5 overflow-x-auto pb-0.5">
+            <button className={chip(category === "")} style={category === "" ? { background: color, borderColor: color } : undefined}
+              onClick={() => { setCategory(""); setOpenId(null); }}>{vt.helpAll}</button>
+            {data?.categories.map((c) => (
+              <button key={c.name} className={chip(category === c.name)}
+                style={category === c.name ? { background: color, borderColor: color } : undefined}
+                onClick={() => { setCategory(category === c.name ? "" : c.name); setOpenId(null); }}>
+                {c.name} {c.count}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
+        {helpQ.isError ? (
+          <p className="text-sm opacity-70">{vt.loadFail}</p>
+        ) : !data ? (
+          <p className="text-sm opacity-60">{vt.loading}</p>
+        ) : data.articles.length === 0 ? (
+          <p className="text-sm opacity-70">{query || category ? vt.helpNoResult : vt.helpEmpty}</p>
+        ) : data.articles.map((a) => (
+          <div key={a.id} className={`rounded-xl border ${dark ? "border-white/10 bg-white/5" : "border-gray-100 bg-gray-50"}`}>
+            <button className="flex w-full items-start gap-2 px-3 py-2.5 text-left text-sm font-medium"
+              aria-expanded={openId === a.id}
+              onClick={() => toggleArticle(a.id)}>
+              <span className="min-w-0 flex-1">{a.question}</span>
+              <span aria-hidden className="shrink-0 opacity-50">{openId === a.id ? "▾" : "▸"}</span>
+            </button>
+            {openId === a.id && (
+              <div className="px-3 pb-3">
+                <p className="whitespace-pre-wrap text-sm leading-relaxed opacity-90">{a.answer}</p>
+                <p className="mt-1.5 text-[11px] opacity-50">{a.category}</p>
+              </div>
+            )}
+          </div>
+        ))}
+        {data?.truncated && <p className="text-xs opacity-60">{vt.helpMore(data.total)}</p>}
+      </div>
+      <div className={`shrink-0 border-t p-3 ${dark ? "border-white/10" : "border-gray-100"}`}>
+        <button className={`${btnCls} w-full`} style={{ background: color, color: onColor(color) }}
+          onClick={onClose}>{vt.helpAsk}</button>
+      </div>
     </div>
   );
 }
@@ -518,19 +807,24 @@ function memberLevelOf(settings: Settings, name: string): number {
   }
   return level;
 }
-function MemberBadge({ settings, name, memberId, level: levelProp }: {
+function MemberBadge({ settings, name, memberId, level: levelProp, verified }: {
   settings: Settings; name: string; memberId?: string; level?: number;
+  verified?: boolean;
 }) {
   /* v3.8.6：等级认服务端随行下发的 memberLevel——普通客服的
      settings.memberLevels 被脱敏为空表，按表算永远是「普通」，
      金卡徽标消失/误标普通。未传 level 时回落旧口径（管理员）。 */
   const level = levelProp ?? memberLevelOf(settings, name);
   if (level === 0 && !memberId) return null;
+  /* v4.4.0：开启身份签名验证后，未验证会话不挂会员
+     徽标（自报会员标识不算数，资料区另有明示）。 */
+  if (settings.identityVerificationEnabled && !verified) return null;
   const label = settings.memberLevelNames[level] ?? "普通";
   return (
     <span className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${MEMBER_BADGE_CLS[level]}`}
-      title={memberId ? `会员标识 ${memberId}` : undefined}>
+      title={memberId ? `会员标识 ${memberId}${verified ? "（身份已验证）" : ""}` : undefined}>
       会员·{label}{memberId ? <span className="font-normal opacity-80">{memberId}</span> : null}
+      {verified && <span>✓已验证</span>}
     </span>
   );
 }
@@ -900,6 +1194,16 @@ function parsePhraseImport(text: string): { title: string; category: string; bod
   }
   return out;
 }
+/* v4.2.6：单会话聊天记录 txt 下载（与 CSV 同走 Blob 本地下载，
+   不经第三方；服务端已按客服/访客模式过滤内部字段）。 */
+function downloadTextFile(filename: string, text: string) {
+  const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  URL.revokeObjectURL(url);
+}
 function downloadCsvFile(filename: string, csv: string) {
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
   const url = URL.createObjectURL(blob);
@@ -965,11 +1269,13 @@ function Pill({ tone, children, title }: { tone: PillTone; children: ReactNode; 
 function splitTags(tags: string): string[] {
   return tags.split(/[,，、\s]+/).map((x) => x.trim()).filter(Boolean);
 }
-/* 工单 SLA 状态：正常（绿）/ 临期（琥珀，24 小时内到期）/ 逾期（红），服务端计算 */
+/* 工单 SLA 状态：正常（绿）/ 临期（琥珀，24 小时内到期）/ 逾期（红）/
+   已暂停（蓝，等待客户回复中 v4.6.3），服务端计算 */
 const SLA_META: Record<Ticket["sla"], { label: string; tone: PillTone }> = {
   normal: { label: "SLA 正常", tone: "green" },
   soon: { label: "SLA 临期", tone: "amber" },
   overdue: { label: "SLA 逾期", tone: "red" },
+  paused: { label: "SLA 已暂停（等待客户）", tone: "blue" },
 };
 function SlaPill({ ticket }: { ticket: Ticket }) {
   const meta = SLA_META[ticket.sla];
@@ -984,6 +1290,11 @@ function ticketSlaDue(ticket: Ticket): { label: string; at: string } | null {
     && ticket.slaResolvedAt) {
     return { label: "解决于", at: ticket.slaResolvedAt };
   }
+  /* v4.6.3：等待客户回复中显示等待起点（SLA 暂停，
+     恢复时到期按暂停时长顺延） */
+  if (ticket.waitingCustomerSince) {
+    return { label: "等待客户自", at: ticket.waitingCustomerSince };
+  }
   if (!ticket.slaFirstResponseAt && ticket.slaFirstResponseDueAt) {
     return { label: "首次响应到期", at: ticket.slaFirstResponseDueAt };
   }
@@ -995,7 +1306,10 @@ function ticketSlaDue(ticket: Ticket): { label: string; at: string } | null {
 /* ---------- 聚众客服 JS SDK: window.juzhong / window.juzhongLink ---------- */
 type SdkEvent = { name: string; at: string; detail: string };
 type Jz = {
-  identify: (a: { id: string; profile?: { name?: string } }) => void;
+  identify: (a: { id: string;
+    profile?: { name?: string; contact?: string };
+    /* 身份签名（v4.4.0）：商家服务端 HMAC 签名 + unix 秒 */
+    signature?: string; timestamp?: number }) => void;
   reset: () => void; open: () => void; close: () => void; toggle: () => void;
   setLocale: (l: string) => void; setColorScheme: (s: string) => void;
   setRouting: (g: string) => void;
@@ -1024,6 +1338,8 @@ declare global {
 type SdkState = {
   open: boolean; state: string; locale: string; scheme: string; routing: string;
   visitorName: string; visitorId: string; presend: string;
+  identityContact: string; identitySignature: string;
+  identityTimestamp: number;
   quickReplies: { id: string; label: string; text?: string }[];
   composerActions: { id: string; label: string }[];
   picker: { type: string; items: string[] } | null;
@@ -1306,7 +1622,9 @@ export function App() {
   const chatBadge = Math.max(unreadTotal, waitingCount);
   const [sdk, setSdk] = useState<SdkState>(() => ({
     open: false, state: "idle", locale: storedVisitorLocale(), scheme: "light", routing: "",
-    visitorName: "", visitorId: "", presend: "", quickReplies: [], composerActions: [], picker: null, pendingCard: null, log: [],
+    visitorName: "", visitorId: "", presend: "",
+    identityContact: "", identitySignature: "", identityTimestamp: 0,
+    quickReplies: [], composerActions: [], picker: null, pendingCard: null, log: [],
   }));
   const locale = normalizeLocale(sdk.locale);
   const t = STRINGS[locale];
@@ -1437,8 +1755,15 @@ export function App() {
 
   useEffect(() => {
     const jz: Jz = {
-      identify: (a) => { setSdk((s) => ({ ...s, visitorId: a.id, visitorName: a.profile?.name ?? s.visitorName })); emitRef.current("user:identified", a.id); },
-      reset: () => { setSdk((s) => ({ ...s, visitorId: "", visitorName: "", presend: "", pendingCard: null })); emitRef.current("user:reset"); },
+      identify: (a) => { setSdk((s) => ({ ...s, visitorId: a.id,
+        visitorName: a.profile?.name ?? s.visitorName,
+        identityContact: a.profile?.contact ?? s.identityContact,
+        identitySignature: a.signature ?? "",
+        identityTimestamp: a.timestamp ?? 0 }));
+        emitRef.current("user:identified", a.id); },
+      reset: () => { setSdk((s) => ({ ...s, visitorId: "", visitorName: "", presend: "", pendingCard: null,
+        identityContact: "", identitySignature: "", identityTimestamp: 0 }));
+        emitRef.current("user:reset"); },
       open: () => {
         setSdk((s) => ({ ...s, open: true, state: "connecting" }));
         emitRef.current("chat:open");
@@ -1894,6 +2219,11 @@ function LoginPage({ status, statusLoading, onLogin }: {
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [countdown, setCountdown] = useState(0);
+  /* v4.3.8 双重认证二步：第一步通过后同卡片内输验证器码，
+     登录卡片尺寸（max-w-[420px]）与品牌区 h-[330px] 不动。 */
+  const [twoFactorChallenge, setTwoFactorChallenge] = useState("");
+  const [twoFactorCode, setTwoFactorCode] = useState("");
+  const [twoFactorRemember, setTwoFactorRemember] = useState(true);
   useEffect(() => {
     if (countdown <= 0) return;
     const timer = setTimeout(() => setCountdown(countdown - 1), 1000);
@@ -1905,6 +2235,41 @@ function LoginPage({ status, statusLoading, onLogin }: {
   const channelConfigured = isPhone ? status?.smsConfigured : isEmail ? status?.emailConfigured : undefined;
   const switchMode = (next: "login" | "register" | "forgot") => {
     setMode(next); setError(""); setNotice(""); setCode("");
+    setTwoFactorChallenge(""); setTwoFactorCode("");
+  };
+  /* 登录第一步结果统一处理：已开启双重认证时服务端只回
+     二步挑战不发会话，切到同卡片二步输入；否则照常登录。 */
+  const acceptLogin = (
+    r: { ok: boolean; sessionToken: string; message: string;
+      needsTwoFactor: boolean; twoFactorChallenge: string },
+    rememberValue: boolean,
+  ) => {
+    if (r.needsTwoFactor && r.twoFactorChallenge) {
+      setTwoFactorChallenge(r.twoFactorChallenge);
+      setTwoFactorRemember(rememberValue);
+      setTwoFactorCode(""); setError(""); setNotice("");
+      return;
+    }
+    if (!r.ok || !r.sessionToken) { setError(r.message); return; }
+    onLogin(r.sessionToken, rememberValue);
+  };
+  const submitTwoFactor = async () => {
+    setError(""); setNotice("");
+    if (!twoFactorCode.trim()) { setError(t.authErrTwoFactorCode); return; }
+    setBusy(true);
+    try {
+      const r = await api.verifyTwoFactorLogin({
+        challengeToken: twoFactorChallenge, code: twoFactorCode.trim(),
+      });
+      if (r.ok && r.sessionToken) {
+        setTwoFactorChallenge(""); setTwoFactorCode("");
+        onLogin(r.sessionToken, twoFactorRemember);
+        return;
+      }
+      setError(r.message);
+      setTwoFactorCode("");
+      if (!r.needsTwoFactor) setTwoFactorChallenge("");
+    } catch (e) { fail(e); } finally { setBusy(false); }
   };
   const fail = (e: unknown) => setError(e instanceof Error && e.message ? e.message : t.opFail);
   const sendCode = async (purpose: "login" | "register" | "reset") => {
@@ -1925,8 +2290,7 @@ function LoginPage({ status, statusLoading, onLogin }: {
     setBusy(true);
     try {
       const r = await api.login({ account: account.trim(), password, remember });
-      if (!r.ok || !r.sessionToken) { setError(r.message); return; }
-      onLogin(r.sessionToken, remember);
+      acceptLogin(r, remember);
     } catch (e) { fail(e); } finally { setBusy(false); }
   };
   const submitCode = async () => {
@@ -1936,8 +2300,7 @@ function LoginPage({ status, statusLoading, onLogin }: {
     setBusy(true);
     try {
       const r = await api.loginWithCode({ target: account.trim(), code: code.trim(), remember });
-      if (!r.ok || !r.sessionToken) { setError(r.message); return; }
-      onLogin(r.sessionToken, remember);
+      acceptLogin(r, remember);
     } catch (e) { fail(e); } finally { setBusy(false); }
   };
   const submitRegister = async () => {
@@ -1978,9 +2341,8 @@ function LoginPage({ status, statusLoading, onLogin }: {
     setBusy(true);
     try {
       const r = await api.quickLogin({ provider, code: code.trim(), state, remember: rememberValue });
-      if (!r.ok || !r.sessionToken) { setError(r.message); return; }
       try { sessionStorage.removeItem(QUICK_LOGIN_STATE_KEY); } catch { /* 忽略 */ }
-      onLogin(r.sessionToken, rememberValue);
+      acceptLogin(r, rememberValue);
     } catch (e) { fail(e); } finally { setBusy(false); }
   };
   const startQuickLogin = (provider: QuickLoginProvider) => {
@@ -2101,8 +2463,10 @@ function LoginPage({ status, statusLoading, onLogin }: {
       </span>
     </AuthField>
   );
-  const title = mode === "register" ? t.registerTitle : mode === "forgot" ? t.forgotTitle : t.loginWelcome;
-  const subtitle = mode === "register" ? t.registerSubtitle : mode === "forgot" ? t.forgotSubtitle : t.loginSubtitle;
+  const title = twoFactorChallenge ? t.twoFactorTitle
+    : mode === "register" ? t.registerTitle : mode === "forgot" ? t.forgotTitle : t.loginWelcome;
+  const subtitle = twoFactorChallenge ? t.twoFactorHint
+    : mode === "register" ? t.registerSubtitle : mode === "forgot" ? t.forgotSubtitle : t.loginSubtitle;
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
       <div className="mx-auto grid min-h-screen w-full max-w-6xl items-center gap-5 px-4 py-3 sm:px-6 lg:grid-cols-[1.05fr_1fr] lg:py-5">
@@ -2140,7 +2504,7 @@ function LoginPage({ status, statusLoading, onLogin }: {
           <img src={visitorHero} alt="客服人员佩戴耳机接待客户"
             className="mt-3 h-14 w-full rounded-xl object-cover lg:hidden" />
 
-          {mode === "login" && (
+          {mode === "login" && !twoFactorChallenge && (
             <div className="mt-3 grid grid-cols-2 rounded-full bg-[var(--surface2)] p-1" role="tablist" aria-label={t.loginSubmit}>
               {([["password", t.loginTabPassword], ["code", t.loginTabCode]] as const).map(([k, label]) => (
                 <button key={k} role="tab" aria-selected={tab === k}
@@ -2160,6 +2524,29 @@ function LoginPage({ status, statusLoading, onLogin }: {
           )}
 
           <div className="mt-3 space-y-2.5">
+            {twoFactorChallenge ? (
+              <>
+                <AuthField label={t.twoFactorCode}>
+                  <input {...FIELDS.verifyTwoFactorLogin.code} aria-label={t.twoFactorCode}
+                    autoComplete="one-time-code" autoFocus
+                    className={authInputCls} placeholder={t.twoFactorCodePh}
+                    value={twoFactorCode}
+                    onChange={(e) => setTwoFactorCode(e.target.value.slice(0, 30))}
+                    onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) void submitTwoFactor(); }} />
+                </AuthField>
+                <button type="button" disabled={busy}
+                  className="h-9 w-full rounded-lg bg-[var(--accent-bg)] text-[15px] font-semibold text-[var(--on-accent)] shadow-sm transition hover:brightness-110 disabled:opacity-50"
+                  onClick={() => void submitTwoFactor()}>
+                  {busy ? t.loginSubmitting : t.twoFactorSubmit}
+                </button>
+                <button type="button" disabled={busy}
+                  className="h-9 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] text-sm font-medium disabled:opacity-50"
+                  onClick={() => switchMode("login")}>
+                  {t.twoFactorBack}
+                </button>
+              </>
+            ) : (
+            <>
             {mode === "register" && (
               <AuthField label={t.registerName}>
                 <input {...FIELDS.register.name} aria-label={t.registerName} autoComplete="name"
@@ -2295,10 +2682,12 @@ function LoginPage({ status, statusLoading, onLogin }: {
                 </button>
               </>
             )}
+            </>
+            )}
           </div>
 
           <p className="mt-3 text-center text-sm text-[var(--dim)]">
-            {mode === "login" ? (
+            {twoFactorChallenge ? null : mode === "login" ? (
               status?.allowOpenRegistration ? (
                 <>{t.loginNoAccount}
                   <button type="button" className="ml-1 font-semibold text-[var(--accent)]"
@@ -2343,17 +2732,17 @@ function ForceChangePassword({ user, brandName, onDone, onLogout }: {
   };
   return (
     <div className="flex min-h-screen items-center justify-center bg-[var(--bg)] px-4 py-8 text-[var(--text)]">
-      <section aria-label={t.forceChangeTitle}
+      <section aria-label={user.passwordExpired ? t.forceChangeExpiredTitle : t.forceChangeTitle}
         className="w-full max-w-[440px] rounded-[24px] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-[0_18px_50px_rgba(22,35,63,0.12)] sm:p-8">
         <div className="flex items-start justify-between gap-3">
           <div>
             <p className="text-sm font-semibold text-[var(--dim)]">{brandName}</p>
-            <h1 className="mt-1 text-2xl font-bold">{t.forceChangeTitle}</h1>
+            <h1 className="mt-1 text-2xl font-bold">{user.passwordExpired ? t.forceChangeExpiredTitle : t.forceChangeTitle}</h1>
           </div>
           <LanguageSwitch />
         </div>
         <p className="mt-3 rounded-xl bg-amber-500/12 px-3.5 py-2.5 text-sm leading-relaxed text-amber-800 dark:text-amber-200">
-          {t.forceChangeBody}
+          {user.passwordExpired ? t.forceChangeExpiredBody : t.forceChangeBody}
         </p>
         <p className="mt-4 text-sm text-[var(--dim)]">
           {user.name} · {user.username} · {user.role === "admin" ? t.roleAdmin : t.roleAgent}
@@ -2362,8 +2751,8 @@ function ForceChangePassword({ user, brandName, onDone, onLogout }: {
           <p role="alert" className="mt-4 rounded-xl bg-red-500/10 px-3.5 py-2.5 text-sm font-medium text-red-700 dark:text-red-300">{error}</p>
         )}
         <div className="mt-5 space-y-4">
-          <AuthField label={t.forceChangeCurrent}>
-            <input {...FIELDS.changeAccountPassword.currentPassword} aria-label={t.forceChangeCurrent} type="password" autoComplete="current-password"
+          <AuthField label={user.passwordExpired ? t.forceChangeCurrentExpired : t.forceChangeCurrent}>
+            <input {...FIELDS.changeAccountPassword.currentPassword} aria-label={user.passwordExpired ? t.forceChangeCurrentExpired : t.forceChangeCurrent} type="password" autoComplete="current-password"
               className={authInputCls} value={currentPassword}
               onChange={(e) => setCurrentPassword(e.target.value)} />
           </AuthField>
@@ -3251,10 +3640,20 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
   visitorName = "", transfers = [], transferBusy = false, onClaimTransfer, onReturnTransfer,
   isAdmin = false, onConfirmCollection, onPayoutTransfer, demoMode = false,
   pendingImages = [], pendingFiles = [], onQuote, onRecall, onTranslate, translateLabels,
-  onAiFeedback, aiFeedbackLabels, fileLabels, readReceipt }: {
+  onAiFeedback, aiFeedbackLabels, fileLabels, readReceipt,
+  onEdit, editLabels, canEditMessage }: {
   messages: Msg[]; agentLabel: string; threadKey?: number | null;
   toast?: (t: string) => void; onRetry?: (messageId: number) => void;
   onQuote?: (q: QuoteTarget) => void; onRecall?: (messageId: number) => void;
+  /* 消息编辑（v4.5.5）：5 分钟内原发送者改自己的文本消息；
+     canEditMessage 由调用方按署名判定（工作台认本人署名、
+     访客窗认访客消息），服务端同口径复检。needConfirm 为
+     客服编辑命中敏感词待确认，确认后带 confirmSensitive 重提。 */
+  onEdit?: (messageId: number, body: string, confirmSensitive: boolean) =>
+    Promise<{ ok: boolean; needConfirm: boolean; hits: string[] }>;
+  editLabels?: { edit: string; edited: string; save: string;
+    cancel: string; done: string; fail: string; original: string };
+  canEditMessage?: (m: Msg) => boolean;
   /* 双向翻译（v2.8.0）：对方文本消息下「翻译/原文」切换；未开启/
      未配置时服务端如实回状态，界面 toast 明示且保持原文。 */
   onTranslate?: (messageId: number) => Promise<TranslateResult>;
@@ -3269,7 +3668,8 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
     transferred: string; recorded: string; fail: string };
   /* 文件消息（v4.1.8）：文件卡下载文案，访客窗传 8 语言包，
      客服侧不传走中文默认。 */
-  fileLabels?: { download: string; unavailable: string };
+  fileLabels?: { download: string; unavailable: string;
+    voiceLabel?: (sec: number) => string; voiceUnavailable?: string };
   /* 双向已读回执（v4.1.9）：peerReadMessageId=对方已读水位，
      己方最后一条已送达未撤回消息被水位覆盖时其下显示 label
      （客服侧「访客已读」、访客窗 8 种语言「已读」）。 */
@@ -3344,6 +3744,33 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
     } catch { toast?.(aiFeedbackLabels.fail); }
     finally { setAiFeedbackBusyId(null); }
   };
+  /* 消息编辑（v4.5.5）内联编辑态：一次只编辑一条，保存
+     走 onEdit（敏感词确认在此二次确认后重提），成功清态
+     靠轮询/失效刷新以服务端正文为准。 */
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [editDraft, setEditDraft] = useState("");
+  const [editBusy, setEditBusy] = useState(false);
+  const editL = editLabels ?? { edit: "编辑", edited: "已编辑",
+    save: "保存", cancel: "取消", done: "消息已编辑",
+    fail: "编辑失败，请重试", original: "原文" };
+  const submitEdit = async (m: Msg) => {
+    if (!onEdit || editBusy) return;
+    const body = editDraft.trim();
+    if (!body || body === m.body) { setEditingId(null); return; }
+    setEditBusy(true);
+    try {
+      let r = await onEdit(m.id, body, false);
+      if (r.needConfirm) {
+        if (!window.confirm(
+          `编辑内容命中敏感词（${r.hits.join("、")}），确认坚持保存吗？`)) return;
+        r = await onEdit(m.id, body, true);
+      }
+      if (r.ok) { setEditingId(null); toast?.(editL.done); }
+      else toast?.(editL.fail);
+    } catch (e) {
+      toast?.(e instanceof Error && e.message ? e.message : editL.fail);
+    } finally { setEditBusy(false); }
+  };
   const [lightbox, setLightbox] = useState("");
   const lightboxRef = useModalFocus(lightbox !== "", () => setLightbox(""));
   const nearBottomRef = useRef(true);
@@ -3399,8 +3826,11 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
     .filter((m) => !m.recalledAt && m.deliveryStatus !== "failed"
       && (perspective === "visitor" ? m.sender === "visitor" : m.sender === "agent"))
     .map((m) => m.id)) : 0;
+  /* v4.5.4 客服消息署名：气泡认实际发送者 agentName，转接
+     后前任客服消息仍署原名；存量无署名才按当前接待人兜底。 */
   const senderName = (m: Msg) =>
-    m.sender === "visitor" ? (visitorName || t.visitor) : m.sender === "ai" ? t.aiAgent : agentLabel;
+    m.sender === "visitor" ? (visitorName || t.visitor)
+      : m.sender === "ai" ? t.aiAgent : (m.agentName || agentLabel);
   return (
     <div ref={ref} className="scrollthin min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4 max-md:space-y-2.5 max-md:px-3.5 max-md:py-3"
       onScroll={(e) => {
@@ -3451,7 +3881,10 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
         }
         const own = isOwn(m.sender);
         const prevMsg = [...visible.slice(0, i)].reverse().find((x) => x.msg && x.msg.sender !== "system")?.msg;
-        const showAvatar = !prevMsg || prevMsg.sender !== m.sender || showTime;
+        /* v4.5.4：相邻客服消息换了发送者也要重新署名，
+           不并进上一位客服的气泡组。 */
+        const showAvatar = !prevMsg || prevMsg.sender !== m.sender || showTime
+          || (m.sender === "agent" && (prevMsg.agentName || "") !== (m.agentName || ""));
         const orderNo = extractOrderNo(m.body);
         const sticker = m.kind === "image" ? stickerImg(m.imageUrl) : null;
         return (
@@ -3462,7 +3895,7 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
             <div className={`flex items-start gap-2 ${own ? "flex-row-reverse" : ""}`}>
               <span className="w-8 shrink-0">
                 {showAvatar && (m.sender === "agent"
-                  ? <Avatar name={agentLabel} size={32} />
+                  ? <Avatar name={m.agentName || agentLabel} size={32} />
                   : <img src={mascotMainImg} alt={m.sender === "ai" ? "小聚 AI 客服" : "小聚"} width={32} height={32}
                       className="h-8 w-8 rounded-full object-cover" loading="lazy" />)}
               </span>
@@ -3487,6 +3920,32 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                       </div>
                     )}
                     <MessageCardView card={m.card} own={own} />
+                  </div>
+                ) : m.kind === "voice" ? (
+                  /* 语音消息气泡（v4.5.3）：时长标签+原生播放器，
+                     签名地址内联下发；音频已被清理/撤回后如实
+                     明示不可播放，不留死播放器。 */
+                  <div className={`min-w-0 px-3.5 py-2.5 ${
+                    own
+                      ? "rounded-2xl rounded-br-md bg-[var(--accent)]/12 text-[var(--text)]"
+                      : "rounded-2xl rounded-bl-md border border-[var(--border)] bg-[var(--surface)] shadow-sm"}`}>
+                    <span className="mb-1 flex items-center gap-1.5 text-xs font-medium">
+                      <Icon name="mic" size={14} />
+                      {fileLabels?.voiceLabel
+                        ? fileLabels.voiceLabel(m.voiceDurationSec)
+                        : `语音消息 ${m.voiceDurationSec} 秒`}
+                    </span>
+                    {m.fileUrl ? (
+                      <audio controls preload="metadata" src={m.fileUrl}
+                        aria-label={fileLabels?.voiceLabel
+                          ? fileLabels.voiceLabel(m.voiceDurationSec)
+                          : `播放语音消息 ${m.voiceDurationSec} 秒`}
+                        className="h-9 w-[min(240px,100%)]" />
+                    ) : (
+                      <span className="text-[11px] text-[var(--dim)]">
+                        {fileLabels?.voiceUnavailable ?? "语音已不可播放"}
+                      </span>
+                    )}
                   </div>
                 ) : m.kind === "file" ? (
                   /* 文件消息卡（v4.1.8）：文件名+大小+下载入口，
@@ -3542,7 +4001,8 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                     {m.quotedMessageId != null && (
                       <span className="mb-1.5 block rounded-lg border-l-[3px] border-[var(--accent)]/60 bg-black/[0.04] px-2.5 py-1.5 text-xs leading-relaxed text-[var(--dim)] dark:bg-white/[0.06]">
                         {m.quotedSender === "visitor" ? (visitorName || t.visitor)
-                          : m.quotedSender === "ai" ? t.aiAgent : agentLabel}：{m.quotedBody}
+                          : m.quotedSender === "ai" ? t.aiAgent
+                          : (m.quotedAgentName || agentLabel)}：{m.quotedBody}
                       </span>
                     )}
                     {renderTextWithLinks(translations[m.id] ?? m.body)}
@@ -3629,7 +4089,7 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                   && firstUrlInText(m.body) && (
                   <LinkPreviewCard url={firstUrlInText(m.body)} />
                 )}
-                {orderNo && m.kind !== "image" && m.kind !== "file" && (
+                {orderNo && m.kind !== "image" && m.kind !== "file" && m.kind !== "voice" && (
                   <p className={`mt-1 flex items-center gap-1.5 text-xs text-[var(--dim)] ${own ? "justify-end" : ""}`}>
                     <span>{t.orderNoLabel} {orderNo}</span>
                     <button className="rounded-full bg-[var(--surface2)] px-2 py-0.5 font-medium text-[var(--accent)]"
@@ -3638,7 +4098,7 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                     </button>
                   </p>
                 )}
-                {!m.recalledAt && (onQuote || onRecall || (onTranslate && !own && m.kind === "text")) && (
+                {!m.recalledAt && (onQuote || onRecall || onEdit || (onTranslate && !own && m.kind === "text")) && (
                   <p className={`mt-1 flex items-center gap-2 text-[11px] text-[var(--dim)] ${own ? "justify-end" : ""}`}>
                     {onQuote && m.deliveryStatus !== "failed" && (
                       <button className="rounded-full px-1.5 py-0.5 font-medium hover:bg-[var(--surface2)] hover:text-[var(--accent)]"
@@ -3657,6 +4117,16 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                           : translations[m.id] ? translateLabels.showOriginal : translateLabels.translate}
                       </button>
                     )}
+                    {onEdit && m.kind === "text" && m.deliveryStatus !== "failed"
+                      && (canEditMessage ? canEditMessage(m)
+                        : perspective === "visitor" ? m.sender === "visitor"
+                        : m.sender === "agent")
+                      && Date.now() - new Date(m.createdAt).getTime() < 5 * 60 * 1000 && (
+                      <button className="rounded-full px-1.5 py-0.5 font-medium hover:bg-[var(--surface2)] hover:text-[var(--accent)]"
+                        aria-label={`${editL.edit}（5 分钟内）`}
+                        onClick={() => { setEditingId(m.id); setEditDraft(m.body); }}>
+                        {editL.edit}</button>
+                    )}
                     {onRecall
                       && (perspective === "visitor" ? m.sender === "visitor" : m.sender === "agent")
                       && Date.now() - new Date(m.createdAt).getTime() < 5 * 60 * 1000 && (
@@ -3665,6 +4135,34 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                         onClick={() => onRecall(m.id)}>撤回</button>
                     )}
                   </p>
+                )}
+                {/* 已编辑标记（v4.5.5）：双方同见；首次原文只
+                    在客服侧下发（originalBody 访客模式为空） */}
+                {m.editedAt && !m.recalledAt && (
+                  <p className={`mt-1 text-[11px] text-[var(--dim)] ${own ? "text-right" : ""}`}>
+                    {editL.edited}{m.editCount > 1 ? ` ×${m.editCount}` : ""}
+                    {perspective !== "visitor" && m.originalBody && (
+                      <span className="block whitespace-pre-wrap break-words">
+                        {editL.original}：{m.originalBody}
+                      </span>
+                    )}
+                  </p>
+                )}
+                {editingId === m.id && (
+                  <div className={`mt-1.5 space-y-1.5 ${own ? "text-right" : ""}`}>
+                    <textarea value={editDraft} autoFocus rows={3}
+                      aria-label={editL.edit}
+                      onChange={(e) => setEditDraft(e.target.value)}
+                      className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-left text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]" />
+                    <span className="flex items-center justify-end gap-2">
+                      <button className="rounded-full bg-[var(--surface2)] px-3 py-1 text-xs font-medium text-[var(--dim)]"
+                        disabled={editBusy}
+                        onClick={() => setEditingId(null)}>{editL.cancel}</button>
+                      <button className="rounded-full bg-[var(--accent)] px-3 py-1 text-xs font-semibold text-white disabled:opacity-50"
+                        disabled={editBusy || !editDraft.trim()}
+                        onClick={() => void submitEdit(m)}>{editL.save}</button>
+                    </span>
+                  </div>
                 )}
                 {readReceipt && m.id === lastOwnMsgId
                   && readReceipt.peerReadMessageId >= m.id && (
@@ -3828,7 +4326,44 @@ function useImageSender(conversationId: number | null, role: "visitor" | "agent"
       { id, name: file.name, size: file.size, status: "sending" as const, retry: attempt }]);
     attempt();
   };
-  return { pending, pendingFiles, sendFile, sendDocFile, sendSticker };
+  /* 语音消息（v4.5.3）：与文件同幂等/待发送口径（一次
+     发送一个键、失败重发复用同一录音）；前端先拦超
+     5MB/时长越界，服务端再做 mime 与魔数校验。 */
+  const sendVoice = (blob: Blob, mimeType: string, durationSec: number) => {
+    if (conversationId == null) return;
+    if (blob.size > 5 * 1024 * 1024) {
+      toast("语音不能超过 5MB，请缩短录制时长后重发"); return;
+    }
+    if (blob.size === 0 || durationSec < 1 || durationSec > 120) {
+      toast("录音太短或太长，请录制 1-120 秒语音"); return;
+    }
+    const id = ++seq.current;
+    const clientMessageId = newClientMessageId();
+    const attempt = () => {
+      setPendingFiles((list) => list.map((x) => x.id === id ? { ...x, status: "sending" as const } : x));
+      void (async () => {
+        try {
+          const { dataBase64 } = await fileToBase64(
+            new File([blob], "voice", { type: mimeType }));
+          await api.sendVoiceMessage({
+            conversationId, senderRole: role, mimeType, durationSec,
+            dataBase64, clientMessageId,
+            visitorToken: role === "visitor" ? storedVisitorToken(conversationId) : "",
+          });
+          setPendingFiles((list) => list.filter((x) => x.id !== id));
+          invalidate();
+        } catch (e) {
+          setPendingFiles((list) => list.map((x) => x.id === id ? { ...x, status: "failed" as const } : x));
+          toast(e instanceof Error && e.message ? e.message : "语音发送失败，可点重发");
+        }
+      })();
+    };
+    setPendingFiles((list) => [...list,
+      { id, name: `语音消息 ${durationSec} 秒`, size: blob.size,
+        status: "sending" as const, retry: attempt }]);
+    attempt();
+  };
+  return { pending, pendingFiles, sendFile, sendDocFile, sendSticker, sendVoice };
 }
 
 /* 输入框工具区：桌面工具栏常驻（表情/图片/转账/红包/快捷回复/通话），
@@ -3850,7 +4385,107 @@ function ComposerTools({ conversationId, role, peerName, toast, invalidate, imag
   // v3.9.0：演示会话禁用通话与转账/红包（不生成真实通话/资金记录）
   demoMode?: boolean;
 }) {
-  const [panel, setPanel] = useState<"none" | "sticker" | "plus" | "transfer" | "redpacket">("none");
+  const [panel, setPanel] = useState<"none" | "sticker" | "plus" | "transfer" | "redpacket" | "voice">("none");
+  /* 语音消息录制（v4.5.3）：MediaRecorder 录一段先预览再
+     发送，120 秒自动停录；浏览器不支持/麦克风被拒如实
+     toast，不假装录上。切会话/卸载停轨释放麦克风。 */
+  const [voiceState, setVoiceState] = useState<
+    "idle" | "recording" | "preview">("idle");
+  const [voiceElapsed, setVoiceElapsed] = useState(0);
+  const [voicePreview, setVoicePreview] = useState<
+    { url: string; blob: Blob; mimeType: string; durationSec: number } | null>(null);
+  const voiceRecorderRef = useRef<MediaRecorder | null>(null);
+  const voiceStreamRef = useRef<MediaStream | null>(null);
+  const voiceChunksRef = useRef<Blob[]>([]);
+  const voiceStartedRef = useRef(0);
+  const voiceTimerRef = useRef<number | null>(null);
+  const stopVoiceTracks = () => {
+    voiceStreamRef.current?.getTracks().forEach((t) => t.stop());
+    voiceStreamRef.current = null;
+    if (voiceTimerRef.current != null) {
+      window.clearInterval(voiceTimerRef.current);
+      voiceTimerRef.current = null;
+    }
+  };
+  const discardVoice = () => {
+    if (voiceRecorderRef.current?.state === "recording") {
+      voiceRecorderRef.current.onstop = null;
+      voiceRecorderRef.current.stop();
+    }
+    voiceRecorderRef.current = null;
+    stopVoiceTracks();
+    if (voicePreview) URL.revokeObjectURL(voicePreview.url);
+    setVoicePreview(null); setVoiceState("idle"); setVoiceElapsed(0);
+  };
+  useEffect(() => () => {
+    if (voiceRecorderRef.current?.state === "recording") {
+      voiceRecorderRef.current.onstop = null;
+      voiceRecorderRef.current.stop();
+    }
+    voiceStreamRef.current?.getTracks().forEach((t) => t.stop());
+    if (voiceTimerRef.current != null) {
+      window.clearInterval(voiceTimerRef.current);
+    }
+  }, []);
+  const startVoiceRecording = async () => {
+    if (typeof MediaRecorder === "undefined"
+      || !navigator.mediaDevices?.getUserMedia) {
+      toast("当前浏览器不支持录音，请改用文字或文件发送");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices
+        .getUserMedia({ audio: true });
+      const mimeType = ["audio/webm;codecs=opus", "audio/webm",
+        "audio/mp4", "audio/ogg;codecs=opus", "audio/ogg"]
+        .find((m) => MediaRecorder.isTypeSupported(m)) ?? "";
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+      voiceStreamRef.current = stream;
+      voiceRecorderRef.current = recorder;
+      voiceChunksRef.current = [];
+      recorder.ondataavailable = (e) => {
+        if (e.data.size) voiceChunksRef.current.push(e.data);
+      };
+      recorder.onstop = () => {
+        stopVoiceTracks();
+        const durationSec = Math.min(120, Math.max(1,
+          Math.round((Date.now() - voiceStartedRef.current) / 1000)));
+        const type = recorder.mimeType || mimeType || "audio/webm";
+        const blob = new Blob(voiceChunksRef.current, { type });
+        if (!blob.size) {
+          setVoiceState("idle");
+          toast("没有录到声音，请重新录制");
+          return;
+        }
+        setVoicePreview({ url: URL.createObjectURL(blob), blob,
+          mimeType: type, durationSec });
+        setVoiceState("preview");
+      };
+      voiceStartedRef.current = Date.now();
+      setVoiceElapsed(0);
+      recorder.start();
+      setVoiceState("recording");
+      voiceTimerRef.current = window.setInterval(() => {
+        const sec = Math.floor(
+          (Date.now() - voiceStartedRef.current) / 1000);
+        setVoiceElapsed(Math.min(120, sec));
+        if (sec >= 120
+          && voiceRecorderRef.current?.state === "recording") {
+          voiceRecorderRef.current.stop();
+        }
+      }, 250);
+    } catch {
+      stopVoiceTracks();
+      toast("麦克风不可用或未授权，请允许麦克风权限后重试");
+    }
+  };
+  const stopVoiceRecording = () => {
+    if (voiceRecorderRef.current?.state === "recording") {
+      voiceRecorderRef.current.stop();
+    }
+  };
   const [amount, setAmount] = useState("");
   const [message, setMessage] = useState("");
   const [confirming, setConfirming] = useState(false);
@@ -3900,6 +4535,8 @@ function ComposerTools({ conversationId, role, peerName, toast, invalidate, imag
     { key: "image", label: "图片", icon: "image", onClick: () => { setPanel("none"); fileRef.current?.click(); } },
     /* 文件消息（v4.1.8）：发票/合同/日志/表格，访客与客服同入口 */
     { key: "file", label: "文件", icon: "file", onClick: () => { setPanel("none"); docFileRef.current?.click(); } },
+    /* 语音消息（v4.5.3）：录一段语音发送，访客与客服同入口 */
+    { key: "voicemsg", label: "语音", icon: "mic", onClick: () => setPanel(panel === "voice" ? "none" : "voice") },
     { key: "transfer", label: "转账", icon: "swap", disabled: !payConfigured || payDisabled || demoMode, onClick: () => openPay("transfer") },
     { key: "redpacket", label: "红包", icon: "envelope", disabled: !payConfigured || payDisabled || demoMode, onClick: () => openPay("redpacket") },
     ...(onQuickReply ? [{ key: "quick", label: "快捷回复", icon: "bolt", onClick: () => { setPanel("none"); onQuickReply(); } }] : []),
@@ -3956,6 +4593,47 @@ function ComposerTools({ conversationId, role, peerName, toast, invalidate, imag
               <Icon name={tool.icon} size={24} />{tool.label}
             </button>
           ))}
+        </div>
+      )}
+      {panel === "voice" && (
+        <div className="mb-2 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3" role="region" aria-label="语音消息">
+          {voiceState === "idle" && (
+            <div className="flex flex-wrap items-center gap-2">
+              <button className="flex min-h-10 items-center gap-1.5 rounded-full bg-[var(--accent)] px-4 text-sm font-semibold text-white"
+                onClick={() => void startVoiceRecording()}>
+                <Icon name="mic" size={16} />开始录音
+              </button>
+              <span className="text-xs text-[var(--dim)]">最长 120 秒，录完可先试听再发送</span>
+            </div>
+          )}
+          {voiceState === "recording" && (
+            <div className="flex flex-wrap items-center gap-2" role="status">
+              <span className="flex items-center gap-1.5 text-sm font-medium text-red-600">
+                <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-red-500" />
+                录音中 {voiceElapsed} 秒
+              </span>
+              <button className="min-h-10 rounded-full bg-[var(--accent)] px-4 text-sm font-semibold text-white"
+                onClick={stopVoiceRecording}>停止并预览</button>
+              <button className="min-h-10 rounded-full bg-[var(--surface2)] px-4 text-sm font-medium text-[var(--dim)]"
+                onClick={discardVoice}>取消</button>
+            </div>
+          )}
+          {voiceState === "preview" && voicePreview && (
+            <div className="flex flex-wrap items-center gap-2">
+              <audio controls preload="metadata" src={voicePreview.url}
+                aria-label={`试听语音消息 ${voicePreview.durationSec} 秒`}
+                className="h-9 w-[min(240px,100%)]" />
+              <span className="text-xs text-[var(--dim)] num">{voicePreview.durationSec} 秒</span>
+              <button className="min-h-10 rounded-full bg-[var(--accent)] px-4 text-sm font-semibold text-white"
+                onClick={() => {
+                  imageSender.sendVoice(voicePreview.blob,
+                    voicePreview.mimeType, voicePreview.durationSec);
+                  discardVoice(); setPanel("none");
+                }}>发送语音</button>
+              <button className="min-h-10 rounded-full bg-[var(--surface2)] px-4 text-sm font-medium text-[var(--dim)]"
+                onClick={discardVoice}>重录</button>
+            </div>
+          )}
         </div>
       )}
       {panel === "sticker" && (
@@ -4985,6 +5663,15 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   /* v4.2.0：只看我关注的会话（个人跟进标记，非接待人
      也可关注，访客新消息站内通知关注者） */
   const [followedOnly, setFollowedOnly] = useState(false);
+  /* v4.4.2 保存筛选视图：筛选组合存服务端（个人只本人
+     可见、团队共享全员可用仅管理员维护），跨设备/交接班
+     一键应用；此前只有本机 localStorage 记上次一组，
+     标签/星标/我关注刷新即丢。应用只是填回全部筛选
+     控件，列表仍走 listConversations 服务端筛选。 */
+  const [savedViewForm, setSavedViewForm] = useState({
+    name: "", scope: "personal" as "personal" | "shared",
+  });
+  const [activeSavedViewId, setActiveSavedViewId] = useState(0);
   // 会话批量操作（v2.2.0）：多选模式 + 批量关闭（二次确认）/打标签；
   // 权限口径与服务端一致：管理员全部，普通客服仅自己接待的会话
   const [batchMode, setBatchMode] = useState(false);
@@ -5000,6 +5687,20 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   useEffect(() => { setQuote(null); }, [selected]);
   // 转接面板 / 拒绝转接原因 / AI 建议浮层
   const [showTransfer, setShowTransfer] = useState(false);
+  /* v4.2.9 跟进提醒：个人回访提醒弹窗（时间+备注）与
+     「我的跟进」清单展开态；与会话暂停不同，不改状态 */
+  const [showReminder, setShowReminder] = useState(false);
+  /* v4.4.1 定时发送：把输入框回复约到未来时刻自动送达，
+     弹窗选时间（预设明早 9 点等）+ 待发清单取消 */
+  const [showSchedule, setShowSchedule] = useState(false);
+  const [scheduleForm, setScheduleForm] = useState({ at: "" });
+  const [scheduleHits, setScheduleHits] = useState<string[]>([]);
+  /* v4.3.2 重复会话合并：弹窗选一条同强标识的重复会话
+     并入当前保留会话，二次确认后不可撤销 */
+  const [showMerge, setShowMerge] = useState(false);
+  const [mergeSourceId, setMergeSourceId] = useState(0);
+  const [reminderForm, setReminderForm] = useState({ at: "", note: "" });
+  const [showMyReminders, setShowMyReminders] = useState(false);
   const [rejecting, setRejecting] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
   const [showSuggest, setShowSuggest] = useState(false);
@@ -5348,6 +6049,16 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
     onSuccess: () => { toast("消息已撤回"); invalidate(); },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "撤回失败，请重试"),
   });
+  /* 消息编辑（v4.5.5）：只改自己署名的文本消息，敏感词
+     needConfirm 由 Thread 确认后带 confirmSensitive 重提 */
+  const editMsg = async (messageId: number, body: string,
+    confirmSensitive: boolean) => {
+    const r = await api.editMessage({
+      messageId, conversationId: selected ?? 0, body, confirmSensitive,
+    });
+    if (r.ok) invalidate();
+    return r;
+  };
   /* v3.4.4：已结束会话重新开启——有原接待人恢复接待中（服务端
      查账号到期/坐席已满与坐席可分配，拒绝弹错），无人接待回
      等待队列，不再造「接待中无人」假状态。 */
@@ -5366,6 +6077,145 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
         ? "已关注该会话，访客发新消息会站内通知你（不改变接待归属）"
         : "已取消关注该会话");
       invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : t.opFail),
+  });
+  /* v4.2.9：跟进提醒（个人回访提醒，已关闭也可设，
+     到期站内通知本人；不改会话状态/归属，访客不可见） */
+  const myRemindersQ = useQuery({
+    queryKey: ["myReminders"],
+    queryFn: () => api.listMyReminders({}),
+    refetchInterval: 30000, refetchIntervalInBackground: true,
+  });
+  const setReminder = useMutation({
+    mutationFn: (args: { conversationId: number; remindAt: string; note: string }) =>
+      api.setConversationReminder(args),
+    onSuccess: (r) => {
+      toast(`已设跟进提醒，${fmtTime(r.reminder.remindAt, locale)} 到期会站内通知你（不改变会话状态）`);
+      setShowReminder(false); invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : t.opFail),
+  });
+  const cancelReminder = useMutation({
+    mutationFn: (conversationId: number) =>
+      api.cancelConversationReminder({ conversationId }),
+    onSuccess: () => { toast("已取消跟进提醒"); setShowReminder(false); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : t.opFail),
+  });
+  const completeReminder = useMutation({
+    mutationFn: (id: number) => api.completeConversationReminder({ id }),
+    onSuccess: () => { toast("跟进已标完成"); setShowReminder(false); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : t.opFail),
+  });
+  /* v4.4.1 定时发送清单与创建/取消：普通客服只看自己
+     约的（服务端同口径），到期投递靠列表/详情懒扫描 */
+  const scheduledQ = useQuery({
+    queryKey: ["scheduledMessages", selected],
+    queryFn: () => api.listScheduledMessages({ conversationId: selected ?? 0 }),
+    enabled: selected != null,
+    refetchInterval: 15000, refetchIntervalInBackground: true,
+  });
+  const scheduledItems = scheduledQ.data?.items ?? [];
+  const scheduleMsg = useMutation({
+    mutationFn: (args: { conversationId: number; body: string; sendAt: string; confirmSensitive?: boolean }) =>
+      api.scheduleMessage({ ...args, confirmSensitive: args.confirmSensitive ?? false }),
+    onSuccess: (r, v) => {
+      if (r.needConfirm) { setScheduleHits(r.hits); return; }
+      setScheduleHits([]);
+      setShowSchedule(false);
+      setDraftFor(v.conversationId, "");
+      toast(`已定时发送：${r.scheduled ? fmtTime(r.scheduled.sendAt, locale) : ""} 自动送达访客，你离线也会发出；到期发不出会站内通知你`);
+      invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : t.opFail),
+  });
+  const cancelScheduled = useMutation({
+    mutationFn: (args: { id: number; conversationId: number }) =>
+      api.cancelScheduledMessage(args),
+    onSuccess: () => { toast("已取消这条定时消息"); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : t.opFail),
+  });
+  /* v4.4.2 保存筛选视图清单与保存/删除/应用 */
+  const savedViewsQ = useQuery({
+    queryKey: ["savedViews"],
+    queryFn: () => api.listSavedViews({}),
+  });
+  const savedViews = savedViewsQ.data?.items ?? [];
+  type SavedViewItem = (typeof savedViews)[number];
+  const currentViewParams = () => ({
+    bucket, channel: channelFilter as "all" | "网站" | "微信" | "APP" | "对话链接",
+    search: search.trim(), tag: tagFilter,
+    awaitingOnly, starredOnly, followedOnly, sort: convSort,
+  });
+  const viewMatchesCurrent = (v: SavedViewItem) => {
+    const p = currentViewParams();
+    return v.bucket === p.bucket && v.channel === p.channel
+      && v.search === p.search && v.tag === p.tag
+      && v.awaitingOnly === p.awaitingOnly
+      && v.starredOnly === p.starredOnly
+      && v.followedOnly === p.followedOnly && v.sort === p.sort;
+  };
+  const applySavedView = (v: SavedViewItem) => {
+    updateFilterState({
+      status: v.bucket, channel: v.channel, search: v.search,
+      awaitingOnly: v.awaitingOnly, sort: v.sort,
+    });
+    setTagFilter(v.tag);
+    setStarredOnly(v.starredOnly);
+    setFollowedOnly(v.followedOnly);
+    setActiveSavedViewId(v.id);
+    toast(`已应用${v.scope === "shared" ? "团队共享" : "个人"}视图「${v.name}」`);
+  };
+  const saveSavedView = useMutation({
+    mutationFn: (args: { id: number; name: string;
+      scope: "personal" | "shared" }) =>
+      api.saveSavedView({ ...args, ...currentViewParams() }),
+    onSuccess: (r) => {
+      toast(r.view.scope === "shared"
+        ? `团队共享视图「${r.view.name}」已保存，全员可在工作台应用`
+        : `个人视图「${r.view.name}」已保存，仅你可见，换电脑登录也在`);
+      setSavedViewForm({ name: "", scope: "personal" });
+      setActiveSavedViewId(r.view.id);
+      invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : t.opFail),
+  });
+  const deleteSavedView = useMutation({
+    mutationFn: (id: number) => api.deleteSavedView({ id }),
+    onSuccess: (_r, id) => {
+      toast("已删除该筛选视图（不影响任何会话）");
+      if (activeSavedViewId === id) setActiveSavedViewId(0);
+      invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : t.opFail),
+  });
+  const openSchedule = () => {
+    const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(9, 0, 0, 0);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    setScheduleForm({ at: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}` });
+    setScheduleHits([]);
+    setShowSchedule(true);
+  };
+  const openReminder = (c: Conv) => {
+    const base = c.myReminder ? new Date(c.myReminder.remindAt) : (() => {
+      const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(9, 0, 0, 0); return d;
+    })();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    setReminderForm({
+      at: `${base.getFullYear()}-${pad(base.getMonth() + 1)}-${pad(base.getDate())}T${pad(base.getHours())}:${pad(base.getMinutes())}`,
+      note: c.myReminder?.note ?? "",
+    });
+    setShowReminder(true);
+  };
+  /* v4.3.2：合并重复会话到当前会话（保留会话不变，
+     重复会话消息/备注/工单迁入后关闭标已合并） */
+  const mergeConv = useMutation({
+    mutationFn: (sourceId: number) => api.mergeConversations({
+      sourceId, targetId: conv?.id ?? 0,
+    }),
+    onSuccess: (r) => {
+      toast(r.message);
+      setShowMerge(false); setMergeSourceId(0); invalidate();
     },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : t.opFail),
   });
@@ -5431,6 +6281,18 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
         : `已导出 ${r.count} 条对话`);
     },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "导出失败，请重试"),
+  });
+  /* v4.2.6：导出本会话完整聊天记录 txt（逐条正序、上限 5000
+     条截断明示；不含内部备注，演示会话服务端拒绝）。 */
+  const exportTranscript = useMutation({
+    mutationFn: (id: number) => api.exportConversationTranscript({ id }),
+    onSuccess: (r) => {
+      downloadTextFile(r.filename, r.text);
+      toast(r.truncated
+        ? `已导出聊天记录 ${r.count} 条（共 ${r.total} 条，已达单次上限，文件只含最早 ${r.count} 条）`
+        : `已导出完整聊天记录（${r.count} 条消息，不含内部备注）`);
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "聊天记录导出失败，请重试"),
   });
   const toTicketKeyRef = useRef<RequestKeySlot>(null);
   const toTicket = useMutation({
@@ -5532,7 +6394,8 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const searchedVisible = visibleConversations.filter((c) =>
     channelMatches(channelFilter, c.channel) &&
     (!keyword || [c.visitorName, c.lastMessage, c.searchText, c.tags, c.contact, c.channel,
-      c.assignee, c.routingGroup, c.sourcePage]
+      c.assignee, c.routingGroup, c.sourcePage,
+      c.utmCampaign, c.utmSource, c.utmMedium]
       .some((field) => field.toLowerCase().includes(keyword))));
   // 分桶列表行来自服务端 bucket+tag 筛选，再叠加演示开关/渠道/关键词（与桶计数同口径）；
   // 分桶数据未返回时先用全量列表按同一规则兜底，避免列表闪空
@@ -5550,7 +6413,8 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
     (!awaitingOnly || c.awaitingReply) &&
     (!tagFilter || splitTags(c.tags).some((t) => identityKey(t) === identityKey(tagFilter))) &&
     (!keyword || [c.visitorName, c.lastMessage, c.searchText, c.tags, c.contact, c.channel,
-      c.assignee, c.routingGroup, c.sourcePage]
+      c.assignee, c.routingGroup, c.sourcePage,
+      c.utmCampaign, c.utmSource, c.utmMedium]
       .some((field) => field.toLowerCase().includes(keyword))));
   if (convSort === "waiting_longest") {
     /* v3.2.7：等待起点同刻再按更新时刻+id 次序键（与服务端
@@ -5792,7 +6656,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
         <div className="min-w-0">
           <p className="flex flex-wrap items-center gap-2 font-semibold">
             <span className="truncate">{conv.visitorName}</span>
-            <MemberBadge settings={settings} name={conv.visitorName} memberId={conv.memberId} level={conv.memberLevel} />
+            <MemberBadge settings={settings} name={conv.visitorName} memberId={conv.memberId} level={conv.memberLevel} verified={conv.identityVerified} />
           </p>
           <p className="text-xs text-[var(--dim)]">{t.channels[conv.channel] ?? conv.channel} · {conv.contact || t.noContact}</p>
         </div>
@@ -5809,6 +6673,9 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
         <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfAssignee}</dt><dd className="flex items-center gap-1.5">{conv.assignee || t.pfAiUnassigned}{conv.occupancy && <Pill tone="green">处理中</Pill>}</dd></div>
         <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfGroup}</dt><dd>{conv.routingGroup || t.pfNotSet}</dd></div>
         <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfSource}</dt><dd className="max-w-[55%] truncate">{conv.sourcePage || "—"}</dd></div>
+        {(conv.utmCampaign || conv.utmSource || conv.utmMedium) && (
+          <div className="flex justify-between"><dt className="text-[var(--dim)]">来源活动</dt><dd className="max-w-[55%] truncate" title={[conv.utmCampaign, conv.utmSource, conv.utmMedium].filter(Boolean).join(" · ")}>{[conv.utmCampaign, conv.utmSource, conv.utmMedium].filter(Boolean).join(" · ")}</dd></div>
+        )}
         <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfSatisfaction}</dt><dd>{conv.satisfaction ? `${"★".repeat(conv.satisfaction)} ${conv.satisfaction}/5` : t.pfNotRated}</dd></div>
         {conv.satisfactionComment && (
           <div className="rounded-lg bg-[var(--surface2)] px-3 py-2 text-[13px] leading-relaxed">
@@ -5866,6 +6733,13 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
         )}
       </Field>
       {conv.memberId && <p className="text-xs text-[var(--dim)]">会员标识：{conv.memberId}</p>}
+      <p className="text-xs text-[var(--dim)]">
+        {conv.identityVerified
+          ? "身份已验证：会员标识、姓名与联系方式经商家服务端签名校验，可按会员身份接待。"
+          : settings.identityVerificationEnabled
+            ? "身份未验证：姓名/联系方式/会员标识为访客自报，未验证会话不继承会员等级；核对订单、地址等敏感信息前请先核实身份。"
+            : "身份自报：未开启访客身份签名验证，姓名/联系方式/会员标识由访客填写。"}
+      </p>
       <ProfileEditor key={conv.id} conv={conv} canEdit={canEditInternals} onSave={(tags, note) => update.mutate({ id: conv.id, tags, note }, { onSuccess: () => toast(t.profileSaved) })} />
       <CustomerFieldEditor key={`fields-${conv.id}`} conversationId={conv.id}
         settings={settings} toast={toast} invalidate={invalidate} />
@@ -6106,6 +6980,78 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                 <span aria-hidden className="ml-auto transition-transform group-open:rotate-180">▾</span>
               </summary>
               <div className="space-y-2 pt-1.5">
+            {/* v4.4.2 保存筛选视图：个人视图仅本人可见，团队共享
+                全员可用仅管理员维护；一键应用填回全部筛选 */}
+            <div className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--surface2)]/60 p-2.5" aria-label="保存筛选视图">
+              <p className="text-xs font-semibold">保存筛选视图</p>
+              <p className="text-[11px] leading-relaxed text-[var(--dim)]">
+                把当前分桶/渠道/关键词/标签/待回复/星标/我关注/排序存成视图，换电脑、交接班一键应用。个人视图仅你可见；团队共享视图全员可用、仅管理员维护（共享视图的关键词全员可见，不要填客户姓名/电话）。
+              </p>
+              {savedViews.length > 0 ? (
+                <div className="flex flex-wrap gap-1.5" role="group" aria-label="已保存的筛选视图">
+                  {savedViews.map((v) => {
+                    const active = activeSavedViewId === v.id && viewMatchesCurrent(v);
+                    return (
+                      <span key={v.id} className={`inline-flex shrink-0 items-center gap-1 rounded-full py-1 pl-2.5 pr-1 text-xs ${active ? "bg-[var(--accent-bg)] font-semibold text-white" : "bg-[var(--surface)] text-[var(--dim)]"}`}>
+                        <button aria-pressed={active}
+                          aria-label={`应用${v.scope === "shared" ? "团队共享" : "个人"}视图 ${v.name}`}
+                          onClick={() => applySavedView(v)}>
+                          {v.scope === "shared" ? "团队 · " : "我的 · "}{v.name}
+                        </button>
+                        {v.canEdit && (
+                          <button aria-label={`删除视图 ${v.name}`}
+                            disabled={deleteSavedView.isPending}
+                            onClick={() => deleteSavedView.mutate(v.id)}
+                            className="rounded-full px-1 leading-none opacity-70 hover:opacity-100">×</button>
+                        )}
+                      </span>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p role="status" className="text-[11px] text-[var(--dim)]">
+                  {savedViewsQ.isLoading ? "视图加载中…" : "还没有保存的视图：先调好筛选，再在下面命名保存。"}
+                </p>
+              )}
+              {(() => {
+                const active = savedViews.find((v) => v.id === activeSavedViewId);
+                return active?.canEdit && !viewMatchesCurrent(active) ? (
+                  <button className={`${ghostCls} !px-2.5 !py-1 text-xs`}
+                    disabled={saveSavedView.isPending}
+                    onClick={() => saveSavedView.mutate({
+                      id: active.id, name: active.name, scope: active.scope,
+                    })}>
+                    {saveSavedView.isPending ? "保存中…" : `把当前筛选更新到视图「${active.name}」`}
+                  </button>
+                ) : null;
+              })()}
+              <div className="flex gap-1.5">
+                <input aria-label="新视图名称" maxLength={30}
+                  className={`${inputCls} min-w-0 !py-1.5 text-xs`}
+                  placeholder="视图名，如 退款待处理"
+                  value={savedViewForm.name}
+                  onChange={(e) => setSavedViewForm({ ...savedViewForm, name: e.target.value })} />
+                {currentUser.role === "admin" && (
+                  <select aria-label="新视图范围" value={savedViewForm.scope}
+                    onChange={(e) => setSavedViewForm({
+                      ...savedViewForm,
+                      scope: e.target.value as "personal" | "shared",
+                    })}
+                    className="shrink-0 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--dim)]">
+                    <option value="personal">个人视图</option>
+                    <option value="shared">团队共享</option>
+                  </select>
+                )}
+                <button className={`${btnCls} shrink-0 !px-3 !py-1.5 text-xs`}
+                  disabled={!savedViewForm.name.trim() || saveSavedView.isPending}
+                  onClick={() => saveSavedView.mutate({
+                    id: 0, name: savedViewForm.name.trim(),
+                    scope: currentUser.role === "admin" ? savedViewForm.scope : "personal",
+                  })}>
+                  {saveSavedView.isPending ? "保存中…" : "保存当前筛选"}
+                </button>
+              </div>
+            </div>
             <div className="scrollx-hide -mx-1 flex gap-1.5 overflow-x-auto px-1" role="tablist" aria-label={t.channelFilterAria}>
               {([["all", t.allChannels], ["网站", t.channels["网站"] ?? "网站"], ["微信", t.channelWechat], ["APP", "APP"], ["对话链接", t.channels["对话链接"] ?? "对话链接"]] as [string, string][]).map(([k, label]) => (
                 <button key={k} role="tab" aria-selected={channelFilter === k} onClick={() => setChannelFilter(k)}
@@ -6121,6 +7067,12 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
               <button aria-pressed={followedOnly} onClick={() => setFollowedOnly(!followedOnly)}
                 className={`shrink-0 rounded-full px-2.5 py-1 text-xs max-md:min-h-9 max-md:px-3 max-md:text-[13px] ${followedOnly ? "bg-[var(--accent-bg)] font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}>
                 我关注的{bucketQ.data?.counts?.followed ? ` ${bucketQ.data.counts.followed}` : ""}{followedOnly ? " ×" : ""}
+              </button>
+              {/* v4.2.9：我的跟进（个人回访提醒清单，已到期标红计数） */}
+              <button aria-pressed={showMyReminders} onClick={() => setShowMyReminders(!showMyReminders)}
+                className={`shrink-0 rounded-full px-2.5 py-1 text-xs max-md:min-h-9 max-md:px-3 max-md:text-[13px] ${showMyReminders ? "bg-[var(--accent-bg)] font-semibold text-white" : "bg-[var(--surface2)] text-[var(--dim)]"}`}>
+                我的跟进{myRemindersQ.data?.total ? ` ${myRemindersQ.data.total}` : ""}
+                {myRemindersQ.data?.dueCount ? `（${myRemindersQ.data.dueCount} 已到期）` : ""}{showMyReminders ? " ×" : ""}
               </button>
               <span className="text-[11px] text-[var(--dim)]">置顶会话排在列表最前</span>
               <button aria-pressed={batchMode}
@@ -6269,6 +7221,33 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
             )}
               </div>
             </details>
+            {/* v4.2.9：我的跟进清单（已到期在前，点开直达会话；
+                已关闭会话的回访提醒也在这里，不靠列表翻找） */}
+            {showMyReminders && (
+              <div className="space-y-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface2)]/60 p-2.5" aria-label="我的跟进提醒">
+                <p className="text-xs font-semibold">我的跟进提醒
+                  <span className="ml-1 font-normal text-[var(--dim)]">到期会站内通知你，不改变会话状态</span></p>
+                {(myRemindersQ.data?.items ?? []).length === 0 ? (
+                  <p className="text-xs text-[var(--dim)]">还没有跟进提醒。在会话「更多」里点「跟进提醒」，答应访客回访/查物流后回复时挂一条，到期提醒你（已关闭会话也可设）。</p>
+                ) : (myRemindersQ.data?.items ?? []).map((r) => (
+                  <div key={r.id} className="flex items-center gap-2 rounded-lg bg-[var(--surface)] px-2.5 py-2 text-xs">
+                    <button className="min-w-0 flex-1 text-left" onClick={() => setSelected(r.conversationId)}>
+                      <span className="block truncate font-medium">{r.visitorName}
+                        <span className="ml-1 font-normal text-[var(--dim)]">对话 #{r.conversationId}</span></span>
+                      <span className={`block truncate ${r.due ? "font-semibold text-red-600 dark:text-red-400" : "text-[var(--dim)]"}`}>
+                        {r.due ? "已到期 · " : ""}{fmtTime(r.remindAt, locale)}{r.note ? ` · ${r.note}` : ""}
+                      </span>
+                    </button>
+                    <button className={`${ghostCls} shrink-0 !px-2 !py-1 text-xs`}
+                      disabled={completeReminder.isPending}
+                      onClick={() => completeReminder.mutate(r.id)}>完成</button>
+                  </div>
+                ))}
+                {myRemindersQ.data?.truncated && (
+                  <p className="text-[11px] text-[var(--dim)]">共 {myRemindersQ.data.total} 条，只显示最近到期 100 条。</p>
+                )}
+              </div>
+            )}
           </div>
           <div className="scrollthin min-h-0 flex-1 overflow-y-auto overscroll-contain"
             onTouchStart={(e) => { touchY.current = e.currentTarget.scrollTop <= 0 ? (e.touches[0]?.clientY ?? null) : null; }}
@@ -6325,10 +7304,12 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                 <span className="min-w-0 flex-1">
                   <span className="flex items-baseline gap-2">
                     <span className="truncate text-[15px] font-semibold sm:text-sm">{c.visitorName}</span>
-                    <MemberBadge settings={settings} name={c.visitorName} memberId={c.memberId} level={c.memberLevel} />
+                    <MemberBadge settings={settings} name={c.visitorName} memberId={c.memberId} level={c.memberLevel} verified={c.identityVerified} />
                     {c.pinned && <span aria-label="已置顶" title="已置顶" className="shrink-0 text-[11px] font-semibold text-[var(--accent)]">置顶</span>}
                     {c.starred && <span aria-label="已星标" title="已星标" className="shrink-0 text-[13px] leading-none text-amber-600 dark:text-amber-400">★</span>}
                     {c.followingByMe && <span aria-label="我已关注" title="我已关注该会话，访客发新消息会通知我" className="shrink-0 rounded bg-[var(--accent)]/10 px-1.5 py-0.5 text-[11px] font-semibold text-[var(--accent)]">已关注</span>}
+                    {c.myReminder && <span aria-label={c.myReminder.due ? "跟进提醒已到期" : "已设跟进提醒"} title={`${c.myReminder.due ? "跟进提醒已到期" : "已设跟进提醒"}：${fmtTime(c.myReminder.remindAt, locale)}${c.myReminder.note ? ` · ${c.myReminder.note}` : ""}`} className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold ${c.myReminder.due ? "bg-red-500/15 text-red-600 dark:text-red-400" : "bg-[var(--accent)]/10 text-[var(--accent)]"}`}>{c.myReminder.due ? "待跟进" : "已设提醒"}</span>}
+                    {c.callbackRequest && <span aria-label={c.callbackRequest.overdue ? "预约回访已逾期" : c.callbackRequest.status === "claimed" ? "预约回访已认领" : "有待认领预约回访"} title={`预约回访：期望 ${fmtTime(c.callbackRequest.preferredAt, locale)}${c.callbackRequest.claimedBy ? ` · ${c.callbackRequest.claimedBy} 已认领` : " · 待认领"}${c.callbackRequest.topic ? ` · ${c.callbackRequest.topic}` : ""}，到工单页「预约回访」处理`} className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold ${c.callbackRequest.overdue ? "bg-red-500/15 text-red-600 dark:text-red-400" : "bg-[var(--accent)]/10 text-[var(--accent)]"}`}>{c.callbackRequest.overdue ? "回访逾期" : c.callbackRequest.status === "claimed" ? "回访已认领" : "待回访"}</span>}
                     {c.priority === "紧急" && <Pill tone="red">紧急</Pill>}
                     {c.priority === "高" && <Pill tone="amber">高优先级</Pill>}
                     <span className="hidden shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium sm:inline" style={{ background: statusStyle(c.status).bg, color: statusStyle(c.status).fg }}>{t.status[c.status]}</span>
@@ -6442,7 +7423,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                 <div className="min-w-0">
                   <p className="flex flex-wrap items-center gap-2 text-sm font-semibold">
                     <span className="truncate">{conv.visitorName}</span>
-                    <MemberBadge settings={settings} name={conv.visitorName} memberId={conv.memberId} level={conv.memberLevel} />
+                    <MemberBadge settings={settings} name={conv.visitorName} memberId={conv.memberId} level={conv.memberLevel} verified={conv.identityVerified} />
                     <span className="text-xs font-normal" style={{ color: statusStyle(conv.status).fg }}>{t.status[conv.status]}</span></p>
                   {/* v3.4.6：只有接待中才显示「X 接待」；等待/暂停/AI 中
                       保留的接待人显示已指派，已结束显示曾接待 */}
@@ -6516,6 +7497,31 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                       { conversationId: conv.id, following: !conv.followingByMe })}>
                     {conv.followingByMe ? "已关注" : "关注"}{conv.followers.length > 0 ? ` ${conv.followers.length}` : ""}
                   </button>
+                  {/* v4.2.9：跟进提醒是个人回访安排（已关闭也可设，
+                      不改会话状态；与暂停会话口径不同） */}
+                  <button aria-label={conv.myReminder ? "查看或改期跟进提醒" : "设置跟进提醒"}
+                    disabled={conv.isDemo}
+                    title={conv.isDemo ? "演示会话不能设跟进提醒" : conv.myReminder
+                      ? `已设跟进提醒：${fmtTime(conv.myReminder.remindAt, locale)}${conv.myReminder.note ? ` · ${conv.myReminder.note}` : ""}，点击改期/完成/取消`
+                      : "答应访客回访/查物流后回复时设提醒，到期站内通知你（已关闭也可设，不改变会话状态）"}
+                    className={`flex h-9 shrink-0 items-center justify-center rounded-full border px-2.5 text-xs font-medium disabled:opacity-45 ${conv.myReminder?.due ? "border-red-500/50 bg-red-500/10 text-red-600 dark:text-red-400" : conv.myReminder ? "border-[var(--accent)] bg-[var(--accent)]/10 text-[var(--accent)]" : "border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}
+                    onClick={() => openReminder(conv)}>
+                    {conv.myReminder?.due ? "待跟进" : conv.myReminder ? "已设提醒" : "跟进提醒"}
+                  </button>
+                  <button className={`${ghostCls} shrink-0`} disabled={conv.isDemo || exportTranscript.isPending}
+                    title={conv.isDemo ? "演示会话不能导出聊天记录" : "导出本会话完整聊天记录 txt（逐条正序、不含内部备注、上限 5000 条）"}
+                    onClick={() => exportTranscript.mutate(conv.id)}>
+                    {exportTranscript.isPending ? "导出中…" : "导出聊天记录"}
+                  </button>
+                  {/* v4.3.2：同一客户多开会话时把重复会话并入
+                      本会话（只认会员标识/联系方式相同） */}
+                  <button className={`${ghostCls} shrink-0`} disabled={conv.isDemo || conv.status === "closed"}
+                    title={conv.isDemo ? "演示会话不能合并" : conv.status === "closed"
+                      ? "保留会话已结束，请先重新开启再合并重复会话"
+                      : "把同一客户的重复会话（会员标识或联系方式相同）合并到本会话，历史与工单一起迁入"}
+                    onClick={() => { setMergeSourceId(0); setShowMerge(true); }}>
+                    合并重复会话
+                  </button>
                   {conv.status !== "closed" && (
                     <button className={`${ghostCls} shrink-0 max-md:hidden`} disabled={occupiedByOther || conv.isDemo}
                       title={conv.isDemo ? "演示会话不能转接" : undefined} onClick={() => setShowTransfer(true)}>
@@ -6574,6 +7580,14 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                     className="shrink-0 rounded-full px-2.5 py-1 text-xl leading-none text-[var(--dim)] active:bg-[var(--surface2)] md:hidden">···</button>
                 </div>
               </div>
+              {/* v4.3.2：已合并会话只作审计痕迹（列表已排除，
+                  经搜索/历史打开时明示去向，不可再处理） */}
+              {conv.mergedIntoId != null && (
+                <div role="status" className="border-b border-[var(--border)] bg-amber-500/10 px-4 py-2 text-sm max-md:px-3.5">
+                  本会话已合并到会话 #{conv.mergedIntoId}
+                  {conv.mergedBy ? `（${conv.mergedBy} 操作）` : ""}，消息与工单已迁入保留会话；本会话不可再回复或重新开启，请到保留会话继续处理。
+                </div>
+              )}
               {/* 占用提示条：会话正被其他客服处理时，顶部常驻处理人、开始时间与接手入口 */}
               {occupiedByOther && occupancy && (
                 <div role="status" className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--info)]/10 px-4 py-2 text-sm max-md:px-3.5">
@@ -6604,6 +7618,21 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                       onClick={() => { setShowMenu(false); setShowProfile(true); }}>{t.customerProfile}</button>
                     <button role="menuitem" className="block w-full px-4 py-2.5 text-left text-[15px] active:bg-[var(--surface2)]"
                       onClick={() => { setShowMenu(false); toTicket.mutate(conv); }}>{t.toTicketShort}</button>
+                    <button role="menuitem" disabled={conv.isDemo || exportTranscript.isPending}
+                      title={conv.isDemo ? "演示会话不能导出聊天记录" : undefined}
+                      className="block w-full px-4 py-2.5 text-left text-[15px] active:bg-[var(--surface2)] disabled:opacity-45"
+                      onClick={() => { setShowMenu(false); exportTranscript.mutate(conv.id); }}>
+                      导出聊天记录{conv.isDemo ? "（演示会话不能导出）" : ""}</button>
+                    <button role="menuitem" disabled={conv.isDemo}
+                      title={conv.isDemo ? "演示会话不能设跟进提醒" : undefined}
+                      className="block w-full px-4 py-2.5 text-left text-[15px] active:bg-[var(--surface2)] disabled:opacity-45"
+                      onClick={() => { setShowMenu(false); openReminder(conv); }}>
+                      {conv.myReminder?.due ? "跟进提醒已到期（改期/完成）" : conv.myReminder ? "已设跟进提醒（改期/完成）" : "设置跟进提醒"}{conv.isDemo ? "（演示会话不能设）" : ""}</button>
+                    <button role="menuitem" disabled={conv.isDemo || conv.status === "closed"}
+                      title={conv.isDemo ? "演示会话不能合并" : conv.status === "closed" ? "保留会话已结束，请先重新开启" : undefined}
+                      className="block w-full px-4 py-2.5 text-left text-[15px] active:bg-[var(--surface2)] disabled:opacity-45"
+                      onClick={() => { setShowMenu(false); setMergeSourceId(0); setShowMerge(true); }}>
+                      合并重复会话{conv.isDemo ? "（演示会话不能合并）" : ""}</button>
                     <button role="menuitem" className="block w-full px-4 py-2.5 text-left text-[15px] active:bg-[var(--surface2)]"
                       onClick={() => { setShowMenu(false); toast(
                         !settings.translationEnabled ? "双向翻译未开启，消息按原文显示"
@@ -6843,6 +7872,9 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                 pendingImages={imageSender.pending} pendingFiles={imageSender.pendingFiles}
                 onQuote={(q) => setQuote(q)}
                 onRecall={(id) => recall.mutate(id)}
+                onEdit={editMsg}
+                canEditMessage={(m) => m.sender === "agent"
+                  && (m.agentName ? m.agentName === me : conv.assignee === me)}
                 onTranslate={(messageId) => api.translateMessage({
                   conversationId: conv.id, messageId, targetLocale: locale,
                 })}
@@ -6997,6 +8029,17 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                     onClick={() => polish.mutate({ text: draft.trim(), conversationId: selected ?? 0 })}>
                     {polish.isPending ? "润色中…" : "润色"}
                   </button>
+                  {/* v4.4.1 定时发送：输入框内容约到未来时刻自动
+                      送达（非工作时间先写好、次日发出），只有
+                      当前接待客服可约，服务端同口径拦截 */}
+                  <button className={`${ghostCls} !px-2.5 !py-1.5 text-xs`}
+                    disabled={occupiedByOther || !draft.trim() || conv.isDemo || conv.status !== "active" || conv.assignee !== currentUser.agentName}
+                    title={conv.isDemo ? "演示会话不能定时发送"
+                      : conv.status !== "active" || conv.assignee !== currentUser.agentName
+                        ? "请先接入该会话再定时发送（以当前接待客服身份发出）"
+                        : !draft.trim() ? "先在输入框写好回复内容，再约发送时间"
+                        : "把输入框回复约到未来时刻自动送达访客"}
+                    onClick={openSchedule}>定时发送</button>
                   {conv.status !== "closed" && (
                     <button className={`${ghostCls} !px-2.5 !py-1.5 text-xs`} disabled={occupiedByOther || conv.isDemo}
                       title={conv.isDemo ? "演示会话不能转接" : undefined}
@@ -7017,6 +8060,27 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                   </details>
                 </div>
                 {quote && <QuoteBar quote={quote} onCancel={() => setQuote(null)} />}
+                {/* v4.4.1 待发/未发出定时消息清单：待发可取消，
+                    未发出明示原因，访客看不到待发内容 */}
+                {scheduledItems.some((m) => m.status === "pending" || m.status === "failed") && (
+                  <div className="mb-2 space-y-1.5" aria-label="定时消息清单">
+                    {scheduledItems.filter((m) => m.status === "pending" || m.status === "failed").slice(0, 5).map((m) => (
+                      <div key={m.id} className={`flex items-start gap-2 rounded-lg p-2.5 text-xs leading-relaxed ${m.status === "failed" ? "bg-red-500/10 text-red-600 dark:text-red-400" : "bg-[var(--accent)]/10"}`}>
+                        <span className="min-w-0 flex-1">
+                          {m.status === "pending"
+                            ? <>定时发送 · {fmtTime(m.sendAt, locale)} 送达{m.agentName !== currentUser.agentName ? `（${m.agentName} 约的）` : ""}：「{m.body.slice(0, 80)}{m.body.length > 80 ? "…" : ""}」</>
+                            : <>定时消息未发出 · 原约 {fmtTime(m.sendAt, locale)}：{m.failReason}。原文：「{m.body.slice(0, 80)}{m.body.length > 80 ? "…" : ""}」</>}
+                        </span>
+                        {m.status === "pending" && (
+                          <button className="shrink-0 font-medium text-[var(--accent)] underline"
+                            disabled={cancelScheduled.isPending}
+                            aria-label={`取消定时消息 ${m.id}`}
+                            onClick={() => cancelScheduled.mutate({ id: m.id, conversationId: conv.id })}>取消</button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
                 <div className="flex items-end gap-2">
                   <textarea {...FIELDS.agentSend.body} aria-label={t.replyAria} className={`${inputCls} max-h-28 flex-1 resize-none max-md:h-11 max-md:rounded-full max-md:border-transparent max-md:bg-[var(--surface2)] max-md:px-4 max-md:py-2.5 max-md:text-base`} rows={2} value={draft}
                     placeholder={occupiedByOther && occupancy ? `该会话正由 ${occupancy.by} 处理` : t.replyPh} disabled={occupiedByOther} onChange={(e) => setDraft(e.target.value)}
@@ -7058,6 +8122,180 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
           candidates={transferCandidates}
           onClose={() => setShowTransfer(false)} toast={toast} invalidate={invalidate} />
       )}
+      {/* v4.2.9 跟进提醒弹窗：个人回访安排，已关闭也可设，
+          不改会话状态/归属，访客不可见；到期站内通知本人 */}
+      {showReminder && conv && (
+        <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true" aria-label="跟进提醒">
+          <div className="w-full max-w-sm rounded-2xl bg-[var(--surface)] p-5 shadow-2xl">
+            <h2 className="font-bold">{conv.myReminder ? "跟进提醒（改期/完成/取消）" : "设置跟进提醒"}</h2>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+              答应「{conv.visitorName}」回访、查物流后再回复时挂一条提醒，到期站内通知你。
+              这是你的个人安排：不改变会话状态与接待归属，访客看不到；会话已关闭也可设。
+            </p>
+            {conv.myReminder && (
+              <p className={`mt-2 rounded-lg p-2.5 text-sm ${conv.myReminder.due ? "bg-red-500/10 font-semibold text-red-600 dark:text-red-400" : "bg-[var(--surface2)]"}`}>
+                {conv.myReminder.due ? "已到期：" : "当前提醒："}{fmtTime(conv.myReminder.remindAt, locale)}
+                {conv.myReminder.note ? ` · ${conv.myReminder.note}` : ""}
+              </p>
+            )}
+            <label className="mt-3 block text-xs font-medium text-[var(--dim)]" htmlFor="reminder-at">提醒时间</label>
+            <input id="reminder-at" type="datetime-local" className={`${inputCls} mt-1`}
+              value={reminderForm.at}
+              onChange={(e) => setReminderForm({ ...reminderForm, at: e.target.value })} />
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {([["1 小时后", 3600000], ["明天上午 9 点", -1], ["3 天后上午 9 点", -3]] as [string, number][]).map(([label, v]) => (
+                <button key={label} className={`${ghostCls} !px-2.5 !py-1 text-xs`} onClick={() => {
+                  const d = v > 0 ? new Date(Date.now() + v) : (() => {
+                    const x = new Date(); x.setDate(x.getDate() + (v === -1 ? 1 : 3)); x.setHours(9, 0, 0, 0); return x;
+                  })();
+                  const pad = (n: number) => String(n).padStart(2, "0");
+                  setReminderForm({ ...reminderForm, at: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}` });
+                }}>{label}</button>
+              ))}
+            </div>
+            <label className="mt-3 block text-xs font-medium text-[var(--dim)]" htmlFor="reminder-note">提醒备注（选填，最长 200 字）</label>
+            <input id="reminder-note" maxLength={200} className={`${inputCls} mt-1`} placeholder="如：回访确认收货 / 查物流单号后回复"
+              value={reminderForm.note}
+              onChange={(e) => setReminderForm({ ...reminderForm, note: e.target.value })} />
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
+              {conv.myReminder && (
+                <>
+                  <button className={ghostCls} disabled={cancelReminder.isPending}
+                    onClick={() => cancelReminder.mutate(conv.id)}>取消提醒</button>
+                  <button className={ghostCls} disabled={completeReminder.isPending}
+                    onClick={() => completeReminder.mutate(conv.myReminder?.id ?? 0)}>标为完成</button>
+                </>
+              )}
+              <button className={ghostCls} onClick={() => setShowReminder(false)}>关闭</button>
+              <button className={btnCls} disabled={setReminder.isPending || !reminderForm.at}
+                onClick={() => setReminder.mutate({
+                  conversationId: conv.id,
+                  remindAt: new Date(reminderForm.at).toISOString(),
+                  note: reminderForm.note.trim(),
+                })}>
+                {setReminder.isPending ? "保存中…" : conv.myReminder ? "改期保存" : "设置提醒"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* v4.4.1 定时发送弹窗：选发送时间（预设 1 小时后/
+          明早 9 点/3 天后），到期自动送达、离线也发，
+          发不出站内通知作者；敏感词命中先确认再约 */}
+      {showSchedule && conv && (
+        <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true" aria-label="定时发送">
+          <div className="w-full max-w-sm rounded-2xl bg-[var(--surface)] p-5 shadow-2xl">
+            <h2 className="font-bold">定时发送这条回复</h2>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+              到点自动送达「{conv.visitorName}」，你离线也会发出（访客打开聊天窗或客服打开工作台时投递）。
+              若到点会话已结束或已由他人接待，不会发出并会站内通知你，不会静默丢失。
+            </p>
+            <p className="mt-2 rounded-lg bg-[var(--surface2)] p-2.5 text-sm leading-relaxed">
+              「{draft.trim().slice(0, 200)}{draft.trim().length > 200 ? "…" : ""}」
+            </p>
+            <label className="mt-3 block text-xs font-medium text-[var(--dim)]" htmlFor="schedule-at">发送时间（30 秒后至 7 天内）</label>
+            <input id="schedule-at" type="datetime-local" className={`${inputCls} mt-1`}
+              value={scheduleForm.at}
+              onChange={(e) => setScheduleForm({ at: e.target.value })} />
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {([["1 小时后", 3600000], ["明天上午 9 点", -1], ["3 天后上午 9 点", -3]] as [string, number][]).map(([label, v]) => (
+                <button key={label} className={`${ghostCls} !px-2.5 !py-1 text-xs`} onClick={() => {
+                  const d = v > 0 ? new Date(Date.now() + v) : (() => {
+                    const x = new Date(); x.setDate(x.getDate() + (v === -1 ? 1 : 3)); x.setHours(9, 0, 0, 0); return x;
+                  })();
+                  const pad = (n: number) => String(n).padStart(2, "0");
+                  setScheduleForm({ at: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}` });
+                }}>{label}</button>
+              ))}
+            </div>
+            {scheduleHits.length > 0 && (
+              <p className="mt-3 rounded-lg bg-red-500/10 p-2.5 text-sm leading-relaxed text-red-600 dark:text-red-400">
+                内容命中敏感词（{scheduleHits.join("、")}），尚未保存。修改内容后重新定时，或确认坚持发送。
+              </p>
+            )}
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
+              <button className={ghostCls} onClick={() => setShowSchedule(false)}>关闭</button>
+              <button className={btnCls} disabled={scheduleMsg.isPending || !scheduleForm.at || !draft.trim()}
+                onClick={() => scheduleMsg.mutate({
+                  conversationId: conv.id, body: draft.trim(),
+                  sendAt: new Date(scheduleForm.at).toISOString(),
+                  confirmSensitive: scheduleHits.length > 0,
+                })}>
+                {scheduleMsg.isPending ? "保存中…" : scheduleHits.length > 0 ? "确认坚持定时发送" : "确认定时发送"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* v4.3.2 合并重复会话弹窗：只列同强标识候选，
+          二次确认明示不可撤销与迁入范围 */}
+      {showMerge && conv && (() => {
+        const phoneKey = (v: string) => {
+          const d = v.replace(/[^0-9]/g, "");
+          return /^1[3-9]\d{9}$/.test(d) ? d
+            : /^(?:86|0086)(1[3-9]\d{9})$/.test(d) ? d.slice(-11) : "";
+        };
+        const sameStrong = (c: Conv) =>
+          Boolean(conv.memberId && c.memberId
+            && identityKey(conv.memberId) === identityKey(c.memberId))
+          || Boolean(conv.contact && c.contact
+            && (identityKey(conv.contact) === identityKey(c.contact)
+              || (phoneKey(conv.contact)
+                && phoneKey(conv.contact) === phoneKey(c.contact))));
+        const candidates = conversations.filter((c) =>
+          c.id !== conv.id && !c.isDemo && c.mergedIntoId == null
+          && sameStrong(c));
+        const statusLabel: Record<string, string> = {
+          bot: "AI 接待", waiting: "等待中", active: "接待中",
+          snoozed: "已暂停", closed: "已关闭",
+        };
+        return (
+          <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true" aria-label="合并重复会话">
+            <div className="max-h-[86dvh] w-full max-w-md overflow-y-auto rounded-2xl bg-[var(--surface)] p-5 shadow-2xl">
+              <h2 className="font-bold">合并重复会话到本会话 #{conv.id}</h2>
+              <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+                同一客户多开会话时，把重复会话并进来：消息、内部备注、关联工单、关注与跟进提醒迁入本会话，标签合并、未读相加；重复会话随即关闭并从列表消失，访客在那个窗口会看到合并提示。
+                只认会员标识或联系方式相同的会话（只同名不合并，防串话）。<span className="font-semibold text-[var(--text)]">合并不可撤销。</span>
+              </p>
+              {candidates.length === 0 ? (
+                <p className="mt-3 rounded-lg bg-[var(--surface2)] p-3 text-sm leading-relaxed">
+                  当前列表里没有与本会话会员标识/联系方式相同的其它会话。
+                  {!conv.memberId && !conv.contact
+                    ? "本会话没有会员标识也没有联系方式，无法确认同一客户，不能合并；请先在客户档案补联系方式。"
+                    : "若重复会话不在当前列表窗口，请先用搜索找到它、确认标识一致后再回来合并。"}
+                </p>
+              ) : (
+                <div className="mt-3 space-y-2" role="radiogroup" aria-label="选择要合并的重复会话">
+                  {candidates.map((c) => (
+                    <label key={c.id} className={`flex cursor-pointer items-start gap-2 rounded-xl border p-3 text-sm ${mergeSourceId === c.id ? "border-[var(--accent)] bg-[var(--accent)]/10" : "border-[var(--border)]"}`}>
+                      <input type="radio" name="merge-source" className="mt-0.5"
+                        checked={mergeSourceId === c.id}
+                        onChange={() => setMergeSourceId(c.id)} />
+                      <span className="min-w-0 flex-1">
+                        <span className="font-semibold">#{c.id} {c.visitorName}</span>
+                        <span className="text-[var(--dim)]"> · {c.channel} · {statusLabel[c.status] ?? c.status}{c.assignee ? ` · ${c.assignee} 接待` : " · 无人接待"}{c.unread ? ` · 未读 ${c.unread}` : ""}</span>
+                        <span className="mt-0.5 block truncate text-[var(--dim)]">{c.lastMessage || "（无消息预览）"}</span>
+                        <span className="mt-0.5 block text-xs text-[var(--dim)]">
+                          {c.memberId ? `会员 ${c.memberId}` : ""}{c.memberId && c.contact ? " · " : ""}{c.contact ? `联系方式 ${c.contact}` : ""} · 更新 {fmtTime(c.updatedAt, locale)}
+                        </span>
+                      </span>
+                    </label>
+                  ))}
+                </div>
+              )}
+              <div className="mt-4 flex flex-wrap justify-end gap-2">
+                <button className={ghostCls} onClick={() => setShowMerge(false)}>取消</button>
+                <button className="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-45"
+                  disabled={!mergeSourceId || mergeConv.isPending}
+                  onClick={() => mergeConv.mutate(mergeSourceId)}>
+                  {mergeConv.isPending ? "合并中…" : mergeSourceId
+                    ? `确认把 #${mergeSourceId} 并入本会话` : "先选择重复会话"}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
       {/* 抢接二次确认：说明原处理人是谁、已处理多久；确认后原客服收系统通知、写抢接事件、访客收转接消息 */}
       {takeoverPreview && conv && (
         <div ref={takeoverRef} tabIndex={-1} className="fixed inset-0 z-[80] flex items-center justify-center bg-black/40 p-4" role="alertdialog" aria-modal="true" aria-label="抢接确认">
@@ -7916,6 +9154,7 @@ type EmbedParams = {
   parentOrigin: string; source: string; title: string; form: boolean;
   name: string; memberId: string; contact: string; routing: string;
   color: string; presend: string; locale: string;
+  identityTimestamp: number; identitySignature: string;
 };
 function embedParams(): EmbedParams {
   const q = new URLSearchParams(window.location.search);
@@ -7932,6 +9171,8 @@ function embedParams(): EmbedParams {
     color: /^#[0-9a-fA-F]{6}$/.test(color) ? color : "",
     presend: (q.get("presend") || "").slice(0, 500),
     locale: q.get("locale") || "",
+    identityTimestamp: Math.max(0, Math.floor(Number(q.get("identityTimestamp")) || 0)),
+    identitySignature: (q.get("identitySignature") || "").slice(0, 128),
   };
 }
 function EmbedVisitor() {
@@ -7993,6 +9234,10 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
   const [name, setName] = useState(params.name);
   const [contact, setContact] = useState(params.contact);
   const [memberId, setMemberId] = useState(params.memberId);
+  const [identity, setIdentity] = useState({
+    timestamp: params.identityTimestamp,
+    signature: params.identitySignature,
+  });
   const [routing, setRouting] = useState(params.routing);
   const [channel, setChannel] = useState<(typeof CHANNELS)[number]>("网站");
   // 渠道级窗口配置（v2.8.2）：标题/主题色按所选渠道，未配回退全局
@@ -8001,6 +9246,7 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
     || cfg?.embed.color || cfg?.widgetColor || "#2563eb";
   const brandName = channelCfg?.windowTitle || cfg?.brandName || "聚众客服";
   const [draft, setDraft] = useState(params.presend);
+  const [showHelp, setShowHelp] = useState(false); // v4.3.9 自助问答面板
   const [scheme, setScheme] = useState("light");
   const [quickReplies, setQuickReplies] = useState<{ id: string; label: string; text?: string }[]>([]);
   const [composerActions, setComposerActions] = useState<{ id: string; label: string }[]>([]);
@@ -8171,6 +9417,8 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
       visitorName: name.trim() || vt.defaultVisitorName, contact, channel,
       sourcePage: params.source || params.title || "网站嵌入",
       routingGroup: routing, memberId: memberId.trim(), locale: visitorLocale,
+      identityTimestamp: identity.timestamp,
+      identitySignature: identity.signature,
       monitorVisitorId: visitorIdRef.current,
       monitorHeartbeatToken: storedHeartbeatToken(),
       ...(pendingCardRef.current
@@ -8224,6 +9472,15 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
     onSuccess: () => { showToast("消息已撤回"); invalidate(); },
     onError: (e) => showToast(e instanceof Error && e.message ? e.message : "撤回失败，请重试"),
   });
+  const editMsg = async (messageId: number, body: string,
+    confirmSensitive: boolean) => {
+    const r = await api.editMessage({
+      messageId, conversationId: convId ?? 0, body, confirmSensitive,
+      visitorToken: storedVisitorToken(convId ?? 0),
+    });
+    if (r.ok) invalidate();
+    return r;
+  };
   const doSend = (text: string) => {
     /* v3.5.3 快捷按钮防连点：发送按钮有 isPending 守卫，快捷
        按钮/回车此前绕过——AI 回复未回时连点快捷问题，每次
@@ -8245,6 +9502,15 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
     setPendingCard(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingCard, convId]);
+  /* v4.2.6：访客下载自己的完整聊天记录（凭本对话令牌，
+     服务端访客版不带内部字段/未送达消息）。 */
+  const downloadTranscript = useMutation({
+    mutationFn: () => api.exportConversationTranscript({
+      id: convId ?? 0, visitorToken: storedVisitorToken(convId ?? 0),
+    }),
+    onSuccess: (r) => downloadTextFile(r.filename, r.text),
+    onError: (e) => showToast(e instanceof Error && e.message ? e.message : vt.downloadTranscriptFail),
+  });
   const endConv = useMutation({
     mutationFn: () => api.updateConversation({
       id: convId ?? 0, status: "closed", visitorToken: storedVisitorToken(convId ?? 0),
@@ -8358,11 +9624,17 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
         case "close": setOpen(false); break;
         case "identify":
           if (d.name) setName(String(d.name).slice(0, 40));
+          if (d.contact) setContact(String(d.contact).slice(0, 80));
           if (d.id) setMemberId(String(d.id).slice(0, 80));
+          setIdentity({
+            timestamp: Math.max(0, Math.floor(Number(d.timestamp) || 0)),
+            signature: String(d.signature || "").slice(0, 128),
+          });
           break;
         case "reset":
           setConvId(null); localStorage.removeItem("visitor-conv"); clearVisitorToken();
           setName(""); setMemberId(""); setContact(""); setDraft(""); setRated(false); setPendingCard(null);
+          setIdentity({ timestamp: 0, signature: "" });
           autoStartedRef.current = false;
           postRef.current({ event: "unread", count: 0 });
           break;
@@ -8425,6 +9697,11 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
         </div>
         <VisitorLanguageSelect locale={visitorLocale} dark
           onChange={(loc) => applyLocale(loc)} />
+        {cfg?.helpCenterEnabled && (
+          <button aria-label={vt.helpCenter} title={vt.helpCenter}
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-base font-semibold hover:bg-white/20"
+            onClick={() => setShowHelp(!showHelp)}>?</button>
+        )}
         {convId != null && conv?.status !== "closed" && (
           <>
             <button aria-label={vt.voiceCall} title={vt.voiceCall} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full hover:bg-white/20"
@@ -8441,8 +9718,17 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
           onClick={() => { setOpen(false); postRef.current({ event: "close" }); }}>×</button>
       </div>
 
+      <AnnouncementBanner vt={vt} text={cfg?.announcement ?? ""} dark={dark} />
       <LinkedTicketBanner vt={vt} tickets={conv?.linkedTickets} dark={dark} />
-      {configQ.isError ? (
+      {convId != null && (
+        <CallbackBar vt={vt} dark={dark} color={color}
+          conversationId={convId} current={conv?.callbackRequest}
+          defaultContact={contact} toast={showToast}
+          invalidate={invalidate} />
+      )}
+      {showHelp && cfg?.helpCenterEnabled ? (
+        <HelpCenterPanel vt={vt} dark={dark} color={color} onClose={() => setShowHelp(false)} />
+      ) : configQ.isError ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
           <p className="text-sm opacity-70">{vt.loadFail}</p>
           <button className={btnCls} style={{ background: color, color: onColor(color) }} onClick={() => void configQ.refetch()}>{vt.reload}</button>
@@ -8461,9 +9747,11 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
               <Field label={vt.contactLabel}>
                 <input aria-label={vt.contactLabel} className={inputCls} value={contact} onChange={(e) => setContact(e.target.value)} placeholder={vt.contactPh} />
               </Field>
-              <Field label={vt.memberIdLabel}>
-                <input aria-label={vt.memberIdLabel} className={inputCls} value={memberId} onChange={(e) => setMemberId(e.target.value)} placeholder={vt.memberIdPh} />
-              </Field>
+              {!cfg.identityVerificationEnabled && (
+                <Field label={vt.memberIdLabel}>
+                  <input aria-label={vt.memberIdLabel} className={inputCls} value={memberId} onChange={(e) => setMemberId(e.target.value)} placeholder={vt.memberIdPh} />
+                </Field>
+              )}
               <Field label={vt.channelLabel}>
                 <select aria-label={vt.channelLabel} className={inputCls}
                   value={cfg.channels.some((c) => c.enabled && c.name === channel) ? channel : (cfg.channels.find((c) => c.enabled)?.name ?? channel)}
@@ -8507,6 +9795,10 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
             pendingImages={imageSender.pending} pendingFiles={imageSender.pendingFiles}
             onQuote={(q) => setQuote(q)}
             onRecall={(id) => recall.mutate(id)}
+            onEdit={editMsg}
+            editLabels={{ edit: vt.editMessage, edited: vt.editedMark,
+              save: vt.editSave, cancel: vt.editCancel,
+              done: vt.editDone, fail: vt.editFail, original: vt.showOriginal }}
             onTranslate={(messageId) => api.translateMessage({
               conversationId: convId, messageId, targetLocale: visitorLocale,
               visitorToken: storedVisitorToken(convId),
@@ -8525,7 +9817,7 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
             aiFeedbackLabels={{ helpful: vt.aiHelpful, unhelpful: vt.aiUnhelpful,
               thanks: vt.aiFeedbackThanks, transferred: vt.aiFeedbackTransferred,
               recorded: vt.aiFeedbackRecorded, fail: vt.aiFeedbackFail }}
-            fileLabels={{ download: vt.fileDownload, unavailable: vt.fileUnavailable }}
+            fileLabels={{ download: vt.fileDownload, unavailable: vt.fileUnavailable, voiceLabel: vt.voiceLabel, voiceUnavailable: vt.voiceUnavailable }}
             readReceipt={{ peerReadMessageId: conv?.agentReadMessageId ?? 0,
               label: vt.readReceipt }} />
           <div className={`shrink-0 border-t p-3 pb-safe-offset-3 ${dark ? "border-white/10" : "border-gray-100"}`}>
@@ -8582,9 +9874,10 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
               <button className={btnCls} style={{ background: color, color: onColor(color) }}
                 disabled={!draft.trim() || send.isPending} onClick={() => doSend(draft)}>{vt.send}</button>
             </div>
-            <div className="mt-2 flex gap-3 text-xs opacity-70">
+            <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs opacity-70">
               <button onClick={() => setShowLeave(!showLeave)}>{vt.leave}</button>
               {conv?.status !== "closed" && <button onClick={() => endConv.mutate()}>{vt.endConv}</button>}
+              <button disabled={downloadTranscript.isPending} onClick={() => downloadTranscript.mutate()}>{vt.downloadTranscript}</button>
               <button onClick={() => {
                 setConvId(null); localStorage.removeItem("visitor-conv"); clearVisitorToken();
                 setRated(false); setDraft(""); autoStartedRef.current = false;
@@ -8662,6 +9955,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
   const [channel, setChannel] = useState<(typeof CHANNELS)[number]>("网站");
   const [draft, setDraft] = useState("");
   const [showLeave, setShowLeave] = useState(false);
+  const [showHelp, setShowHelp] = useState(false); // v4.3.9 自助问答面板
   const [leaveText, setLeaveText] = useState("");
   const [rated, setRated] = useState(false);
   const [rateScore, setRateScore] = useState(0);
@@ -8840,6 +10134,9 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
   }, [messages.length]);
   useEffect(() => { if (sdk.presend) setDraft(sdk.presend); }, [sdk.presend]);
   useEffect(() => { if (sdk.visitorName) setName(sdk.visitorName); }, [sdk.visitorName]);
+  useEffect(() => {
+    if (sdk.identityContact) setContact(sdk.identityContact);
+  }, [sdk.identityContact]);
 
   // 工作时间状态（v2.2.0）：非工作时间横幅提示 + 留言自动转工单
   const workHoursQ = useQuery({
@@ -8865,7 +10162,11 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
   const start = useMutation({
     mutationFn: () => api.visitorStart({
       visitorName: name.trim() || vt.defaultVisitorName, contact, channel,
-      sourcePage: t.previewSource, routingGroup: sdk.routing, memberId: memberId.trim(),
+      sourcePage: t.previewSource, routingGroup: sdk.routing,
+      memberId: settings.identityVerificationEnabled
+        ? sdk.visitorId : memberId.trim(),
+      identityTimestamp: sdk.identityTimestamp,
+      identitySignature: sdk.identitySignature,
       locale: visitorLocale, monitorVisitorId: visitorIdRef.current,
       monitorHeartbeatToken: storedHeartbeatToken(),
       ...(sdk.pendingCard ? { card: sdk.pendingCard.card, contextNote: sdk.pendingCard.text } : {}),
@@ -8901,6 +10202,15 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
     onSuccess: () => { toast("消息已撤回"); invalidate(); },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "撤回失败，请重试"),
   });
+  const editMsg = async (messageId: number, body: string,
+    confirmSensitive: boolean) => {
+    const r = await api.editMessage({
+      messageId, conversationId: convId ?? 0, body, confirmSensitive,
+      visitorToken: storedVisitorToken(convId ?? 0),
+    });
+    if (r.ok) invalidate();
+    return r;
+  };
   const doSend = (text: string) => {
     /* v3.5.3 快捷按钮防连点：与嵌入访客窗同口径，发送中
        快捷按钮/回车不重复提交（每次新幂等键会发多遍）。 */
@@ -8921,6 +10231,14 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
     setSdk((prev) => prev.pendingCard?.seq === pending.seq ? { ...prev, pendingCard: null } : prev);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sdk.pendingCard, convId]);
+  /* v4.2.6：访客下载自己的完整聊天记录（同嵌入窗口径）。 */
+  const downloadTranscript = useMutation({
+    mutationFn: () => api.exportConversationTranscript({
+      id: convId ?? 0, visitorToken: storedVisitorToken(convId ?? 0),
+    }),
+    onSuccess: (r) => downloadTextFile(r.filename, r.text),
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : vt.downloadTranscriptFail),
+  });
   const endConv = useMutation({
     mutationFn: () => api.updateConversation({
       id: convId ?? 0, status: "closed",
@@ -9001,6 +10319,11 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
               </div>
               <VisitorLanguageSelect locale={visitorLocale} dark
                 onChange={(loc) => window.juzhong?.((jz) => jz.setLocale(loc))} />
+              {settings.helpCenterEnabled && (
+                <button aria-label={vt.helpCenter} title={vt.helpCenter}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-base font-semibold hover:bg-white/20"
+                  onClick={() => setShowHelp(!showHelp)}>?</button>
+              )}
               {convId != null && conv?.status !== "closed" && (
                 <>
                   <button aria-label={vt.voiceCall} title={vt.voiceCall} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full hover:bg-white/20"
@@ -9017,8 +10340,17 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                 onClick={() => window.juzhong?.((jz) => jz.close())}>×</button>
             </div>
 
+            <AnnouncementBanner vt={vt} text={activeAnnouncementOf(settings)} dark={dark} />
             <LinkedTicketBanner vt={vt} tickets={conv?.linkedTickets} dark={dark} />
-            {convId == null ? (
+            {convId != null && (
+              <CallbackBar vt={vt} dark={dark} color={settings.widgetColor}
+                conversationId={convId} current={conv?.callbackRequest}
+                defaultContact={contact} toast={toast}
+                invalidate={invalidate} />
+            )}
+            {showHelp && settings.helpCenterEnabled ? (
+              <HelpCenterPanel vt={vt} dark={dark} color={settings.widgetColor} onClose={() => setShowHelp(false)} />
+            ) : convId == null ? (
               <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 max-md:space-y-4 max-md:p-6">
                 {offHoursBanner}
                 <p className="text-sm leading-relaxed max-md:text-base max-md:leading-loose">{pickLocalized(settings.welcomeByLocale, visitorLocale, settings.welcome)}</p>
@@ -9035,9 +10367,11 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                 <Field label={vt.contactLabel}>
                   <input {...FIELDS.visitorStart.contact} aria-label={vt.contactLabel} className={`${inputCls} max-md:h-11 max-md:rounded-xl max-md:text-base`} value={contact} onChange={(e) => setContact(e.target.value)} placeholder={vt.contactPh} />
                 </Field>
+                {!settings.identityVerificationEnabled && (
                 <Field label={vt.memberIdLabel}>
                   <input {...FIELDS.visitorStart.memberId} aria-label={vt.memberIdLabel} className={`${inputCls} max-md:h-11 max-md:rounded-xl max-md:text-base`} value={memberId} onChange={(e) => setMemberId(e.target.value)} placeholder={vt.memberIdPh} />
                 </Field>
+                )}
                 <Field label={vt.channelLabel}>
                   <select aria-label={vt.channelLabel} className={`${inputCls} max-md:h-11 max-md:rounded-xl max-md:text-base`}
                     value={settings.channels.some((c) => c.enabled && c.name === channel) ? channel : (settings.channels.find((c) => c.enabled)?.name ?? channel)}
@@ -9069,6 +10403,10 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                   pendingImages={imageSender.pending} pendingFiles={imageSender.pendingFiles}
                   onQuote={(q) => setQuote(q)}
                   onRecall={(id) => recall.mutate(id)}
+                  onEdit={editMsg}
+                  editLabels={{ edit: vt.editMessage, edited: vt.editedMark,
+                    save: vt.editSave, cancel: vt.editCancel,
+                    done: vt.editDone, fail: vt.editFail, original: vt.showOriginal }}
                   onTranslate={(messageId) => api.translateMessage({
                     conversationId: convId, messageId, targetLocale: visitorLocale,
                     visitorToken: storedVisitorToken(convId),
@@ -9087,7 +10425,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                   aiFeedbackLabels={{ helpful: vt.aiHelpful, unhelpful: vt.aiUnhelpful,
                     thanks: vt.aiFeedbackThanks, transferred: vt.aiFeedbackTransferred,
                     recorded: vt.aiFeedbackRecorded, fail: vt.aiFeedbackFail }}
-                  fileLabels={{ download: vt.fileDownload, unavailable: vt.fileUnavailable }}
+                  fileLabels={{ download: vt.fileDownload, unavailable: vt.fileUnavailable, voiceLabel: vt.voiceLabel, voiceUnavailable: vt.voiceUnavailable }}
                   readReceipt={{ peerReadMessageId: conv?.agentReadMessageId ?? 0,
                     label: vt.readReceipt }} />
                 <div className={`shrink-0 border-t p-3 pb-safe-offset-3 max-md:px-3.5 ${dark ? "border-white/10" : "border-gray-100"}`}>
@@ -9143,9 +10481,10 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                     <button className={`${btnCls} max-md:h-11 max-md:shrink-0 max-md:rounded-full max-md:px-5`} style={{ background: settings.widgetColor, color: onColor(settings.widgetColor) }} disabled={!draft.trim() || send.isPending} onClick={() => doSend(draft)}>{vt.send}</button>
                   </div>
                   <p className="mt-1.5 hidden text-[11px] opacity-60 md:block">Enter 发送 · Shift + Enter 换行</p>
-                  <div className="mt-2 flex gap-3 text-xs opacity-70">
+                  <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs opacity-70">
                     <button onClick={() => setShowLeave(!showLeave)}>{vt.leave}</button>
                     {conv?.status !== "closed" && <button onClick={() => endConv.mutate()}>{vt.endConv}</button>}
+              <button disabled={downloadTranscript.isPending} onClick={() => downloadTranscript.mutate()}>{vt.downloadTranscript}</button>
                     <button onClick={() => { setConvId(null); localStorage.removeItem("visitor-conv"); clearVisitorToken(); setRated(false); setDraft(""); }}>{vt.newConv}</button>
                     {/* 双向翻译状态：未开启/未配置明示，配置后消息下点「翻译」 */}
                     <button onClick={() => toast(
@@ -9371,8 +10710,8 @@ function KnowledgeLoop({ kbItems, toast, invalidate }: {
                               onChange={(e) => setD({ knowledgeId: e.target.value })}>
                               <option value="">选择知识条目…</option>
                               {kbItems.map((k) => (
-                                <option key={k.id} value={k.id} disabled={!k.enabled}>
-                                  {k.question}（问法 {k.aliases.length}/5{k.enabled ? "" : "，已停用，启用后才能加问法"}）
+                                <option key={k.id} value={k.id} disabled={!k.enabled || k.visibility === "internal"}>
+                                  {k.question}（问法 {k.aliases.length}/5{!k.enabled ? "，已停用，启用后才能加问法" : k.visibility === "internal" ? "，仅内部，访客 AI 不检索" : ""}）
                                 </option>
                               ))}
                             </select>
@@ -9607,20 +10946,32 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
     return () => clearTimeout(timer);
   }, [search]);
   const [cat, setCat] = useState("全部");
+  /* v4.4.4 知识使用统计：按命中排序/筛长期未用，排序与
+     筛选都走服务端同一口径（listKnowledge sort/usage）。 */
+  const [kbSort, setKbSort] = useState<"recent" | "hits_desc" | "hits_asc" | "stale_first">("recent");
+  const [kbUsage, setKbUsage] = useState<"all" | "never" | "stale">("all");
+  /* v4.6.1 知识可见范围筛选：公开=访客 AI/自助问答可
+     检索，仅内部=底价/审批等内部口径只供客服参考。 */
+  const [kbVisibility, setKbVisibility] =
+    useState<"all" | "public" | "internal">("all");
   /* v3.0.4：搜索/分类传参服务端全量匹配——此前整库拉回前端
      过滤，知识库越大越慢；分类页签用服务端全量 categories。 */
   const q = useQuery({
-    queryKey: ["knowledge", debouncedSearch, cat],
+    queryKey: ["knowledge", debouncedSearch, cat, kbSort, kbUsage, kbVisibility],
     queryFn: () => api.listKnowledge({
       search: debouncedSearch, ...(cat !== "全部" ? { category: cat } : {}),
+      sort: kbSort, usage: kbUsage, visibility: kbVisibility,
     }),
   });
   const [editing, setEditing] = useState<Kb | null>(null);
-  const [form, setForm] = useState({ question: "", answer: "", category: "通用", enabled: true, aliases: "", imageUrl: "", imagePreviewUrl: "" });
+  const [form, setForm] = useState({ question: "", answer: "", category: "通用", enabled: true, aliases: "", imageUrl: "", imagePreviewUrl: "", expiresAt: "", visibility: "public" as "public" | "internal" });
   const [showForm, setShowForm] = useState(false);
   const save = useMutation({
     mutationFn: () => api.saveKnowledge({ id: editing?.id, question: form.question, answer: form.answer, category: form.category, enabled: form.enabled,
       imageUrl: form.imageUrl,
+      /* v4.2.4 有效期：选了日期=当天 23:59:59 到期，留空=长期 */
+      expiresAt: form.expiresAt ? new Date(`${form.expiresAt}T23:59:59`).toISOString() : null,
+      visibility: form.visibility,
       aliases: form.aliases.split(/[、,，\n]/).map((a) => a.trim()).filter(Boolean).slice(0, 5) }),
     onSuccess: () => { toast(t.kbSavedToast); setShowForm(false); setEditing(null); invalidate(); },
     /* v3.6.0：保存被拒要明示原因（如问法已在其它条目中），
@@ -9638,6 +10989,34 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
     mutationFn: (k: Kb) => api.saveKnowledge({ id: k.id, question: k.question, answer: k.answer, category: k.category, enabled: !k.enabled }),
     onSuccess: (_r, k) => { toast(k.enabled ? t.kbDisabledToast : t.kbEnabledToast); invalidate(); },
     onError: (e) => toast(locale === "en" ? t.kbOpFail : e instanceof Error && e.message ? e.message : t.kbOpFail),
+  });
+  /* v4.2.7 版本历史：内容改动/删除前的快照自动留档
+     （全部写入口同口径，命中数递增与演示模板不留档），
+     改错价格/政策答案可恢复旧版，误删可在「已删除
+     条目」按原编号找回；恢复本身也会留当前版可撤销。 */
+  const [historyFor, setHistoryFor] = useState<Kb | null>(null);
+  const [showDeletedKb, setShowDeletedKb] = useState(false);
+  const [restoreArming, setRestoreArming] = useState<string | null>(null);
+  const kbVersionQ = useQuery({
+    queryKey: ["knowledge-versions", historyFor?.id ?? 0],
+    queryFn: () => api.listKnowledgeVersions({ knowledgeId: historyFor!.id }),
+    enabled: Boolean(historyFor),
+  });
+  const deletedKbQ = useQuery({
+    queryKey: ["knowledge-deleted"],
+    queryFn: () => api.listDeletedKnowledge({}),
+    enabled: showDeletedKb,
+  });
+  const restoreKb = useMutation({
+    mutationFn: (v: { knowledgeId: number; versionId: number }) =>
+      api.restoreKnowledgeVersion(v),
+    onSuccess: (r) => {
+      setRestoreArming(null);
+      toast((r.recreated ? "已找回被删除的知识条目" : "已恢复到所选历史版本")
+        + (r.imageDropped ? "（该版本图片附件文件已缺失，未带图恢复）" : ""));
+      invalidate();
+    },
+    onError: (e) => { setRestoreArming(null); toast(e instanceof Error && e.message ? e.message : "恢复历史版本失败，请重试"); invalidate(); },
   });
   /* 导入：网页 URL / 粘贴文本生成草稿，草稿不生效，逐条确认才加入知识库 */
   const [showImport, setShowImport] = useState(false);
@@ -9814,12 +11193,114 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
             onClick={() => exportCsv.mutate()}>
             {exportCsv.isPending ? t.kbExporting : t.kbExportCsv}
           </button>
+          <button className={ghostCls} aria-expanded={showDeletedKb} onClick={() => setShowDeletedKb((v) => !v)}>已删除条目</button>
           <button className={ghostCls} aria-expanded={showImport} onClick={() => setShowImport((v) => !v)}>{t.kbImport}</button>
-          <button className={btnCls} onClick={() => { setEditing(null); setForm({ question: "", answer: "", category: "通用", enabled: true, aliases: "", imageUrl: "", imagePreviewUrl: "" }); setShowForm(true); }}>{t.kbAdd}</button>
+          <button className={btnCls} onClick={() => { setEditing(null); setForm({ question: "", answer: "", category: "通用", enabled: true, aliases: "", imageUrl: "", imagePreviewUrl: "", expiresAt: "", visibility: "public" }); setShowForm(true); }}>{t.kbAdd}</button>
         </span>
       </div>
       <KnowledgeLoop kbItems={q.data?.items ?? []} toast={toast} invalidate={invalidate} />
       <AiFlows toast={toast} invalidate={invalidate} />
+      {showDeletedKb && (
+        <section aria-label="已删除知识条目" className="mt-4 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <div>
+              <h2 className="font-semibold">已删除条目（可找回）</h2>
+              <p className="mt-0.5 text-sm text-[var(--dim)]">删除前的快照自动留档，误删可按原编号找回；演示模板删除不留档。找回后未匹配问题仍在待处理列表，需重新处理。</p>
+            </div>
+            <button className={`${ghostCls} ml-auto`} onClick={() => setShowDeletedKb(false)}>收起</button>
+          </div>
+          {deletedKbQ.isLoading
+            ? <p className="text-sm text-[var(--dim)]">正在加载已删除条目…</p>
+            : deletedKbQ.isError
+            ? <p role="alert" className="text-sm text-red-700 dark:text-red-300">已删除条目加载失败，请收起后重试。</p>
+            : (deletedKbQ.data?.items.length ?? 0) === 0
+            ? <p className="text-sm text-[var(--dim)]">没有已删除的知识条目。</p>
+            : (
+              <>
+                {deletedKbQ.data!.truncated && (
+                  <p className="text-xs text-amber-600">共 {deletedKbQ.data!.total} 条已删除条目，只显示最近删除的 {deletedKbQ.data!.limit} 条。</p>
+                )}
+                {deletedKbQ.data!.items.map((v) => (
+                  <article key={v.versionId} className="rounded-xl border border-[var(--border)] p-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="font-medium">{v.question}</h3>
+                      <span className="rounded-full bg-[var(--surface2)] px-2 py-0.5 text-xs text-[var(--dim)]">{v.category}</span>
+                      {v.visibility === "internal" && (
+                        <span className="rounded-full bg-purple-100 px-2 py-0.5 text-xs text-purple-700">仅内部</span>
+                      )}
+                      <span className="text-xs text-[var(--dim)]">
+                        {new Date(v.createdAt).toLocaleString(locale === "en" ? "en-US" : "zh-CN")}
+                        {v.operator ? ` · ${v.operator} 删除` : " · 导入/系统操作删除"}
+                      </span>
+                      <span className="ml-auto">
+                        {restoreArming === `del-${v.versionId}`
+                          ? <button className="rounded-lg bg-red-600 px-3 py-1 text-xs font-medium text-white"
+                              disabled={restoreKb.isPending}
+                              onClick={() => restoreKb.mutate({ knowledgeId: v.knowledgeId, versionId: v.versionId })}>确认找回这条</button>
+                          : <button className={`${ghostCls} px-3 py-1 text-xs`}
+                              disabled={restoreKb.isPending}
+                              onClick={() => setRestoreArming(`del-${v.versionId}`)}>找回</button>}
+                      </span>
+                    </div>
+                    <p className="mt-1 whitespace-pre-wrap text-sm text-[var(--dim)]">{v.answer}</p>
+                  </article>
+                ))}
+              </>
+            )}
+        </section>
+      )}
+      {historyFor && (
+        <section aria-label="知识条目版本历史" className="mt-4 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <div>
+              <h2 className="font-semibold">版本历史：{historyFor.question}</h2>
+              <p className="mt-0.5 text-sm text-[var(--dim)]">每次改动前的内容自动留档（导入覆盖、加别名也算，命中数递增不留档）。恢复旧版时当前版也会留档，恢复可再撤销；命中数不回退。历史版本引用的图片附件会保留以便恢复。</p>
+            </div>
+            <button className={`${ghostCls} ml-auto`} onClick={() => { setHistoryFor(null); setRestoreArming(null); }}>收起</button>
+          </div>
+          {kbVersionQ.isLoading
+            ? <p className="text-sm text-[var(--dim)]">正在加载版本历史…</p>
+            : kbVersionQ.isError
+            ? <p role="alert" className="text-sm text-red-700 dark:text-red-300">版本历史加载失败，请收起后重试。</p>
+            : (kbVersionQ.data?.items.length ?? 0) === 0
+            ? <p className="text-sm text-[var(--dim)]">这条还没有历史版本（新建后尚未改动过内容）。</p>
+            : (
+              <>
+                {kbVersionQ.data!.truncated && (
+                  <p className="text-xs text-amber-600">共 {kbVersionQ.data!.total} 个历史版本，只显示最近 {kbVersionQ.data!.limit} 个。</p>
+                )}
+                {kbVersionQ.data!.items.map((v) => (
+                  <article key={v.versionId} className="rounded-xl border border-[var(--border)] p-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rounded-full bg-[var(--surface2)] px-2 py-0.5 text-xs text-[var(--dim)]">
+                        {v.action === "delete" ? "删除前版本" : "修改前版本"}
+                      </span>
+                      <span className="text-xs text-[var(--dim)]">
+                        {new Date(v.createdAt).toLocaleString(locale === "en" ? "en-US" : "zh-CN")}
+                        {v.operator ? ` · ${v.operator}` : " · 导入/系统操作"}
+                        {` · ${v.category} · ${v.enabled ? "启用" : "停用"}${v.visibility === "internal" ? " · 仅内部" : ""}`}
+                        {v.expiresAt ? ` · 有效期至 ${v.expiresAt.slice(0, 10)}` : ""}
+                      </span>
+                      <span className="ml-auto">
+                        {restoreArming === `ver-${v.versionId}`
+                          ? <button className="rounded-lg bg-red-600 px-3 py-1 text-xs font-medium text-white"
+                              disabled={restoreKb.isPending}
+                              onClick={() => restoreKb.mutate({ knowledgeId: v.knowledgeId, versionId: v.versionId })}>确认恢复此版本</button>
+                          : <button className={`${ghostCls} px-3 py-1 text-xs`}
+                              disabled={restoreKb.isPending}
+                              onClick={() => setRestoreArming(`ver-${v.versionId}`)}>恢复此版本</button>}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-sm font-medium">{v.question}</p>
+                    {v.aliases.length > 0 && <p className="mt-0.5 text-xs text-[var(--dim)]">别名问法：{v.aliases.join("、")}</p>}
+                    <p className="mt-1 whitespace-pre-wrap text-sm text-[var(--dim)]">{v.answer}</p>
+                    {v.imageUrl && <p className="mt-1 text-xs text-[var(--dim)]">含图片附件（恢复时一并找回）</p>}
+                  </article>
+                ))}
+              </>
+            )}
+        </section>
+      )}
       {showImport && (
         <section aria-label={t.kbImportTitle} className="mt-4 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
           <div>
@@ -10048,6 +11529,41 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
         </section>
       )}
       <input aria-label={t.kbSearchAria} maxLength={100} className={`${inputCls} mt-4`} placeholder={t.kbSearchPh} value={search} onChange={(e) => setSearch(e.target.value)} />
+      {/* v4.4.4 知识使用统计汇总与排序筛选：命中认访客 AI
+          作答与自助问答展开查看，长期未用=启用未过期且
+          30 天未命中（或创建超 30 天从未命中）。 */}
+      {q.data?.usageSummary && (
+        <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm" aria-label="知识使用统计">
+          <span className="font-semibold">知识使用统计</span>
+          <span className="text-[var(--dim)]">累计命中 <span className="num font-semibold text-[var(--text)]">{q.data.usageSummary.totalHits}</span> 次</span>
+          <span className="text-[var(--dim)]">启用 <span className="num font-semibold text-[var(--text)]">{q.data.usageSummary.enabledCount}</span> 条</span>
+          <span className="text-[var(--dim)]">近 30 天有命中 <span className="num font-semibold text-[var(--text)]">{q.data.usageSummary.hitLast30dEnabled}</span> 条</span>
+          <span className="text-[var(--dim)]">从未命中 <span className="num font-semibold text-[var(--text)]">{q.data.usageSummary.neverHitEnabled}</span> 条</span>
+          <span className="text-[var(--dim)]">长期未用 <span className="num font-semibold text-[var(--text)]">{q.data.usageSummary.staleEnabled}</span> 条</span>
+          <span className="text-[var(--dim)]">仅内部 <span className="num font-semibold text-[var(--text)]">{q.data.usageSummary.internalCount}</span> 条（访客不可见）</span>
+          <span className="ml-auto flex flex-wrap gap-2">
+            <select aria-label="知识排序" className={inputCls} value={kbSort}
+              onChange={(e) => setKbSort(e.target.value as typeof kbSort)}>
+              <option value="recent">最近更新</option>
+              <option value="hits_desc">命中最多</option>
+              <option value="hits_asc">命中最少</option>
+              <option value="stale_first">长期未用优先</option>
+            </select>
+            <select aria-label="知识可见范围筛选" className={inputCls} value={kbVisibility}
+              onChange={(e) => setKbVisibility(e.target.value as typeof kbVisibility)}>
+              <option value="all">全部可见范围</option>
+              <option value="public">公开（访客可见）</option>
+              <option value="internal">仅内部</option>
+            </select>
+            <select aria-label="知识使用筛选" className={inputCls} value={kbUsage}
+              onChange={(e) => setKbUsage(e.target.value as typeof kbUsage)}>
+              <option value="all">全部使用情况</option>
+              <option value="never">从未命中</option>
+              <option value="stale">长期未用</option>
+            </select>
+          </span>
+        </div>
+      )}
       {categories.length > 1 && (
         <div className="mt-3 flex flex-wrap gap-1.5" role="tablist" aria-label={t.kbCategoryFilter}>
           {categories.map((c) => (
@@ -10095,6 +11611,13 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
             <label className="flex items-center gap-2 pb-2 text-sm">
               <input type="checkbox" checked={form.enabled} onChange={(e) => setForm({ ...form, enabled: e.target.checked })} />{t.kbEnable}
             </label>
+            <div className="w-52"><Field label="有效期至（留空=长期，活动/价格类到期后 AI 不再作答）"><input type="date" aria-label="知识有效期至" className={inputCls} value={form.expiresAt} onChange={(e) => setForm({ ...form, expiresAt: e.target.value })} /></Field></div>
+            <div className="w-64"><Field label="可见范围（仅内部=底价/审批等内部口径，访客 AI 与自助问答不检索）">
+              <select aria-label="知识可见范围" className={inputCls} value={form.visibility}
+                onChange={(e) => setForm({ ...form, visibility: e.target.value as "public" | "internal" })}>
+                <option value="public">公开（访客 AI / 自助问答可见）</option>
+                <option value="internal">仅内部（只供客服参考）</option>
+              </select></Field></div>
             <div className="ml-auto flex gap-2">
               <button type="button" className={ghostCls} onClick={() => setShowForm(false)}>{t.cancel}</button>
               <button type="submit" className={btnCls} disabled={save.isPending}>{t.save}</button>
@@ -10118,11 +11641,32 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
                 <h2 className="font-semibold">{k.question}</h2>
                 <span className="rounded-full bg-[var(--surface2)] px-2 py-0.5 text-xs text-[var(--dim)]">{k.category}</span>
                 {k.isDemo && <DemoBadge template />}
+                {k.visibility === "internal" && (
+                  <span className="rounded-full bg-purple-100 px-2 py-0.5 text-xs text-purple-700">仅内部（访客不可见）</span>
+                )}
                 <span className={`rounded-full px-2 py-0.5 text-xs ${k.enabled ? "bg-green-100 text-green-700" : "bg-gray-100 text-gray-500"}`}>{k.enabled ? t.kbEnabledBadge : t.kbDisabledBadge}</span>
+                {k.expired
+                  ? <span className="rounded-full bg-red-100 px-2 py-0.5 text-xs text-red-700">已过期（AI 不再作答）</span>
+                  : k.expiresAt
+                    ? <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs text-amber-700">有效期至 {k.expiresAt.slice(0, 10)}</span>
+                    : null}
                 <span className="text-xs text-[var(--dim)] num">{t.kbHits(k.hits)}</span>
+                {/* v4.4.4 最近命中/长期未用：历史命中无时刻
+                    明示未知，不冒充从未命中。 */}
+                {k.stale
+                  ? <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs text-amber-700">长期未用（30 天未命中）</span>
+                  : k.lastHitAt
+                    ? <span className="text-xs text-[var(--dim)]">最近命中 {k.lastHitAt.slice(0, 10)}</span>
+                    : k.hits > 0
+                      ? <span className="text-xs text-[var(--dim)]">历史命中（时刻未记录）</span>
+                      : <span className="text-xs text-[var(--dim)]">从未命中</span>}
                 <span className="ml-auto flex flex-wrap gap-2">
                   <button className={ghostCls} onClick={() => toggle.mutate(k)}>{k.enabled ? t.kbDisable : t.kbEnable}</button>
-                  <button className={ghostCls} onClick={() => { setEditing(k); setForm({ question: k.question, answer: k.answer, category: k.category, enabled: k.enabled, aliases: k.aliases.join("、"), imageUrl: k.imageUrl, imagePreviewUrl: k.imagePreviewUrl }); setShowForm(true); }}>{t.edit}</button>
+                  {!k.isDemo && (
+                    <button className={ghostCls} aria-expanded={historyFor?.id === k.id}
+                      onClick={() => { setRestoreArming(null); setHistoryFor(historyFor?.id === k.id ? null : k); }}>版本历史</button>
+                  )}
+                  <button className={ghostCls} onClick={() => { setEditing(k); setForm({ question: k.question, answer: k.answer, category: k.category, enabled: k.enabled, aliases: k.aliases.join("、"), imageUrl: k.imageUrl, imagePreviewUrl: k.imagePreviewUrl, expiresAt: k.expiresAt ? k.expiresAt.slice(0, 10) : "", visibility: k.visibility }); setShowForm(true); }}>{t.edit}</button>
                   <ConfirmDelete onConfirm={() => del.mutate(k.id)} />
                 </span>
               </div>
@@ -10131,7 +11675,9 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
               {k.imageUrl && (
                 <p className="mt-2 flex items-center gap-2 text-xs text-[var(--dim)]">
                   {k.imagePreviewUrl && <img src={k.imagePreviewUrl} alt="FAQ 图片附件" className="h-12 w-12 rounded-lg border border-[var(--border)] object-cover" />}
-                  <span>图片附件：AI 命中本条作答时主动发出</span>
+                  <span>{k.visibility === "internal"
+                    ? "图片附件：仅内部条目，访客 AI 不检索、不会发给访客"
+                    : "图片附件：AI 命中本条作答时主动发出"}</span>
                 </p>
               )}
             </article>))}
@@ -10145,6 +11691,236 @@ const TICKET_FLOW: Ticket["status"][] = ["待处理", "处理中", "已解决", 
 const TICKET_EVENT_LABEL: Record<Ticket["events"][number]["type"], string> = {
   create: "创建", claim: "认领", transfer: "转交", status: "状态变更", note: "备注",
 };
+/* v4.5.1 工单附件：发票/破损照片/检测报告挂工单跟进。
+   展开详情才拉列表；上传认负责人权限（canHandle），删除
+   认管理员/上传者/负责人（服务端同判定），下载走签名
+   地址，访客看不到附件。 */
+function ticketAttachmentSizeText(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+function TicketAttachments({ ticket, canHandle, currentAgent, isAdmin, toast, invalidate }: {
+  ticket: Ticket; canHandle: boolean; currentAgent: string;
+  isAdmin: boolean; toast: (t: string) => void; invalidate: () => void;
+}) {
+  const q = useQuery({
+    queryKey: ["ticketAttachments", ticket.id],
+    queryFn: () => api.listTicketAttachments({ ticketId: ticket.id }),
+  });
+  const errToast = (fallback: string) => (e: unknown) =>
+    toast(e instanceof Error && e.message ? e.message : fallback);
+  const upload = useMutation({
+    mutationFn: async (file: File) => {
+      if (file.size > 5 * 1024 * 1024) {
+        throw new Error("附件不能超过 5MB，请换一个较小的文件");
+      }
+      const { dataBase64 } = await fileToBase64(file);
+      return api.uploadTicketAttachment({
+        ticketId: ticket.id, fileName: file.name, dataBase64,
+      });
+    },
+    onSuccess: (r) => {
+      toast(`附件「${r.attachment.fileName}」已上传到工单 #${ticket.id}`);
+      void q.refetch(); invalidate();
+    },
+    onError: errToast("附件上传失败，请重试"),
+  });
+  const remove = useMutation({
+    mutationFn: (id: number) => api.deleteTicketAttachment({ id }),
+    onSuccess: () => {
+      toast("附件已删除"); void q.refetch(); invalidate();
+    },
+    onError: errToast("附件删除失败，请重试"),
+  });
+  const items = q.data?.items ?? [];
+  const limit = q.data?.limit ?? 20;
+  return (
+    <div>
+      <h3 className="mt-4 text-sm font-semibold">
+        附件（{q.data ? `${items.length}/${limit}` : "加载中…"}）
+      </h3>
+      <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+        发票、破损照片、检测报告等证据挂在这里随工单跟进，换负责人、合并重复工单时附件一并迁到保留单；仅客服可见，访客看不到。支持 PDF/文档/表格/压缩包与 JPG/PNG/WebP/GIF 照片，单个不超过 5MB、每张工单最多 {limit} 个；工单 CSV 只带附件数，文件不随 CSV 迁移。
+      </p>
+      {q.isError ? (
+        <p className="mt-2 text-sm text-[var(--dim)]" role="alert">
+          附件列表加载失败，请收起详情后重新展开重试。
+        </p>
+      ) : items.length === 0 ? (
+        <p className="mt-2 text-sm text-[var(--dim)]">暂无附件。</p>
+      ) : (
+        <ul className="mt-2 space-y-1.5">
+          {items.map((a) => {
+            const canDelete = !ticket.mergedIntoId && (isAdmin
+              || a.uploadedBy === currentAgent
+              || (!!ticket.owner && ticket.owner === currentAgent));
+            return (
+              <li key={a.id} className="flex flex-wrap items-center gap-2 rounded-lg bg-[var(--surface2)] px-3 py-2 text-sm">
+                <span className="min-w-0 flex-1 truncate font-medium" title={a.fileName}>{a.fileName}</span>
+                <span className="text-xs text-[var(--dim)]">
+                  {ticketAttachmentSizeText(a.fileSize)} · {a.uploadedBy || "客服"} 上传 · {fmtTime(a.createdAt)}
+                </span>
+                {a.fileUrl ? (
+                  <a className={ghostCls} href={a.fileUrl} download={a.fileName}
+                    aria-label={`下载附件 ${a.fileName}`}>下载</a>
+                ) : (
+                  <span className="text-xs text-[var(--dim)]">文件缺失不可下载</span>
+                )}
+                {canDelete && (
+                  <ConfirmDelete label="删除附件"
+                    onConfirm={() => remove.mutate(a.id)} />
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {canHandle ? (
+        <label className={`${ghostCls} mt-2 inline-flex cursor-pointer items-center`}>
+          {upload.isPending ? "上传中…" : "上传附件"}
+          <input type="file" className="sr-only"
+            aria-label={`给工单 ${ticket.title} 上传附件`}
+            accept=".pdf,.txt,.log,.csv,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip,.jpg,.jpeg,.png,.webp,.gif"
+            disabled={upload.isPending || items.length >= limit}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              e.target.value = "";
+              if (f) upload.mutate(f);
+            }} />
+        </label>
+      ) : (
+        <p className="mt-2 text-xs text-[var(--dim)]">
+          {ticket.mergedIntoId
+            ? `本单附件已迁入保留工单 #${ticket.mergedIntoId}，请到保留单查看与上传。`
+            : `已被 ${ticket.owner} 认领，只有负责人或管理员可以上传附件。`}
+        </p>
+      )}
+      {canHandle && items.length >= limit && (
+        <p className="mt-1.5 text-xs text-[var(--dim)]">附件已达上限 {limit} 个，先删除不需要的附件再上传。</p>
+      )}
+    </div>
+  );
+}
+/* v4.6.4 工单处理工时：实际处理时长登记（排查/回访/
+   远程协助），总工时随工单走、绩效按人汇总。任意登录
+   客服可登记自己协助的工时（登记人服务端认登录身份），
+   删除只认登记人本人或管理员（服务端同判定）；已合并
+   源单工时已迁入保留单。访客看不到工时。 */
+function ticketTimeText(minutes: number): string {
+  if (minutes < 60) return `${minutes} 分钟`;
+  const h = Math.floor(minutes / 60), m = minutes % 60;
+  return m ? `${h} 小时 ${m} 分钟` : `${h} 小时`;
+}
+function TicketTimeLogs({ ticket, currentAgent, isAdmin, toast, invalidate }: {
+  ticket: Ticket; currentAgent: string;
+  isAdmin: boolean; toast: (t: string) => void; invalidate: () => void;
+}) {
+  const q = useQuery({
+    queryKey: ["ticketTimeLogs", ticket.id],
+    queryFn: () => api.listTicketTimeLogs({ ticketId: ticket.id }),
+  });
+  const [minutes, setMinutes] = useState("");
+  const [note, setNote] = useState("");
+  const [workedAt, setWorkedAt] = useState("");
+  const errToast = (fallback: string) => (e: unknown) =>
+    toast(e instanceof Error && e.message ? e.message : fallback);
+  const add = useMutation({
+    mutationFn: () => {
+      const mins = Number(minutes);
+      if (!Number.isInteger(mins) || mins < 1 || mins > 1440) {
+        throw new Error("请填写 1–1440 之间的整数分钟数");
+      }
+      if (!note.trim()) throw new Error("请填写工作说明，如：远程排查异响");
+      return api.addTicketTimeLog({
+        ticketId: ticket.id, minutes: mins, note: note.trim(),
+        ...(workedAt
+          ? { workedAt: new Date(workedAt).toISOString() } : {}),
+      });
+    },
+    onSuccess: (r) => {
+      toast(`已登记工时 ${ticketTimeText(r.log.minutes)}，本单总工时 ${ticketTimeText(r.totalMinutes)}`);
+      setMinutes(""); setNote(""); setWorkedAt("");
+      void q.refetch(); invalidate();
+    },
+    onError: errToast("工时登记失败，请重试"),
+  });
+  const remove = useMutation({
+    mutationFn: (id: number) => api.deleteTicketTimeLog({ id }),
+    onSuccess: () => {
+      toast("工时登记已删除"); void q.refetch(); invalidate();
+    },
+    onError: errToast("工时删除失败，请重试"),
+  });
+  const items = q.data?.items ?? [];
+  return (
+    <div>
+      <h3 className="mt-4 text-sm font-semibold">
+        处理工时（{q.data
+          ? `总计 ${ticketTimeText(q.data.totalMinutes)} · ${q.data.total} 条`
+          : "加载中…"}）
+      </h3>
+      <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+        排查、电话回访、远程协助实际花了多久登记在这里：总工时随工单走（合并重复工单时迁入保留单），客服绩效按实际工作时刻按人汇总，可按工时向客户对账；仅客服可见，访客看不到。
+      </p>
+      {q.isError ? (
+        <p className="mt-2 text-sm text-[var(--dim)]" role="alert">
+          工时列表加载失败，请收起详情后重新展开重试。
+        </p>
+      ) : items.length === 0 ? (
+        <p className="mt-2 text-sm text-[var(--dim)]">暂无工时登记。</p>
+      ) : (
+        <ul className="mt-2 space-y-1.5">
+          {items.map((l) => {
+            const canDelete = !ticket.mergedIntoId && (isAdmin
+              || l.agentName === currentAgent);
+            return (
+              <li key={l.id} className="flex flex-wrap items-center gap-2 rounded-lg bg-[var(--surface2)] px-3 py-2 text-sm">
+                <span className="font-medium num">{ticketTimeText(l.minutes)}</span>
+                <span className="min-w-0 flex-1 truncate" title={l.note}>{l.note}</span>
+                <span className="text-xs text-[var(--dim)]">
+                  {l.agentName || "客服"} · 工作于 {fmtTime(l.workedAt)}
+                </span>
+                {canDelete && (
+                  <ConfirmDelete label="删除工时"
+                    onConfirm={() => remove.mutate(l.id)} />
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {ticket.mergedIntoId ? (
+        <p className="mt-2 text-xs text-[var(--dim)]">
+          本单工时已迁入保留工单 #{ticket.mergedIntoId}，请到保留单查看与登记。
+        </p>
+      ) : (
+        <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+          <input aria-label={`给工单 ${ticket.title} 登记工时分钟数`}
+            className={`${inputCls} sm:w-32`} type="number" min={1} max={1440}
+            inputMode="numeric" placeholder="分钟数"
+            value={minutes}
+            onChange={(e) => setMinutes(e.target.value)} />
+          <input aria-label={`给工单 ${ticket.title} 登记工时工作说明`}
+            className={`${inputCls} sm:min-w-52 sm:flex-1`}
+            placeholder="工作说明，如：远程排查异响、电话回访确认"
+            value={note} maxLength={200}
+            onChange={(e) => setNote(e.target.value)} />
+          <input aria-label={`给工单 ${ticket.title} 登记工时实际工作时刻（可空，补记过去）`}
+            className={`${inputCls} sm:w-56`} type="datetime-local"
+            title="实际工作时刻，可空（默认现在）；补记昨天的处理请选昨天的时间，绩效按此归期"
+            value={workedAt}
+            onChange={(e) => setWorkedAt(e.target.value)} />
+          <button className={`${btnCls} shrink-0`}
+            disabled={add.isPending}
+            onClick={() => add.mutate()}>
+            登记工时
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
 function Tickets({ settings, currentUser, toast, invalidate }: { settings: Settings; currentUser: CurrentUser; toast: (t: string) => void; invalidate: () => void }) {
   const { t: str } = useLocale();
   // 当前登录客服以会话账号为准（与工作台接待口径一致）
@@ -10157,23 +11933,38 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
   const q = useQuery({
     queryKey: ["tickets", filter, search.trim(), showDemo],
     queryFn: () => api.listTickets({
-      ...(filter !== "全部" ? { status: filter as Ticket["status"] } : {}),
+      /* v4.6.3：「等待客户」页签走服务端 waitingOnly */
+      ...(filter === "等待客户" ? { waitingOnly: true }
+        : filter !== "全部" ? { status: filter as Ticket["status"] } : {}),
       search: search.trim(), includeDemo: showDemo,
     }),
   });
   const [editing, setEditing] = useState<Ticket | null>(null);
   const [showForm, setShowForm] = useState(false);
+  /* v4.2.5 工单批量处理：多选后批量指派/改状态/改优先级，
+     与会话批量同口径逐条回成功/失败明细；演示工单不可勾选，
+     普通客服只能勾选自己负责或未认领的工单（服务端同判定）。 */
+  const [ticketBatchMode, setTicketBatchMode] = useState(false);
+  const [ticketBatchSelected, setTicketBatchSelected] = useState<Set<number>>(new Set());
+  const [ticketBatchToAgent, setTicketBatchToAgent] = useState("");
+  const [ticketBatchStatus, setTicketBatchStatus] = useState<Ticket["status"]>("处理中");
+  const [ticketBatchPriority, setTicketBatchPriority] = useState<Ticket["priority"]>("高");
+  const [ticketBatchResult, setTicketBatchResult] = useState("");
   const [expandedId, setExpandedId] = useState<number | null>(null);
   // 备注草稿按工单独立保存，切换展开其他工单不会清空正在输入的备注
   const [noteDrafts, setNoteDrafts] = useState<Record<number, string>>({});
-  const [form, setForm] = useState({ title: "", description: "", contact: "", priority: "普通" as Ticket["priority"], status: "待处理" as Ticket["status"] });
+  /* v4.4.5 子工单：form.parentId 非空=在父单下拆子工单
+     （新建）或保持原归属（编辑）；parentTitle 只作表单横幅
+     明示归属，服务端按 parentId 校验 */
+  const [form, setForm] = useState({ title: "", description: "", contact: "", priority: "普通" as Ticket["priority"], status: "待处理" as Ticket["status"], parentId: null as number | null, parentTitle: "" });
   const errToast = (fallback: string) => (e: unknown) => toast(e instanceof Error && e.message ? e.message : fallback);
   // v2.8.3 工单负责人权限口径（与服务端一致）：管理员/负责人/未认领可处理
-  const canHandleTicket = (t: Ticket) => currentUser.role === "admin"
-    || !t.owner || t.owner === currentAgent;
+  const canHandleTicket = (t: Ticket) => !t.mergedIntoId
+    && (currentUser.role === "admin"
+      || !t.owner || t.owner === currentAgent);
   const saveKeyRef = useRef<RequestKeySlot>(null);
   const save = useMutation({
-    mutationFn: () => api.saveTicket({ id: editing?.id, ...form, conversationId: editing?.conversationId ?? null, agentName: currentAgent,
+    mutationFn: () => api.saveTicket({ id: editing?.id, title: form.title, description: form.description, contact: form.contact, priority: form.priority, status: form.status, parentId: form.parentId, conversationId: editing?.conversationId ?? null, agentName: currentAgent,
       ...(editing ? {} : { clientRequestId: requestKeyFor(saveKeyRef,
         `ticket:${form.title}|${form.description}|${form.contact}|${form.priority}|${form.status}`) }) }),
     onSuccess: () => { saveKeyRef.current = null; toast("工单已保存"); setShowForm(false); setEditing(null); invalidate(); },
@@ -10186,7 +11977,9 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
   const [ticketCsv, setTicketCsv] = useState<{ name: string; size: number; text: string } | null>(null);
   const exportTickets = useMutation({
     mutationFn: () => api.exportTicketsCsv({
-      ...(filter !== "全部" ? { status: filter as Ticket["status"] } : {}),
+      /* v4.6.3：「等待客户」不是状态，导出按全部状态 */
+      ...(filter !== "全部" && filter !== "等待客户"
+        ? { status: filter as Ticket["status"] } : {}),
       search: search.trim(), includeDemo: showDemo,
     }),
     onSuccess: (r) => {
@@ -10222,6 +12015,19 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
     onSuccess: (_r, v) => { toast(`已转交给 ${v.toAgent}，已发站内通知提醒处理`); invalidate(); },
     onError: (e) => { errToast("转交失败")(e); invalidate(); },
   });
+  /* v4.5.0 重复工单合并：先选保留单、再二次确认（不可
+     撤销）；候选只列当前列表里待处理/处理中、非子工单、
+     与本单同为演示/真实且本人可处理的两张，服务端同判定 */
+  const [pendingMerge, setPendingMerge] = useState<
+    { source: Ticket; target: Ticket } | null>(null);
+  const mergeTicket = useMutation({
+    mutationFn: (v: { sourceId: number; targetId: number }) =>
+      api.mergeTickets(v),
+    onSuccess: (r) => {
+      toast(r.message); setPendingMerge(null); invalidate();
+    },
+    onError: (e) => { errToast("合并失败")(e); invalidate(); },
+  });
   const addNote = useMutation({
     mutationFn: (v: { ticket: Ticket; body: string }) => api.addTicketNote({ id: v.ticket.id, agentName: currentAgent, body: v.body }),
     onSuccess: (_r, v) => {
@@ -10238,7 +12044,9 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
      的 includes 二次过滤，服务端 lower 匹配到的工单（如搜大写
      英文/带空格）会被前端误杀、误报没有符合筛选的工单。 */
   const items = (q.data?.items ?? [])
-    .filter((t) => (showDemo || !t.isDemo) && (filter === "全部" || t.status === filter))
+    .filter((t) => (showDemo || !t.isDemo)
+      && (filter === "全部" || t.status === filter
+        || (filter === "等待客户" && Boolean(t.waitingCustomerSince))))
     .sort((a, b) => {
       const openA = a.status === "待处理" || a.status === "处理中" ? 0 : 1;
       const openB = b.status === "待处理" || b.status === "处理中" ? 0 : 1;
@@ -10252,6 +12060,162 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
     onSuccess: (_r, t) => { toast(`工单已改为「${t.next}」`); invalidate(); },
     onError: (e) => { errToast("操作失败")(e); invalidate(); },
   });
+  /* v4.6.3 工单等待客户回复：已请客户补资料/确认时标记
+     等待，SLA 暂停；客户回复自动恢复，也可手动恢复 */
+  const setWaiting = useMutation({
+    mutationFn: (v: { t: Ticket; waiting: boolean }) =>
+      api.setTicketWaitingCustomer({ id: v.t.id, waiting: v.waiting }),
+    onSuccess: (_r, v) => {
+      toast(v.waiting
+        ? "已标记等待客户回复，SLA 计时暂停；客户回复会自动恢复"
+        : "已恢复处理，SLA 到期已按暂停时长顺延");
+      invalidate();
+    },
+    onError: (e) => { errToast("操作失败")(e); invalidate(); },
+  });
+  const ticketBatch = useMutation({
+    mutationFn: (action: "assign" | "status" | "priority") =>
+      api.batchUpdateTickets({
+        ids: [...ticketBatchSelected], action,
+        toAgent: ticketBatchToAgent,
+        status: ticketBatchStatus, priority: ticketBatchPriority,
+      }),
+    onSuccess: (r, action) => {
+      const label = action === "assign" ? "批量指派"
+        : action === "status" ? "批量改状态" : "批量改优先级";
+      const failText = r.failed.length
+        ? `，${r.failed.length} 张未处理（${r.failed.slice(0, 3).map((f) => `#${f.id} ${f.reason}`).join("；")}${r.failed.length > 3 ? "…" : ""}）`
+        : "";
+      setTicketBatchResult(`${label}完成：成功 ${r.succeeded.length} 张${failText}。未处理的工单仍保持勾选，可核对后重试。`);
+      toast(`${label}：成功 ${r.succeeded.length} 张${r.failed.length ? `，失败 ${r.failed.length} 张` : ""}`);
+      /* 成功项取消勾选防重复操作，失败项保留勾选供核对重试 */
+      setTicketBatchSelected(new Set(r.failed.map((f) => f.id)));
+      invalidate();
+    },
+    onError: (e) => { errToast("批量处理失败，请重试")(e); invalidate(); },
+  });
+  const exitTicketBatchMode = () => {
+    setTicketBatchMode(false); setTicketBatchSelected(new Set());
+    setTicketBatchResult("");
+  };
+  /* v4.4.9 周期工单：每月巡检/对账/回访计划（专业版
+     自动化），管理员维护、全员可见；到期服务端懒扫描
+     生成工单，错过多个周期只补一张。 */
+  const recurringQ = useQuery({
+    queryKey: ["recurringTickets"],
+    queryFn: () => api.listRecurringTickets({}),
+  });
+  const [showRecurring, setShowRecurring] = useState(false);
+  const [recurringEditing, setRecurringEditing] =
+    useState<RecurringTicket | null>(null);
+  const [recurringForm, setRecurringForm] = useState({
+    title: "", description: "", contact: "",
+    priority: "普通" as Ticket["priority"], owner: "",
+    cadence: "monthly" as RecurringTicket["cadence"],
+    intervalCount: 1, nextRunAt: "", enabled: true,
+  });
+  const saveRecurring = useMutation({
+    mutationFn: () => api.saveRecurringTicket({
+      id: recurringEditing?.id,
+      title: recurringForm.title,
+      description: recurringForm.description,
+      contact: recurringForm.contact,
+      priority: recurringForm.priority,
+      owner: recurringForm.owner,
+      cadence: recurringForm.cadence,
+      intervalCount: recurringForm.intervalCount,
+      nextRunAt: localInputToIso(recurringForm.nextRunAt),
+      enabled: recurringForm.enabled,
+    }),
+    onSuccess: (r) => {
+      toast(r.generatedTicketId
+        ? `周期计划已保存，并已立即生成工单 #${r.generatedTicketId}`
+        : "周期工单计划已保存，到期自动生成");
+      setRecurringEditing(null);
+      void recurringQ.refetch();
+      invalidate();
+    },
+    onError: errToast("周期计划保存失败，请重试"),
+  });
+  const deleteRecurring = useMutation({
+    mutationFn: (id: number) => api.deleteRecurringTicket({ id }),
+    onSuccess: () => {
+      toast("周期计划已删除，已生成的工单保留继续处理");
+      void recurringQ.refetch();
+      invalidate();
+    },
+    onError: errToast("删除周期计划失败，请重试"),
+  });
+  const toggleRecurring = useMutation({
+    mutationFn: (r: RecurringTicket) => api.saveRecurringTicket({
+      id: r.id, title: r.title, description: r.description,
+      contact: r.contact, priority: r.priority, owner: r.owner,
+      cadence: r.cadence, intervalCount: r.intervalCount,
+      nextRunAt: r.nextRunAt, enabled: !r.enabled,
+    }),
+    onSuccess: (r, plan) => {
+      toast(plan.enabled
+        ? "周期计划已停用，不再自动生成（计划保留）"
+        : r.generatedTicketId
+          ? `周期计划已启用，并已补建工单 #${r.generatedTicketId}`
+          : "周期计划已启用，到期自动生成");
+      void recurringQ.refetch();
+      invalidate();
+    },
+    onError: errToast("周期计划启停失败，请重试"),
+  });
+
+  /* v4.5.6 预约回访队列：访客留联系方式+期望时刻，
+     客服认领后回访并记录结果；逾期 30 分钟未完结
+     服务端站内通知认领人/管理员。全档位可用。 */
+  const [showCallbacks, setShowCallbacks] = useState(false);
+  const [callbackStatus, setCallbackStatus] = useState<
+    "active" | "done" | "cancelled" | "all">("active");
+  const [callbackSearch, setCallbackSearch] = useState("");
+  const [callbackOutcome, setCallbackOutcome] =
+    useState<Record<number, string>>({});
+  const callbacksQ = useQuery({
+    queryKey: ["callbackRequests", callbackStatus, callbackSearch],
+    queryFn: () => api.listCallbackRequests({
+      status: callbackStatus, search: callbackSearch.trim(),
+    }),
+  });
+  const callbackAct = useMutation({
+    mutationFn: (v: { kind: "claim" | "release" | "complete" | "cancel";
+      id: number; conversationId: number }) =>
+      v.kind === "claim" ? api.claimCallbackRequest({ id: v.id })
+      : v.kind === "release" ? api.releaseCallbackRequest({ id: v.id })
+      : v.kind === "complete" ? api.completeCallbackRequest({
+          id: v.id, outcome: (callbackOutcome[v.id] ?? "").trim() })
+      : api.cancelCallbackRequest({
+          id: v.id, conversationId: v.conversationId }),
+    onSuccess: (_r, v) => {
+      toast(v.kind === "claim" ? "已认领预约回访，请按期望时刻回访"
+        : v.kind === "release" ? "已释放回待认领池"
+        : v.kind === "complete" ? "预约回访已完成"
+        : "预约回访已取消");
+      void callbacksQ.refetch(); invalidate();
+    },
+    onError: (e) => { errToast("预约回访操作失败，请重试")(e);
+      void callbacksQ.refetch(); },
+  });
+  const openRecurringForm = (r: RecurringTicket | null) => {
+    setRecurringEditing(r);
+    setRecurringForm(r ? {
+      title: r.title, description: r.description,
+      contact: r.contact, priority: r.priority, owner: r.owner,
+      cadence: r.cadence, intervalCount: r.intervalCount,
+      nextRunAt: isoToLocalInput(r.nextRunAt), enabled: r.enabled,
+    } : {
+      title: "", description: "", contact: "",
+      priority: "普通", owner: "", cadence: "monthly",
+      intervalCount: 1,
+      nextRunAt: isoToLocalInput(
+        new Date(Date.now() + 86400000).toISOString()),
+      enabled: true,
+    });
+    setShowRecurring(true);
+  };
   const priStyle: Record<string, { fg: string; bg: string }> = { 低: { fg: "var(--dim)", bg: "var(--surface2)" }, 普通: { fg: "var(--info)", bg: "var(--info-soft)" }, 高: { fg: "var(--warning)", bg: "var(--warning-soft)" }, 紧急: { fg: "var(--danger)", bg: "var(--danger-soft)" } };
   return (
     <div className="mx-auto max-w-4xl px-4 pb-10 pt-safe">
@@ -10281,7 +12245,7 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
               </label>
             </>
           )}
-          <button className={btnCls} onClick={() => { setEditing(null); setForm({ title: "", description: "", contact: "", priority: "普通", status: "待处理" }); setShowForm(true); }}>新建工单</button>
+          <button className={btnCls} onClick={() => { setEditing(null); setForm({ title: "", description: "", contact: "", priority: "普通", status: "待处理", parentId: null, parentTitle: "" }); setShowForm(true); }}>新建工单</button>
         </span>
       </div>
       {ticketCsv && (
@@ -10289,7 +12253,7 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
           <p className="text-sm">
             待导入 {ticketCsv.name}（{(ticketCsv.size / 1024).toFixed(0)} KB）：
             与已有工单全字段相同的自动跳过，负责人不在团队中或账号已停用改为未认领，
-            工单编号/关联对话不认、SLA 按导入时刻重算。
+            工单编号/关联对话/父工单关系不认（子工单导入后为独立工单）、SLA 按导入时刻重算。
           </p>
           <span className="ml-auto flex gap-2">
             <button className={ghostCls} onClick={() => setTicketCsv(null)}>取消</button>
@@ -10301,7 +12265,7 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
         </div>
       )}
       <input aria-label="搜索工单" className={`${inputCls} mt-4`} placeholder="搜索标题 / 描述 / 联系方式 / 负责人" value={search} onChange={(e) => setSearch(e.target.value)} />
-      <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">关联对话的工单状态变更（处理中/已解决/已关闭）会同步到访客会话，访客在聊天窗能看到工单进度（只报工单号与状态，不带标题、负责人与处理备注）；演示工单与低分评价内部跟进工单不回流访客。</p>
+      <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">关联对话的工单状态变更（处理中/已解决/已关闭）会同步到访客会话，访客在聊天窗能看到工单进度（只报工单号与状态，不带标题、负责人与处理备注）；演示工单与低分评价内部跟进工单不回流访客。复杂售后可在工单上「建子工单」拆给仓库/财务等协作（只拆一层）：子工单是内部单、不向访客同步进度，父工单须等全部子工单完成才能解决/关闭，全部完成会通知父单负责人。同一客户重复建单可用每张工单上的「合并到…」把重复单并入保留单（描述/处理记录迁入、子工单改挂、优先级取高、SLA 到期取早，重复单关闭只作历史、不计办结，合并不可撤销需二次确认）。发票、破损照片等证据可在工单详情里「上传附件」挂单跟进（单个不超过 5MB、每单最多 20 个，仅客服可见，合并时附件迁入保留单）。已请客户补资料/确认、等客户回复时点「等待客户」标记：SLA 计时暂停、不发逾期提醒，客户在会话回复或邮件回信会自动恢复并顺延到期，等待时长不算客服逾期；「等待客户」页签可集中看卡在客户那边的单。</p>
       {demoCount > 0 && (
         <label className="mt-3 flex items-center gap-2 text-sm text-[var(--dim)]">
           <input type="checkbox" checked={showDemo} onChange={(e) => setShowDemo(e.target.checked)} />
@@ -10320,14 +12284,359 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
         </p>
       )}
       <div className="mt-3 flex flex-wrap gap-1.5" role="tablist" aria-label="工单状态筛选">
-        {["全部", "待处理", "处理中", "已解决", "已关闭"].map((s) => (
+        {["全部", "待处理", "处理中", "等待客户", "已解决", "已关闭"].map((s) => (
           <button key={s} role="tab" aria-selected={filter === s} onClick={() => setFilter(s)}
-            className={`rounded-full px-3 py-1.5 text-sm ${filter === s ? "bg-[var(--accent-bg)] font-semibold text-white" : "bg-[var(--surface)] text-[var(--dim)] border border-[var(--border)]"}`}>{s}</button>
+            className={`rounded-full px-3 py-1.5 text-sm ${filter === s ? "bg-[var(--accent-bg)] font-semibold text-white" : "bg-[var(--surface)] text-[var(--dim)] border border-[var(--border)]"}`}>{s}{s === "等待客户" && (q.data?.waitingTotal ?? 0) > 0 ? ` ${q.data?.waitingTotal}` : ""}</button>
         ))}
       </div>
+      <div className="mt-3 flex items-center gap-2">
+        <button aria-pressed={ticketBatchMode}
+          className={`rounded-full px-3 py-1.5 text-sm ${ticketBatchMode ? "bg-[var(--accent-bg)] font-semibold text-white" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}
+          onClick={() => ticketBatchMode ? exitTicketBatchMode() : setTicketBatchMode(true)}>
+          {ticketBatchMode ? "退出批量" : "批量处理"}
+        </button>
+        <span className="text-xs text-[var(--dim)]">晨间分诊/交接班时多选工单，一次指派、推进状态或调整优先级</span>
+      </div>
+      {ticketBatchMode && (
+        <div className="mt-3 space-y-2.5 rounded-2xl border border-[var(--border)] bg-[var(--surface2)]/60 p-3" aria-label="工单批量处理">
+          <p role="status" className="text-sm text-[var(--dim)]">
+            已选 <span className="font-semibold text-[var(--text)] num">{ticketBatchSelected.size}</span> 张工单（单批最多 50 张）
+            {currentUser.role !== "admin" && "，只能勾选自己负责或未认领的工单"}
+            ；演示工单不能批量操作。批量指派给同事只发一条汇总通知，批量改状态会同步到关联会话的访客进度。
+          </p>
+          <div className="flex flex-wrap gap-1.5">
+            <button className={`${ghostCls} !px-2.5 !py-1 text-xs`}
+              onClick={() => setTicketBatchSelected(new Set(
+                items.filter((t) => !t.isDemo && canHandleTicket(t)).slice(0, 50).map((t) => t.id)))}>
+              全选当前列表
+            </button>
+            <button className={`${ghostCls} !px-2.5 !py-1 text-xs`}
+              disabled={ticketBatchSelected.size === 0}
+              onClick={() => setTicketBatchSelected(new Set())}>清空选择</button>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <label className="sr-only" htmlFor="ticket-batch-agent">批量指派给</label>
+            <select id="ticket-batch-agent" aria-label="批量指派给"
+              className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm"
+              value={ticketBatchToAgent} onChange={(e) => setTicketBatchToAgent(e.target.value)}>
+              <option value="">指派给…</option>
+              {settings.agents.map((a) => (
+                <option key={a.name} value={a.name}>{a.name}{a.group ? `（${a.group}）` : ""}</option>
+              ))}
+            </select>
+            <button className={`${btnCls} !px-3 !py-1.5 text-xs`}
+              disabled={ticketBatchSelected.size === 0 || !ticketBatchToAgent || ticketBatch.isPending}
+              onClick={() => ticketBatch.mutate("assign")}>
+              {ticketBatch.isPending ? "处理中…" : "批量指派"}
+            </button>
+            <label className="sr-only" htmlFor="ticket-batch-status">批量改状态为</label>
+            <select id="ticket-batch-status" aria-label="批量改状态为"
+              className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm"
+              value={ticketBatchStatus}
+              onChange={(e) => setTicketBatchStatus(e.target.value as Ticket["status"])}>
+              {TICKET_FLOW.map((x) => <option key={x}>{x}</option>)}
+            </select>
+            <button className={`${btnCls} !px-3 !py-1.5 text-xs`}
+              disabled={ticketBatchSelected.size === 0 || ticketBatch.isPending}
+              title="状态只能向前流转（待处理→处理中→已解决→已关闭），已是该状态或需回退的工单会逐条报未处理"
+              onClick={() => ticketBatch.mutate("status")}>
+              {ticketBatch.isPending ? "处理中…" : "批量改状态"}
+            </button>
+            <label className="sr-only" htmlFor="ticket-batch-priority">批量改优先级为</label>
+            <select id="ticket-batch-priority" aria-label="批量改优先级为"
+              className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm"
+              value={ticketBatchPriority}
+              onChange={(e) => setTicketBatchPriority(e.target.value as Ticket["priority"])}>
+              {["低", "普通", "高", "紧急"].map((p) => <option key={p}>{p}</option>)}
+            </select>
+            <button className={`${btnCls} !px-3 !py-1.5 text-xs`}
+              disabled={ticketBatchSelected.size === 0 || ticketBatch.isPending}
+              title="改优先级后 SLA 到期按建单时刻与新优先级重算"
+              onClick={() => ticketBatch.mutate("priority")}>
+              {ticketBatch.isPending ? "处理中…" : "批量改优先级"}
+            </button>
+          </div>
+          {ticketBatchResult && (
+            <p role="status" className="text-xs leading-relaxed text-[var(--dim)]">{ticketBatchResult}</p>
+          )}
+        </div>
+      )}
+      <div className="mt-3 flex items-center gap-2">
+        <button aria-pressed={showRecurring}
+          className={`rounded-full px-3 py-1.5 text-sm ${showRecurring ? "bg-[var(--accent-bg)] font-semibold text-white" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}
+          onClick={() => setShowRecurring(!showRecurring)}>
+          周期工单{(recurringQ.data?.total ?? 0) > 0
+            ? `（${recurringQ.data?.total} 个计划）` : ""}
+        </button>
+        <span className="text-xs text-[var(--dim)]">每月巡检/对账/回访到期自动建单并通知负责人，不再靠人记</span>
+        <button aria-pressed={showCallbacks}
+          className={`rounded-full px-3 py-1.5 text-sm ${showCallbacks ? "bg-[var(--accent-bg)] font-semibold text-white" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}
+          onClick={() => setShowCallbacks(!showCallbacks)}>
+          预约回访{(callbacksQ.data?.counts.pending ?? 0) > 0
+            ? `（${callbacksQ.data?.counts.pending} 待认领${(callbacksQ.data?.counts.overdue ?? 0) > 0 ? ` · ${callbacksQ.data?.counts.overdue} 逾期` : ""}）` : ""}
+        </button>
+        <span className="text-xs text-[var(--dim)]">访客留联系方式与期望时刻，认领后回访并记录结果</span>
+      </div>
+      {showCallbacks && (
+        <div className="mt-3 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface2)]/60 p-3" aria-label="预约回访队列">
+          <p className="text-sm leading-relaxed text-[var(--dim)]">
+            访客在聊天窗预约回访后进入此队列：待认领先认领再按期望时刻回访，完成后记录结果；逾期 30 分钟未完结会站内通知认领人（未认领通知管理员）。待认领联系方式全员可见待认领，已认领/已完结对非认领普通客服脱敏。
+            {callbacksQ.data ? ` 当前待认领 ${callbacksQ.data.counts.pending} 条、已认领 ${callbacksQ.data.counts.claimed} 条、逾期 ${callbacksQ.data.counts.overdue} 条、我认领 ${callbacksQ.data.counts.mine} 条。` : ""}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            {([["active", "未完结"], ["done", "已完成"],
+              ["cancelled", "已取消"], ["all", "全部"]] as const).map(([v, label]) => (
+              <button key={v} aria-pressed={callbackStatus === v}
+                className={`rounded-full px-3 py-1.5 text-sm ${callbackStatus === v ? "bg-[var(--accent-bg)] font-semibold text-white" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}
+                onClick={() => setCallbackStatus(v)}>{label}</button>
+            ))}
+            <input aria-label="搜索预约回访" className={`${inputCls} min-w-44 flex-1`}
+              value={callbackSearch} placeholder="搜访客名/联系方式/主题/认领人"
+              onChange={(e) => setCallbackSearch(e.target.value)} />
+          </div>
+          {callbacksQ.isLoading
+            ? <p className="text-sm text-[var(--dim)]">正在加载预约回访…</p>
+            : callbacksQ.isError
+            ? <p className="text-sm text-[var(--dim)]">预约回访加载失败，请刷新重试。</p>
+            : (callbacksQ.data?.items ?? []).length === 0
+            ? <p className="text-sm text-[var(--dim)]">暂无符合条件的预约回访。访客在聊天窗点「预约回访」留联系方式后会出现在这里。</p>
+            : (callbacksQ.data?.items ?? []).map((cb) => {
+              const mine = cb.claimedBy === currentAgent;
+              const canHandle = currentUser.role === "admin" || mine;
+              return (
+              <article key={cb.id} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="font-semibold">{cb.visitorName}</h3>
+                  <Pill tone={cb.overdue ? "red" : cb.status === "pending" ? "amber" : cb.status === "claimed" ? "blue" : "green"}>
+                    {cb.overdue ? "已逾期" : cb.status === "pending" ? "待认领" : cb.status === "claimed" ? "已认领" : cb.status === "done" ? "已完成" : "已取消"}
+                  </Pill>
+                  <span className="text-xs text-[var(--dim)]">
+                    期望 {new Date(cb.preferredAt).toLocaleString("zh-CN", { hour12: false })}
+                    {" · "}联系方式 {cb.contact}
+                    {cb.claimedBy ? ` · 认领人 ${cb.claimedBy}` : ""}
+                    {` · 对话 #${cb.conversationId}（${cb.conversationStatus}）`}
+                  </span>
+                  <span className="ml-auto flex flex-wrap gap-2">
+                    {cb.status === "pending" && (
+                      <button className={btnCls} disabled={callbackAct.isPending}
+                        onClick={() => callbackAct.mutate({ kind: "claim", id: cb.id, conversationId: cb.conversationId })}>
+                        认领回访
+                      </button>
+                    )}
+                    {cb.status === "claimed" && canHandle && (
+                      <>
+                        <button className={ghostCls} disabled={callbackAct.isPending}
+                          onClick={() => callbackAct.mutate({ kind: "release", id: cb.id, conversationId: cb.conversationId })}>
+                          释放
+                        </button>
+                        <button className={btnCls} disabled={callbackAct.isPending}
+                          onClick={() => callbackAct.mutate({ kind: "complete", id: cb.id, conversationId: cb.conversationId })}>
+                          完成回访
+                        </button>
+                      </>
+                    )}
+                    {(cb.status === "pending" || cb.status === "claimed")
+                      && (currentUser.role === "admin" || mine) && (
+                      <button className={ghostCls} disabled={callbackAct.isPending}
+                        onClick={() => callbackAct.mutate({ kind: "cancel", id: cb.id, conversationId: cb.conversationId })}>
+                        取消预约
+                      </button>
+                    )}
+                  </span>
+                </div>
+                {cb.topic && (
+                  <p className="mt-1.5 whitespace-pre-wrap text-sm text-[var(--dim)]">主题：{cb.topic}</p>
+                )}
+                {cb.status === "claimed" && canHandle && (
+                  <input aria-label={`预约回访 #${cb.id} 完成结果`}
+                    className={`${inputCls} mt-2 w-full`}
+                    value={callbackOutcome[cb.id] ?? ""}
+                    placeholder="回访结果（选填，如：已电话沟通专业版报价，客户考虑中）"
+                    maxLength={500}
+                    onChange={(e) => setCallbackOutcome(
+                      { ...callbackOutcome, [cb.id]: e.target.value })} />
+                )}
+                {cb.outcome && (
+                  <p className="mt-1.5 text-xs text-[var(--dim)]">结果：{cb.outcome}</p>
+                )}
+              </article>
+              );
+            })}
+          {callbacksQ.data?.truncated && (
+            <p className="text-xs text-[var(--dim)]">共 {callbacksQ.data.total} 条，只显示期望时刻最早 100 条，请用状态/搜索缩小范围。</p>
+          )}
+        </div>
+      )}
+      {showRecurring && (
+        <div className="mt-3 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface2)]/60 p-3" aria-label="周期工单计划">
+          <p className="text-sm leading-relaxed text-[var(--dim)]">
+            周期工单为专业版自动化：管理员维护计划，到期自动生成待处理工单（按优先级计 SLA）并站内通知负责人，未认领通知管理员；负责人已停用或不在坐席名单时生成未认领工单进公共池。停机或休眠错过多个周期只补一张、不刷屏补历史单。标题/描述可写 {"{日期}"}、{"{月份}"}、{"{年份}"}，生成时按北京时间替换。下次生成时刻填过去时刻保存即立即补建本期一张。
+          </p>
+          {recurringQ.data && !recurringQ.data.proFeatures && (
+            <p role="status" className="rounded-xl bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-200">
+              当前档位未包含周期工单自动化：已有计划保留可看、不会自动生成，升级专业版后恢复生成。
+            </p>
+          )}
+          {recurringQ.isLoading
+            ? <p className="text-sm text-[var(--dim)]">正在加载周期计划…</p>
+            : (recurringQ.data?.items ?? []).length === 0
+            ? <p className="text-sm text-[var(--dim)]">暂无周期计划。{currentUser.role === "admin" ? "点下方新建，如「{月份} 客户回访巡检」每月生成。" : "管理员新建后全员可见。"}</p>
+            : (recurringQ.data?.items ?? []).map((r) => (
+              <article key={r.id} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="font-semibold">{r.title}</h3>
+                  <Pill tone={r.enabled ? "green" : "amber"}>
+                    {r.enabled ? "启用中" : "已停用"}
+                  </Pill>
+                  <Pill tone="blue">{r.cadenceText}</Pill>
+                  <span className="text-xs text-[var(--dim)]">
+                    优先级 {r.priority} · 负责人 {r.owner || "未认领（公共池）"}
+                    {r.contact ? ` · 联系方式 ${r.contact}` : ""}
+                  </span>
+                  {currentUser.role === "admin"
+                    && recurringQ.data?.proFeatures && (
+                    <span className="ml-auto flex flex-wrap gap-2">
+                      <button className={ghostCls}
+                        disabled={toggleRecurring.isPending}
+                        onClick={() => toggleRecurring.mutate(r)}>
+                        {r.enabled ? "停用" : "启用"}
+                      </button>
+                      <button className={ghostCls}
+                        onClick={() => openRecurringForm(r)}>编辑</button>
+                      <ConfirmDelete
+                        onConfirm={() => deleteRecurring.mutate(r.id)} />
+                    </span>
+                  )}
+                </div>
+                {r.description && (
+                  <p className="mt-1.5 whitespace-pre-wrap text-sm text-[var(--dim)]">{r.description}</p>
+                )}
+                <p className="mt-1.5 text-xs text-[var(--dim)]">
+                  下次生成 {new Date(r.nextRunAt).toLocaleString("zh-CN", { hour12: false })}
+                  {r.lastRunAt
+                    ? ` · 上次生成 ${new Date(r.lastRunAt).toLocaleString("zh-CN", { hour12: false })}${r.lastTicketId ? `（工单 #${r.lastTicketId}）` : ""} · 已生成 ${r.runCount} 张`
+                    : " · 尚未生成"}
+                  {r.createdBy ? ` · 创建人 ${r.createdBy}` : ""}
+                </p>
+              </article>
+            ))}
+          {currentUser.role === "admin" && recurringQ.data?.proFeatures && (
+            <form className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!recurringForm.title.trim()) {
+                  toast("请填写周期工单标题"); return;
+                }
+                if (!recurringForm.nextRunAt) {
+                  toast("请填写下次生成时刻"); return;
+                }
+                saveRecurring.mutate();
+              }}>
+              <p className="text-sm font-semibold">
+                {recurringEditing
+                  ? `编辑周期计划 #${recurringEditing.id}`
+                  : "新建周期计划"}
+              </p>
+              <Field label="标题（可写 {日期}/{月份}/{年份}）">
+                <input aria-label="周期工单标题" className={inputCls}
+                  value={recurringForm.title}
+                  placeholder="如：{月份} 客户回访巡检"
+                  onChange={(e) => setRecurringForm(
+                    { ...recurringForm, title: e.target.value })} required />
+              </Field>
+              <Field label="描述">
+                <textarea aria-label="周期工单描述"
+                  className={`${inputCls} resize-none`} rows={2}
+                  value={recurringForm.description}
+                  onChange={(e) => setRecurringForm(
+                    { ...recurringForm, description: e.target.value })} />
+              </Field>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <Field label="联系方式（可留空）">
+                  <input aria-label="周期工单联系方式" className={inputCls}
+                    value={recurringForm.contact}
+                    onChange={(e) => setRecurringForm(
+                      { ...recurringForm, contact: e.target.value })} />
+                </Field>
+                <Field label="优先级">
+                  <select aria-label="周期工单优先级" className={inputCls}
+                    value={recurringForm.priority}
+                    onChange={(e) => setRecurringForm({ ...recurringForm,
+                      priority: e.target.value as Ticket["priority"] })}>
+                    {["低", "普通", "高", "紧急"].map(
+                      (p) => <option key={p}>{p}</option>)}
+                  </select>
+                </Field>
+                <Field label="负责人（留空未认领）">
+                  <select aria-label="周期工单负责人" className={inputCls}
+                    value={recurringForm.owner}
+                    onChange={(e) => setRecurringForm(
+                      { ...recurringForm, owner: e.target.value })}>
+                    <option value="">未认领（公共池）</option>
+                    {settings.agents.map((a) => (
+                      <option key={a.name} value={a.name}>
+                        {a.name}{a.group ? `（${a.group}）` : ""}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label="周期">
+                  <select aria-label="周期工单周期" className={inputCls}
+                    value={recurringForm.cadence}
+                    onChange={(e) => setRecurringForm({ ...recurringForm,
+                      cadence: e.target.value as RecurringTicket["cadence"] })}>
+                    <option value="daily">每天</option>
+                    <option value="weekly">每周</option>
+                    <option value="monthly">每月</option>
+                  </select>
+                </Field>
+                <Field label="间隔（每 N 个周期）">
+                  <input aria-label="周期工单间隔" type="number"
+                    min={1} max={30} className={inputCls}
+                    value={recurringForm.intervalCount}
+                    onChange={(e) => setRecurringForm({ ...recurringForm,
+                      intervalCount: Math.max(1, Math.min(30,
+                        Number(e.target.value) || 1)) })} />
+                </Field>
+                <Field label="下次生成时刻（填过去即立即补建）">
+                  <input aria-label="周期工单下次生成时刻"
+                    type="datetime-local" className={inputCls}
+                    value={recurringForm.nextRunAt}
+                    onChange={(e) => setRecurringForm(
+                      { ...recurringForm, nextRunAt: e.target.value })}
+                    required />
+                </Field>
+              </div>
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={recurringForm.enabled}
+                  onChange={(e) => setRecurringForm(
+                    { ...recurringForm, enabled: e.target.checked })} />
+                启用（停用保留计划、不自动生成）
+              </label>
+              <div className="flex justify-end gap-2">
+                {recurringEditing && (
+                  <button type="button" className={ghostCls}
+                    onClick={() => openRecurringForm(null)}>
+                    改为新建
+                  </button>
+                )}
+                <button type="submit" className={btnCls}
+                  disabled={saveRecurring.isPending}>
+                  {saveRecurring.isPending ? "保存中…" : "保存周期计划"}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
       {showForm && (
         <form className="mt-4 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4"
           onSubmit={(e) => { e.preventDefault(); if (!form.title.trim()) { toast("请填写工单标题"); return; } save.mutate(); }}>
+          {form.parentId && (
+            <p role="status" className="rounded-xl bg-[var(--surface2)] px-3 py-2 text-sm leading-relaxed">
+              子工单 · 父工单 #{form.parentId}{form.parentTitle ? `「${form.parentTitle}」` : ""}：内部拆分协作，不关联对话、不向访客同步进度；联系方式已带入父单的，可改。父工单须等全部子工单已解决/已关闭后才能解决/关闭。
+            </p>
+          )}
           <Field label="标题"><input {...FIELDS.saveTicket.title} aria-label="工单标题" className={inputCls} value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} required /></Field>
           <Field label="描述"><textarea {...FIELDS.saveTicket.description} aria-label="工单描述" className={`${inputCls} resize-none`} rows={3} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} /></Field>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -10350,6 +12659,18 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
           </div>
         </form>
       )}
+      {pendingMerge && (
+        <div className="mt-4 flex flex-wrap items-center gap-2 rounded-2xl border border-[var(--warning)] bg-[var(--warning-soft)] p-3 text-sm" role="alertdialog" aria-label="确认合并重复工单">
+          <span>确认把重复工单 <strong>#{pendingMerge.source.id}「{pendingMerge.source.title}」</strong> 合并到保留工单 <strong>#{pendingMerge.target.id}「{pendingMerge.target.title}」</strong>？描述与处理记录会迁入保留单、子工单改挂、优先级取高、SLA 到期取早；重复单将关闭只作历史留存，合并不可撤销。</span>
+          <span className="ml-auto flex gap-2">
+            <button type="button" className={ghostCls} onClick={() => setPendingMerge(null)}>取消</button>
+            <button type="button" className={btnCls} disabled={mergeTicket.isPending}
+              onClick={() => mergeTicket.mutate({ sourceId: pendingMerge.source.id, targetId: pendingMerge.target.id })}>
+              {mergeTicket.isPending ? "合并中…" : "确认合并"}
+            </button>
+          </span>
+        </div>
+      )}
       <div className="mt-4 space-y-2">
         {q.isLoading
           ? <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)]"><SkeletonRows rows={5} label="正在加载工单…" /></div>
@@ -10360,10 +12681,40 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
           : items.map((t) => (
             <article key={t.id} className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
               <div className="flex flex-wrap items-center gap-2">
+                {ticketBatchMode && (
+                  <input type="checkbox" className="h-4 w-4 shrink-0"
+                    aria-label={`勾选工单 ${t.title} 参与批量处理`}
+                    checked={ticketBatchSelected.has(t.id)}
+                    disabled={t.isDemo || !canHandleTicket(t)
+                      || (!ticketBatchSelected.has(t.id) && ticketBatchSelected.size >= 50)}
+                    title={t.isDemo ? "演示工单不能批量操作"
+                      : !canHandleTicket(t) ? `已被 ${t.owner} 认领，只有负责人或管理员可以处理`
+                      : "勾选后参与批量指派/改状态/改优先级"}
+                    onChange={(e) => setTicketBatchSelected((prev) => {
+                      const next = new Set(prev);
+                      if (e.target.checked) next.add(t.id); else next.delete(t.id);
+                      return next;
+                    })} />
+                )}
                 <span className="rounded px-1.5 py-0.5 text-xs font-semibold" style={{ background: (priStyle[t.priority] ?? { fg: "var(--info)", bg: "var(--info-soft)" }).bg, color: (priStyle[t.priority] ?? { fg: "var(--info)", bg: "var(--info-soft)" }).fg }}>{t.priority}</span>
                 <h2 className="font-semibold">{t.title}</h2>
                 {t.source === "off_hours" && <Pill tone="violet">非工作时间留言</Pill>}
                 {t.source === "low_rating" && <Pill tone="red">低分评价跟进</Pill>}
+                {t.source === "email" && <Pill tone="blue">邮件</Pill>}
+                {t.source === "recurring" && <Pill tone="blue">周期工单</Pill>}
+                {t.parentId && <Pill tone="blue">子工单 · 父单 #{t.parentId}</Pill>}
+                {t.mergedIntoId && <Pill tone="amber">已合并到工单 #{t.mergedIntoId}{t.mergedIntoTitle ? `「${t.mergedIntoTitle}」` : ""}</Pill>}
+                {t.attachmentCount > 0 && (
+                  <Pill tone="blue">附件 {t.attachmentCount}</Pill>
+                )}
+                {t.timeLogTotalMinutes > 0 && (
+                  <Pill tone="green">工时 {ticketTimeText(t.timeLogTotalMinutes)}</Pill>
+                )}
+                {t.childTotal > 0 && (
+                  <Pill tone={t.childOpen > 0 ? "amber" : "green"}>
+                    子工单 {t.childDone}/{t.childTotal} 已完成{t.childOpen > 0 ? ` · ${t.childOpen} 张未完成` : ""}
+                  </Pill>
+                )}
                 {t.isDemo && <DemoBadge />}
                 <label className="sr-only" htmlFor={`ticket-status-${t.id}`}>工单状态</label>
                 <select id={`ticket-status-${t.id}`} aria-label={`修改工单状态 ${t.title}`}
@@ -10379,7 +12730,44 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
                     onClick={() => setExpandedId(expandedId === t.id ? null : t.id)}>
                     {expandedId === t.id ? "收起详情" : `详情${t.events.length ? ` · 处理记录 ${t.events.length}` : ""}`}
                   </button>
-                  {canHandleTicket(t) && <button className={ghostCls} onClick={() => { setEditing(t); setForm({ title: t.title, description: t.description, contact: t.contact, priority: t.priority, status: t.status }); setShowForm(true); }}>编辑</button>}
+                  {canHandleTicket(t) && !t.parentId && t.status !== "已关闭" && (
+                    <button className={ghostCls} aria-label={`在工单 ${t.title} 下建子工单`}
+                      title="把复杂售后拆成子工单给同事协作（如仓库确认/财务退款/开票），父单须等子工单全部完成才能解决/关闭"
+                      onClick={() => { setEditing(null); setForm({ title: "", description: "", contact: t.contact, priority: t.priority, status: "待处理", parentId: t.id, parentTitle: t.title }); setShowForm(true); }}>
+                      建子工单
+                    </button>
+                  )}
+                  {canHandleTicket(t) && (t.status === "待处理" || t.status === "处理中") && (
+                    <>
+                      <label className="sr-only" htmlFor={`ticket-merge-${t.id}`}>合并重复工单到保留工单</label>
+                      <select id={`ticket-merge-${t.id}`} aria-label={`把工单 ${t.title} 合并到保留工单`}
+                        className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm disabled:opacity-50"
+                        disabled={mergeTicket.isPending} value=""
+                        title="同一客户重复建单时把本单并入保留单：描述/处理记录迁入、子工单改挂、优先级取高、SLA 到期取早，本单关闭只作历史（不可撤销，选后二次确认）"
+                        onChange={(e) => {
+                          const target = items.find((x) => x.id === Number(e.target.value));
+                          if (target) setPendingMerge({ source: t, target });
+                        }}>
+                        <option value="">合并到…</option>
+                        {items.filter((x) => x.id !== t.id && !x.parentId && !x.mergedIntoId
+                          && x.isDemo === t.isDemo
+                          && (x.status === "待处理" || x.status === "处理中")
+                          && canHandleTicket(x))
+                          .map((x) => <option key={x.id} value={x.id}>#{x.id} {x.title}（{x.status}{x.owner ? ` · ${x.owner}` : " · 未认领"}）</option>)}
+                      </select>
+                    </>
+                  )}
+                  {canHandleTicket(t) && (t.status === "待处理" || t.status === "处理中") && (
+                    <button className={ghostCls} disabled={setWaiting.isPending}
+                      aria-label={t.waitingCustomerSince ? `恢复处理工单 ${t.title}` : `标记工单 ${t.title} 等待客户回复`}
+                      title={t.waitingCustomerSince
+                        ? "结束等待客户回复，SLA 到期按暂停时长顺延后恢复计时"
+                        : "已请客户补充资料/确认时标记等待：SLA 计时暂停、不发逾期提醒，客户在会话回复或邮件回信会自动恢复"}
+                      onClick={() => setWaiting.mutate({ t, waiting: !t.waitingCustomerSince })}>
+                      {t.waitingCustomerSince ? "恢复处理" : "等待客户"}
+                    </button>
+                  )}
+                  {canHandleTicket(t) && <button className={ghostCls} onClick={() => { setEditing(t); setForm({ title: t.title, description: t.description, contact: t.contact, priority: t.priority, status: t.status, parentId: t.parentId, parentTitle: t.parentTitle }); setShowForm(true); }}>编辑</button>}
                   {currentUser.role === "admin" && <ConfirmDelete onConfirm={() => del.mutate(t.id)} />}
                 </span>
               </div>
@@ -10441,7 +12829,7 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
                   ? <span className="num">{ticketSlaDue(t)?.label} {fmtTime(ticketSlaDue(t)?.at ?? "")}</span>
                   : <span>无 SLA 到期时间</span>}
               </p>
-              <p className="mt-2 text-xs text-[var(--dim)]">{t.contact && `联系方式 ${t.contact} · `}创建于 {fmtTime(t.createdAt)}{t.conversationId ? ` · 来自对话 #${t.conversationId}` : ""}</p>
+              <p className="mt-2 text-xs text-[var(--dim)]">{t.contact && `联系方式 ${t.contact} · `}创建于 {fmtTime(t.createdAt)}{t.conversationId ? ` · 来自对话 #${t.conversationId}` : ""}{t.parentId ? ` · 父工单 #${t.parentId}${t.parentTitle ? `「${t.parentTitle}」` : ""}（内部子工单，进度不向访客同步）` : ""}{t.mergedIntoId ? ` · 已合并到工单 #${t.mergedIntoId}${t.mergedIntoTitle ? `「${t.mergedIntoTitle}」` : ""}，本单只作历史留存、不计 SLA 办结` : ""}</p>
               {expandedId === t.id && (
                 <div className="mt-4 border-t border-[var(--border)] pt-4">
                   <div className="flex flex-wrap items-center gap-2">
@@ -10463,6 +12851,44 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
                     </div>
                   </dl>
                   <p className="mt-1.5 text-xs text-[var(--dim)]">首次响应以客服在关联对话的首次人工回复为准（文本、图片、表情与宏回复均算）；认领、转交、状态变更与备注是内部动作，不算首次响应。</p>
+                  {(t.waitingCustomerSince || t.slaPausedTotalMs > 0) && (
+                    <p className="mt-1.5 text-xs text-[var(--dim)]">
+                      {t.waitingCustomerSince
+                        ? `等待客户回复中（自 ${fmtTime(t.waitingCustomerSince)}）：SLA 计时暂停、不发临期/逾期提醒，客户在会话回复或邮件回信会自动恢复，也可点「恢复处理」手动恢复。`
+                        : "当前未在等待客户。"}
+                      {t.slaPausedTotalMs > 0
+                        ? ` 历次等待暂停累计 ${Math.round(t.slaPausedTotalMs / 60000)} 分钟，恢复时已顺延 SLA 到期（按自然时长顺延，等待时长不算逾期）。`
+                        : ""}
+                    </p>
+                  )}
+                  {t.childTotal > 0 && (
+                    <>
+                      <h3 className="mt-4 text-sm font-semibold">子工单（{t.childDone}/{t.childTotal} 已完成）</h3>
+                      <ul className="mt-2 space-y-1.5">
+                        {items.filter((c) => c.parentId === t.id).map((c) => (
+                          <li key={c.id} className="flex flex-wrap items-center gap-2 rounded-lg bg-[var(--surface2)] px-3 py-2 text-sm">
+                            <span className="font-medium">#{c.id} {c.title}</span>
+                            <span className="text-xs text-[var(--dim)]">{c.status} · {c.owner ? `负责人 ${c.owner}` : "未认领"} · {c.priority}优先级</span>
+                          </li>
+                        ))}
+                      </ul>
+                      {items.filter((c) => c.parentId === t.id).length < t.childTotal && (
+                        <p className="mt-1.5 text-xs text-[var(--dim)]">当前筛选/列表窗口内只显示部分子工单（共 {t.childTotal} 张），切到「全部」或搜索父工单标题可看全；完成进度按全量统计。</p>
+                      )}
+                      {t.childOpen > 0 && (
+                        <p className="mt-1.5 text-xs text-[var(--dim)]">还有 {t.childOpen} 张子工单未完成，父工单暂时不能改已解决/已关闭；全部完成后会通知父单负责人。</p>
+                      )}
+                    </>
+                  )}
+                  <TicketAttachments ticket={t}
+                    canHandle={canHandleTicket(t)}
+                    currentAgent={currentAgent}
+                    isAdmin={currentUser.role === "admin"}
+                    toast={toast} invalidate={invalidate} />
+                  <TicketTimeLogs ticket={t}
+                    currentAgent={currentAgent}
+                    isAdmin={currentUser.role === "admin"}
+                    toast={toast} invalidate={invalidate} />
                   <h3 className="mt-4 text-sm font-semibold">处理记录</h3>
                   {t.events.length === 0 ? (
                     <p className="mt-2 text-sm text-[var(--dim)]">暂无处理记录。认领、转交、状态变更和备注都会记在这里。</p>
@@ -10494,7 +12920,7 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
                     </button>
                   </div>
                   ) : (
-                    <p className="mt-4 text-sm text-[var(--dim)]">已被 {t.owner} 认领，只有负责人或管理员可以备注与处理这张工单。</p>
+                    <p className="mt-4 text-sm text-[var(--dim)]">{t.mergedIntoId ? `本工单已合并到工单 #${t.mergedIntoId}${t.mergedIntoTitle ? `「${t.mergedIntoTitle}」` : ""}，只作历史留存，请到保留工单上备注与处理。` : `已被 ${t.owner} 认领，只有负责人或管理员可以备注与处理这张工单。`}</p>
                   )}
                 </div>
               )}
@@ -10556,6 +12982,130 @@ function CustomerTimeline({ customerKey }: { customerKey: string }) {
   );
 }
 
+/* v4.5.7 客户组织（公司）面板：组织清单与整家公司合
+   计（成员/会话/进行中/未读/满意度），点组织即按组
+   织筛选下方客户名单；新建/改名/备注/删除仅管理员，
+   删除只解除归属不删客户。普通客服只读。 */
+function CustomerOrganizationsPanel({ isAdmin, orgs, unassignedCount,
+  customerTotal, selected, onSelect, toast, invalidate }: {
+  isAdmin: boolean;
+  orgs: { id: number; name: string; note: string; memberCount: number;
+    conversationCount: number; openCount: number; unread: number;
+    avgSatisfaction: number | null; satisfactionCount: number }[];
+  unassignedCount: number; customerTotal: number;
+  selected: number; onSelect: (id: number) => void;
+  toast: (t: string) => void; invalidate: () => void;
+}) {
+  const [name, setName] = useState("");
+  const [note, setNote] = useState("");
+  const [editingId, setEditingId] = useState(0);
+  const errToast = (fallback: string) => (e: unknown) =>
+    toast(e instanceof Error && e.message ? e.message : fallback);
+  const save = useMutation({
+    mutationFn: () => api.saveCustomerOrganization({
+      ...(editingId ? { id: editingId } : {}),
+      name: name.trim(), note: note.trim() }),
+    onSuccess: (r) => {
+      toast(editingId ? `组织「${r.name}」已保存` : `组织「${r.name}」已创建，在下方客户行内把联系人归入即可`);
+      setName(""); setNote(""); setEditingId(0); invalidate();
+    },
+    onError: errToast("组织保存失败，请重试"),
+  });
+  const del = useMutation({
+    mutationFn: (id: number) => api.deleteCustomerOrganization({ id }),
+    onSuccess: (r) => {
+      toast(`组织已删除，${r.removedMembers} 位客户已解除归属（客户数据未删）`);
+      if (selected) onSelect(0);
+      invalidate();
+    },
+    onError: errToast("组织删除失败，请重试"),
+  });
+  const chip = (active: boolean) =>
+    `rounded-full border px-2.5 py-1 text-xs font-medium ${active
+      ? "border-[var(--accent)] bg-[var(--accent)]/10 text-[var(--accent)]"
+      : "border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`;
+  return (
+    <div className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <h2 className="text-sm font-semibold">客户组织（公司）</h2>
+        <span className="text-xs text-[var(--dim)] num">
+          共 {orgs.length} 个组织 · {customerTotal} 位客户 · 未归属 {unassignedCount} 位
+        </span>
+        <span className="ml-auto flex flex-wrap gap-1.5">
+          <button className={chip(selected === 0)} onClick={() => onSelect(0)}>全部客户</button>
+          <button className={chip(selected === -1)} onClick={() => onSelect(-1)}>未归属</button>
+        </span>
+      </div>
+      {orgs.length === 0 ? (
+        <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
+          还没有客户组织。{isAdmin
+            ? "在下方新建一家公司组织，再在客户名单每一行把该公司的联系人归入，即可按公司筛选名单、看整家公司的会话与满意度合计。"
+            : "管理员新建公司组织并归入联系人后，可在这里按公司筛选客户名单。"}
+        </p>
+      ) : (
+        <ul className="mt-3 space-y-1.5">
+          {orgs.map((o) => (
+            <li key={o.id} className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg bg-[var(--surface2)] px-3 py-2 text-sm">
+              <button className={chip(selected === o.id)}
+                aria-pressed={selected === o.id}
+                onClick={() => onSelect(selected === o.id ? 0 : o.id)}>
+                {o.name}
+              </button>
+              <span className="text-xs text-[var(--dim)] num">
+                {o.memberCount} 位联系人 · {o.conversationCount} 次会话
+                {o.openCount ? ` · 进行中 ${o.openCount}` : ""}
+                {o.unread ? ` · 未读 ${o.unread}` : ""}
+                {o.avgSatisfaction != null
+                  ? ` · 满意度 ${o.avgSatisfaction}/5（${o.satisfactionCount} 次）` : ""}
+              </span>
+              {o.note && <span className="min-w-0 truncate text-xs text-[var(--dim)]" title={o.note}>{o.note}</span>}
+              {isAdmin && (
+                <span className="ml-auto flex shrink-0 gap-1.5">
+                  <button className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs"
+                    onClick={() => { setEditingId(o.id); setName(o.name); setNote(o.note); }}>
+                    编辑
+                  </button>
+                  <button className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-red-600 disabled:opacity-50"
+                    disabled={del.isPending}
+                    onClick={() => {
+                      if (window.confirm(`删除组织「${o.name}」？只解除 ${o.memberCount} 位客户的归属，不删客户数据。`)) {
+                        del.mutate(o.id);
+                      }
+                    }}>
+                    删除
+                  </button>
+                </span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {isAdmin && (
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <input aria-label="组织名称" maxLength={80} value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="公司/组织名称，如：华东贸易有限公司"
+            className="min-w-52 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-sm text-[var(--text)]" />
+          <input aria-label="组织备注" maxLength={500} value={note}
+            onChange={(e) => setNote(e.target.value)}
+            placeholder="备注（选填，如：年框客户，售后找王经理）"
+            className="min-w-52 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-sm text-[var(--text)]" />
+          <button className={btnCls} disabled={!name.trim() || save.isPending}
+            onClick={() => save.mutate()}>
+            {save.isPending ? "保存中…" : editingId ? "保存组织" : "新建组织"}
+          </button>
+          {editingId > 0 && (
+            <button className={ghostCls}
+              onClick={() => { setEditingId(0); setName(""); setNote(""); }}>
+              取消编辑
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /* ---------------- 客户 ----------------
    客户管理（v2.2.0）：服务端按客户标识聚合（会员标识 > 联系方式 > 访客名），
    列表/搜索/按自定义字段筛选（专业版）/详情画像（历史会话、工单、
@@ -10580,13 +13130,20 @@ function Customers({ settings, currentUser, open, toast, invalidate }: {
     return () => clearTimeout(timer);
   }, [fieldValue]);
   const [detailKey, setDetailKey] = useState<string | null>(null);
+  /* v4.5.7 客户组织：按组织筛选（0 全部/-1 未归属/正数
+     指定组织）+ 组织面板维护（仅管理员） */
+  const [organizationId, setOrganizationId] = useState(0);
+  const orgsQ = useQuery({ queryKey: ["customerOrganizations"],
+    queryFn: () => api.listCustomerOrganizations({ search: "" }) });
+  const orgs = orgsQ.data?.items ?? [];
   const defsQ = useQuery({ queryKey: ["customerFieldDefs"], queryFn: () => api.listCustomerFieldDefs({}) });
   const defs = (defsQ.data?.items ?? []).filter((d) => d.enabled);
   const filterDef = defs.find((d) => d.id === fieldId);
   const listQ = useQuery({
-    queryKey: ["customers", debouncedSearch, fieldId, debouncedFieldValue],
+    queryKey: ["customers", debouncedSearch, fieldId, debouncedFieldValue, organizationId],
     queryFn: () => api.listCustomers({
-      search: debouncedSearch, fieldId, fieldValue: debouncedFieldValue, limit: 200,
+      search: debouncedSearch, fieldId, fieldValue: debouncedFieldValue,
+      organizationId, limit: 200,
     }),
   });
   const setMember = useMutation({
@@ -10599,11 +13156,22 @@ function Customers({ settings, currentUser, open, toast, invalidate }: {
      导入入口，回访名单/迁 CRM/批量改等级字段标签只能逐个手
      抄手改。导出按当前搜索/字段筛选；导回只更新已有客户档
      案（等级/标签追加/字段值），无对话客户不建假客户。 */
+  const assignOrg = useMutation({
+    mutationFn: (args: { customerKey: string; organizationId: number }) =>
+      api.assignCustomerOrganization(args),
+    onSuccess: (r) => {
+      toast(r.organization
+        ? `已归入组织「${r.organization.name}」` : "已解除组织归属");
+      invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : t.opFail),
+  });
   const errToast = (fallback: string) => (e: unknown) => toast(e instanceof Error && e.message ? e.message : fallback);
   const [customerCsv, setCustomerCsv] = useState<{ name: string; size: number; text: string } | null>(null);
   const exportCustomers = useMutation({
     mutationFn: () => api.exportCustomersCsv({
       search: debouncedSearch, fieldId, fieldValue: debouncedFieldValue,
+      organizationId,
     }),
     onSuccess: (r) => {
       downloadCsvFile(r.filename, r.csv);
@@ -10636,7 +13204,7 @@ function Customers({ settings, currentUser, open, toast, invalidate }: {
         <div className="min-w-0">
         <h1 className="text-xl font-bold">{t.navCustomers}</h1>
         <p className="mt-1 text-sm text-[var(--dim)]">
-          按会员标识 / 联系方式聚合客户（手机号 +86/分隔/全角半角/零宽写法视为同一号码，会员标识与访客名大小写/全角半角/零宽不敏感；都没有时按访客名，同名可能合并）。点「详情画像」看历史会话、工单、满意度与标签。
+          按会员标识 / 联系方式聚合客户（手机号 +86/分隔/全角半角/零宽写法视为同一号码，会员标识与访客名大小写/全角半角/零宽不敏感；都没有时按访客名，同名可能合并）。点「详情画像」看历史会话、工单、满意度与标签。同一家公司的多位联系人可归入客户组织（公司），按组织筛选名单、看整家公司的会话与满意度合计。
         </p>
         </div>
         {currentUser.role === "admin" && (
@@ -10676,7 +13244,12 @@ function Customers({ settings, currentUser, open, toast, invalidate }: {
           </span>
         </div>
       )}
-      <input type="search" maxLength={80} aria-label={t.custSearchAria} className={`${inputCls} mt-4`} placeholder="搜索姓名、联系方式、会员标识、标签或字段值"
+      <CustomerOrganizationsPanel isAdmin={currentUser.role === "admin"}
+        orgs={orgs} unassignedCount={orgsQ.data?.unassignedCount ?? 0}
+        customerTotal={orgsQ.data?.customerTotal ?? 0}
+        selected={organizationId} onSelect={setOrganizationId}
+        toast={toast} invalidate={invalidate} />
+      <input type="search" maxLength={80} aria-label={t.custSearchAria} className={`${inputCls} mt-4`} placeholder="搜索姓名、联系方式、会员标识、组织、标签或字段值"
         value={search} onChange={(e) => setSearch(e.target.value)} />
       <div className="mt-2 flex flex-wrap items-center gap-2">
         <label className="flex items-center gap-1.5 text-xs text-[var(--dim)]">
@@ -10758,6 +13331,24 @@ function Customers({ settings, currentUser, open, toast, invalidate }: {
                 {settings.memberLevelNames.map((name, i) => <option key={i} value={i}>{name}</option>)}
               </select>
             </label>
+            {currentUser.role === "admin" ? (
+              <label className="flex shrink-0 items-center gap-1.5 text-xs text-[var(--dim)]">
+                客户组织
+                <select aria-label={`${r.name}客户组织`} className="max-w-36 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm text-[var(--text)]"
+                  value={r.organization?.id ?? 0}
+                  disabled={assignOrg.isPending}
+                  onChange={(e) => assignOrg.mutate({
+                    customerKey: r.customerKey,
+                    organizationId: Number(e.target.value) })}>
+                  <option value={0}>未归属</option>
+                  {orgs.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
+                </select>
+              </label>
+            ) : r.organization ? (
+              <span className="shrink-0 rounded-full bg-[var(--accent)]/10 px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]">
+                组织：{r.organization.name}
+              </span>
+            ) : null}
             <span className="flex shrink-0 flex-col items-end gap-1 text-right text-xs text-[var(--dim)]">
               <span className="flex items-center gap-1.5">
                 <span className="rounded px-1.5 py-0.5 text-[11px] font-medium" style={{ background: statusStyle(r.latestStatus).bg, color: statusStyle(r.latestStatus).fg }}>{t.status[r.latestStatus]}</span>
@@ -10775,6 +13366,8 @@ function Customers({ settings, currentUser, open, toast, invalidate }: {
             </button>
             {detailKey === r.customerKey && (
               <CustomerProfilePanel customerKey={r.customerKey} settings={settings}
+                isAdmin={currentUser.role === "admin"}
+                onErased={() => setDetailKey(null)}
                 open={open} toast={toast} invalidate={invalidate} />
             )}
           </div>
@@ -10785,8 +13378,9 @@ function Customers({ settings, currentUser, open, toast, invalidate }: {
 }
 
 /* 客户详情画像：统计 + 字段填写 + 历史会话/工单/满意度 + 时间线 */
-function CustomerProfilePanel({ customerKey, settings, open, toast, invalidate }: {
-  customerKey: string; settings: Settings; open: (id: number) => void;
+function CustomerProfilePanel({ customerKey, settings, isAdmin, onErased, open, toast, invalidate }: {
+  customerKey: string; settings: Settings; isAdmin: boolean;
+  onErased: () => void; open: (id: number) => void;
   toast: (t: string) => void; invalidate: () => void;
 }) {
   const { t, locale } = useLocale();
@@ -10829,6 +13423,12 @@ function CustomerProfilePanel({ customerKey, settings, open, toast, invalidate }
           ))}
         </p>
       )}
+      <p className="flex flex-wrap items-center gap-1.5 text-sm">
+        <span className="text-xs font-semibold text-[var(--dim)]">客户组织</span>
+        {c.organization
+          ? <span className="rounded-full bg-[var(--accent)]/10 px-2 py-0.5 text-xs font-medium text-[var(--accent)]">{c.organization.name}</span>
+          : <span className="text-xs text-[var(--dim)]">未归属（管理员可在客户名单行内归入公司组织）</span>}
+      </p>
       <CustomerFieldEditor key={customerKey} customerKey={customerKey} settings={settings}
         toast={toast} invalidate={invalidate} />
       <div>
@@ -10878,6 +13478,8 @@ function CustomerProfilePanel({ customerKey, settings, open, toast, invalidate }
                   <span className="min-w-0 flex-1 truncate font-medium">{ticket.title}</span>
                   {ticket.source === "off_hours" && <Pill tone="violet">非工作时间留言</Pill>}
                   {ticket.source === "low_rating" && <Pill tone="red">低分评价跟进</Pill>}
+                  {ticket.source === "email" && <Pill tone="blue">邮件</Pill>}
+                  {ticket.source === "recurring" && <Pill tone="blue">周期工单</Pill>}
                   <Pill tone={ticket.status === "已关闭" || ticket.status === "已解决" ? "gray" : "amber"}>{ticket.status}</Pill>
                   <span className="text-xs text-[var(--dim)]">{ticket.priority}优先级{ticket.owner ? ` · ${ticket.owner}` : " · 未认领"}</span>
                   <span className="text-xs text-[var(--dim)] num">{fmtTime(ticket.updatedAt, locale)}</span>
@@ -10905,6 +13507,87 @@ function CustomerProfilePanel({ customerKey, settings, open, toast, invalidate }
         <h3 className="mb-2 text-sm font-semibold">时间线</h3>
         <CustomerTimeline customerKey={c.contact || c.memberId} />
       </div>
+      {isAdmin && (
+        <CustomerErasurePanel customerKey={customerKey} name={c.name}
+          toast={toast} invalidate={invalidate} onErased={onErased} />
+      )}
+    </div>
+  );
+}
+
+/* v4.3.7 客户数据擦除（仅管理员）：先预览将删计数/拦截项/
+   保账保留项，再输客户姓名确认；不可撤销。既有备份不回写、
+   随保留份数轮换过期，财务与黑名单保留口径明示不假装全删。 */
+function CustomerErasurePanel({ customerKey, name, toast, invalidate, onErased }: {
+  customerKey: string; name: string; toast: (t: string) => void;
+  invalidate: () => void; onErased: () => void;
+}) {
+  const [preview, setPreview] = useState<Awaited<
+    ReturnType<typeof api.previewCustomerErasure>> | null>(null);
+  const [confirmName, setConfirmName] = useState("");
+  const errToast = (fallback: string) => (e: unknown) =>
+    toast(e instanceof Error && e.message ? e.message : fallback);
+  const previewMut = useMutation({
+    mutationFn: () => api.previewCustomerErasure({ customerKey }),
+    onSuccess: (r) => { setPreview(r); setConfirmName(""); },
+    onError: errToast("擦除预览失败，请重试"),
+  });
+  const eraseMut = useMutation({
+    mutationFn: () => api.eraseCustomerData({ customerKey, confirmName }),
+    onSuccess: (r) => {
+      toast(`已擦除该客户数据：会话 ${r.conversations} 条、消息 ${r.messages} 条、工单 ${r.tickets} 张、工单附件 ${r.ticketAttachments} 个`
+        + (r.financeRetained ? `；已结清财务记录 ${r.financeRetained} 笔按保账保留` : "")
+        + (r.blocklistRetained ? `；黑名单 ${r.blocklistRetained} 条按防滥用保留` : ""));
+      setPreview(null); setConfirmName("");
+      invalidate(); onErased();
+    },
+    onError: errToast("擦除失败，未删除数据"),
+  });
+  return (
+    <div className="rounded-xl border border-red-300/60 bg-red-50/60 px-3 py-3 dark:border-red-900/60 dark:bg-red-950/20">
+      <h3 className="text-sm font-semibold text-red-700 dark:text-red-300">客户数据擦除（隐私删除）</h3>
+      <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+        客户要求删除其数据时使用：擦除该客户的会话、消息、关联工单、客户字段与会员等级、访客监控及派生问题，不可撤销。
+        已结清财务记录与黑名单按保账/防滥用保留；既有备份不会被回写修改，将随备份保留份数轮换过期，恢复旧备份会带回数据请谨慎。
+      </p>
+      {!preview ? (
+        <button className={`${ghostCls} mt-2`} disabled={previewMut.isPending}
+          onClick={() => previewMut.mutate()}>
+          {previewMut.isPending ? "预览中…" : "预览擦除范围"}
+        </button>
+      ) : (
+        <div className="mt-2 space-y-2 text-sm">
+          <p role="status">
+            将删除：会话 {preview.conversations} 条（未结束 {preview.openConversations} 条）、
+            消息 {preview.messages} 条、工单 {preview.tickets} 张（附件 {preview.ticketAttachments} 个）、内部备注 {preview.notes} 条、
+            客户字段值 {preview.fieldValues} 个、组织归属 {preview.organizationMemberships} 条、会员等级记录 {preview.memberLevelEntries} 条、
+            访客监控 {preview.visitorSessions} 条、派生问题 {preview.derivedQuestions} 条、通话记录 {preview.calls} 通。
+            {preview.financeRetained > 0 && `已结清财务记录 ${preview.financeRetained} 笔按保账保留。`}
+            {preview.blocklistRetained > 0 && `黑名单 ${preview.blocklistRetained} 条按防滥用保留。`}
+          </p>
+          {preview.blockers.length > 0 && (
+            <p className="text-red-700 dark:text-red-300" role="alert">
+              暂不能擦除：{preview.blockers.join("；")}
+            </p>
+          )}
+          <label className="flex flex-wrap items-center gap-2 text-xs text-[var(--dim)]">
+            输入客户姓名「{name}」确认擦除
+            <input className={`${inputCls} w-44`} value={confirmName} maxLength={80}
+              aria-label="输入客户姓名确认擦除"
+              onChange={(e) => setConfirmName(e.target.value)} />
+          </label>
+          <span className="flex flex-wrap gap-2">
+            <button className="rounded-lg bg-red-600 px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50"
+              disabled={eraseMut.isPending || preview.blockers.length > 0
+                || confirmName.trim() !== name}
+              onClick={() => eraseMut.mutate()}>
+              {eraseMut.isPending ? "擦除中…" : "确认擦除（不可撤销）"}
+            </button>
+            <button className={ghostCls} disabled={eraseMut.isPending}
+              onClick={() => { setPreview(null); setConfirmName(""); }}>取消</button>
+          </span>
+        </div>
+      )}
     </div>
   );
 }
@@ -11148,6 +13831,21 @@ function Stats({ currentUser }: { currentUser: CurrentUser }) {
   const insightsQ = useQuery({
     queryKey: ["aiInsights"], queryFn: () => api.getAiInsights({}), refetchInterval: 10000,
   });
+  /* v4.3.4 客服绩效明细：与上方统计同范围，管理员看全员、
+     普通客服服务端只回自己一行（前端不另算口径）。 */
+  const perfQ = useQuery({
+    queryKey: ["agentPerformance", range],
+    queryFn: () => api.agentPerformanceReport({ range, timeZone: viewerTimeZone() }),
+    refetchInterval: 10000,
+    placeholderData: keepPreviousData,
+  });
+  const [perfExportError, setPerfExportError] = useState("");
+  const exportPerf = useMutation({
+    mutationFn: () => api.exportAgentPerformanceCsv({ range, timeZone: viewerTimeZone() }),
+    onSuccess: (r) => { setPerfExportError(""); downloadCsvFile(r.filename, r.csv); },
+    onError: (e) => setPerfExportError(
+      e instanceof Error && e.message ? e.message : "导出客服绩效失败，请重试"),
+  });
   /* v2.7.4 图表库懒加载：recharts 只在打开统计页时下载，不再进首屏包 */
   const [charts, setCharts] = useState<typeof import("recharts") | null>(null);
   useEffect(() => {
@@ -11351,6 +14049,51 @@ function Stats({ currentUser }: { currentUser: CurrentUser }) {
         </div>
         <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">会员总数与各等级人数按到访客户统计：管理员看全部到访客户，普通客服只看自己接待过的客户，未到访的等级名单不计入；会员对话为带会员标识或等级高于普通的对话，按所选范围统计。演示数据不计入。</p>
       </section>
+      {/* 来源活动归因（v4.4.7）：投放链接 utm 标记带来的咨询量，
+          与上方统计同范围/同作用域，演示与已合并不计 */}
+      <section aria-label="来源活动归因" className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+        <h2 className="mb-3 font-semibold">来源活动归因</h2>
+        {s.utmStats.tagged === 0 ? (
+          <p className="text-sm leading-relaxed text-[var(--dim)]">本期暂无带投放标记的咨询。把客服链接投放到广告/活动页时在链接后加 utm_source（投放来源）、utm_medium（媒介）、utm_campaign（活动名）参数，访客从该链接进来咨询后，这里会按活动与来源算量；未带标记的咨询 {s.utmStats.untagged} 条。</p>
+        ) : (
+          <div className="space-y-3">
+            <p className="text-sm text-[var(--dim)] num">带投放标记 {s.utmStats.tagged} 条 · 未标记 {s.utmStats.untagged} 条（{rangeLabel}，按对话创建时间）</p>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <h3 className="mb-2 text-sm font-semibold">按活动（utm_campaign）</h3>
+                {s.utmStats.byCampaign.length === 0
+                  ? <p className="text-sm text-[var(--dim)]">暂无活动名标记</p>
+                  : (
+                    <ul className="space-y-1 text-sm num">
+                      {s.utmStats.byCampaign.map((c) => (
+                        <li key={c.name} className="flex justify-between gap-2"><span className="truncate">{c.name}</span><span className="font-semibold">{c.value}</span></li>
+                      ))}
+                      {s.utmStats.otherCampaigns > 0 && (
+                        <li className="flex justify-between gap-2 text-[var(--dim)]"><span>其余活动</span><span>{s.utmStats.otherCampaigns}</span></li>
+                      )}
+                    </ul>
+                  )}
+              </div>
+              <div>
+                <h3 className="mb-2 text-sm font-semibold">按投放来源（utm_source）</h3>
+                {s.utmStats.bySource.length === 0
+                  ? <p className="text-sm text-[var(--dim)]">暂无投放来源标记</p>
+                  : (
+                    <ul className="space-y-1 text-sm num">
+                      {s.utmStats.bySource.map((c) => (
+                        <li key={c.name} className="flex justify-between gap-2"><span className="truncate">{c.name}</span><span className="font-semibold">{c.value}</span></li>
+                      ))}
+                      {s.utmStats.otherSources > 0 && (
+                        <li className="flex justify-between gap-2 text-[var(--dim)]"><span>其余来源</span><span>{s.utmStats.otherSources}</span></li>
+                      )}
+                    </ul>
+                  )}
+              </div>
+            </div>
+          </div>
+        )}
+        <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">归因只认建会话时来源页链接里的 utm 参数，升级前的存量会话未回填、计入未标记；普通客服只看自己接待的咨询，演示数据不计入。</p>
+      </section>
       {/* AI 洞察：全部按真实数据计算，没有数据时显示空状态，不编造数字 */}
       <section aria-label="AI 洞察" className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
         <div className="mb-3 flex flex-wrap items-center gap-2">
@@ -11437,19 +14180,85 @@ function Stats({ currentUser }: { currentUser: CurrentUser }) {
           );
         })()}
       </section>
-      <section aria-label={t.agentRankingAria} className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
-        <h2 className="mb-3 font-semibold">{t.agentRanking}</h2>
-        {s.byAgent.length === 0 ? <p className="text-sm text-[var(--dim)]">{t.noAgentRecords}</p> : (
-          <ul className="space-y-2">
-            {s.byAgent.map((a, i) => (
-              <li key={a.name} className="flex items-center gap-3 text-sm">
-                <span className="w-6 text-[var(--dim)] num">{i + 1}</span><Avatar name={a.name} size={28} interactive={false} />
-                <span className="font-medium">{a.name}</span>
-                <span className="ml-auto num text-[var(--dim)]">{t.agentConvs(a.value)}</span>
-              </li>
-            ))}
-          </ul>
+      {/* v4.3.4 客服绩效明细：此前这里只有每位客服对话量排行，
+          首响/满意度/工单 SLA 无从按人复盘、也不能导出。现同
+          范围逐人明细表 + CSV 导出；管理员全员（含零接待现任
+          坐席与 AI/未分配汇总），普通客服只看自己一行。 */}
+      <section aria-label="客服绩效明细" className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+        <div className="mb-3 flex flex-wrap items-center gap-2">
+          <h2 className="font-semibold">客服绩效明细（{rangeLabel}）</h2>
+          {currentUser.role !== "admin" && <Pill tone="gray">仅显示你的数据</Pill>}
+          <button className={`${ghostCls} ml-auto !px-2.5 !py-1.5 text-xs`}
+            disabled={exportPerf.isPending}
+            onClick={() => exportPerf.mutate()}>
+            {exportPerf.isPending ? "导出中…" : "导出绩效 CSV"}
+          </button>
+        </div>
+        {perfExportError && (
+          <p role="alert" className="mb-2 rounded-lg bg-red-500/10 px-3 py-1.5 text-sm text-red-700 dark:text-red-300">{perfExportError}</p>
         )}
+        {perfQ.isLoading ? (
+          <p className="py-6 text-center text-sm text-[var(--dim)]">正在加载客服绩效…</p>
+        ) : perfQ.isError || !perfQ.data ? (
+          <p className="py-6 text-center text-sm text-[var(--dim)]">
+            客服绩效加载失败。<button className="font-medium text-[var(--accent)] underline" onClick={() => void perfQ.refetch()}>重试</button>
+          </p>
+        ) : perfQ.data.rows.length === 0 ? (
+          <p className="text-sm text-[var(--dim)]">{t.noAgentRecords}</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[760px] text-sm num">
+              <thead>
+                <tr className="border-b border-[var(--border)] text-left text-xs text-[var(--dim)]">
+                  <th className="py-2 pr-3 font-medium">客服</th>
+                  <th className="py-2 pr-3 font-medium">接待对话</th>
+                  <th className="py-2 pr-3 font-medium">已结束（结束率）</th>
+                  <th className="py-2 pr-3 font-medium">接待中 / 待处理</th>
+                  <th className="py-2 pr-3 font-medium">消息量</th>
+                  <th className="py-2 pr-3 font-medium">平均首次响应</th>
+                  <th className="py-2 pr-3 font-medium">满意度</th>
+                  <th className="py-2 pr-3 font-medium">工单（未结 / 已解决）</th>
+                  <th className="py-2 pr-3 font-medium">工单 SLA 达成率</th>
+                  <th className="py-2 font-medium">工单工时</th>
+                </tr>
+              </thead>
+              <tbody>
+                {perfQ.data.rows.map((r) => (
+                  <tr key={r.name} className="border-b border-[var(--border)]/60 last:border-0">
+                    <td className="py-2 pr-3">
+                      <span className="flex items-center gap-2">
+                        <Avatar name={r.name} size={28} interactive={false} />
+                        <span className="font-medium">{r.name}</span>
+                        {r.isUnassigned && <Pill tone="gray">汇总</Pill>}
+                        {!r.isUnassigned && !r.isCurrentAgent && <Pill tone="amber">已离队</Pill>}
+                      </span>
+                    </td>
+                    <td className="py-2 pr-3">{r.conversations}</td>
+                    <td className="py-2 pr-3">{r.closed}{r.closedRate != null ? `（${r.closedRate}%）` : ""}</td>
+                    <td className="py-2 pr-3">{r.active} / {r.pending}</td>
+                    <td className="py-2 pr-3">{r.messages}</td>
+                    <td className="py-2 pr-3">{r.avgFirstResponseSeconds != null
+                      ? `${fmtDuration(r.avgFirstResponseSeconds, t)}（样本 ${r.firstResponseCount}）`
+                      : t.noData}</td>
+                    <td className="py-2 pr-3">{r.satisfactionAvg != null
+                      ? `${r.satisfactionAvg} / 5（${r.satisfactionCount} 条评价）`
+                      : t.noRating}</td>
+                    <td className="py-2 pr-3">{r.tickets}（{r.ticketsOpen} / {r.ticketsResolved}）</td>
+                    <td className="py-2 pr-3">{r.slaResolveRate != null
+                      ? `${r.slaResolveRate}%（样本 ${r.slaResolvedCount}）`
+                      : t.noData}</td>
+                    <td className="py-2">{r.ticketTimeMinutes > 0
+                      ? `${ticketTimeText(r.ticketTimeMinutes)}（${r.ticketTimeLogCount} 条）`
+                      : "未登记"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
+          按对话与工单创建时间归入所选范围（工单工时按实际工作时刻归期），状态为当前状态；演示数据不计入，AI 接待与无人接待汇总为「AI/未分配」不算到个人头上，无首响/评价/SLA 样本时显示暂无数据不写 0。导出 CSV 与本表同口径并进操作审计。
+        </p>
       </section>
     </div>
   );
@@ -12916,7 +15725,7 @@ function Funds({ currentUser, toast, invalidate }: {
 }
 
 /* ---------------- 设置 ---------------- */
-type SettingsGroupKey = "embed" | "licence" | "basic" | "security" | "channels" | "team" | "skillGroups" | "accounts" | "quickLogin" | "members" | "sla" | "macros" | "triggers" | "tools" | "phrases" | "demo" | "update" | "blocklist" | "customerFields" | "workHours";
+type SettingsGroupKey = "embed" | "licence" | "basic" | "security" | "channels" | "team" | "skillGroups" | "accounts" | "quickLogin" | "members" | "sla" | "tags" | "macros" | "triggers" | "tools" | "phrases" | "demo" | "update" | "blocklist" | "customerFields" | "workHours" | "migration" | "backup" | "openApi" | "eventNotify" | "inboundEmail";
 const SETTINGS_GROUPS: { key: SettingsGroupKey; label: string }[] = [
   { key: "basic", label: "基础与聊天窗口" },
   { key: "embed", label: "网站嵌入" },
@@ -12928,6 +15737,7 @@ const SETTINGS_GROUPS: { key: SettingsGroupKey; label: string }[] = [
   { key: "quickLogin", label: "快捷登录" },
   { key: "members", label: "会员等级" },
   { key: "sla", label: "工单 SLA" },
+  { key: "tags", label: "标签管理" },
   { key: "macros", label: "宏管理" },
   { key: "triggers", label: "触发器自动化" },
   { key: "tools", label: "AI HTTP 工具" },
@@ -12936,10 +15746,777 @@ const SETTINGS_GROUPS: { key: SettingsGroupKey; label: string }[] = [
   { key: "customerFields", label: "客户自定义字段" },
   { key: "workHours", label: "工作时间/排班" },
   { key: "blocklist", label: "访客黑名单" },
+  { key: "migration", label: "配置迁移" },
+  { key: "backup", label: "数据备份" },
+  { key: "openApi", label: "开放 API" },
+  { key: "eventNotify", label: "事件通知" },
+  { key: "inboundEmail", label: "邮件转工单" },
   { key: "licence", label: "授权与版本" },
   { key: "update", label: "检查更新" },
 ];
 
+
+/* 配置迁移（v4.3.1）：换服务器/新部署搬运营配置。迁移包
+   只含白名单字段，密钥/授权/支付/坐席账号/客户等级/渠道
+   ID 不进包；导入二次确认后整包生效或整包拒绝，结果与
+   警告（密钥重填、开放注册等）如实展示，不假报已迁移。 */
+function SettingsMigrationPanel({ toast, invalidate, anyDirty }: {
+  toast: (t: string) => void; invalidate: () => void; anyDirty: boolean;
+}) {
+  const [exportNote, setExportNote] = useState("");
+  const [picked, setPicked] = useState<{ name: string; content: string } | null>(null);
+  const [result, setResult] = useState<ApiResponse<typeof api, "importSettingsBundle"> | null>(null);
+  const [error, setError] = useState("");
+  const exportBundle = useMutation({
+    mutationFn: () => api.exportSettingsBundle({}),
+    onSuccess: (r) => {
+      downloadTextFile(r.filename, r.content);
+      setExportNote(`已导出 ${r.fieldCount} 项运营配置到 ${r.filename}。不含：${r.excluded.join("；")}。${r.secretHints.length ? `源系统已配置的密钥需在目标系统重新填写：${r.secretHints.join("、")}。` : "源系统未配置需重填的密钥。"}`);
+      toast("设置迁移包已导出");
+    },
+    onError: (e) => setError(e instanceof Error && e.message ? e.message : "导出失败，请重试"),
+  });
+  const importBundle = useMutation({
+    mutationFn: () => api.importSettingsBundle({ content: picked?.content ?? "" }),
+    onSuccess: (r) => {
+      setResult(r); setPicked(null); setError("");
+      toast(`设置迁移包已导入，生效 ${r.appliedFields.length} 项配置`);
+      invalidate();
+    },
+    onError: (e) => setError(e instanceof Error && e.message ? e.message : "导入失败，当前设置未改动"),
+  });
+  return (
+    <div className="space-y-3">
+      <p className="text-sm leading-relaxed text-[var(--dim)]">
+        换服务器或给新部署预置配置时，先在本系统导出迁移包，再到目标系统导入：品牌、欢迎语、接入渠道、网站嵌入、工作时间与节假日例外、工单 SLA、AI 接待方式与工具结构、分配与排队等运营配置整包搬过去，不用逐项手抄。
+        密钥与令牌、授权码与坐席上限、支付配置、坐席与成员账号、客户会员等级名单、渠道 ID 不进迁移包，以目标系统为准；目标系统已有密钥会保留，源系统独有的密钥导入后需重新填写。
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <button className={btnCls} disabled={exportBundle.isPending}
+          onClick={() => { setError(""); exportBundle.mutate(); }}>
+          {exportBundle.isPending ? "导出中…" : "导出设置迁移包"}
+        </button>
+        <label className={`${ghostCls} cursor-pointer`}>
+          选择迁移包文件导入
+          <input aria-label="选择设置迁移包文件" type="file" accept=".json,application/json"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (!file) return;
+              setError(""); setResult(null);
+              if (file.size > 1000000) {
+                setError("迁移包文件过大（超过 1MB），请确认选的是导出生成的 .json 文件");
+                return;
+              }
+              void file.text().then((content) =>
+                setPicked({ name: file.name, content }))
+                .catch(() => setError("读取迁移包文件失败，请重新选择"));
+            }} />
+        </label>
+      </div>
+      {exportNote && <p role="status" className="rounded-xl bg-[var(--surface2)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--dim)]">{exportNote}</p>}
+      {picked && (
+        <div role="alert" className="space-y-2 rounded-xl bg-amber-500/10 p-3 text-sm text-amber-800 dark:text-amber-200">
+          <p>
+            确认把「{picked.name}」导入本系统吗？包内运营配置会覆盖本系统对应设置（包里没有的字段不改），校验不过整包拒绝、当前设置不动。
+            {anyDirty ? "注意：本页还有未保存的分组修改，导入后请刷新核对再保存，避免拿旧值覆盖导入结果。" : ""}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button className={btnCls} disabled={importBundle.isPending}
+              onClick={() => importBundle.mutate()}>
+              {importBundle.isPending ? "导入中…" : "确认导入迁移包"}
+            </button>
+            <button className={ghostCls} disabled={importBundle.isPending}
+              onClick={() => setPicked(null)}>取消</button>
+          </div>
+        </div>
+      )}
+      {error && <p role="alert" className="text-sm font-medium text-[var(--danger)]">{error}</p>}
+      {result && (
+        <div role="status" className="space-y-1.5 rounded-xl bg-[var(--surface2)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--dim)]">
+          <p className="text-sm font-medium text-[var(--text)]">
+            导入完成：生效 {result.appliedFields.length} 项配置{result.sourceVersion ? `（源系统版本 v${result.sourceVersion}）` : ""}，设置修订号 {result.settingsRevision}。
+          </p>
+          {result.warnings.map((w) => <p key={w}>提醒：{w}</p>)}
+          {!result.warnings.length && <p>无额外提醒：密钥、授权与坐席以本系统现有配置为准。</p>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+
+/* 开放 API 密钥（v4.5.2）：客户自有 CRM/ERP 只读同步
+   工单/会话/统计。明文只在创建成功时显示一次（库里
+   只存哈希，关掉即无法找回，只能吊销重建）；普通客服
+   看不到本区，服务端同样只认管理员。 */
+const API_KEY_SCOPE_LABELS: { scope: "tickets:read" | "conversations:read" | "stats:read"; label: string }[] = [
+  { scope: "tickets:read", label: "工单只读（/open-api/v1/tickets）" },
+  { scope: "conversations:read", label: "会话只读（/open-api/v1/conversations）" },
+  { scope: "stats:read", label: "统计只读（/open-api/v1/stats）" },
+];
+function ApiKeysPanel({ currentUser, toast }: {
+  currentUser: CurrentUser; toast: (t: string) => void;
+}) {
+  const isAdmin = currentUser.role === "admin";
+  const [name, setName] = useState("");
+  const [scopes, setScopes] = useState<string[]>(["tickets:read"]);
+  const [expiresInDays, setExpiresInDays] = useState(90);
+  const [createdPlain, setCreatedPlain] = useState("");
+  const [error, setError] = useState("");
+  const [confirmRevoke, setConfirmRevoke] = useState<number | null>(null);
+  const keysQ = useQuery({
+    queryKey: ["apiKeys"], enabled: isAdmin,
+    queryFn: () => api.listApiKeys({}),
+  });
+  const create = useMutation({
+    mutationFn: () => api.createApiKey({
+      name: name.trim(),
+      scopes: scopes as ("tickets:read" | "conversations:read" | "stats:read")[],
+      expiresInDays,
+    }),
+    onSuccess: (r) => {
+      setCreatedPlain(r.apiKey); setName(""); setError("");
+      toast("开放 API 密钥已创建，明文只显示这一次，请立即复制保存");
+      void keysQ.refetch();
+    },
+    onError: (e) => setError(e instanceof Error && e.message ? e.message : "创建失败，请重试"),
+  });
+  const revoke = useMutation({
+    mutationFn: (id: number) => api.revokeApiKey({ id }),
+    onSuccess: () => {
+      setConfirmRevoke(null); setError("");
+      toast("密钥已吊销，外部系统立即不能再用它调用");
+      void keysQ.refetch();
+    },
+    onError: (e) => setError(e instanceof Error && e.message ? e.message : "吊销失败，请重试"),
+  });
+  if (!isAdmin) {
+    return <p className="text-sm text-[var(--dim)]">开放 API 密钥仅管理员可创建与吊销，普通客服无入口。</p>;
+  }
+  const toggleScope = (scope: string) => setScopes((prev) =>
+    prev.includes(scope) ? prev.filter((s) => s !== scope) : [...prev, scope]);
+  return (
+    <div className="space-y-3">
+      <p className="text-sm leading-relaxed text-[var(--dim)]">
+        给你自己的 CRM / ERP / 报表系统一把只读密钥，定时同步工单、会话与统计，不用再人工导 CSV，也不要把客服账号密码交给外部系统。
+        调用时在请求头带 <code className="num">x-api-key: 密钥</code>（或 Authorization: Bearer 密钥），支持 limit / offset 分页、status 筛选与 updatedSince 增量同步；
+        演示数据不下发，不含消息正文与内部备注，写操作一律不开放。密钥明文只在创建时显示一次，库里只存哈希，丢失只能吊销重建。
+      </p>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <Field label="密钥名称（如：CRM 同步）">
+          <input aria-label="开放 API 密钥名称" className={inputCls} value={name}
+            maxLength={60} onChange={(e) => setName(e.target.value)} />
+        </Field>
+        <Field label="有效期">
+          <select aria-label="开放 API 密钥有效期" className={inputCls}
+            value={expiresInDays}
+            onChange={(e) => setExpiresInDays(Number(e.target.value))}>
+            <option value={30}>30 天</option>
+            <option value={90}>90 天（推荐）</option>
+            <option value={365}>365 天</option>
+            <option value={0}>长期有效（不推荐）</option>
+          </select>
+        </Field>
+      </div>
+      <div className="flex flex-wrap gap-3">
+        {API_KEY_SCOPE_LABELS.map(({ scope, label }) => (
+          <label key={scope} className="flex items-center gap-1.5 text-sm">
+            <input type="checkbox" aria-label={label}
+              checked={scopes.includes(scope)}
+              onChange={() => toggleScope(scope)} />
+            {label}
+          </label>
+        ))}
+      </div>
+      <button className={btnCls}
+        disabled={!name.trim() || !scopes.length || create.isPending}
+        onClick={() => { setError(""); create.mutate(); }}>
+        {create.isPending ? "创建中…" : "创建开放 API 密钥"}
+      </button>
+      {createdPlain && (
+        <div role="alert" className="space-y-2 rounded-xl bg-amber-500/10 p-3 text-sm text-amber-800 dark:text-amber-200">
+          <p>新密钥明文（只显示这一次，关闭后无法找回）：</p>
+          <code className="block break-all rounded-lg bg-[var(--surface)] px-3 py-2 text-xs text-[var(--text)]">{createdPlain}</code>
+          <div className="flex flex-wrap gap-2">
+            <button className={btnCls} onClick={() => {
+              void copyText(createdPlain).then((ok) =>
+                toast(ok ? "密钥已复制" : "复制失败，请长按手动复制"));
+            }}>复制密钥</button>
+            <button className={ghostCls}
+              onClick={() => setCreatedPlain("")}>我已保存，关闭明文</button>
+          </div>
+        </div>
+      )}
+      {error && <p role="alert" className="text-sm font-medium text-[var(--danger)]">{error}</p>}
+      {keysQ.isLoading && <p className="text-sm text-[var(--dim)]">正在读取密钥清单…</p>}
+      {keysQ.isError && (
+        <p role="alert" className="text-sm font-medium text-[var(--danger)]">
+          密钥清单读取失败，请重试
+          <button className="ml-2 underline" onClick={() => void keysQ.refetch()}>重试</button>
+        </p>
+      )}
+      {keysQ.data && (
+        <div className="space-y-2">
+          <p className="text-xs text-[var(--dim)]">
+            有效密钥 {keysQ.data.activeTotal} / {keysQ.data.limit} 个（已吊销与已过期不占上限）
+          </p>
+          {keysQ.data.items.length === 0 && (
+            <p className="text-sm text-[var(--dim)]">暂无开放 API 密钥，创建后外部系统才能只读同步。</p>
+          )}
+          {keysQ.data.items.map((k) => (
+            <div key={k.id} className="flex flex-wrap items-center gap-2 rounded-xl bg-[var(--surface2)] px-3.5 py-2.5 text-sm">
+              <span className="font-medium">{k.name}</span>
+              <code className="num text-xs text-[var(--dim)]">{k.keyPrefix}…</code>
+              <span className="text-xs text-[var(--dim)]">
+                {k.scopes.join("、")} · 创建人 {k.createdBy || "—"}
+                {k.expiresAt ? ` · 到期 ${fmtTime(k.expiresAt)}` : " · 长期有效"}
+                {k.lastUsedAt ? ` · 最近调用 ${fmtTime(k.lastUsedAt)}` : " · 从未调用"}
+              </span>
+              <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${k.status === "active" ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300" : "bg-red-500/12 text-red-600"}`}>
+                {k.status === "active" ? "有效" : k.status === "expired" ? "已过期" : "已吊销"}
+              </span>
+              {k.status === "active" && confirmRevoke !== k.id && (
+                <button className={`${ghostCls} ml-auto`}
+                  onClick={() => setConfirmRevoke(k.id)}>吊销</button>
+              )}
+              {k.status === "active" && confirmRevoke === k.id && (
+                <span className="ml-auto flex flex-wrap items-center gap-2">
+                  <span className="text-xs">吊销后外部系统立即断开，确认？</span>
+                  <button className={btnCls} disabled={revoke.isPending}
+                    onClick={() => revoke.mutate(k.id)}>
+                    {revoke.isPending ? "吊销中…" : "确认吊销"}
+                  </button>
+                  <button className={ghostCls}
+                    onClick={() => setConfirmRevoke(null)}>取消</button>
+                </span>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+
+/* 团队事件通知（v4.5.8）：新访客/新工单/预约回访/低分
+   评价推送到钉钉/企业微信/飞书群机器人或自有服务
+   Webhook，客服没打开工作台也不漏。地址含凭据、
+   服务端加密保存不回读，清单只显示脱敏主机名；
+   推送不带联系方式与消息正文，明细回工作台看。 */
+const EVENT_WEBHOOK_EVENT_LABELS = [
+  { event: "new_conversation", label: "新访客咨询" },
+  { event: "ticket_created", label: "新工单（不含低分跟进单）" },
+  { event: "callback_requested", label: "预约回访" },
+  { event: "low_rating", label: "低分评价（1-2 分）" },
+] as const;
+const EVENT_WEBHOOK_PLATFORM_LABELS: Record<string, string> = {
+  generic: "通用 Webhook", dingtalk: "钉钉群机器人",
+  wecom: "企业微信群机器人", feishu: "飞书群机器人",
+};
+function EventWebhooksPanel({ currentUser, toast }: {
+  currentUser: CurrentUser; toast: (t: string) => void;
+}) {
+  const isAdmin = currentUser.role === "admin";
+  const [name, setName] = useState("");
+  const [platform, setPlatform] = useState<"generic" | "dingtalk" | "wecom" | "feishu">("dingtalk");
+  const [url, setUrl] = useState("");
+  const [secret, setSecret] = useState("");
+  const [events, setEvents] = useState<string[]>(
+    ["new_conversation", "ticket_created", "callback_requested", "low_rating"]);
+  const [error, setError] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState<number | null>(null);
+  const [testResult, setTestResult] = useState("");
+  const hooksQ = useQuery({
+    queryKey: ["eventWebhooks"], enabled: isAdmin,
+    queryFn: () => api.listEventWebhooks({}),
+  });
+  const save = useMutation({
+    mutationFn: () => api.saveEventWebhook({
+      name: name.trim(), platform, url: url.trim(), secret: secret.trim(),
+      clearSecret: false,
+      events: events as ("new_conversation" | "ticket_created" | "callback_requested" | "low_rating")[],
+      enabled: true,
+    }),
+    onSuccess: () => {
+      setName(""); setUrl(""); setSecret(""); setError("");
+      toast("事件通知通道已保存，建议立即发送一条测试消息到群里确认");
+      void hooksQ.refetch();
+    },
+    onError: (e) => setError(e instanceof Error && e.message ? e.message : "保存失败，请重试"),
+  });
+  const toggleEnabled = useMutation({
+    mutationFn: (item: { id: number; name: string; platform: "generic" | "dingtalk" | "wecom" | "feishu"; events: ("new_conversation" | "ticket_created" | "callback_requested" | "low_rating")[]; enabled: boolean }) =>
+      api.saveEventWebhook({
+        id: item.id, name: item.name, platform: item.platform,
+        url: "", secret: "", clearSecret: false,
+        events: item.events, enabled: !item.enabled,
+      }),
+    onSuccess: () => { setError(""); void hooksQ.refetch(); },
+    onError: (e) => setError(e instanceof Error && e.message ? e.message : "操作失败，请重试"),
+  });
+  const remove = useMutation({
+    mutationFn: (id: number) => api.deleteEventWebhook({ id }),
+    onSuccess: () => {
+      setConfirmDelete(null); setError("");
+      toast("通道已删除，该群立即不再收到事件推送");
+      void hooksQ.refetch();
+    },
+    onError: (e) => setError(e instanceof Error && e.message ? e.message : "删除失败，请重试"),
+  });
+  const test = useMutation({
+    mutationFn: (id: number) => api.testEventWebhook({ id }),
+    onSuccess: (r) => {
+      setTestResult(r.ok ? r.message
+        : `测试未送达（HTTP ${r.httpStatus || "无响应"}）：${r.message}。请核对机器人地址/加签密钥与群机器人安全设置后重试。`);
+      void hooksQ.refetch();
+    },
+    onError: (e) => setTestResult(e instanceof Error && e.message ? e.message : "测试失败，请重试"),
+  });
+  if (!isAdmin) {
+    return <p className="text-sm text-[var(--dim)]">事件通知通道仅管理员可配置，普通客服无入口（推送到群里后全员可见）。</p>;
+  }
+  const toggleEvent = (event: string) => setEvents((prev) =>
+    prev.includes(event) ? prev.filter((e) => e !== event) : [...prev, event]);
+  return (
+    <div className="space-y-3">
+      <p className="text-sm leading-relaxed text-[var(--dim)]">
+        把新访客咨询、新工单、预约回访、低分评价推送到钉钉 / 企业微信 / 飞书群机器人，
+        客服没打开工作台也不会漏单。在群设置里添加机器人后，把机器人 Webhook 地址粘贴进来即可；
+        钉钉选「加签」、飞书开启签名校验时，把签名密钥一并填上（企业微信机器人无签名，靠地址本身保密，请勿外泄）。
+        地址与密钥在服务端加密保存、不会再显示；推送只带编号与摘要，不带客户联系方式与聊天正文，明细回工作台查看。
+        投递失败会在下方如实显示，不会假装送达；站内通知不受影响，仍作兜底。
+      </p>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <Field label="通道名称（如：客服值班群）">
+          <input aria-label="事件通知通道名称" className={inputCls} value={name}
+            maxLength={60} onChange={(e) => setName(e.target.value)} />
+        </Field>
+        <Field label="平台">
+          <select aria-label="事件通知平台" className={inputCls} value={platform}
+            onChange={(e) => setPlatform(e.target.value as typeof platform)}>
+            <option value="dingtalk">钉钉群机器人</option>
+            <option value="wecom">企业微信群机器人</option>
+            <option value="feishu">飞书群机器人</option>
+            <option value="generic">通用 Webhook（自有服务）</option>
+          </select>
+        </Field>
+        <Field label="机器人 Webhook 地址（https）">
+          <input aria-label="事件通知 Webhook 地址" className={inputCls} value={url}
+            maxLength={1000} placeholder="https://…"
+            onChange={(e) => setUrl(e.target.value)} />
+        </Field>
+        <Field label="签名密钥（选填，钉钉加签/飞书签名/通用验签）">
+          <input aria-label="事件通知签名密钥" className={inputCls} value={secret}
+            type="password" maxLength={500}
+            onChange={(e) => setSecret(e.target.value)} />
+        </Field>
+      </div>
+      <div className="flex flex-wrap gap-3">
+        {EVENT_WEBHOOK_EVENT_LABELS.map(({ event, label }) => (
+          <label key={event} className="flex items-center gap-1.5 text-sm">
+            <input type="checkbox" aria-label={label}
+              checked={events.includes(event)}
+              onChange={() => toggleEvent(event)} />
+            {label}
+          </label>
+        ))}
+      </div>
+      <button className={btnCls}
+        disabled={!name.trim() || !url.trim() || !events.length || save.isPending}
+        onClick={() => { setError(""); save.mutate(); }}>
+        {save.isPending ? "保存中…" : "保存事件通知通道"}
+      </button>
+      {error && <p role="alert" className="text-sm font-medium text-[var(--danger)]">{error}</p>}
+      {testResult && <p role="status" className="text-sm">{testResult}</p>}
+      {hooksQ.isLoading && <p className="text-sm text-[var(--dim)]">正在读取通道清单…</p>}
+      {hooksQ.isError && (
+        <p role="alert" className="text-sm font-medium text-[var(--danger)]">
+          通道清单读取失败，请重试
+          <button className="ml-2 underline" onClick={() => void hooksQ.refetch()}>重试</button>
+        </p>
+      )}
+      {hooksQ.data && (
+        <div className="space-y-2">
+          <p className="text-xs text-[var(--dim)]">
+            已配置 {hooksQ.data.total} / {hooksQ.data.limit} 个通道
+          </p>
+          {hooksQ.data.items.length === 0 && (
+            <p className="text-sm text-[var(--dim)]">暂无事件通知通道，保存后新访客等事件才会推送到群里。</p>
+          )}
+          {hooksQ.data.items.map((item) => (
+            <div key={item.id} className="flex flex-wrap items-center gap-2 rounded-xl bg-[var(--surface2)] px-3.5 py-2.5 text-sm">
+              <span className="font-medium">{item.name}</span>
+              <span className="text-xs text-[var(--dim)]">
+                {EVENT_WEBHOOK_PLATFORM_LABELS[item.platform]} · {item.urlMasked}
+                {item.hasSecret ? " · 已配签名密钥" : ""}
+                {" · "}{item.events.map((e) =>
+                  EVENT_WEBHOOK_EVENT_LABELS.find((l) => l.event === e)?.label ?? e).join("、")}
+                {item.lastSentAt
+                  ? ` · 最近投递 ${fmtTime(item.lastSentAt)} ${item.lastOk ? "成功" : `失败${item.lastMessage ? `（${item.lastMessage}）` : ""}`}`
+                  : " · 从未投递"}
+              </span>
+              <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${item.enabled ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300" : "bg-red-500/12 text-red-600"}`}>
+                {item.enabled ? "启用中" : "已停用"}
+              </span>
+              <span className="ml-auto flex flex-wrap items-center gap-2">
+                <button className={ghostCls} disabled={test.isPending}
+                  onClick={() => { setTestResult(""); test.mutate(item.id); }}>
+                  {test.isPending ? "发送中…" : "发送测试"}
+                </button>
+                <button className={ghostCls} disabled={toggleEnabled.isPending}
+                  onClick={() => toggleEnabled.mutate(item)}>
+                  {item.enabled ? "停用" : "启用"}
+                </button>
+                {confirmDelete !== item.id && (
+                  <button className={ghostCls}
+                    onClick={() => setConfirmDelete(item.id)}>删除</button>
+                )}
+                {confirmDelete === item.id && (
+                  <>
+                    <span className="text-xs">删除后该群不再收到推送，确认？</span>
+                    <button className={btnCls} disabled={remove.isPending}
+                      onClick={() => remove.mutate(item.id)}>
+                      {remove.isPending ? "删除中…" : "确认删除"}
+                    </button>
+                    <button className={ghostCls}
+                      onClick={() => setConfirmDelete(null)}>取消</button>
+                  </>
+                )}
+              </span>
+            </div>
+          ))}
+          {hooksQ.data.deliveries.length > 0 && (
+            <div className="space-y-1 pt-1">
+              <p className="text-xs font-medium text-[var(--dim)]">最近投递记录</p>
+              {hooksQ.data.deliveries.slice(0, 10).map((d) => (
+                <p key={d.id} className="text-xs text-[var(--dim)]">
+                  {fmtTime(d.createdAt)} · 通道 #{d.webhookId} · {d.event === "test" ? "测试消息"
+                    : EVENT_WEBHOOK_EVENT_LABELS.find((l) => l.event === d.event)?.label ?? d.event}
+                  {" · "}{d.ok ? "成功" : `失败（HTTP ${d.httpStatus || "无响应"}${d.message ? `，${d.message}` : ""}）`}
+                </p>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* 邮件转工单（v4.6.0）：客户发到客服邮箱的邮件经
+   邮件服务商入站转发 Webhook 以 JSON POST 到本站
+   /inbound/email 自动建工单，客户回信按线程追加
+   到原工单。本系统不内置邮箱服务器、不代发回复
+   邮件：回复须客服在自己邮箱发送，工单备注不会
+   自动发给客户。入站密钥只存哈希、永不回读，
+   生成新密钥只显示一次。 */
+const INBOUND_EMAIL_STATUS_LABELS: Record<string, string> = {
+  created: "已建工单", appended: "已追加到原工单",
+  duplicate: "重复投递已忽略", blocked: "黑名单已拦截",
+};
+function InboundEmailPanel({ currentUser, toast, settings }: {
+  currentUser: CurrentUser; toast: (t: string) => void;
+  settings: Settings;
+}) {
+  const isAdmin = currentUser.role === "admin";
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [secret, setSecret] = useState("");
+  const [owner, setOwner] = useState<string | null>(null);
+  const [priority, setPriority] = useState<string | null>(null);
+  const [generated, setGenerated] = useState("");
+  const [error, setError] = useState("");
+  const cfgQ = useQuery({
+    queryKey: ["inboundEmailConfig"], enabled: isAdmin,
+    queryFn: () => api.getInboundEmailConfig({}),
+  });
+  const save = useMutation({
+    mutationFn: (opts: { generateSecret?: boolean; clearSecret?: boolean }) =>
+      api.saveInboundEmailConfig({
+        enabled: enabled ?? cfgQ.data?.enabled ?? false,
+        secret: secret.trim(),
+        generateSecret: opts.generateSecret ?? false,
+        clearSecret: opts.clearSecret ?? false,
+        defaultOwner: owner ?? cfgQ.data?.defaultOwner ?? "",
+        defaultPriority: (priority
+          ?? cfgQ.data?.defaultPriority ?? "普通") as "低" | "普通" | "高" | "紧急",
+      }),
+    onSuccess: (r) => {
+      setSecret(""); setError("");
+      setEnabled(r.config.enabled);
+      setOwner(r.config.defaultOwner);
+      setPriority(r.config.defaultPriority);
+      if (r.generatedSecret) {
+        setGenerated(r.generatedSecret);
+        toast("新入站密钥已生成，只显示这一次，请立即填到邮件服务商的转发配置里");
+      } else {
+        toast(r.config.enabled
+          ? "邮件转工单已启用，客户邮件将自动生成工单"
+          : "邮件转工单配置已保存（未启用，入站邮件将被拒绝并如实回未开通）");
+      }
+      void cfgQ.refetch();
+    },
+    onError: (e) => setError(e instanceof Error && e.message ? e.message : "保存失败，请重试"),
+  });
+  if (!isAdmin) {
+    return <p className="text-sm text-[var(--dim)]">邮件转工单仅管理员可配置，普通客服在工单页处理邮件工单（带「邮件」标记）。</p>;
+  }
+  const cfg = cfgQ.data;
+  const endpoint = `${window.location.origin}/inbound/email`;
+  return (
+    <div className="space-y-3">
+      <p className="text-sm leading-relaxed text-[var(--dim)]">
+        客户发到客服邮箱的邮件自动变成工单，不用再在邮箱和工作台两边来回看：
+        在你的邮件服务商后台把客服邮箱的入站转发 Webhook 指向下方地址，
+        并在请求头 <code>x-juzhong-inbound-secret</code> 填入站密钥，
+        邮件以 JSON（from / fromName / subject / text 或 html / messageId，
+        回信带 inReplyTo 或 references）送达即建工单（联系方式为发件邮箱），
+        客户回信自动追加到原工单、已解决的工单会被重新打开。
+        本系统不内置邮箱服务器、也不会代发回复邮件：回复客户须在你自己的邮箱发送，
+        工单里的备注不会自动发给客户。密钥在服务端只存哈希、不会再显示；
+        黑名单发件人的邮件会被拦截不建单。
+      </p>
+      <div className="rounded-xl bg-[var(--surface2)] px-3.5 py-2.5 text-sm">
+        <span className="text-[var(--dim)]">入站地址：</span>
+        <code className="break-all">{endpoint}</code>
+        {cfg && (
+          <span className={`ml-2 rounded-full px-2 py-0.5 text-xs font-medium ${cfg.enabled ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300" : "bg-red-500/12 text-red-600"}`}>
+            {cfg.enabled ? "启用中" : "未启用"}
+          </span>
+        )}
+        {cfg && (
+          <span className="ml-2 text-xs text-[var(--dim)]">
+            {cfg.hasSecret ? "已设入站密钥" : "尚未设入站密钥"}
+            {cfg.updatedBy ? ` · 最近由 ${cfg.updatedBy} 保存` : ""}
+            {` · 累计收到 ${cfg.total} 封`}
+          </span>
+        )}
+      </div>
+      {cfgQ.isLoading && <p className="text-sm text-[var(--dim)]">正在读取邮件转工单配置…</p>}
+      {cfgQ.isError && (
+        <p role="alert" className="text-sm font-medium text-[var(--danger)]">
+          配置读取失败，请重试
+          <button className="ml-2 underline" onClick={() => void cfgQ.refetch()}>重试</button>
+        </p>
+      )}
+      {cfg && (
+        <>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="启用邮件转工单">
+              <select aria-label="启用邮件转工单" className={inputCls}
+                value={(enabled ?? cfg.enabled) ? "1" : "0"}
+                onChange={(e) => setEnabled(e.target.value === "1")}>
+                <option value="0">未启用（入站邮件如实回未开通）</option>
+                <option value="1">启用（客户邮件自动建工单）</option>
+              </select>
+            </Field>
+            <Field label="入站密钥（留空保留原密钥，至少 16 位）">
+              <input aria-label="邮件入站密钥" className={inputCls} value={secret}
+                type="password" maxLength={200}
+                placeholder={cfg.hasSecret ? "已设置，留空不改" : "填写或点下方生成新密钥"}
+                onChange={(e) => setSecret(e.target.value)} />
+            </Field>
+            <Field label="默认负责人（新邮件工单直接指派）">
+              <select aria-label="邮件工单默认负责人" className={inputCls}
+                value={owner ?? cfg.defaultOwner}
+                onChange={(e) => setOwner(e.target.value)}>
+                <option value="">未认领池（管理员收通知后认领）</option>
+                {settings.agents.filter((a) => a.enabled).map((a) => (
+                  <option key={a.name} value={a.name}>{a.name}</option>
+                ))}
+              </select>
+            </Field>
+            <Field label="默认优先级">
+              <select aria-label="邮件工单默认优先级" className={inputCls}
+                value={priority ?? cfg.defaultPriority}
+                onChange={(e) => setPriority(e.target.value)}>
+                {["低", "普通", "高", "紧急"].map((p) => (
+                  <option key={p} value={p}>{p}</option>
+                ))}
+              </select>
+            </Field>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button className={btnCls} disabled={save.isPending}
+              onClick={() => { setError(""); setGenerated(""); save.mutate({}); }}>
+              {save.isPending ? "保存中…" : "保存邮件转工单配置"}
+            </button>
+            <button className={ghostCls} disabled={save.isPending}
+              onClick={() => { setError(""); save.mutate({ generateSecret: true }); }}>
+              生成新密钥
+            </button>
+            {cfg.hasSecret && (
+              <button className={ghostCls} disabled={save.isPending}
+                onClick={() => { setError(""); setGenerated(""); setEnabled(false); save.mutate({ clearSecret: true }); }}>
+                清除密钥并停用
+              </button>
+            )}
+          </div>
+          {generated && (
+            <p role="status" className="rounded-xl bg-amber-500/12 px-3.5 py-2.5 text-sm">
+              新入站密钥（只显示这一次，请立即复制到邮件服务商转发配置的
+              x-juzhong-inbound-secret 请求头）：<code className="break-all font-medium">{generated}</code>
+            </p>
+          )}
+          {cfg.recent.length > 0 && (
+            <div className="space-y-1 pt-1">
+              <p className="text-xs font-medium text-[var(--dim)]">最近入站记录</p>
+              {cfg.recent.slice(0, 10).map((r) => (
+                <p key={r.id} className="text-xs text-[var(--dim)]">
+                  {fmtTime(r.createdAt)} · {r.fromName ? `${r.fromName} ` : ""}{r.fromAddr}
+                  {" · "}「{r.subject.slice(0, 40)}」
+                  {" · "}{INBOUND_EMAIL_STATUS_LABELS[r.status] ?? r.status}
+                  {r.ticketId ? ` · 工单 #${r.ticketId}` : ""}
+                </p>
+              ))}
+            </div>
+          )}
+          {cfg.recent.length === 0 && (
+            <p className="text-sm text-[var(--dim)]">暂无入站邮件记录。启用并在邮件服务商配好转发后，给客服邮箱发一封测试邮件，这里会显示建单结果。</p>
+          )}
+        </>
+      )}
+      {error && <p role="alert" className="text-sm font-medium text-[var(--danger)]">{error}</p>}
+    </div>
+  );
+}
+
+/* 数据备份（v4.3.6）：此前手动备份/校验只有命令行接口，管理员
+   在产品里无入口、操作也不进审计。现设置页直达既有宿主接口
+   （POST ./admin/backup 与 ./admin/backup/verify，管理员会话
+   令牌头鉴权、跨站拒绝），状态读管理员版 ./health 细项。
+   故意不提供网页下载整库/一键恢复：备份含全部客户数据，
+   下载入口等于整库外泄面；恢复按 README 停服替换并先校验。 */
+type BackupStatus = {
+  enabled: boolean; lastBackupAt: string | null; retained: number; keep: number;
+  blobs: { enabled: boolean; lastBackupAt: string | null; retained: number };
+  manifest: { retained: number; latest: string | null };
+  verify: { at: string; stamp: string; ok: boolean } | null;
+  masterKey: { present: boolean; includedInBackup: boolean };
+  remote: { configured: boolean; pending: boolean; lastUploadAt: string | null; lastError: string };
+};
+type BackupRunResult = { ok: boolean; stamp: string; manifest: string;
+  files: { name: string; sizeBytes: number; sha256: string }[]; masterKeyIncluded: boolean };
+type BackupVerifyResult = { ok: boolean; stamp: string; version: string | null;
+  createdAt: string | null; checks: { name: string; ok: boolean; detail: string }[];
+  counts: Record<string, number> | null; masterKeyIncluded: boolean; note: string };
+async function backupFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, { ...init,
+    headers: { "x-session-token": storedSessionToken(), ...(init?.headers ?? {}) } });
+  const body = await res.json().catch(() => ({})) as Record<string, unknown>;
+  if (!res.ok) throw new Error(typeof body.error === "string" && body.error
+    ? body.error : `请求失败（HTTP ${res.status}）`);
+  return body as T;
+}
+function fmtBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(2)} MB`;
+}
+function BackupPanel({ toast }: { toast: (t: string) => void }) {
+  const [error, setError] = useState("");
+  const [runResult, setRunResult] = useState<BackupRunResult | null>(null);
+  const [verifyResult, setVerifyResult] = useState<BackupVerifyResult | null>(null);
+  const statusQ = useQuery({ queryKey: ["backup-status"],
+    queryFn: async () => {
+      const h = await backupFetch<{ backup?: BackupStatus }>("./health");
+      if (!h.backup) throw new Error("未取到备份状态（需要管理员登录会话）");
+      return h.backup;
+    } });
+  const st = statusQ.data;
+  const runBackup = useMutation({
+    mutationFn: () => backupFetch<BackupRunResult>("./admin/backup", { method: "POST" }),
+    onSuccess: (r) => { setRunResult(r); setError("");
+      toast(`备份完成（${r.stamp}），校验清单已生成`); void statusQ.refetch(); },
+    onError: (e) => setError(e instanceof Error && e.message ? e.message : "备份失败，请看服务日志后重试"),
+  });
+  const verifyBackup = useMutation({
+    mutationFn: () => backupFetch<BackupVerifyResult>("./admin/backup/verify",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }),
+    onSuccess: (r) => { setVerifyResult(r); setError("");
+      toast(r.ok ? `备份校验通过（${r.stamp}），可用于恢复` : `备份校验未通过（${r.stamp}），不要用它恢复`);
+      void statusQ.refetch(); },
+    onError: (e) => setError(e instanceof Error && e.message ? e.message : "备份校验失败，请重试"),
+  });
+  const busy = runBackup.isPending || verifyBackup.isPending;
+  const row = (label: string, value: string) => (
+    <div className="flex flex-wrap items-center gap-2 rounded-xl bg-[var(--surface2)] px-3.5 py-2.5">
+      <span className="w-28 shrink-0 text-sm text-[var(--dim)]">{label}</span>
+      <span className="min-w-0 flex-1 text-sm font-medium">{value}</span>
+    </div>
+  );
+  return (
+    <div className="space-y-3">
+      <p className="text-sm leading-relaxed text-[var(--dim)]">
+        系统按部署配置定时自动备份数据库与上传文件到服务器 <span className="num">data/backups/</span>（每份带校验清单，记录大小与 SHA-256）。
+        升级、换服务器或免费托管到期迁移前，先在这里立即备份一份，再校验最新备份确认真能恢复；备份与校验操作都会记入成员管理页的「操作审计日志」。
+        备份文件只留在服务器上，本页不提供下载整库或一键恢复（防整库数据外泄），恢复请按 README 停服替换、恢复前先校验。
+      </p>
+      {statusQ.isLoading && <p className="text-sm text-[var(--dim)]">正在读取备份状态…</p>}
+      {statusQ.isError && (
+        <p role="alert" className="text-sm font-medium text-[var(--danger)]">
+          备份状态读取失败：{statusQ.error instanceof Error ? statusQ.error.message : "请重试"}
+          <button className="ml-2 underline" onClick={() => void statusQ.refetch()}>重试</button>
+        </p>
+      )}
+      {st && (
+        <div className="space-y-2">
+          {row("自动备份", st.enabled ? `已开启（保留最近 ${st.keep} 份，现有 ${st.retained} 份）` : "已关闭（部署配置 BACKUP_ENABLED=false，立即备份也会被拒绝）")}
+          {row("最近备份", st.lastBackupAt ? fmtTime(st.lastBackupAt) : (st.retained > 0 ? `本进程启动后尚未备份，服务器上已有 ${st.retained} 份` : "暂无备份"))}
+          {row("上传文件包", st.blobs.enabled ? `随备份打包（现有 ${st.blobs.retained} 份）` : "未打包（BACKUP_BLOBS=false，恢复后头像/聊天图片会缺失）")}
+          {row("校验清单", st.manifest.latest ? `最新 ${st.manifest.latest}` : "暂无")}
+          {row("最近校验", st.verify ? `${fmtTime(st.verify.at)} · ${st.verify.stamp} · ${st.verify.ok ? "通过，可用于恢复" : "未通过，不要用它恢复"}` : "本进程启动后尚未校验，建议迁移/恢复前校验一次")}
+          {row("异地同步", st.remote.configured
+            ? (st.remote.pending ? "已配置，正在上传…" : st.remote.lastUploadAt ? `已配置，最近上传 ${fmtTime(st.remote.lastUploadAt)}` : "已配置，尚未完成首次上传")
+            : "未配置（只做本地备份，服务器整机丢失时备份一并丢失）")}
+          {st.remote.configured && st.remote.lastError && (
+            <p role="alert" className="text-sm font-medium text-[var(--danger)]">异地同步最近错误：{st.remote.lastError}</p>
+          )}
+        </div>
+      )}
+      <div role="alert" className="rounded-xl bg-amber-500/10 p-3 text-sm leading-relaxed text-amber-800 dark:text-amber-200">
+        主密钥不在备份内{st ? (st.masterKey.present ? "（本机主密钥已就绪）" : "（本机未检测到主密钥）") : ""}：
+        换机恢复必须把 <span className="num">data/.master-key</span>（或 .env 的 SECRET_ENCRYPTION_KEY）单独带走并妥善保管，
+        否则已加密保存的支付/微信/QQ 等密钥无法解密、需重新录入。主密钥不要和备份放在同一处。
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <button className={btnCls} disabled={busy || st?.enabled === false}
+          onClick={() => { setError(""); runBackup.mutate(); }}>
+          {runBackup.isPending ? "备份中…" : "立即备份"}
+        </button>
+        <button className={ghostCls} disabled={busy || (st != null && st.retained === 0)}
+          onClick={() => { setError(""); verifyBackup.mutate(); }}>
+          {verifyBackup.isPending ? "校验中…" : "校验最新备份"}
+        </button>
+        <button className={ghostCls} disabled={statusQ.isFetching}
+          onClick={() => void statusQ.refetch()}>刷新状态</button>
+        {st != null && st.retained === 0 && <span className="text-xs text-[var(--dim)]">暂无备份可校验，先立即备份一份</span>}
+      </div>
+      {error && <p role="alert" className="text-sm font-medium text-[var(--danger)]">{error}</p>}
+      {runResult && (
+        <div role="status" className="space-y-1.5 rounded-xl bg-[var(--surface2)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--dim)]">
+          <p className="text-sm font-medium text-[var(--text)]">备份完成：{runResult.stamp}（清单 {runResult.manifest}）</p>
+          {runResult.files.map((f) => <p key={f.name} className="num">{f.name} · {fmtBytes(f.sizeBytes)}</p>)}
+          <p>主密钥未包含在备份内，换机恢复须单独带走。</p>
+        </div>
+      )}
+      {verifyResult && (
+        <div role="status" className="space-y-1.5 rounded-xl bg-[var(--surface2)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--dim)]">
+          <p className="text-sm font-medium text-[var(--text)]">
+            校验{verifyResult.ok ? "通过" : "未通过"}：{verifyResult.stamp}
+            {verifyResult.version ? `（备份时版本 v${verifyResult.version}）` : ""}
+          </p>
+          {verifyResult.checks.map((c) => (
+            <p key={c.name}>{c.ok ? "✓" : "✗"} {c.name}：{c.detail}</p>
+          ))}
+          <p>{verifyResult.note}</p>
+        </div>
+      )}
+    </div>
+  );
+}
 
 /* 授权与版本（v2.1.0）：档位/坐席/域名/维护到期只读展示，管理员粘贴
    授权码录入；坐席上限由授权决定，设置页不再可改。 */
@@ -12979,7 +16556,7 @@ function LicencePanel({ settings, toast, invalidate }: {
       {lic.status === "trial" || lic.status === "trial_expired"
         ? row("试用剩余", lic.status === "trial" ? `${lic.trialDaysLeft} 天（全功能）` : "已结束") : null}
       <p className="text-sm text-[var(--dim)]">
-        专业版功能：技能组转接、语音/视频通话、红包转账与交易资金、自动化触发器、实时访客监控、AI 质检与洞察、客户自定义字段（定义/填写/按字段筛选）。客户列表与详情画像、工作时间/排班、会话批量操作全档位可用。
+        专业版功能：技能组转接、语音/视频通话、红包转账与交易资金、自动化触发器、周期工单自动化、实时访客监控、AI 质检与洞察、客户自定义字段（定义/填写/按字段筛选）。客户列表与详情画像、工作时间/排班、会话批量操作全档位可用。
         {lic.proFeatures ? "当前档位已包含。" : "当前档位未包含，入口已置灰，升级专业版后可用。"}
       </p>
       <Field label="录入授权码">
@@ -13124,16 +16701,25 @@ function AiQuotaPanel({ toast, invalidate }: {
 
 /* 账号与安全（个人）：改手机号/邮箱/登录密码前先验证当前密码（服务端复验）。
    密码只存哈希；改密码后其他设备会话失效。 */
-type SecurityOp = "phone" | "email" | "password" | "twoFactorOff";
+type SecurityOp = "phone" | "email" | "password"
+  | "twoFactorOn" | "twoFactorOff" | "twoFactorRegen";
 const SECURITY_OP_LABEL: Record<SecurityOp, string> = {
-  phone: "修改手机号", email: "修改邮箱", password: "修改登录密码", twoFactorOff: "关闭双重认证",
+  phone: "修改手机号", email: "修改邮箱", password: "修改登录密码",
+  twoFactorOn: "开启双重认证", twoFactorOff: "关闭双重认证",
+  twoFactorRegen: "重新生成恢复码",
 };
 function AccountSecurity({ settings, currentUser, toast, invalidate }: {
   settings: Settings; currentUser: CurrentUser; toast: (t: string) => void; invalidate: () => void;
 }) {
   const [op, setOp] = useState<SecurityOp | null>(null);
   const opRef = useModalFocus(op !== null, () => setOp(null));
-  const [step, setStep] = useState<"verify" | "edit">("verify");
+  const [step, setStep] = useState<"verify" | "edit" | "setup" | "recovery">("verify");
+  /* v4.3.8 双重认证绑定：密钥只在绑定弹窗里显示一次，
+     恢复码只在生成后显示一次，关弹窗即清掉不留状态。 */
+  const [tfSecret, setTfSecret] = useState("");
+  const [tfOtpauth, setTfOtpauth] = useState("");
+  const [tfCode, setTfCode] = useState("");
+  const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
   const [password, setPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -13145,19 +16731,40 @@ function AccountSecurity({ settings, currentUser, toast, invalidate }: {
   const close = () => {
     setOp(null); setPassword(""); setNewPassword(""); setConfirmPassword("");
     setVerifiedPassword(""); setPhoneValue(""); setEmailValue(""); setError("");
+    setTfSecret(""); setTfOtpauth(""); setTfCode(""); setRecoveryCodes([]);
+    setStep("verify");
   };
   const openOp = (next: SecurityOp) => {
     setOp(next); setError(""); setPassword(""); setNewPassword(""); setConfirmPassword("");
     setPhoneValue(settings.accountPhone); setEmailValue(settings.accountEmail);
+    setTfSecret(""); setTfOtpauth(""); setTfCode(""); setRecoveryCodes([]);
     setStep("verify");
   };
   const fail = (e: unknown) => setError(e instanceof Error && e.message ? e.message : "操作失败，请重试");
+  const beginTwoFactor = useMutation({
+    mutationFn: (currentPassword: string) =>
+      api.beginTwoFactorSetup({ currentPassword }),
+    onSuccess: (r) => {
+      setTfSecret(r.secret); setTfOtpauth(r.otpauthUrl);
+      setTfCode(""); setError(""); setStep("setup");
+    },
+    onError: fail,
+  });
+  const confirmTwoFactor = useMutation({
+    mutationFn: () => api.confirmTwoFactorSetup({ code: tfCode.trim() }),
+    onSuccess: (r) => {
+      setRecoveryCodes(r.recoveryCodes); setTfSecret(""); setTfOtpauth("");
+      setTfCode(""); setError(""); setStep("recovery"); invalidate();
+      toast("双重认证已开启，其他设备已下线");
+    },
+    onError: fail,
+  });
   const verify = useMutation({
     mutationFn: () => api.verifyAccountPassword({ password }),
     onSuccess: (r) => {
       if (!r.ok) { setError("密码错误，请重试"); return; }
       setError("");
-      if (op === "twoFactorOff") disableTwoFactor.mutate(password);
+      if (op === "twoFactorOn") beginTwoFactor.mutate(password);
       else { setVerifiedPassword(password); setPassword(""); setStep("edit"); }
     },
     onError: fail,
@@ -13175,25 +16782,44 @@ function AccountSecurity({ settings, currentUser, toast, invalidate }: {
     onError: fail,
   });
   const disableTwoFactor = useMutation({
-    mutationFn: (currentPassword: string) => api.setTwoFactorEnabled({ enabled: false, currentPassword }),
+    mutationFn: () => api.setTwoFactorEnabled({
+      enabled: false, currentPassword: verifiedPassword, code: tfCode.trim(),
+    }),
     onSuccess: (r) => { toast(r.message); setTwoFactorNotice(""); close(); invalidate(); },
     onError: fail,
   });
-  const enableTwoFactor = useMutation({
-    mutationFn: () => api.setTwoFactorEnabled({ enabled: true, currentPassword: "" }),
-    onSuccess: (r) => { setTwoFactorNotice(r.message); toast(r.message); invalidate(); },
-    onError: (e) => setTwoFactorNotice(e instanceof Error && e.message ? e.message : "双重认证暂不可用"),
+  const regenRecovery = useMutation({
+    mutationFn: () => api.regenerateTwoFactorRecoveryCodes({
+      currentPassword: verifiedPassword, code: tfCode.trim(),
+    }),
+    onSuccess: (r) => {
+      setRecoveryCodes(r.recoveryCodes); setTfCode("");
+      setError(""); setStep("recovery"); invalidate();
+      toast("新恢复码已生成，旧恢复码全部作废");
+    },
+    onError: fail,
   });
   const submitEdit = () => {
+    if (op === "twoFactorOff" || op === "twoFactorRegen") {
+      if (!tfCode.trim()) { setError("请输入验证器 6 位码或恢复码"); return; }
+      setError("");
+      if (op === "twoFactorOff") disableTwoFactor.mutate();
+      else regenRecovery.mutate();
+      return;
+    }
     if (op === "phone" && !/^(?:\+86|0086|86)?1[3-9]\d{9}$/.test(foldFullWidth(phoneValue).replace(/[\s\-().]/g, ""))) { setError("请输入正确的 11 位手机号"); return; }
     if (op === "email" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailValue.trim())) { setError("请输入正确的邮箱地址"); return; }
     if (op === "password") {
-      if (newPassword.length < 8) { setError("新密码至少 8 位，请重新输入"); return; }
+      if (newPassword.length < settings.passwordPolicy.minLength) {
+        setError(`新密码须符合密码策略：${passwordPolicyHint(settings.passwordPolicy)}`);
+        return;
+      }
       if (newPassword !== confirmPassword) { setError("两次输入的新密码不一致，请重新输入"); return; }
     }
     setError(""); saveEdit.mutate();
   };
-  const busy = verify.isPending || saveEdit.isPending || disableTwoFactor.isPending;
+  const busy = verify.isPending || saveEdit.isPending || disableTwoFactor.isPending
+    || beginTwoFactor.isPending || confirmTwoFactor.isPending || regenRecovery.isPending;
   const row = (label: string, value: string, actionLabel?: string, action?: () => void) => (
     <div className="flex flex-wrap items-center gap-2 rounded-xl bg-[var(--surface2)] px-3.5 py-3">
       <span className="w-24 shrink-0 text-sm font-medium">{label}</span>
@@ -13211,15 +16837,25 @@ function AccountSecurity({ settings, currentUser, toast, invalidate }: {
       {row("姓名 / 角色", `${currentUser.name} · ${currentUser.role === "admin" ? "管理员" : "普通客服"}`)}
       {row("手机号", settings.accountPhone || "未绑定", settings.accountPhone ? "修改手机号" : "绑定手机号", () => openOp("phone"))}
       {row("邮箱", settings.accountEmail || "未绑定", settings.accountEmail ? "修改邮箱" : "绑定邮箱", () => openOp("email"))}
-      {row("登录密码", "已设置", "修改密码", () => openOp("password"))}
+      {row("登录密码",
+        `已设置${currentUser.passwordChangedAt ? ` · 上次改密 ${fmtTime(currentUser.passwordChangedAt)}` : ""}${settings.passwordPolicy.expiryDays > 0 ? ` · ${settings.passwordPolicy.expiryDays} 天有效` : ""} · 策略：${passwordPolicyHint(settings.passwordPolicy)}`,
+        "修改密码", () => openOp("password"))}
+      {row("登录提醒",
+        "已开启：账号从新网络地址（IP）登录成功时，你与管理员会收到站内通知（同一地址只提醒一次）；收到非本人登录提醒请立即改密码并开启双重认证。提醒是事后告知、不会拦截本次登录")}
       <div className="flex flex-wrap items-center gap-2 rounded-xl bg-[var(--surface2)] px-3.5 py-3">
         <span className="w-24 shrink-0 text-sm font-medium">双重认证</span>
         <span className="min-w-0 flex-1 text-sm text-[var(--dim)]">
-          {settings.twoFactorEnabled ? "已开启" : "已关闭"} · 登录二次验证尚未开通
+          {settings.twoFactorEnabled
+            ? `已开启（身份验证器）· 恢复码剩余 ${settings.twoFactorRecoveryRemaining} 个，登录时需输验证器 6 位码`
+            : "已关闭 · 开启后密码泄露也不能直接登录，登录需再输验证器 6 位码"}
         </span>
+        {settings.twoFactorEnabled && (
+          <button className={ghostCls} onClick={() => openOp("twoFactorRegen")}>
+            重新生成恢复码
+          </button>
+        )}
         <button role="switch" aria-checked={settings.twoFactorEnabled} aria-label="双重认证开关"
-          disabled={enableTwoFactor.isPending}
-          onClick={() => settings.twoFactorEnabled ? openOp("twoFactorOff") : enableTwoFactor.mutate()}
+          onClick={() => settings.twoFactorEnabled ? openOp("twoFactorOff") : openOp("twoFactorOn")}
           className={`relative h-7 w-12 shrink-0 rounded-full transition-colors ${settings.twoFactorEnabled ? "bg-[var(--accent)]" : "bg-gray-300 dark:bg-gray-600"}`}>
           <span aria-hidden className={`absolute top-0.5 h-6 w-6 rounded-full bg-white shadow transition-all ${settings.twoFactorEnabled ? "left-[22px]" : "left-0.5"}`} />
         </button>
@@ -13227,7 +16863,7 @@ function AccountSecurity({ settings, currentUser, toast, invalidate }: {
       {twoFactorNotice && <p role="alert" className="rounded-xl bg-amber-500/10 px-3.5 py-2.5 text-sm text-amber-800 dark:text-amber-200">{twoFactorNotice}</p>}
       {op && (
         <div ref={opRef} tabIndex={-1} className="fixed inset-0 z-[85] flex items-end justify-center bg-black/40 p-4 sm:items-center"
-          role="dialog" aria-modal="true" aria-label={step === "verify" ? "身份验证" : SECURITY_OP_LABEL[op]}>
+          role="dialog" aria-modal="true" aria-label={step === "verify" ? "身份验证" : step === "recovery" ? "保存恢复码" : SECURITY_OP_LABEL[op]}>
           <div className="w-full max-w-md space-y-4 rounded-3xl bg-[var(--surface)] p-6 shadow-2xl">
             {step === "verify" ? (
               <>
@@ -13251,12 +16887,89 @@ function AccountSecurity({ settings, currentUser, toast, invalidate }: {
                   </button>
                 </div>
               </>
+            ) : step === "setup" ? (
+              <>
+                <div>
+                  <h2 className="text-lg font-bold">开启双重认证</h2>
+                  <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+                    在身份验证器 App（如 Microsoft Authenticator、Google Authenticator）里选择「手动输入密钥」，
+                    填入下方密钥（账号名随意），或在手机上点「用验证器 App 打开」；然后输入 App 显示的 6 位验证码确认。
+                    密钥只显示这一次，10 分钟内确认有效。
+                  </p>
+                </div>
+                <div className="rounded-xl bg-[var(--surface2)] px-3.5 py-3">
+                  <p className="text-xs text-[var(--dim)]">手动输入密钥</p>
+                  <p className="mt-1 break-all font-mono text-base font-semibold tracking-wider num">
+                    {tfSecret.replace(/(.{4})/g, "$1 ").trim()}
+                  </p>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    <button className={ghostCls} onClick={() => {
+                      void copyText(tfSecret).then((ok) =>
+                        toast(ok ? "密钥已复制" : "复制失败，请长按手动复制"));
+                    }}>复制密钥</button>
+                    {tfOtpauth && (
+                      <a className={ghostCls} href={tfOtpauth}>用验证器 App 打开</a>
+                    )}
+                  </div>
+                </div>
+                <AuthField label="验证器 6 位码">
+                  <input {...FIELDS.confirmTwoFactorSetup.code} aria-label="验证器验证码"
+                    autoComplete="one-time-code" inputMode="numeric"
+                    className={authInputCls} placeholder="App 显示的 6 位验证码"
+                    value={tfCode} onChange={(e) => setTfCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                    onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing && tfCode) confirmTwoFactor.mutate(); }} />
+                </AuthField>
+                {error && <p role="alert" className="rounded-xl bg-red-500/10 px-3.5 py-2.5 text-sm font-medium text-red-700 dark:text-red-300">{error}</p>}
+                <div className="flex flex-wrap justify-end gap-2">
+                  <button className={ghostCls} disabled={busy} onClick={close}>取消</button>
+                  <button className={btnCls} disabled={!tfCode || busy}
+                    onClick={() => confirmTwoFactor.mutate()}>
+                    {confirmTwoFactor.isPending ? "确认中…" : "确认开启"}
+                  </button>
+                </div>
+              </>
+            ) : step === "recovery" ? (
+              <>
+                <div>
+                  <h2 className="text-lg font-bold">保存恢复码</h2>
+                  <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+                    验证器丢失时，凭任意一个恢复码仍可登录（每个只能用一次）。
+                    恢复码只显示这一次，请抄到纸上或存进密码管理器，不要和密码放在一起。
+                  </p>
+                </div>
+                <ul aria-label="恢复码" className="grid grid-cols-2 gap-2">
+                  {recoveryCodes.map((c) => (
+                    <li key={c} className="rounded-lg bg-[var(--surface2)] px-3 py-2 text-center font-mono text-sm font-semibold num">{c}</li>
+                  ))}
+                </ul>
+                <div className="flex flex-wrap justify-end gap-2">
+                  <button className={ghostCls} onClick={() => {
+                    void copyText(recoveryCodes.join("\n")).then((ok) =>
+                      toast(ok ? "恢复码已复制" : "复制失败，请长按手动复制"));
+                  }}>复制全部恢复码</button>
+                  <button className={btnCls} onClick={close}>我已保存</button>
+                </div>
+              </>
             ) : (
               <>
                 <div>
                   <h2 className="text-lg font-bold">{SECURITY_OP_LABEL[op]}</h2>
-                  <p className="mt-1 text-sm text-[var(--dim)]">身份验证已通过，可以修改。</p>
+                  <p className="mt-1 text-sm text-[var(--dim)]">
+                    {op === "twoFactorOff"
+                      ? "关闭后登录只凭密码，请再输入验证器 6 位码或一个恢复码确认是本人。"
+                      : op === "twoFactorRegen"
+                        ? "重新生成后旧恢复码全部作废，请输入验证器 6 位码确认是本人。"
+                        : "身份验证已通过，可以修改。"}
+                  </p>
                 </div>
+                {(op === "twoFactorOff" || op === "twoFactorRegen") && (
+                  <AuthField label="验证器 6 位码 / 恢复码">
+                    <input aria-label="验证器验证码" autoComplete="one-time-code"
+                      className={authInputCls} placeholder="6 位验证码或恢复码"
+                      value={tfCode} onChange={(e) => setTfCode(e.target.value.slice(0, 30))}
+                      onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) submitEdit(); }} />
+                  </AuthField>
+                )}
                 {op === "phone" && (
                   <AuthField label="新手机号">
                     <input {...FIELDS.changeAccountPhone.phone} aria-label="新手机号" inputMode="tel"
@@ -13273,7 +16986,7 @@ function AccountSecurity({ settings, currentUser, toast, invalidate }: {
                 )}
                 {op === "password" && (
                   <>
-                    <AuthField label="新密码（至少 8 位）">
+                    <AuthField label={`新密码（${passwordPolicyHint(settings.passwordPolicy)}）`}>
                       <input {...FIELDS.changeAccountPassword.newPassword} aria-label="新密码" type="password"
                         autoComplete="new-password" className={authInputCls} value={newPassword}
                         onChange={(e) => setNewPassword(e.target.value)} />
@@ -13290,7 +17003,10 @@ function AccountSecurity({ settings, currentUser, toast, invalidate }: {
                 <div className="flex flex-wrap justify-end gap-2">
                   <button className={ghostCls} disabled={busy} onClick={close}>取消</button>
                   <button className={btnCls} disabled={busy} onClick={submitEdit}>
-                    {saveEdit.isPending ? "保存中…" : op === "phone" ? "保存手机号" : op === "email" ? "保存邮箱" : "保存新密码"}
+                    {busy ? "处理中…"
+                      : op === "phone" ? "保存手机号" : op === "email" ? "保存邮箱"
+                      : op === "twoFactorOff" ? "确认关闭双重认证"
+                      : op === "twoFactorRegen" ? "重新生成恢复码" : "保存新密码"}
                   </button>
                 </div>
               </>
@@ -13323,10 +17039,27 @@ function AccountSecurityPage({ settings, currentUser, toast, invalidate }: {
    添加成员、改角色、重置密码（踢下线）、停用/启用、移除、强制下线，
    全部真实改库立即生效；操作记录真实落库。 */
 type AccountItem = ApiResponse<typeof api, "listAccounts">["items"][number];
-function randomPassword(): string {
-  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
-  const bytes = crypto.getRandomValues(new Uint8Array(12));
-  return [...bytes].map((b) => chars[b % chars.length]).join("");
+/* v4.5.9 随机初始密码按密码策略生成：长度认最少位数，
+   保证含大写/小写/数字，策略要求符号时必含符号，生成
+   即合规不被服务端策略拒绝。 */
+function randomPassword(policy?: Settings["passwordPolicy"]): string {
+  const upper = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+  const lower = "abcdefghijkmnpqrstuvwxyz";
+  const digit = "23456789";
+  const symbol = "!@#$%^&*";
+  const length = Math.max(12, policy?.minLength ?? 12);
+  const pools = [upper, lower, digit,
+    ...(policy?.requireSymbol ? [symbol] : [])];
+  const chars = pools.join("");
+  const pick = (pool: string) =>
+    pool[crypto.getRandomValues(new Uint8Array(1))[0]! % pool.length]!;
+  const out = pools.map(pick);
+  while (out.length < length) out.push(pick(chars));
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = crypto.getRandomValues(new Uint8Array(1))[0]! % (i + 1);
+    [out[i], out[j]] = [out[j]!, out[i]!];
+  }
+  return out.join("");
 }
 const PRESENCE_LABEL: Record<AccountItem["presence"], string> = {
   online: "在线", busy: "忙碌", offline: "离线", none: "无坐席",
@@ -13351,9 +17084,29 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
     queryKey: ["accountEvents", eventSearch.trim()],
     queryFn: () => api.listAccountEvents({ search: eventSearch.trim() }),
   });
+  /* v4.3.3 操作审计日志（仅管理员面板内）：敏感操作成功/失败
+     留痕查询与导出，不含正文/密码/密钥/令牌 */
+  const [auditSearch, setAuditSearch] = useState("");
+  const [auditOutcome, setAuditOutcome] = useState<"all" | "success" | "failure">("all");
+  const auditQ = useQuery({
+    queryKey: ["auditLogs", auditSearch.trim(), auditOutcome],
+    queryFn: () => api.listAuditLogs({ search: auditSearch.trim(), outcome: auditOutcome }),
+  });
+  const exportAudit = useMutation({
+    mutationFn: () => api.exportAuditLogsCsv({ search: auditSearch.trim(), outcome: auditOutcome }),
+    onSuccess: (r) => {
+      downloadTextFile(r.filename, r.csv);
+      toast(r.truncated
+        ? `已导出最近 ${r.count} 条审计日志（符合条件更多，请缩小筛选范围）`
+        : `已导出 ${r.count} 条审计日志`);
+      void auditQ.refetch();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "导出审计日志失败，请重试"),
+  });
   const [modal, setModal] = useState<
     | { kind: "add" } | { kind: "edit"; item: AccountItem }
-    | { kind: "reset"; item: AccountItem } | { kind: "remove"; item: AccountItem } | null
+    | { kind: "reset"; item: AccountItem } | { kind: "remove"; item: AccountItem }
+    | { kind: "resetTwoFactor"; item: AccountItem } | null
   >(null);
   const [form, setForm] = useState({ account: "", name: "", role: "agent" as "admin" | "agent", password: "", phone: "", email: "" });
   const [modalError, setModalError] = useState("");
@@ -13363,12 +17116,12 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
   const defaultAdminPending = accountsQ.data?.defaultAdminPending ?? false;
   const openModal = (next: typeof modal) => {
     setModal(next); setModalError("");
-    if (next?.kind === "add") setForm({ account: "", name: "", role: "agent", password: randomPassword(), phone: "", email: "" });
+    if (next?.kind === "add") setForm({ account: "", name: "", role: "agent", password: randomPassword(settings.passwordPolicy), phone: "", email: "" });
     if (next?.kind === "edit") setForm({
       account: next.item.username, name: next.item.name, role: next.item.role,
       password: "", phone: next.item.phone, email: next.item.email,
     });
-    if (next?.kind === "reset") setForm({ account: "", name: next.item.name, role: next.item.role, password: randomPassword(), phone: "", email: "" });
+    if (next?.kind === "reset") setForm({ account: "", name: next.item.name, role: next.item.role, password: randomPassword(settings.passwordPolicy), phone: "", email: "" });
   };
   const closeModal = () => { setModal(null); setModalError(""); };
   const failModal = (e: unknown) => setModalError(e instanceof Error && e.message ? e.message : "操作失败，请重试");
@@ -13392,6 +17145,11 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
     onSuccess: (_r, item) => done(`已重置 ${item.name} 的密码，该成员已被踢下线，需用新密码重新登录`),
     onError: failModal,
   });
+  const resetTwoFactor = useMutation({
+    mutationFn: (item: AccountItem) => api.resetAccountTwoFactor({ id: item.id }),
+    onSuccess: (_r, item) => done(`已重置 ${item.name} 的双重认证，该成员已被踢下线，重新登录后可自行重新绑定`),
+    onError: failModal,
+  });
   const remove = useMutation({
     mutationFn: (item: AccountItem) => api.deleteAccount({ id: item.id }),
     onSuccess: (_r, item) => done(`成员 ${item.name} 已移除，该账号已无法登录`),
@@ -13407,7 +17165,8 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
     onSuccess: (_r, item) => { toast(`已强制下线 ${item.name}，坐席已腾出`); invalidate(); },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "操作失败，请重试"),
   });
-  const busy = create.isPending || update.isPending || reset.isPending || remove.isPending;
+  const busy = create.isPending || update.isPending || reset.isPending || remove.isPending
+    || resetTwoFactor.isPending;
   const submitModal = () => {
     setModalError("");
     if (!modal) return;
@@ -13416,16 +17175,24 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
         setModalError("登录账号请填手机号或邮箱"); return;
       }
       if (!form.name.trim()) { setModalError("请填写姓名"); return; }
-      if (form.password.length < 6) { setModalError("初始密码至少 6 位"); return; }
+      if (form.password.length < settings.passwordPolicy.minLength) {
+        setModalError(`初始密码须符合密码策略：${passwordPolicyHint(settings.passwordPolicy)}`);
+        return;
+      }
       create.mutate();
     } else if (modal.kind === "edit") {
       if (!form.name.trim()) { setModalError("请填写姓名"); return; }
       update.mutate(modal.item);
     } else if (modal.kind === "reset") {
-      if (form.password.length < 6) { setModalError("新密码至少 6 位"); return; }
+      if (form.password.length < settings.passwordPolicy.minLength) {
+        setModalError(`新密码须符合密码策略：${passwordPolicyHint(settings.passwordPolicy)}`);
+        return;
+      }
       reset.mutate(modal.item);
     } else if (modal.kind === "remove") {
       remove.mutate(modal.item);
+    } else if (modal.kind === "resetTwoFactor") {
+      resetTwoFactor.mutate(modal.item);
     }
   };
   const copyPassword = () => {
@@ -13437,7 +17204,7 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
         <input {...FIELDS.createAccount.password} aria-label={label} className={authInputCls} value={form.password}
           onChange={(e) => setForm({ ...form, password: e.target.value })} />
         <button type="button" className={`${ghostCls} shrink-0`}
-          onClick={() => setForm({ ...form, password: randomPassword() })}>生成随机密码</button>
+          onClick={() => setForm({ ...form, password: randomPassword(settings.passwordPolicy) })}>生成随机密码</button>
         <button type="button" className={`${ghostCls} shrink-0`} onClick={copyPassword}>复制</button>
       </span>
     </AuthField>
@@ -13506,8 +17273,12 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
                           : a.presence === "busy" ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
                           : "bg-gray-500/12 text-gray-500")}
                       {!a.enabled && badge("已停用", "bg-red-500/12 text-red-600")}
-                      {a.mustChangePassword && badge("初始密码未改", "bg-amber-500/15 text-amber-700 dark:text-amber-300")}
+                      {a.passwordExpired
+                        ? badge("密码已过期未改", "bg-amber-500/15 text-amber-700 dark:text-amber-300")
+                        : a.mustChangePassword && badge("初始密码未改", "bg-amber-500/15 text-amber-700 dark:text-amber-300")}
                       {a.locked && badge("已锁定", "bg-red-500/12 text-red-600")}
+                      {a.twoFactorEnabled && badge("双重认证已开启",
+                        "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300")}
                       {isSelf && badge("我", "bg-[var(--surface2)] text-[var(--dim)]")}
                     </p>
                     <p className="mt-0.5 truncate text-[13px] text-[var(--dim)]">
@@ -13515,12 +17286,20 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
                       {a.phone && a.phone !== a.username ? ` · ${a.phone}` : ""}
                       {a.email && a.email !== a.username ? ` · ${a.email}` : ""}
                       {a.lastLoginAt ? ` · 最近登录 ${fmtTime(a.lastLoginAt)}` : " · 尚未登录"}
+                      {a.passwordChangedAt ? ` · 上次改密 ${fmtTime(a.passwordChangedAt)}` : ""}
                     </p>
                   </div>
                 </div>
                 <div className="mt-3 flex flex-wrap gap-2">
                   <button className={ghostCls} onClick={() => openModal({ kind: "edit", item: a })}>编辑 / 角色</button>
                   <button className={ghostCls} onClick={() => openModal({ kind: "reset", item: a })}>重置密码</button>
+                  {a.twoFactorEnabled && (
+                    <button className={ghostCls} disabled={isSelf}
+                      title={isSelf ? "不能重置自己的双重认证" : undefined}
+                      onClick={() => openModal({ kind: "resetTwoFactor", item: a })}>
+                      重置双重认证
+                    </button>
+                  )}
                   {(a.loggedIn || a.presence !== "offline") && (
                     <button className={ghostCls} disabled={isSelf || forceOffline.isPending}
                       title={isSelf ? "不能强制下线自己" : undefined}
@@ -13570,22 +17349,80 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
         )}
       </div>
 
+      <div>
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="min-w-0 flex-1 text-sm font-bold">操作审计日志</h3>
+          <button className={`${ghostCls} shrink-0`} disabled={exportAudit.isPending}
+            onClick={() => exportAudit.mutate()}>
+            {exportAudit.isPending ? "导出中…" : "导出审计 CSV"}
+          </button>
+        </div>
+        <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+          保存设置、删除知识、导出客户/对话/工单、激活或移除授权、调整 AI 额度、保存支付配置、清除演示、手动备份与校验备份、登录与越权失败等敏感操作成功与失败都留痕（含操作人、结果、对象编号与 IP），保留 365 天、仅管理员可见；不记录消息正文、密码、密钥、令牌与导出内容，导出审计本身也留痕。
+        </p>
+        <div className="mt-2 flex flex-wrap gap-2">
+          <input aria-label="搜索审计日志" className={`${inputCls} min-w-0 flex-1`} maxLength={80}
+            placeholder="搜索操作人、动作、对象、详情或 IP（服务端全量匹配）"
+            value={auditSearch} onChange={(e) => setAuditSearch(e.target.value)} />
+          <select aria-label="审计结果筛选" className={`${inputCls} w-auto shrink-0`}
+            value={auditOutcome}
+            onChange={(e) => setAuditOutcome(e.target.value as "all" | "success" | "failure")}>
+            <option value="all">全部结果</option>
+            <option value="success">只看成功</option>
+            <option value="failure">只看失败</option>
+          </select>
+        </div>
+        {auditQ.data?.truncated && (
+          <p className="mt-1 text-xs text-amber-600">符合条件共 {auditQ.data.total} 条审计日志，仅显示最近 {auditQ.data.limit} 条，请搜索缩小范围或导出 CSV。</p>
+        )}
+        {auditQ.isLoading ? (
+          <p className="mt-2 text-sm text-[var(--dim)]">正在加载审计日志…</p>
+        ) : auditQ.isError ? (
+          <p role="alert" className="mt-2 text-sm text-red-600">
+            审计日志加载失败
+            <button className="ml-2 font-semibold underline" onClick={() => void auditQ.refetch()}>重试</button>
+          </p>
+        ) : (auditQ.data?.items.length ?? 0) === 0 ? (
+          <p className="mt-2 text-sm text-[var(--dim)]">{auditSearch.trim() || auditOutcome !== "all" ? "没有符合条件的审计日志，换个关键词或结果试试。" : "暂无审计日志，敏感操作会记在这里。"}</p>
+        ) : (
+          <ul className="mt-2 divide-y divide-[var(--border)] rounded-2xl border border-[var(--border)]">
+            {(auditQ.data?.items ?? []).map((e) => (
+              <li key={e.id} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 px-3.5 py-2.5 text-sm">
+                <span className="font-semibold">{e.actionLabel || e.action}</span>
+                {badge(e.outcome === "success" ? "成功" : "失败",
+                  e.outcome === "success"
+                    ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                    : "bg-red-500/12 text-red-600")}
+                <span className="min-w-0 flex-1 text-[var(--dim)]">
+                  {e.actorName}{e.actorRole === "admin" ? "（管理员）" : e.actorRole === "agent" ? "（普通客服）" : ""}
+                  {e.target ? ` · ${e.target}` : ""}{e.detail ? ` · ${e.detail}` : ""}
+                  {e.ip ? ` · IP ${e.ip}` : ""}
+                </span>
+                <span className="shrink-0 text-xs text-[var(--dim)] num">{fmtTime(e.createdAt)}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
       {modal && (
         <div ref={memberModalRef} tabIndex={-1} className="fixed inset-0 z-[85] flex items-end justify-center bg-black/40 p-4 sm:items-center"
           role="dialog" aria-modal="true"
-          aria-label={modal.kind === "add" ? "添加成员" : modal.kind === "edit" ? "编辑成员" : modal.kind === "reset" ? "重置密码" : "移除成员"}>
+          aria-label={modal.kind === "add" ? "添加成员" : modal.kind === "edit" ? "编辑成员" : modal.kind === "reset" ? "重置密码" : modal.kind === "resetTwoFactor" ? "重置双重认证" : "移除成员"}>
           <div className="max-h-[92dvh] w-full max-w-md space-y-4 overflow-y-auto rounded-3xl bg-[var(--surface)] p-6 shadow-2xl">
             <div>
               <h2 className="text-lg font-bold">
                 {modal.kind === "add" ? "添加成员"
                   : modal.kind === "edit" ? `编辑成员 · ${modal.item.name}`
                   : modal.kind === "reset" ? `重置密码 · ${modal.item.name}`
+                  : modal.kind === "resetTwoFactor" ? `重置双重认证 · ${modal.item.name}`
                   : `移除成员 · ${modal.item.name}`}
               </h2>
               <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
                 {modal.kind === "add" && "填登录账号（手机号或邮箱）、姓名、角色和初始密码。成员首次登录会被要求修改初始密码。"}
                 {modal.kind === "edit" && "可改姓名、角色与绑定的手机号/邮箱。至少保留一个启用的管理员。"}
                 {modal.kind === "reset" && "重置后该成员会被踢下线，需用新密码重新登录，并会被要求再次修改密码。"}
+                {modal.kind === "resetTwoFactor" && "仅在该成员验证器与恢复码全丢时使用：清除其双重认证绑定与恢复码并踢下线，之后只凭密码即可登录，成员可在账号安全里重新绑定。请先确认是本人请求。"}
                 {modal.kind === "remove" && "移除后该账号立刻无法登录，坐席同步移除；其接待中的未结束会话回等待队列、待接手转接解除指定、未完工单负责人清空，技能组成员与触发器指派等一并清理（已结束会话保留原名）。此操作不可恢复，请确认。"}
               </p>
             </div>
@@ -13606,7 +17443,7 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
                     <option value="admin">管理员（账号、知识库、设置、数据、工单全管）</option>
                   </select>
                 </AuthField>
-                {passwordField("初始密码（至少 6 位）")}
+                {passwordField(`初始密码（${passwordPolicyHint(settings.passwordPolicy)}）`)}
               </>
             )}
             {modal.kind === "edit" && (
@@ -13633,7 +17470,7 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
                 </AuthField>
               </>
             )}
-            {modal.kind === "reset" && passwordField("新密码（至少 6 位）")}
+            {modal.kind === "reset" && passwordField(`新密码（${passwordPolicyHint(settings.passwordPolicy)}）`)}
             {modalError && (
               <p role="alert" className="rounded-xl bg-red-500/10 px-3.5 py-2.5 text-sm font-medium text-red-700 dark:text-red-300">{modalError}</p>
             )}
@@ -13647,6 +17484,7 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
                   : modal.kind === "add" ? "添加成员"
                   : modal.kind === "edit" ? "保存"
                   : modal.kind === "reset" ? "重置并踢下线"
+                  : modal.kind === "resetTwoFactor" ? "确认重置双重认证"
                   : "确认移除，不可恢复"}
               </button>
             </div>
@@ -13875,6 +17713,99 @@ function QuickLoginSettings({ form, setForm, settings, header, toast, invalidate
   );
 }
 
+/* 标签管理（v4.2.8，仅管理员）：标签打错字/同义两写法时一次
+   重命名或合并到已有标签，真实会话、宏、触发器、质检抽检
+   规则四处引用同批连带，不再逐个会话手改后又被宏/触发器
+   把旧标签打回来。演示会话不计入；意图: 系统标签只展示。 */
+function TagSettings({ toast, invalidate }: {
+  toast: (t: string) => void; invalidate: () => void;
+}) {
+  const q = useQuery({ queryKey: ["tagUsage"], queryFn: () => api.listTagUsage({}) });
+  const items = q.data?.items ?? [];
+  const [search, setSearch] = useState("");
+  const visible = items.filter((it) => configSearchHit(search, it.tag));
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const [newName, setNewName] = useState("");
+  const summary = (r: { conversations: number; macros: number;
+    triggerRules: number; qaRules: number; skipped: number }) =>
+    `会话 ${r.conversations} 个、宏 ${r.macros} 个、触发器 ${r.triggerRules} 条、抽检规则 ${r.qaRules} 条`
+    + (r.skipped ? `；${r.skipped} 处刚被他人改过已跳过，请刷新后重试` : "");
+  const rename = useMutation({
+    mutationFn: () => api.renameTag({ fromTag: renaming ?? "", toTag: newName.trim() }),
+    onSuccess: (r) => {
+      toast(`标签已改为「${r.toTag}」：${summary(r)}`);
+      setRenaming(null); setNewName(""); invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "标签重命名失败，请重试"),
+  });
+  const del = useMutation({
+    mutationFn: (tag: string) => api.deleteTag({ tag }),
+    onSuccess: (r) => { toast(`标签「${r.fromTag}」已删除：${summary(r)}`); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "标签删除失败，请重试"),
+  });
+  return (
+    <div className="space-y-3">
+      <p className="text-sm text-[var(--dim)]">标签打错字或同义两写法（如「退货中」与「退货处理中」）时，在这里一次重命名或合并到已有标签：真实会话、宏追加标签、触发器标签条件与打标签动作、质检指定标签抽检规则四处引用同批改好，不会改完会话又被宏/触发器把旧标签打回来。演示会话不计入也不修改；「意图:」开头的系统标签由访客意图自动打标生成，只能查看不能改名删除（不需要时到基础设置关闭自动打标）。删除若会掏空宏/触发器/抽检规则，服务端会整批拒绝并点名，先改那些配置再删。</p>
+      {items.length > 0 && (
+        <input type="search" maxLength={80} aria-label="搜索标签" className={inputCls}
+          placeholder="搜索标签（全量匹配）" value={search}
+          onChange={(e) => setSearch(e.target.value)} />
+      )}
+      {q.isLoading ? (
+        <p className="py-4 text-center text-sm text-[var(--dim)]">正在统计标签用量…</p>
+      ) : items.length === 0 ? (
+        <p className="rounded-xl border border-dashed border-[var(--border)] px-4 py-6 text-center text-sm text-[var(--dim)]">
+          还没有任何标签。在会话里打标签、或宏/触发器引用标签后，这里会出现用量与改名/删除入口。
+        </p>
+      ) : visible.length === 0 ? (
+        <p className="rounded-xl border border-dashed border-[var(--border)] px-4 py-6 text-center text-sm text-[var(--dim)]">
+          没有符合搜索的标签，换个关键词试试。
+        </p>
+      ) : (
+        <ul className="space-y-1.5">
+          {visible.map((it) => (
+            <li key={it.tag} className="space-y-2 rounded-lg bg-[var(--surface2)] px-3 py-2 text-sm">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium">{it.tag}</span>
+                {it.system && <Pill tone="gray">系统自动打标</Pill>}
+                <span className="text-xs text-[var(--dim)]">
+                  会话 {it.conversations} · 宏 {it.macros} · 触发器条件 {it.triggerConditions} 处 · 触发器打标 {it.triggerActions} 处 · 抽检规则 {it.qaRules}
+                </span>
+                {!it.system && (
+                  <span className="ml-auto flex gap-2">
+                    <button className={ghostCls} onClick={() => {
+                      setRenaming(renaming === it.tag ? null : it.tag);
+                      setNewName(it.tag);
+                    }}>重命名/合并</button>
+                    <ConfirmDelete label="删除标签" onConfirm={() => del.mutate(it.tag)} />
+                  </span>
+                )}
+              </div>
+              {renaming === it.tag && (
+                <form className="flex flex-wrap items-center gap-2"
+                  onSubmit={(e) => { e.preventDefault();
+                    if (!newName.trim()) { toast("请填写新标签"); return; }
+                    rename.mutate(); }}>
+                  <input aria-label={`标签「${it.tag}」的新名称`} maxLength={30}
+                    className={`${inputCls} min-w-0 flex-1 !py-1.5`}
+                    placeholder="新标签（填已有标签即合并，不带逗号/空格）"
+                    value={newName} onChange={(e) => setNewName(e.target.value)} />
+                  <button type="submit" className={btnCls}
+                    disabled={rename.isPending || !newName.trim() || newName.trim() === it.tag}>
+                    {rename.isPending ? "处理中…" : "确认改名"}
+                  </button>
+                  <button type="button" className={ghostCls}
+                    onClick={() => setRenaming(null)}>取消</button>
+                </form>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 /* 宏管理（仅管理员）：新建/编辑/删除宏，工作台会话操作区一键执行。
    字段为空表示不执行该步（回复 / 追加标签 / 指派给 / 改为状态）。 */
 const MACRO_STATUS_OPTIONS: { value: string; label: string }[] = [
@@ -14091,6 +18022,7 @@ function TriggerSettings({ settings, isAdmin, toast, invalidate }: {
   });
   const resetForm = () => {
     setEditingId(null);
+    setPreview(null);
     setForm({
       name: "", enabled: true, matchMode: "all", events: ["message_received"],
       conditions: [{ type: "keyword", keywords: [] }], actions: [{ type: "auto_reply", body: "", bodiesByLocale: {} }],
@@ -14166,6 +18098,24 @@ function TriggerSettings({ settings, isAdmin, toast, invalidate }: {
     mutationFn: () => api.clearTriggerLogs({ ...(logRuleId === "" ? {} : { ruleId: logRuleId }) }),
     onSuccess: (r) => { toast(`已清空 ${r.deleted} 条执行日志`); invalidate(); },
     onError: errToast("清空日志失败，请重试"),
+  });
+  /* v4.3.0 试运行：未保存草稿先模拟命中再决定保存启用，
+     结果带表单指纹，改过表单后明示已过期需重新试运行。 */
+  const [preview, setPreview] = useState<{
+    fingerprint: string;
+    data: ApiResponse<typeof api, "previewTriggerRule">;
+  } | null>(null);
+  const previewMut = useMutation({
+    mutationFn: async () => {
+      const err = validateForm();
+      if (err) throw new Error(err);
+      const data = await api.previewTriggerRule({
+        ...form, ...(editingId != null ? { excludeId: editingId } : {}),
+      });
+      return { fingerprint: JSON.stringify(form), data };
+    },
+    onSuccess: (r) => setPreview(r),
+    onError: errToast("试运行失败，请重试"),
   });
   const setCond = (i: number, next: TriggerCondition) =>
     setForm({ ...form, conditions: form.conditions.map((c, j) => (j === i ? next : c)) });
@@ -14349,7 +18299,7 @@ function TriggerSettings({ settings, isAdmin, toast, invalidate }: {
       <p className="text-sm text-[var(--dim)]">
         触发器是「触发事件 → 条件判断 → 执行动作」三段式自动化：事件发生时按顺序检查每条启用的规则，
         条件命中就依次执行动作并写执行日志。自动回复会标注为「触发器自动回复」，不与 AI 回复混淆；
-        同一条规则在同一次事件里只触发一次，自动回复本身不再触发规则。演示会话不触发任何规则
+        同一条规则在同一次事件里只触发一次，自动回复本身不再触发规则。保存前可先「试运行」：用未保存草稿对最近 100 个真实会话模拟命中（演示会话不计），只看命中数与样本、不发消息不打标签不建工单，确认无误再保存启用。演示会话不触发任何规则
         （含等待超时），不会给演示客户自动回复、指派或建工单。仅管理员可维护规则，
         普通客服可查看规则与执行日志。
       </p>
@@ -14405,11 +18355,53 @@ function TriggerSettings({ settings, isAdmin, toast, invalidate }: {
             </label>
             <span className="flex gap-2">
               {editingId != null && <button type="button" className={ghostCls} onClick={resetForm}>取消编辑</button>}
+              <button type="button" className={ghostCls} disabled={previewMut.isPending}
+                onClick={() => previewMut.mutate()}>
+                {previewMut.isPending ? "试运行中…" : "试运行（不保存）"}
+              </button>
               <button type="submit" className={btnCls} disabled={save.isPending}>
                 {save.isPending ? "保存中…" : editingId != null ? "保存规则" : "新建规则"}
               </button>
             </span>
           </div>
+          {preview && (
+            <div className="space-y-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 text-sm">
+              <p className="font-medium">
+                试运行结果：最近 {preview.data.scanned} 个真实会话中命中 {preview.data.matched} 个
+                {preview.data.totalConversations > preview.data.scanned
+                  ? `（真实会话共 ${preview.data.totalConversations} 个，仅模拟最近 ${preview.data.sampleLimit} 个）` : ""}
+                。试运行未发送任何消息、未打标签、未建工单、未写执行日志，也未保存规则。
+              </p>
+              {preview.fingerprint !== JSON.stringify(form) && (
+                <p className="text-amber-600">表单已修改，下方是修改前的试运行结果，请重新试运行。</p>
+              )}
+              {preview.data.warnings.map((w) => (
+                <p key={w} className="text-amber-600">⚠ {w}</p>
+              ))}
+              <p className="text-[var(--dim)]">
+                每条件命中：{preview.data.conditionStats.map((c) => `${c.label} ${c.hit} 个`).join("；")}
+              </p>
+              <p className="text-[var(--dim)]">
+                命中后将执行：{preview.data.actionSummaries.join(" → ")}
+              </p>
+              {preview.data.samples.length > 0 ? (
+                <ul className="space-y-1">
+                  {preview.data.samples.map((sm) => (
+                    <li key={sm.conversationId} className="rounded bg-[var(--surface2)] px-2.5 py-1.5">
+                      会话 #{sm.conversationId} · {sm.visitorName} · {sm.channel} · {TRIGGER_STATUSES.find((x) => x.value === sm.status)?.label ?? sm.status}
+                      {sm.lastVisitorMessage ? <span className="text-[var(--dim)]"> · 最后访客消息「{sm.lastVisitorMessage}」</span> : null}
+                      <span className="block text-xs text-[var(--dim)]">命中条件：{sm.matchedConditions.join("；")}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-[var(--dim)]">最近会话中没有命中的样本，保存启用后也可能长期不触发，请核对条件与事件组合。</p>
+              )}
+              {preview.data.matched > preview.data.samples.length && (
+                <p className="text-xs text-[var(--dim)]">命中样本仅显示前 {preview.data.samples.length} 个。</p>
+              )}
+            </div>
+          )}
         </form>
       ) : (
         <p className="text-sm text-[var(--dim)]">触发器规则仅管理员可维护，普通客服可查看规则与执行日志。</p>
@@ -14967,6 +18959,15 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
   const { t: str } = useLocale();
   const [form, setForm] = useState<Settings>(settings);
   const [quickText, setQuickText] = useState(settings.quickButtons.join("，"));
+  /* v4.4.3 客服登录 IP 白名单文本（一行一条 IP/CIDR） */
+  const [ipAllowlistText, setIpAllowlistText] = useState(
+    (settings.staffIpAllowlist ?? []).join("\n"));
+  /* v4.4.8 SLA 到期试算（按已保存口径，零副作用） */
+  const [slaPreviewPriority, setSlaPreviewPriority] =
+    useState<"低" | "普通" | "高" | "紧急">("普通");
+  const [slaPreviewFrom, setSlaPreviewFrom] = useState("");
+  const [slaPreviewResult, setSlaPreviewResult] = useState("");
+  const [slaPreviewBusy, setSlaPreviewBusy] = useState(false);
   /* baseline = 服务端已保存的设置。各分组独立保存：保存某组时只把该组字段
      叠到 baseline 上提交，其他分组的未保存修改留在表单里、不被顺带保存；
      服务端设置刷新时，未改动的分组同步新值，有未保存修改的分组保留本地编辑。 */
@@ -14975,7 +18976,11 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
   baselineRef.current = baseline;
   const quickTextRef = useRef(quickText);
   quickTextRef.current = quickText;
+  const ipAllowlistTextRef = useRef(ipAllowlistText);
+  ipAllowlistTextRef.current = ipAllowlistText;
   const parsedQuick = (text: string) => text.split(/[，,]/).map((s) => s.trim()).filter(Boolean).slice(0, 8);
+  const parsedIpAllowlist = (text: string) =>
+    text.split(/[\n，,;；]/).map((s) => s.trim()).filter(Boolean).slice(0, 50);
   // 分组字段快照（JSON 比较判脏）：工具凭据只看「是否填了新值」，hasAuth 不是用户可编辑项
   const groupSnapshot = (s: Settings, group: SettingsGroupKey, quick: string, isForm = false): string => {
     switch (group) {
@@ -14991,6 +18996,17 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         conversationRetentionDays: s.conversationRetentionDays,
         attachmentRetentionDays: s.attachmentRetentionDays,
         idleAutoCloseMinutes: s.idleAutoCloseMinutes,
+        helpCenterEnabled: s.helpCenterEnabled,
+        visitorAnnouncementText: s.visitorAnnouncementText,
+        visitorAnnouncementStartsAt: s.visitorAnnouncementStartsAt,
+        visitorAnnouncementEndsAt: s.visitorAnnouncementEndsAt,
+        identityVerificationEnabled: s.identityVerificationEnabled,
+        identitySecret: isForm && s.identitySecret ? "•" : "",
+        staffIpAllowlistEnabled: s.staffIpAllowlistEnabled,
+        staffIpAllowlist: isForm
+          ? parsedIpAllowlist(ipAllowlistTextRef.current)
+          : s.staffIpAllowlist,
+        passwordPolicy: s.passwordPolicy,
         accountStatus: s.accountStatus, notifyVisit: s.notifyVisit, notifyMessage: s.notifyMessage,
         soundReminder: s.soundReminder,
         quickButtons: isForm ? parsedQuick(quick) : s.quickButtons,
@@ -15022,7 +19038,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
       });
       case "members": return JSON.stringify(s.memberLevelNames);
       case "workHours": return JSON.stringify(s.workHours);
-      case "sla": return JSON.stringify(s.sla);
+      case "sla": return JSON.stringify({ sla: s.sla, slaBusinessHoursOnly: s.slaBusinessHoursOnly });
       case "tools": return JSON.stringify({ httpTools: s.httpTools.map((t) => ({ ...t, authValue: t.authValue ? "•" : "", hasAuth: undefined })), mcpServers: s.mcpServers.map((t) => ({ ...t, authValue: t.authValue ? "•" : "", hasAuth: undefined })) });
       default: return "";
     }
@@ -15050,6 +19066,18 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         next.conversationRetentionDays = settings.conversationRetentionDays;
         next.attachmentRetentionDays = settings.attachmentRetentionDays;
         next.idleAutoCloseMinutes = settings.idleAutoCloseMinutes;
+        next.helpCenterEnabled = settings.helpCenterEnabled;
+        next.visitorAnnouncementText = settings.visitorAnnouncementText;
+        next.visitorAnnouncementStartsAt = settings.visitorAnnouncementStartsAt;
+        next.visitorAnnouncementEndsAt = settings.visitorAnnouncementEndsAt;
+        next.identityVerificationEnabled = settings.identityVerificationEnabled;
+        next.hasIdentitySecret = settings.hasIdentitySecret;
+        next.identitySecret = "";
+        next.staffIpAllowlistEnabled = settings.staffIpAllowlistEnabled;
+        next.staffIpAllowlist = settings.staffIpAllowlist;
+        next.staffCurrentIp = settings.staffCurrentIp;
+        setIpAllowlistText((settings.staffIpAllowlist ?? []).join("\n"));
+        next.passwordPolicy = settings.passwordPolicy;
         next.accountStatus = settings.accountStatus;
         next.notifyVisit = settings.notifyVisit; next.notifyMessage = settings.notifyMessage;
         next.soundReminder = settings.soundReminder;
@@ -15091,7 +19119,10 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
       }
       if (clean("members")) next.memberLevelNames = settings.memberLevelNames;
       if (clean("workHours")) next.workHours = settings.workHours;
-      if (clean("sla")) next.sla = settings.sla;
+      if (clean("sla")) {
+        next.sla = settings.sla;
+        next.slaBusinessHoursOnly = settings.slaBusinessHoursOnly;
+      }
       if (clean("tools")) { next.httpTools = settings.httpTools; next.mcpServers = settings.mcpServers; }
       return next;
     });
@@ -15134,12 +19165,18 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
     members: groupSnapshot(form, "members", "") !== groupSnapshot(baseline, "members", ""),
     sla: groupSnapshot(form, "sla", "") !== groupSnapshot(baseline, "sla", ""),
     skillGroups: false,
+    tags: false,
     macros: false,
     triggers: false,
     update: false,
     blocklist: false,
     licence: false,
     customerFields: false,
+    migration: false,
+    backup: false,
+    openApi: false,
+    eventNotify: false,
+    inboundEmail: false,
     workHours: groupSnapshot(form, "workHours", "") !== groupSnapshot(baseline, "workHours", ""),
   };
   const dirtyGroups = SETTINGS_GROUPS.filter((g) => dirty[g.key]);
@@ -15196,6 +19233,15 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         payload.conversationRetentionDays = form.conversationRetentionDays;
         payload.attachmentRetentionDays = form.attachmentRetentionDays;
         payload.idleAutoCloseMinutes = form.idleAutoCloseMinutes;
+        payload.helpCenterEnabled = form.helpCenterEnabled;
+        payload.visitorAnnouncementText = form.visitorAnnouncementText;
+        payload.visitorAnnouncementStartsAt = form.visitorAnnouncementStartsAt;
+        payload.visitorAnnouncementEndsAt = form.visitorAnnouncementEndsAt;
+        payload.identityVerificationEnabled = form.identityVerificationEnabled;
+        payload.identitySecret = form.identitySecret;
+        payload.staffIpAllowlistEnabled = form.staffIpAllowlistEnabled;
+        payload.staffIpAllowlist = parsedIpAllowlist(ipAllowlistText);
+        payload.passwordPolicy = form.passwordPolicy;
         payload.quickButtons = parsedQuick(quickText);
         payload.accountStatus = form.accountStatus;
         payload.notifyVisit = form.notifyVisit; payload.notifyMessage = form.notifyMessage;
@@ -15228,7 +19274,10 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         payload.occupancyTimeoutMinutes = form.occupancyTimeoutMinutes;
       } else if (group === "members") payload.memberLevelNames = form.memberLevelNames;
       else if (group === "workHours") payload.workHours = form.workHours;
-      else if (group === "sla") payload.sla = form.sla;
+      else if (group === "sla") {
+        payload.sla = form.sla;
+        payload.slaBusinessHoursOnly = form.slaBusinessHoursOnly;
+      }
       else if (group === "tools") { payload.httpTools = form.httpTools; payload.mcpServers = form.mcpServers; }
       return api.saveSettings({ settings: payload });
     },
@@ -15241,6 +19290,8 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
           hasTranslationWebhookToken: prev.hasTranslationWebhookToken || Boolean(prev.translationWebhookToken),
           translationConfigured: Boolean(prev.translationWebhookUrl.trim()),
           translationWebhookToken: "",
+          hasIdentitySecret: prev.hasIdentitySecret || Boolean(prev.identitySecret),
+          identitySecret: "",
         }));
       }
       if (group === "quickLogin") {
@@ -15387,6 +19438,18 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
     if (group === "sla" && (["低", "普通", "高", "紧急"] as const).some((p) =>
       form.sla[p].firstResponseHours > form.sla[p].resolveHours)) {
       toast("SLA 首次响应时限不能大于解决时限，请调整后再保存"); return;
+    }
+    /* v4.4.8：按工作时间计时须已保存的工作时间排班打底
+       （分组独立保存，本组保存不带工作时间分组的未保存修改） */
+    if (group === "sla" && form.slaBusinessHoursOnly
+      && (!baseline.workHours.enabled
+        || !baseline.workHours.days.some((d) => d.enabled))) {
+      toast("按工作时间计时须先在「工作时间」分组启用排班并保存（至少一个工作日），再回来开启本开关"); return;
+    }
+    if (group === "workHours" && baseline.slaBusinessHoursOnly
+      && (!form.workHours.enabled
+        || !form.workHours.days.some((d) => d.enabled))) {
+      toast("工单 SLA 正按工作时间计时：如要关闭工作时间或删光工作日，请先到「工单 SLA」关闭按工作时间计时并保存"); return;
     }
     if (group === "tools" && form.httpTools.some((t) => !t.name.trim() || (t.enabled && !t.url.startsWith("https://")))) {
       toast("AI 工具名称不能为空，启用的工具需填公网 https 地址"); return;
@@ -15582,6 +19645,162 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
             访客投诉或明确要求人工（含英文/繁体/日文等说法）会先给知识答案（如有）再转人工队列，不会只回政策就停在 AI 接待；普通咨询仍由 AI 按知识库回答。
           </p>
         </Field>
+        <label className="flex items-start gap-2 text-sm">
+          <input type="checkbox" className="mt-0.5" checked={form.helpCenterEnabled} aria-label="访客自助问答"
+            onChange={(e) => setForm({ ...form, helpCenterEnabled: e.target.checked })} />
+          <span>访客自助问答（帮助中心，默认关闭）：开启后访客窗头部出现「常见问题」，未登录访客可按分类/关键词搜索知识库自助看答案，没解决再进聊天，能分流简单问题。注意：开启即公开全部启用、未过期且可见范围为「公开」的知识条目问题与答案（停用/过期/演示条目不公开）；底价、审批门槛等内部口径请在知识库把条目设为「仅内部」，访客 AI 与自助问答都不会检索。</span>
+        </label>
+        <div className="space-y-2 rounded-xl bg-[var(--surface2)] px-3 py-2.5">
+          <p className="text-sm font-medium">访客公告横幅（停业 / 维护 / 活动口径，定时上下线）</p>
+          <Field label="公告文案（最多 200 字，清空即下线）">
+            <textarea aria-label="访客公告文案" className={`${inputCls} resize-none`} rows={2}
+              maxLength={200} value={form.visitorAnnouncementText}
+              placeholder="如：春节初一至初三暂停人工接待，留言照常受理，初四起按留言顺序回复"
+              onChange={(e) => setForm({ ...form, visitorAnnouncementText: e.target.value })} />
+          </Field>
+          <div className="flex flex-wrap gap-3">
+            <div className="w-56">
+              <Field label="开始展示（留空立即生效）">
+                <input aria-label="访客公告开始时间" type="datetime-local" className={inputCls}
+                  value={isoToLocalInput(form.visitorAnnouncementStartsAt)}
+                  onChange={(e) => setForm({ ...form,
+                    visitorAnnouncementStartsAt: localInputToIso(e.target.value) })} />
+              </Field>
+            </div>
+            <div className="w-56">
+              <Field label="自动下线（留空一直展示）">
+                <input aria-label="访客公告结束时间" type="datetime-local" className={inputCls}
+                  value={isoToLocalInput(form.visitorAnnouncementEndsAt)}
+                  onChange={(e) => setForm({ ...form,
+                    visitorAnnouncementEndsAt: localInputToIso(e.target.value) })} />
+              </Field>
+            </div>
+          </div>
+          <p role="status" className="text-xs leading-relaxed text-[var(--dim)]">
+            {announcementStatusText(form)}
+            公告只在访客窗顶部横幅展示（访客可关闭本次横幅），不进会话消息、不影响 AI/客服回复与留言转工单；未到开始时间访客看不到文案，活动口径不提前泄露。起止按你当前浏览器时区填写、最长 366 天。
+          </p>
+        </div>
+        <div className="space-y-2 rounded-xl bg-[var(--surface2)] px-3 py-2.5">
+          <label className="flex items-start gap-2 text-sm">
+            <input type="checkbox" className="mt-0.5" checked={form.identityVerificationEnabled}
+              aria-label="访客会员身份签名验证"
+              onChange={(e) => setForm({ ...form, identityVerificationEnabled: e.target.checked })} />
+            <span>访客会员身份签名验证（默认关闭）：开启后，带会员标识建会话必须出示商家服务端签名，访客不能再手填他人会员标识/姓名冒充 VIP 继承会员等级；未验证会话不挂会员徽标、不继承等级，客服资料区明示「身份未验证」。不带会员标识的匿名咨询不受影响。开启前请先让商家服务端按下方约定为登录用户签名，否则带会员身份的访客会被拒绝建会话（可改匿名咨询）。</span>
+          </label>
+          <Field label={`身份签名密钥（至少 16 位随机串）${form.hasIdentitySecret ? "，已保存，留空不改；填新值即轮换" : ""}`}>
+            <input aria-label="身份签名密钥" type="password" className={inputCls}
+              value={form.identitySecret} autoComplete="off"
+              placeholder={form.hasIdentitySecret ? "已保存（留空不改）" : "至少 16 位随机字符串"}
+              onChange={(e) => setForm({ ...form, identitySecret: e.target.value })} />
+          </Field>
+          <p className="text-xs leading-relaxed text-[var(--dim)]">
+            签名约定（商家服务端执行，密钥绝不写进网页）：对
+            「juzhong-identity-v1 + 换行 + 会员标识 + 换行 + 访客姓名 + 换行 + 联系方式 + 换行 + unix 秒」
+            做 HMAC-SHA256 取 hex 小写，经嵌入 data-identity-timestamp / data-identity-signature
+            或 jz.identify({"{"}id, profile:{"{"}name, contact{"}"}, signature, timestamp{"}"}) 传入；
+            时间戳 5 分钟内有效。密钥加密存本系统服务端、不下发浏览器；轮换后旧签名立即失效。
+          </p>
+        </div>
+        {currentUser.role === "admin" && (
+          <div className="space-y-2 rounded-xl bg-[var(--surface2)] px-3 py-2.5">
+            <label className="flex items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-0.5" checked={form.staffIpAllowlistEnabled}
+                aria-label="客服登录 IP 白名单"
+                onChange={(e) => setForm({ ...form, staffIpAllowlistEnabled: e.target.checked })} />
+              <span>客服登录 IP 白名单（默认关闭）：开启后，管理员与客服只能从名单内的 IP 登录和使用工作台（密码/验证码/快捷登录与已登录会话都认，换到名单外网络立即失效），访客咨询不受影响。适合办公室固定出口 IP 的团队把登录面收窄到公司网络；客服在家办公或出口 IP 经常变的团队不要开启。</span>
+            </label>
+            <Field label="允许登录的 IP / 网段（一行一条，最多 50 条）">
+              <textarea aria-label="客服登录 IP 白名单名单" className={`${inputCls} resize-none`} rows={3}
+                value={ipAllowlistText}
+                placeholder={"203.0.113.8\n203.0.113.0/24"}
+                onChange={(e) => setIpAllowlistText(e.target.value)} />
+            </Field>
+            <p className="text-xs leading-relaxed text-[var(--dim)]">
+              你当前网络的 IP：<span className="font-medium text-[var(--text)]">{form.staffCurrentIp || "未识别"}</span>
+              。开启或改名单时名单必须包含当前 IP，否则保存会被拒绝（防把自己锁在门外）。
+              支持单个 IP 与 CIDR 网段（IPv4/IPv6），全放行网段 0.0.0.0/0 不接受。
+              经 Nginx 反向代理部署时须按 nginx.conf 传 X-Real-IP，否则识别到的是代理 IP。
+              万一办公室出口 IP 变更把全员锁在门外：到服务器 .env 设 STAFF_IP_ALLOWLIST_DISABLED=true 重启可临时停用，改好名单后务必移除该项恢复拦截。
+              不开启白名单时也有兜底：账号从新网络地址登录成功会站内通知本人与全部启用管理员（同一地址只提醒一次），密码泄露异地登录不再静默成功；提醒是事后告知，真正拦截仍靠双重认证或本白名单。
+            </p>
+          </div>
+        )}
+        {currentUser.role === "admin" && (
+          <div className="space-y-2 rounded-xl bg-[var(--surface2)] px-3 py-2.5">
+            <p className="text-sm font-medium">账号密码策略（成员建号 / 改密 / 重置统一校验）</p>
+            <p className="text-xs leading-relaxed text-[var(--dim)]">
+              当前要求：{passwordPolicyHint(form.passwordPolicy)}
+              {form.passwordPolicy.expiryDays > 0
+                ? `；密码 ${form.passwordPolicy.expiryDays} 天有效，超期成员登录后须先改密才能进工作台`
+                : "；密码永不过期"}
+              。常见弱口令（如 12345678、password）始终拦截。
+              策略只影响保存后的新建号、改密与重置，已有密码不会被立即作废（有效期除外）；
+              历史防复用只存旧密码哈希、永不回读。适合有安全合规要求的团队开启复杂度、定期更换与不得复用旧密码。
+            </p>
+            <div className="flex flex-wrap items-end gap-3">
+              <div className="w-36">
+                <Field label="最少位数（8–32）">
+                  <input aria-label="密码最少位数" type="number" min={8} max={32} className={inputCls}
+                    value={form.passwordPolicy.minLength}
+                    onChange={(e) => setForm({ ...form, passwordPolicy: {
+                      ...form.passwordPolicy,
+                      minLength: Math.max(8, Math.min(32,
+                        Math.floor(Number(e.target.value) || 8))),
+                    } })} />
+                </Field>
+              </div>
+              <div className="w-44">
+                <Field label="有效期天数（0=永不过期）">
+                  <input aria-label="密码有效期天数" type="number" min={0} max={3650} className={inputCls}
+                    value={form.passwordPolicy.expiryDays}
+                    onChange={(e) => setForm({ ...form, passwordPolicy: {
+                      ...form.passwordPolicy,
+                      expiryDays: Math.max(0, Math.min(3650,
+                        Math.floor(Number(e.target.value) || 0))),
+                    } })} />
+                </Field>
+              </div>
+              <div className="w-44">
+                <Field label="不得复用最近几次（0=不查）">
+                  <input aria-label="密码历史防复用次数" type="number" min={0} max={10} className={inputCls}
+                    value={form.passwordPolicy.historyCount}
+                    onChange={(e) => setForm({ ...form, passwordPolicy: {
+                      ...form.passwordPolicy,
+                      historyCount: Math.max(0, Math.min(10,
+                        Math.floor(Number(e.target.value) || 0))),
+                    } })} />
+                </Field>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-4">
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={form.passwordPolicy.requireLetterAndDigit}
+                  aria-label="密码须含字母和数字"
+                  onChange={(e) => setForm({ ...form, passwordPolicy: {
+                    ...form.passwordPolicy,
+                    requireLetterAndDigit: e.target.checked } })} />
+                须同时含字母和数字
+              </label>
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={form.passwordPolicy.requireMixedCase}
+                  aria-label="密码须含大小写字母"
+                  onChange={(e) => setForm({ ...form, passwordPolicy: {
+                    ...form.passwordPolicy,
+                    requireMixedCase: e.target.checked } })} />
+                须同时含大写和小写字母
+              </label>
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={form.passwordPolicy.requireSymbol}
+                  aria-label="密码须含符号"
+                  onChange={(e) => setForm({ ...form, passwordPolicy: {
+                    ...form.passwordPolicy,
+                    requireSymbol: e.target.checked } })} />
+                须含至少一个符号
+              </label>
+            </div>
+          </div>
+        )}
         <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" checked={form.intentAutoTag} aria-label="访客意图自动打标"
             onChange={(e) => setForm({ ...form, intentAutoTag: e.target.checked })} />
@@ -16028,7 +20247,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
 
       <section id="settings-sla" aria-label="工单 SLA 配置" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
         {groupHeader("sla", "工单 SLA")}
-        <p className="text-sm text-[var(--dim)]">按优先级设置首次响应与解决时限（小时）。新建工单时按此计算到期时间，工单列表以正常 / 临期 / 逾期胶囊提示；改完点「保存本组」后对新工单生效，已有工单的到期时间不变。</p>
+        <p className="text-sm text-[var(--dim)]">按优先级设置首次响应与解决时限（小时）。新建工单时按此计算到期时间，工单列表以正常 / 临期 / 逾期胶囊提示；首次响应与解决到期临近或逾期时，系统还会主动发站内通知提醒负责人（未认领或负责人已停用时提醒管理员），同一到期点临期、逾期各提醒一次不刷屏。改完点「保存本组」后对新工单生效，已有工单的到期时间不变。</p>
         <div className="space-y-2">
           {(["低", "普通", "高", "紧急"] as const).map((p) => (
             <div key={p} className="grid grid-cols-[64px_1fr_1fr] items-end gap-3 max-sm:grid-cols-[52px_1fr_1fr]">
@@ -16046,6 +20265,66 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
             </div>
           ))}
         </div>
+        <label className="flex items-start gap-2 text-sm">
+          <input type="checkbox" className="mt-0.5" aria-label="工单 SLA 只累计工作时间"
+            checked={form.slaBusinessHoursOnly}
+            onChange={(e) => setForm({ ...form, slaBusinessHoursOnly: e.target.checked })} />
+          <span>
+            只累计工作时间（非工作时段 SLA 时钟暂停）
+            <span className="block text-xs text-[var(--dim)]">
+              开启后新建工单的首响/解决到期只按「工作时间」排班累计（周末、节假日停业顺延，调休上班与跨夜班次计入）；关闭则按自然小时算。须先启用并保存工作时间排班；改完对新工单生效，已有工单到期不变（改优先级重算时按新口径）。
+              {baseline.workHours.enabled
+                ? `当前排班时区 ${baseline.workHours.timezone}。`
+                : "当前工作时间未启用，开启前请先到「工作时间」分组启用并保存。"}
+            </span>
+          </span>
+        </label>
+        <div className="flex flex-wrap items-end gap-2">
+          <Field label="试算优先级">
+            <select aria-label="SLA 试算优先级" className={inputCls}
+              value={slaPreviewPriority}
+              onChange={(e) => setSlaPreviewPriority(e.target.value as typeof slaPreviewPriority)}>
+              {(["低", "普通", "高", "紧急"] as const).map((p) => (
+                <option key={p} value={p}>{p}优先级</option>))}
+            </select>
+          </Field>
+          <Field label="假设建单时间（留空=现在）">
+            <input aria-label="SLA 试算建单时间" type="datetime-local" className={inputCls}
+              value={slaPreviewFrom}
+              onChange={(e) => setSlaPreviewFrom(e.target.value)} />
+          </Field>
+          <button type="button" className={ghostCls} disabled={slaPreviewBusy}
+            onClick={async () => {
+              setSlaPreviewBusy(true);
+              try {
+                const r = await api.previewSlaDue({
+                  priority: slaPreviewPriority,
+                  from: slaPreviewFrom
+                    ? new Date(slaPreviewFrom).toISOString() : "",
+                });
+                setSlaPreviewResult(
+                  `按已保存口径（${r.businessHoursOnly ? `只累计工作时间，时区 ${r.timezone}` : "自然小时"}）：`
+                  + `${r.priority}优先级工单 ${fmtTime(r.from)} 建单，`
+                  + `首次响应到期 ${fmtTime(r.slaFirstResponseDueAt)}，`
+                  + `解决到期 ${fmtTime(r.slaResolveDueAt)}。`
+                  + (dirty.sla ? "注意：本组有未保存修改，试算认已保存设置，保存后再试算核对新口径。" : ""));
+              } catch (e) {
+                setSlaPreviewResult(e instanceof Error && e.message
+                  ? e.message : "试算失败，请重试");
+              } finally { setSlaPreviewBusy(false); }
+            }}>
+            {slaPreviewBusy ? "试算中…" : "试算到期时间"}
+          </button>
+        </div>
+        {slaPreviewResult && (
+          <p role="status" className="text-sm text-[var(--dim)]">{slaPreviewResult}</p>)}
+      </section>
+
+      <section id="settings-tags" aria-label="标签管理" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
+        {groupHeader("tags", "标签管理", false)}
+        {currentUser.role === "admin"
+          ? <TagSettings toast={toast} invalidate={invalidate} />
+          : <p className="text-sm text-[var(--dim)]">标签管理仅管理员可用，普通客服可在会话里打标签。</p>}
       </section>
 
       <section id="settings-macros" aria-label="宏管理" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
@@ -16210,6 +20489,32 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         {groupHeader("blocklist", "访客黑名单", false)}
         <p className="text-sm text-[var(--dim)]">被拦截的访客不能再发起对话或继续发消息，访客侧只看到统一提示。在工作台客户档案里拉黑；解除拦截仅管理员，同一次拉黑的会员标识与联系方式两条记录解除时连带整组解除。</p>
         <BlocklistSettings currentUser={currentUser} toast={toast} invalidate={invalidate} />
+      </section>
+
+      <section id="settings-migration" aria-label="配置迁移" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
+        {groupHeader("migration", "配置迁移", false)}
+        <SettingsMigrationPanel toast={toast} invalidate={invalidate} anyDirty={anyDirty} />
+      </section>
+
+      <section id="settings-backup" aria-label="数据备份" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
+        {groupHeader("backup", "数据备份", false)}
+        <BackupPanel toast={toast} />
+      </section>
+
+      <section id="settings-openApi" aria-label="开放 API" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
+        {groupHeader("openApi", "开放 API", false)}
+        <ApiKeysPanel currentUser={currentUser} toast={toast} />
+      </section>
+
+      <section id="settings-eventNotify" aria-label="事件通知" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
+        {groupHeader("eventNotify", "事件通知", false)}
+        <EventWebhooksPanel currentUser={currentUser} toast={toast} />
+      </section>
+
+
+      <section id="settings-inboundEmail" aria-label="邮件转工单" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">
+        {groupHeader("inboundEmail", "邮件转工单", false)}
+        <InboundEmailPanel currentUser={currentUser} toast={toast} settings={settings} />
       </section>
 
       <section id="settings-licence" aria-label="授权与版本" className="scroll-mt-16 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:scroll-mt-5">

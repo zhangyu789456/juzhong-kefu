@@ -40,11 +40,20 @@ const LONG_ACTIONS = new Set([
   "exportKnowledgeCsv", "importKnowledgeCsv", // v3.2.8 整库导出/导回批量落库
   "exportTicketsCsv", "importTicketsCsv", // v3.3.6 工单整份导出/导回
   "exportCustomersCsv", "importCustomersCsv", // v3.3.7 客户名单导出/档案导回
-  "executeMacro", "batchUpdateConversations", "testHttpTool",
+  "executeMacro", "batchUpdateConversations", "batchUpdateTickets", // v4.2.5 工单批量处理
+  "exportConversationTranscript", // v4.2.6 单会话完整记录导出（上限 5000 条）
+  "exportSettingsBundle", "importSettingsBundle", // v4.3.1 设置迁移包导出/导入
+  "mergeConversations", // v4.3.2 重复会话合并批量迁移
+  "exportAuditLogsCsv", // v4.3.3 审计日志导出上限 5000 条
+  "exportAgentPerformanceCsv", // v4.3.4 客服绩效明细导出
+  "listTagUsage", "renameTag", "deleteTag", // v4.2.8 标签治理全量扫描/批量连带
+  "testHttpTool",
   "checkUpdate", "applyUpdate", "runQaSampling",
   "exportLedgerCsv", "exportQualityReportCsv", "reconcileFunds",
   "executeAfterSalePayout", "executeTransferPayout",
-  "sendVerificationCode", "sendImageMessage", "sendFileMessage", "loadDemo",
+  "sendVerificationCode", "sendImageMessage", "sendFileMessage",
+  "sendVoiceMessage", "loadDemo",
+  "uploadTicketAttachment", // v4.5.1 工单附件大文件上传
   "extractImageText", "testPushCallback", // v2.8.9 外部 Webhook 调用
 ]);
 

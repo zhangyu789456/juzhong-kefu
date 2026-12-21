@@ -1,0 +1,11 @@
+-- v4.3.5 工单 SLA 临期/逾期主动提醒：此前 SLA 只有工单列表
+-- 正常/临期/逾期胶囊，负责人与管理员不打开工单页就收不到
+-- 任何通知——实测本地 v4.3.4 紧急工单临期、回拨到期逾期后
+-- 负责人与管理员站内通知均为 0，工单静默逾期。本迁移给
+-- tickets 加 sla_reminded_keys（已发提醒标记，逗号分隔的
+-- 截止类型:阶段:到期毫秒）：同一到期点临期、逾期各提醒
+-- 一次，改优先级重算到期后按新到期点重新提醒；条件更新
+-- 先认领标记再发通知，并发懒扫描不重复刷屏。存量默认空，
+-- 行为不变。ALTER TABLE ADD COLUMN 在 SQLite 无
+-- IF NOT EXISTS，靠 __migrations 记录保证只执行一次。
+ALTER TABLE tickets ADD COLUMN sla_reminded_keys TEXT NOT NULL DEFAULT '';

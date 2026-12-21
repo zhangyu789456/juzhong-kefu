@@ -1,0 +1,13 @@
+-- v4.5.3 语音消息（访客与客服录一段语音直接发，不再
+-- 只能打字/发图/发文件）：此前消息只有文本/图片/表情/
+-- 卡片/文件，本地 v4.5.2 实测 sendVoiceMessage 回 400
+-- 未知接口、录音 webm 走文件入口被白名单拒绝，移动端
+-- 访客描述故障、老年客户打字慢时只能转外部渠道。
+-- 本迁移给 messages 加 voice_duration_sec：kind=voice
+-- 时记录制端上报的时长秒数（1-120，服务端只做范围
+-- 校验不解码音频），音频文件复用 file_name/file_size/
+-- file_url 三列落 blobs/chat-voice/<会话>/<随机名>，
+-- body 存「[语音] N秒」供列表预览/搜索/导出兜底；
+-- 存量消息默认 0，非语音消息恒为 0。撤回/附件保留
+-- 清理/清演示/客户擦除连带清时长与音频文件。
+ALTER TABLE messages ADD COLUMN voice_duration_sec INTEGER NOT NULL DEFAULT 0;

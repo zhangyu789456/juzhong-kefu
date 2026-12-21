@@ -692,6 +692,14 @@ X-API-Key: <你的密钥>
   loginSendCode: "获取验证码",
   loginResendCode: (n: number) => `${n} 秒后重发`,
   loginCodeSubmit: "验证码登录",
+  /* v4.3.8 双重认证二步登录（同登录卡片内完成） */
+  twoFactorTitle: "双重认证",
+  twoFactorHint: "该账号已开启双重认证，请输入身份验证器 App 里的 6 位验证码；验证器不在身边时可输入一个恢复码（每个只能用一次）。",
+  twoFactorCode: "验证器验证码 / 恢复码",
+  twoFactorCodePh: "6 位验证码或恢复码",
+  twoFactorSubmit: "验证并登录",
+  twoFactorBack: "返回重新登录",
+  authErrTwoFactorCode: "请输入验证器验证码或恢复码",
   quickLogin: "快捷登录",
   quickLoginWechat: "微信快捷登录",
   quickLoginQq: "QQ 快捷登录",
@@ -729,7 +737,10 @@ X-API-Key: <你的密钥>
   accountSecurity: "账号与安全",
   forceChangeTitle: "请先修改初始密码",
   forceChangeBody: "你正在使用初始密码（默认管理员或管理员设置的初始密码）。为保障账号安全，修改密码后才能进入工作台。",
+  forceChangeExpiredTitle: "密码已过期，请先修改",
+  forceChangeExpiredBody: "你的密码已超过管理员设置的有效期。为保障账号安全，修改密码后才能进入工作台，新密码不得与最近用过的密码相同（按管理员策略）。",
   forceChangeCurrent: "当前密码（初始密码）",
+  forceChangeCurrentExpired: "当前密码",
   forceChangeSubmit: "修改密码并进入工作台",
   loginBrandLine1: "多渠道咨询，一个工作台接待",
   loginBrandLine2: "AI 知识库先答，答不了转人工",
@@ -1433,6 +1444,13 @@ X-API-Key: <your key>
   loginSendCode: "Send code",
   loginResendCode: (n: number) => `Resend in ${n}s`,
   loginCodeSubmit: "Sign in with code",
+  twoFactorTitle: "Two-factor authentication",
+  twoFactorHint: "This account has two-factor authentication on. Enter the 6-digit code from your authenticator app, or one recovery code (each works once).",
+  twoFactorCode: "Authenticator / recovery code",
+  twoFactorCodePh: "6-digit or recovery code",
+  twoFactorSubmit: "Verify and sign in",
+  twoFactorBack: "Back to sign in",
+  authErrTwoFactorCode: "Enter the authenticator or recovery code",
   quickLogin: "Quick sign-in",
   quickLoginWechat: "Sign in with WeChat",
   quickLoginQq: "Sign in with QQ",
@@ -1470,7 +1488,10 @@ X-API-Key: <your key>
   accountSecurity: "Account & security",
   forceChangeTitle: "Change your initial password first",
   forceChangeBody: "You are using an initial password (the default admin password or one set by an admin). Change it before entering the workspace.",
+  forceChangeExpiredTitle: "Your password has expired",
+  forceChangeExpiredBody: "Your password is older than the validity period set by your admin. Change it before entering the workspace; the new password must not repeat recent passwords (per admin policy).",
   forceChangeCurrent: "Current password (initial password)",
+  forceChangeCurrentExpired: "Current password",
   forceChangeSubmit: "Change password and continue",
   loginBrandLine1: "Every channel, one workspace",
   loginBrandLine2: "AI answers first, humans take over when needed",
@@ -1598,12 +1619,31 @@ export type VisitorStrings = {
   aiFeedbackTransferred: string; aiFeedbackRecorded: string; aiFeedbackFail: string;
   /* 文件消息（v4.1.8）：文件卡下载入口与不可下载提示 */
   fileDownload: string; fileUnavailable: string;
+  /* 语音消息（v4.5.3）：语音气泡时长标签与不可播放提示 */
+  voiceLabel: (sec: number) => string; voiceUnavailable: string;
   /* 已读回执（v4.1.9）：接待客服已读到访客消息 */
   readReceipt: string;
   /* 关联工单进度（v4.2.2）：访客窗常驻进度条，只报工单号与状态 */
   ticketProgress: (id: number, status: string) => string;
   ticketStatusPending: string; ticketStatusProcessing: string;
   ticketStatusResolved: string; ticketStatusClosed: string;
+  /* 聊天记录导出（v4.2.6）：访客下载自己的完整记录 txt */
+  downloadTranscript: string; downloadTranscriptFail: string;
+  /* 访客自助问答（v4.3.9）：常见问题搜索/分类/没解决问客服 */
+  helpCenter: string; helpSearchPh: string; helpSearch: string;
+  helpAll: string; helpEmpty: string; helpNoResult: string;
+  helpAsk: string; helpBack: string; helpMore: (n: number) => string;
+  /* 访客公告横幅（v4.4.6）：公告标签与关闭按钮 */
+  announcementLabel: string; announcementClose: string;
+  /* 消息编辑（v4.5.5）：5 分钟内改自己的文本消息、已编辑标记 */
+  editMessage: string; editedMark: string; editSave: string;
+  editCancel: string; editDone: string; editFail: string;
+  /* 预约回访（v4.5.6）：留联系方式+期望时刻，客服认领回访 */
+  callback: string; callbackHint: string; callbackTime: string;
+  callbackTopicPh: string; callbackSubmit: string;
+  callbackPending: (time: string) => string;
+  callbackClaimed: (name: string, time: string) => string;
+  callbackCancelBtn: string; callbackDone: string; callbackFail: string;
 };
 
 const VISITOR_ZH: VisitorStrings = {
@@ -1638,7 +1678,8 @@ const VISITOR_ZH: VisitorStrings = {
   aiHelpful: "有帮助", aiUnhelpful: "没解决", aiFeedbackThanks: "感谢反馈，已记录",
   aiFeedbackTransferred: "已为您转人工客服，请稍候", aiFeedbackRecorded: "已记录反馈，客服会跟进处理",
   aiFeedbackFail: "反馈提交失败，请重试",
-  fileDownload: "下载文件", fileUnavailable: "文件已不可下载", readReceipt: "已读", ticketProgress: (id, status) => `工单 #${id} · ${status}，进展会在这里同步`, ticketStatusPending: "待处理", ticketStatusProcessing: "处理中", ticketStatusResolved: "已解决", ticketStatusClosed: "已关闭",
+  downloadTranscript: "下载聊天记录", downloadTranscriptFail: "聊天记录下载失败，请重试", fileDownload: "下载文件", fileUnavailable: "文件已不可下载", voiceLabel: (sec) => `语音消息 ${sec} 秒`, voiceUnavailable: "语音已不可播放", readReceipt: "已读", ticketProgress: (id, status) => `工单 #${id} · ${status}，进展会在这里同步`, ticketStatusPending: "待处理", ticketStatusProcessing: "处理中", ticketStatusResolved: "已解决", ticketStatusClosed: "已关闭",
+  helpCenter: "常见问题", helpSearchPh: "搜问题，如：退款多久到账", helpSearch: "搜索", helpAll: "全部", helpEmpty: "暂无常见问题，直接问客服吧", helpNoResult: "没找到相关问题，换个说法或直接问客服", helpAsk: "没解决，问客服", helpBack: "返回聊天", helpMore: (n) => `共 ${n} 条，只显示前 50 条，请用关键词或分类缩小范围`, announcementLabel: "公告", announcementClose: "关闭公告", editMessage: "编辑", editedMark: "已编辑", editSave: "保存", editCancel: "取消", editDone: "消息已编辑", editFail: "编辑失败，请重试", callback: "预约回访", callbackHint: "排队久或不在工作时间？留联系方式和期望时刻，客服会按时回访，不用干等。", callbackTime: "期望回访时刻", callbackTopicPh: "想咨询什么（选填）", callbackSubmit: "提交预约", callbackPending: (time) => `已预约回访：${time} 前后，等待客服认领`, callbackClaimed: (name, time) => `客服 ${name} 已认领，将在 ${time} 前后回访`, callbackCancelBtn: "取消预约", callbackDone: "预约已提交，客服会按时回访", callbackFail: "预约失败，请重试",
 };
 const VISITOR_EN: VisitorStrings = {
   language: EN.language, chatWindowAria: EN.chatWindowAria, closeChat: EN.closeChat,
@@ -1672,7 +1713,8 @@ const VISITOR_EN: VisitorStrings = {
   aiHelpful: "Helpful", aiUnhelpful: "Not solved", aiFeedbackThanks: "Thanks, feedback recorded",
   aiFeedbackTransferred: "Connecting you to a human agent, please wait", aiFeedbackRecorded: "Feedback recorded; our team will follow up",
   aiFeedbackFail: "Could not submit feedback, please retry",
-  fileDownload: "Download file", fileUnavailable: "File no longer available", readReceipt: "Read", ticketProgress: (id, status) => `Ticket #${id} · ${status}; updates will appear here`, ticketStatusPending: "Pending", ticketStatusProcessing: "In progress", ticketStatusResolved: "Resolved", ticketStatusClosed: "Closed",
+  downloadTranscript: "Download transcript", downloadTranscriptFail: "Transcript download failed, please retry", fileDownload: "Download file", fileUnavailable: "File no longer available", voiceLabel: (sec) => `Voice message, ${sec}s`, voiceUnavailable: "Voice message unavailable", readReceipt: "Read", ticketProgress: (id, status) => `Ticket #${id} · ${status}; updates will appear here`, ticketStatusPending: "Pending", ticketStatusProcessing: "In progress", ticketStatusResolved: "Resolved", ticketStatusClosed: "Closed",
+  helpCenter: "FAQ", helpSearchPh: "Search, e.g. refund timing", helpSearch: "Search", helpAll: "All", helpEmpty: "No FAQ yet — just ask us", helpNoResult: "No matches — try other words or ask us", helpAsk: "Not solved? Ask us", helpBack: "Back to chat", helpMore: (n) => `${n} results, showing first 50 — narrow with keywords or a category`, announcementLabel: "Notice", announcementClose: "Dismiss notice", editMessage: "Edit", editedMark: "Edited", editSave: "Save", editCancel: "Cancel", editDone: "Message edited", editFail: "Edit failed, please retry", callback: "Request a callback", callbackHint: "Long queue or outside working hours? Leave your contact and a preferred time — we will call you back.", callbackTime: "Preferred time", callbackTopicPh: "What about? (optional)", callbackSubmit: "Request callback", callbackPending: (time) => `Callback requested around ${time}, awaiting an agent`, callbackClaimed: (name, time) => `Agent ${name} will call you back around ${time}`, callbackCancelBtn: "Cancel request", callbackDone: "Callback requested — we will be in touch", callbackFail: "Request failed, please retry",
 };
 
 export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
@@ -1711,7 +1753,8 @@ export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
     aiHelpful: "有幫助", aiUnhelpful: "沒解決", aiFeedbackThanks: "感謝回饋，已記錄",
     aiFeedbackTransferred: "已為您轉人工客服，請稍候", aiFeedbackRecorded: "已記錄回饋，客服會跟進處理",
     aiFeedbackFail: "回饋提交失敗，請重試",
-    fileDownload: "下載檔案", fileUnavailable: "檔案已無法下載", readReceipt: "已讀", ticketProgress: (id, status) => `工單 #${id} · ${status}，進展會在這裡同步`, ticketStatusPending: "待處理", ticketStatusProcessing: "處理中", ticketStatusResolved: "已解決", ticketStatusClosed: "已關閉",
+    downloadTranscript: "下載聊天記錄", downloadTranscriptFail: "聊天記錄下載失敗，請重試", fileDownload: "下載檔案", fileUnavailable: "檔案已無法下載", voiceLabel: (sec) => `語音訊息 ${sec} 秒`, voiceUnavailable: "語音已無法播放", readReceipt: "已讀", ticketProgress: (id, status) => `工單 #${id} · ${status}，進展會在這裡同步`, ticketStatusPending: "待處理", ticketStatusProcessing: "處理中", ticketStatusResolved: "已解決", ticketStatusClosed: "已關閉",
+    helpCenter: "常見問題", helpSearchPh: "搜問題，如：退款多久到帳", helpSearch: "搜尋", helpAll: "全部", helpEmpty: "暫無常見問題，直接問客服吧", helpNoResult: "沒找到相關問題，換個說法或直接問客服", helpAsk: "沒解決，問客服", helpBack: "返回聊天", helpMore: (n) => `共 ${n} 條，只顯示前 50 條，請用關鍵字或分類縮小範圍`, announcementLabel: "公告", announcementClose: "關閉公告", editMessage: "編輯", editedMark: "已編輯", editSave: "儲存", editCancel: "取消", editDone: "訊息已編輯", editFail: "編輯失敗，請重試", callback: "預約回訪", callbackHint: "排隊久或不在工作時間？留聯絡方式和期望時刻，客服會按時回訪，不用乾等。", callbackTime: "期望回訪時刻", callbackTopicPh: "想諮詢什麼（選填）", callbackSubmit: "提交預約", callbackPending: (time) => `已預約回訪：${time} 前後，等待客服認領`, callbackClaimed: (name, time) => `客服 ${name} 已認領，將在 ${time} 前後回訪`, callbackCancelBtn: "取消預約", callbackDone: "預約已提交，客服會按時回訪", callbackFail: "預約失敗，請重試",
   },
   ja: {
     language: "言語", chatWindowAria: "オンラインサポートのチャット", closeChat: "チャットを閉じる",
@@ -1746,7 +1789,8 @@ export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
     aiHelpful: "役に立った", aiUnhelpful: "解決していない", aiFeedbackThanks: "フィードバックありがとうございます",
     aiFeedbackTransferred: "担当者におつなぎしています。少々お待ちください", aiFeedbackRecorded: "フィードバックを記録しました。担当者が対応します",
     aiFeedbackFail: "送信に失敗しました。再試行してください",
-    fileDownload: "ファイルをダウンロード", fileUnavailable: "ファイルは利用できません", readReceipt: "既読", ticketProgress: (id, status) => `チケット #${id} · ${status}、進捗はここに表示されます`, ticketStatusPending: "未対応", ticketStatusProcessing: "対応中", ticketStatusResolved: "解決済み", ticketStatusClosed: "終了",
+    downloadTranscript: "チャット記録をダウンロード", downloadTranscriptFail: "ダウンロードに失敗しました。再試行してください", fileDownload: "ファイルをダウンロード", fileUnavailable: "ファイルは利用できません", voiceLabel: (sec) => `音声メッセージ ${sec}秒`, voiceUnavailable: "音声は再生できません", readReceipt: "既読", ticketProgress: (id, status) => `チケット #${id} · ${status}、進捗はここに表示されます`, ticketStatusPending: "未対応", ticketStatusProcessing: "対応中", ticketStatusResolved: "解決済み", ticketStatusClosed: "終了",
+    helpCenter: "よくある質問", helpSearchPh: "検索（例：返金はいつ）", helpSearch: "検索", helpAll: "すべて", helpEmpty: "FAQはまだありません。直接お問い合わせください", helpNoResult: "見つかりません。別の表現か直接お問い合わせください", helpAsk: "解決しない場合は相談", helpBack: "チャットに戻る", helpMore: (n) => `${n} 件中 50 件を表示。キーワードやカテゴリで絞り込んでください`, announcementLabel: "お知らせ", announcementClose: "お知らせを閉じる", editMessage: "編集", editedMark: "編集済み", editSave: "保存", editCancel: "キャンセル", editDone: "メッセージを編集しました", editFail: "編集に失敗しました。再試行してください", callback: "折り返し予約", callbackHint: "混雑中・営業時間外ですか？連絡先と希望時刻を残せば、担当者が折り返します。", callbackTime: "希望時刻", callbackTopicPh: "相談内容（任意）", callbackSubmit: "予約する", callbackPending: (time) => `${time} 頃の折り返しを予約済み、担当者待ち`, callbackClaimed: (name, time) => `担当 ${name} が ${time} 頃に折り返します`, callbackCancelBtn: "予約を取り消す", callbackDone: "予約を受け付けました", callbackFail: "予約に失敗しました。再試行してください",
   },
   ko: {
     language: "언어", chatWindowAria: "온라인 상담 채팅", closeChat: "채팅 닫기",
@@ -1781,7 +1825,8 @@ export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
     aiHelpful: "도움이 됐어요", aiUnhelpful: "해결 안 됐어요", aiFeedbackThanks: "피드백 감사합니다. 기록되었습니다",
     aiFeedbackTransferred: "상담원에게 연결 중입니다. 잠시만 기다려 주세요", aiFeedbackRecorded: "피드백이 기록되었습니다. 상담원이 후속 처리합니다",
     aiFeedbackFail: "피드백 제출에 실패했습니다. 다시 시도해 주세요",
-    fileDownload: "파일 다운로드", fileUnavailable: "파일을 더 이상 다운로드할 수 없습니다", readReceipt: "읽음", ticketProgress: (id, status) => `티켓 #${id} · ${status}, 진행 상황은 여기에 표시됩니다`, ticketStatusPending: "대기 중", ticketStatusProcessing: "처리 중", ticketStatusResolved: "해결됨", ticketStatusClosed: "종료됨",
+    downloadTranscript: "채팅 기록 다운로드", downloadTranscriptFail: "채팅 기록 다운로드에 실패했습니다. 다시 시도해 주세요", fileDownload: "파일 다운로드", fileUnavailable: "파일을 더 이상 다운로드할 수 없습니다", voiceLabel: (sec) => `음성 메시지 ${sec}초`, voiceUnavailable: "음성을 재생할 수 없습니다", readReceipt: "읽음", ticketProgress: (id, status) => `티켓 #${id} · ${status}, 진행 상황은 여기에 표시됩니다`, ticketStatusPending: "대기 중", ticketStatusProcessing: "처리 중", ticketStatusResolved: "해결됨", ticketStatusClosed: "종료됨",
+    helpCenter: "자주 묻는 질문", helpSearchPh: "검색 (예: 환불 기간)", helpSearch: "검색", helpAll: "전체", helpEmpty: "아직 FAQ가 없습니다. 바로 문의하세요", helpNoResult: "결과가 없습니다. 다른 표현이나 직접 문의하세요", helpAsk: "해결 안 되면 문의", helpBack: "채팅으로 돌아가기", helpMore: (n) => `총 ${n}개 중 50개 표시 — 키워드나 분류로 좁혀 보세요`, announcementLabel: "공지", announcementClose: "공지 닫기", editMessage: "수정", editedMark: "수정됨", editSave: "저장", editCancel: "취소", editDone: "메시지가 수정되었습니다", editFail: "수정에 실패했습니다. 다시 시도해 주세요", callback: "콜백 예약", callbackHint: "대기가 길거나 근무 시간 외인가요? 연락처와 희망 시간을 남기면 상담원이 연락드립니다.", callbackTime: "희망 시간", callbackTopicPh: "문의 내용 (선택)", callbackSubmit: "예약하기", callbackPending: (time) => `${time} 전후 콜백 예약됨, 상담원 배정 대기 중`, callbackClaimed: (name, time) => `상담원 ${name} 님이 ${time} 전후 연락드립니다`, callbackCancelBtn: "예약 취소", callbackDone: "예약이 접수되었습니다", callbackFail: "예약 실패, 다시 시도해 주세요",
   },
   es: {
     language: "Idioma", chatWindowAria: "Chat de atención en línea", closeChat: "Cerrar el chat",
@@ -1816,7 +1861,8 @@ export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
     aiHelpful: "Útil", aiUnhelpful: "No resuelto", aiFeedbackThanks: "Gracias, comentario registrado",
     aiFeedbackTransferred: "Conectando con un agente, espere un momento", aiFeedbackRecorded: "Comentario registrado; nuestro equipo hará seguimiento",
     aiFeedbackFail: "No se pudo enviar, inténtelo de nuevo",
-    fileDownload: "Descargar archivo", fileUnavailable: "Archivo no disponible", readReceipt: "Leído", ticketProgress: (id, status) => `Ticket #${id} · ${status}; las novedades aparecerán aquí`, ticketStatusPending: "Pendiente", ticketStatusProcessing: "En curso", ticketStatusResolved: "Resuelto", ticketStatusClosed: "Cerrado",
+    downloadTranscript: "Descargar conversación", downloadTranscriptFail: "No se pudo descargar la conversación, inténtalo de nuevo", fileDownload: "Descargar archivo", fileUnavailable: "Archivo no disponible", voiceLabel: (sec) => `Mensaje de voz, ${sec}s`, voiceUnavailable: "Mensaje de voz no disponible", readReceipt: "Leído", ticketProgress: (id, status) => `Ticket #${id} · ${status}; las novedades aparecerán aquí`, ticketStatusPending: "Pendiente", ticketStatusProcessing: "En curso", ticketStatusResolved: "Resuelto", ticketStatusClosed: "Cerrado",
+    helpCenter: "Preguntas frecuentes", helpSearchPh: "Buscar, p. ej. plazo de reembolso", helpSearch: "Buscar", helpAll: "Todo", helpEmpty: "Aún no hay preguntas frecuentes; pregúntanos", helpNoResult: "Sin resultados; prueba otras palabras o pregúntanos", helpAsk: "¿Sin resolver? Pregúntanos", helpBack: "Volver al chat", helpMore: (n) => `${n} resultados, se muestran 50; acota con palabras o categoría`, announcementLabel: "Aviso", announcementClose: "Cerrar aviso", editMessage: "Editar", editedMark: "Editado", editSave: "Guardar", editCancel: "Cancelar", editDone: "Mensaje editado", editFail: "No se pudo editar, inténtalo de nuevo", callback: "Solicitar llamada", callbackHint: "¿Cola larga o fuera de horario? Deja tu contacto y la hora preferida y te llamaremos.", callbackTime: "Hora preferida", callbackTopicPh: "¿Sobre qué? (opcional)", callbackSubmit: "Solicitar llamada", callbackPending: (time) => `Llamada solicitada hacia las ${time}, esperando agente`, callbackClaimed: (name, time) => `${name} te llamará hacia las ${time}`, callbackCancelBtn: "Cancelar solicitud", callbackDone: "Solicitud recibida", callbackFail: "No se pudo solicitar, inténtalo de nuevo",
   },
   fr: {
     language: "Langue", chatWindowAria: "Chat d'assistance en ligne", closeChat: "Fermer le chat",
@@ -1851,7 +1897,8 @@ export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
     aiHelpful: "Utile", aiUnhelpful: "Non résolu", aiFeedbackThanks: "Merci, retour enregistré",
     aiFeedbackTransferred: "Mise en relation avec un conseiller, merci de patienter", aiFeedbackRecorded: "Retour enregistré ; notre équipe assurera le suivi",
     aiFeedbackFail: "Échec de l'envoi, veuillez réessayer",
-    fileDownload: "Télécharger le fichier", fileUnavailable: "Fichier indisponible", readReceipt: "Lu", ticketProgress: (id, status) => `Ticket #${id} · ${status} ; les mises à jour apparaîtront ici`, ticketStatusPending: "En attente", ticketStatusProcessing: "En cours", ticketStatusResolved: "Résolu", ticketStatusClosed: "Fermé",
+    downloadTranscript: "Télécharger la conversation", downloadTranscriptFail: "Échec du téléchargement, veuillez réessayer", fileDownload: "Télécharger le fichier", fileUnavailable: "Fichier indisponible", voiceLabel: (sec) => `Message vocal, ${sec}s`, voiceUnavailable: "Message vocal indisponible", readReceipt: "Lu", ticketProgress: (id, status) => `Ticket #${id} · ${status} ; les mises à jour apparaîtront ici`, ticketStatusPending: "En attente", ticketStatusProcessing: "En cours", ticketStatusResolved: "Résolu", ticketStatusClosed: "Fermé",
+    helpCenter: "Questions fréquentes", helpSearchPh: "Rechercher, ex. délai de remboursement", helpSearch: "Rechercher", helpAll: "Tout", helpEmpty: "Pas encore de FAQ — demandez-nous", helpNoResult: "Aucun résultat — autres mots ou demandez-nous", helpAsk: "Non résolu ? Demandez-nous", helpBack: "Retour au chat", helpMore: (n) => `${n} résultats, 50 affichés — affinez par mot-clé ou catégorie`, announcementLabel: "Annonce", announcementClose: "Fermer l’annonce", editMessage: "Modifier", editedMark: "Modifié", editSave: "Enregistrer", editCancel: "Annuler", editDone: "Message modifié", editFail: "Échec de la modification, veuillez réessayer", callback: "Demander un rappel", callbackHint: "File longue ou hors horaires ? Laissez votre contact et l’heure souhaitée, nous vous rappellerons.", callbackTime: "Heure souhaitée", callbackTopicPh: "À quel sujet ? (optionnel)", callbackSubmit: "Demander un rappel", callbackPending: (time) => `Rappel demandé vers ${time}, en attente d’un agent`, callbackClaimed: (name, time) => `${name} vous rappellera vers ${time}`, callbackCancelBtn: "Annuler la demande", callbackDone: "Demande reçue", callbackFail: "Échec de la demande, veuillez réessayer",
   },
   de: {
     language: "Sprache", chatWindowAria: "Online-Support-Chat", closeChat: "Chat schließen",
@@ -1886,7 +1933,8 @@ export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
     aiHelpful: "Hilfreich", aiUnhelpful: "Nicht gelöst", aiFeedbackThanks: "Danke, Feedback gespeichert",
     aiFeedbackTransferred: "Verbindung mit einem Mitarbeiter, bitte einen Moment Geduld", aiFeedbackRecorded: "Feedback gespeichert; unser Team kümmert sich darum",
     aiFeedbackFail: "Senden fehlgeschlagen, bitte erneut versuchen",
-    fileDownload: "Datei herunterladen", fileUnavailable: "Datei nicht mehr verfügbar", readReceipt: "Gelesen", ticketProgress: (id, status) => `Ticket #${id} · ${status}; Updates erscheinen hier`, ticketStatusPending: "Ausstehend", ticketStatusProcessing: "In Bearbeitung", ticketStatusResolved: "Gelöst", ticketStatusClosed: "Geschlossen",
+    downloadTranscript: "Chatverlauf herunterladen", downloadTranscriptFail: "Download fehlgeschlagen, bitte erneut versuchen", fileDownload: "Datei herunterladen", fileUnavailable: "Datei nicht mehr verfügbar", voiceLabel: (sec) => `Sprachnachricht, ${sec}s`, voiceUnavailable: "Sprachnachricht nicht verfügbar", readReceipt: "Gelesen", ticketProgress: (id, status) => `Ticket #${id} · ${status}; Updates erscheinen hier`, ticketStatusPending: "Ausstehend", ticketStatusProcessing: "In Bearbeitung", ticketStatusResolved: "Gelöst", ticketStatusClosed: "Geschlossen",
+    helpCenter: "Häufige Fragen", helpSearchPh: "Suchen, z. B. Rückerstattung", helpSearch: "Suchen", helpAll: "Alle", helpEmpty: "Noch keine FAQ — fragen Sie uns direkt", helpNoResult: "Keine Treffer — andere Worte oder fragen Sie uns", helpAsk: "Nicht gelöst? Fragen", helpBack: "Zurück zum Chat", helpMore: (n) => `${n} Treffer, 50 gezeigt — mit Stichwort oder Kategorie eingrenzen`, announcementLabel: "Mitteilung", announcementClose: "Mitteilung schließen", editMessage: "Bearbeiten", editedMark: "Bearbeitet", editSave: "Speichern", editCancel: "Abbrechen", editDone: "Nachricht bearbeitet", editFail: "Bearbeiten fehlgeschlagen, bitte erneut versuchen", callback: "Rückruf anfordern", callbackHint: "Lange Warteschlange oder außerhalb der Arbeitszeit? Kontakt und Wunschzeit hinterlassen — wir rufen zurück.", callbackTime: "Wunschzeit", callbackTopicPh: "Worum geht es? (optional)", callbackSubmit: "Rückruf anfordern", callbackPending: (time) => `Rückruf um ${time} angefordert, wartet auf Mitarbeiter`, callbackClaimed: (name, time) => `${name} ruft um ${time} zurück`, callbackCancelBtn: "Anfrage stornieren", callbackDone: "Anfrage erhalten", callbackFail: "Anfrage fehlgeschlagen, bitte erneut versuchen",
   },
 };
 
