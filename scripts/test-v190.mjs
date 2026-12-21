@@ -300,7 +300,28 @@ function oldStats(db, { range, timeZone, role, agentName, memberLevels, memberLe
     slaResolvedCount: resolved.length,
     slaOverdueOpen: tix.filter((t) => t.status !== "已解决" && t.status !== "已关闭"
       && slaState(t) === "overdue").length,
-    memberStats, byChannel: sortMap(channelMap), trend, byAgent: sortMap(agentMap),
+    memberStats, byChannel: sortMap(channelMap),
+    /* v4.4.7：来源活动归因分布（同范围同作用域、演示与
+       已合并不计，活动/来源各前 20+精确余量） */
+    utmStats: (() => {
+      const rows = convs.filter((c) => !c.merged_into_id);
+      const tagged = rows.filter((c) => c.utm_source
+        || c.utm_medium || c.utm_campaign).length;
+      const top = (col) => {
+        const map = new Map();
+        for (const c of rows) {
+          if (c[col]) map.set(c[col], (map.get(c[col]) ?? 0) + 1);
+        }
+        const sorted = sortMap(map);
+        return { list: sorted.slice(0, 20),
+          other: sorted.slice(20).reduce((a, r) => a + r.value, 0) };
+      };
+      const camps = top("utm_campaign"), srcs = top("utm_source");
+      return { tagged, untagged: rows.length - tagged,
+        byCampaign: camps.list, bySource: srcs.list,
+        otherCampaigns: camps.other, otherSources: srcs.other };
+    })(),
+    trend, byAgent: sortMap(agentMap),
     comparisons,
   };
 }
