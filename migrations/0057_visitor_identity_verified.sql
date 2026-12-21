@@ -1,0 +1,13 @@
+-- v4.4.0 访客会员身份签名验证：此前访客可在询前表单
+-- 手填任意会员标识/姓名/联系方式，冒充 VIP 客户继承
+-- 会员等级与客户历史，客服无从分辨真假（本地 v4.3.9
+-- 实测冒充者直接拿到钻石卡徽标）。管理员开启验证并设
+-- 置签名密钥后，带会员标识建会话须出示商家服务端
+-- HMAC-SHA256 签名（绑定会员标识/姓名/联系方式/时间
+-- 戳，5 分钟窗口），校验通过的会话 identity_verified
+-- =1，工作台明示「身份已验证」；未验证会话不继承会
+-- 员等级。匿名咨询（不带会员标识）不受影响。存量会
+-- 话默认 0（自报身份），行为不变。
+-- ALTER TABLE ADD COLUMN 在 SQLite 无 IF NOT EXISTS，
+-- 靠 __migrations 记录保证只执行一次。
+ALTER TABLE conversations ADD COLUMN identity_verified INTEGER NOT NULL DEFAULT 0;
