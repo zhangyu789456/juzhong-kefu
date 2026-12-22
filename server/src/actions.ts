@@ -11187,6 +11187,13 @@ function assertCanAccept(s: Settings) {
 const CURRENT_VERSION_DATE = "2026-12-22";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
   {
+    version: "4.9.7", date: "2026-12-22",
+    notes: [
+      "同事私聊（坐席间点对点内部消息，私下交代不用再靠外部群聊、客户信息不流出系统）：此前同事之间没有任何点对点沟通入口——实测本地 v4.9.6 调 sendStaffMessage/listStaffThreads/listStaffMessages 均回 400 未知接口，内部备注 @提及只能绑在某个访客会话上、交接班记录是班次级公告，「这个退款单你跟一下」「我去吃饭你帮我看一会儿队列」只能靠外部微信群交代，客户信息随之流出系统、员工离职也带走记录。现「我的」页新增「同事私聊」（全档位可用，团队协作是基础能力）：选同事即可点对点发消息，未读角标与最近一条在清单明示，打开记录即标已读、发送人看到已读/未读，收件人另收站内通知提醒（同发送人未读合并一条、不带正文，打开私聊即清）。唯一口径：发送只经 sendStaffMessage、清单只经 listStaffThreads、记录只经 listStaffMessages（迁移 0109_staff_messages.sql，drizzle/ 与 migrations/ 双份，drizzle/0001–0109）；只有参与双方可见——管理员也不能偷看他人私聊、清单与记录只认本人参与的，访客无入口永不可见；收件人须是启用成员（停用/已移除不可新发并明示、历史记录保留供对方查看），不能给自己发、不存在的同事明确拒绝。守卫同客服消息口径：敏感词命中未确认回 needConfirm 不发送（打码模式打码后发送），敏感号码（身份证/银行卡）落库前自动打码，正文上限 2000 字；记录最新 100 条正序、超限明示总数与截断。生命周期：成员改名连带私聊收发人（未读不挂旧身份），停用/移除保留历史原名，演示数据与私聊互不影响；发送进操作审计只记消息编号不记正文与收件人，清单登记 runner READ_ONLY，不进设置迁移包/开放 API/CSV、AI 不代发不读取。诚实边界：私聊是站内文字消息，不发邮件/短信/群机器人、不冒充外部送达，对方不打开工作台就看不到（站内通知提醒同口径）；不支持图片/文件/群聊，重要事项仍请走工单与交接班记录留痕；真实浏览器实点未实测（本地服务接口全链路已测），微信/QQ 登录与在线支付未配置不变。统计口径不新增，不改 test-v190 对照算法。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。回归 scripts/test-v497-audit-sales-ui.mjs。管理端登录页未动（h-[330px]+max-w-[420px]）；微信/QQ 登录与在线支付未配置不变。",
+      "管理端登录页尺寸未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
+  {
     version: "4.9.6", date: "2026-12-22",
     notes: [
       "定时发送改期编辑与未发出重约（约错时间/写错内容直接改、到期没发出的恢复后一键重约，不再取消重写或凭记忆重打）：此前定时消息一旦约下没有任何修改入口——实测本地 v4.9.5 调 updateScheduledMessage 回 400 未知接口，待发清单只有「取消」，把明早 9 点约成今晚、报价写错只能取消后重新手写一遍；到期未发出（failed，如会话被他人接待、命中敏感词）更只能看失败原因与原文，恢复接待后想重发也要凭记忆重写，原文还可能在清单截断后看不全。现输入区定时消息清单本人行新增「改期编辑」（待发）/「改期重约」（未发出）（全档位可用，定时发送是基础协作能力）：弹窗改内容与发送时刻（预设 1 小时后/明早 9 点/3 天后），保存后按新内容新时刻送达、原约时刻不再发送，未发出保存后清失败原因重新待发，清单明示已改期次数。唯一口径：改期只经 updateScheduledMessage（迁移 0108_scheduled_message_edit.sql，drizzle/ 与 migrations/ 双份，drizzle/0001–0108），只认作者本人——管理员只能取消不能代改内容（消息以作者名义发出，防冒名发话），他人客服与访客无入口、访客永不可见待发内容；待发 pending 可改、未发出 failed 可重约，已发送/已取消明确拒绝不假报成功。守卫同创建口径：会话须仍由作者接待中（演示/已结束/已合并/他人接待拒绝并指明先恢复接待，不把注定发不出的消息重新排队），待接手转接指定他人拦截，时刻仍须 30 秒后至 7 天内，敏感词命中未确认回 needConfirm 不保存（打码模式到期打码）、敏感号码落库前打码，未发出重约复检单会话本人 20 条/全会话 50 条待发上限；同内容同时刻重复提交 changed=false 幂等不虚增改动次数，改动次数与最近改动人/时刻落记录，成员改名连带改动人，停用/移除成员取消待发既有口径不变。竞态收口：改期条件认领认原状态与原时刻（与到期投递/取消并发后到者明示刷新，不把已发送行改回待发），投递与失败认领认 sendAt 且投递事务复检正文未改——改期到未来后旧扫描不得按旧时刻旧正文发出或把已改期行标失败。改期进操作审计只记定时消息/会话编号不记正文，不进设置迁移包与开放 API、无 CSV 口径，AI 不代改不代发。诚实边界：改期不改变投递方式（仍靠工作台/访客窗轮询懒扫描到期投递，无人打开时下次打开补发），作者账号停用/被移除后待发仍按既有口径取消并通知管理员、不能由管理员代改续发；真实浏览器实点未实测（本地服务接口全链路已测），微信/QQ 登录与在线支付未配置不变。统计口径不新增，不改 test-v190 对照算法。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。回归 scripts/test-v496-audit-sales-ui.mjs。管理端登录页未动（h-[330px]+max-w-[420px]）；微信/QQ 登录与在线支付未配置不变。",
@@ -13952,6 +13959,13 @@ async function renameAgentIdentity(
   /* v4.9.6：改期编辑人同改名连带，留痕认现任写法。 */
   await db.update(schema.scheduledMessages).set({ editedBy: newName })
     .where(keyIn(schema.scheduledMessages.editedBy));
+  /* v4.9.7：同事私聊收发人同改名连带——不改则
+     改名后私聊停在旧名、本人清单认不出、未读
+     挂在不存在的旧身份上（移除成员保留原名）。 */
+  await db.update(schema.staffMessages).set({ senderName: newName })
+    .where(keyIn(schema.staffMessages.senderName));
+  await db.update(schema.staffMessages).set({ recipientName: newName })
+    .where(keyIn(schema.staffMessages.recipientName));
   /* v4.5.6：预约回访认领人同改名连带——不改则本人
      认领的预约在清单里认不出、完成被拒、逾期通知发
      给不存在的旧身份。 */
@@ -26713,6 +26727,258 @@ export const Actions = {
       await db.delete(schema.internalNotes).where(eq(schema.internalNotes.id, args.id));
       ctx.invalidateQueries();
       return { ok: true, removedNotifications };
+    },
+  }),
+
+  /* ---- v4.9.7 同事私聊：坐席间点对点内部消息。
+     此前同事间没有任何点对点入口——内部备注
+     @提及只能绑访客会话、交接班是班次公告，
+     私下交代只能靠外部群聊，客户信息随之流出。
+     唯一口径：发送只经 sendStaffMessage、清单
+     只经 listStaffThreads、记录只经
+     listStaffMessages（打开即标已读）；只有参与
+     双方可见，管理员也不能偷看他人私聊，访客
+     无入口。收件人须是启用成员（停用/移除不可
+     新发、历史保留），不能给自己发；敏感词同
+     客服消息口径（提醒确认/打码模式打码），
+     敏感号码落库前打码。收件人收站内通知提醒
+     （同发送人未读合并一条、不带正文，打开
+     私聊即清）。改名连带收发人；不进设置迁移
+     包/开放 API/CSV/AI，审计只记编号不记正文。 */
+  sendStaffMessage: defineAction({
+    description: "给同事发一条私聊消息（v4.9.7）：收件人须是启用成员、不能给自己发；敏感词命中未确认回 needConfirm 不发送（打码模式打码后发送），敏感号码落库前自动打码；只有参与双方可见，管理员也不能偷看他人私聊，访客无入口；收件人收站内通知提醒（同发送人未读合并一条、不带正文）",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      recipientName: z.string().trim().min(1).max(80),
+      body: z.string().trim().min(1).max(2000),
+      confirmSensitive: z.boolean().default(false),
+    }),
+    response: z.object({
+      ok: z.boolean(), needConfirm: z.boolean(),
+      hits: z.array(z.string()), staffMessageId: z.number(),
+      message: z.object({
+        id: z.number(), senderName: z.string(),
+        recipientName: z.string(), body: z.string(),
+        readAt: z.string().nullable(), createdAt: z.string(),
+      }).nullable(),
+    }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const myName = authUser.agentName || authUser.name;
+      if (identityKey(args.recipientName) === identityKey(myName)
+        || identityKey(args.recipientName) === identityKey(authUser.name)) {
+        throw new Error("不能给自己发同事私聊");
+      }
+      const accounts = await db.select().from(schema.accounts);
+      const peer = accounts.find((a) =>
+        identityKey(a.agentName || a.name) === identityKey(args.recipientName)
+        || identityKey(a.name) === identityKey(args.recipientName));
+      if (!peer) throw new Error("收件同事不存在，请从同事名单里选择");
+      if (peer.enabled !== 1) {
+        throw new Error(`同事「${peer.agentName || peer.name}」账号已停用，不能接收私聊；历史记录仍可在私聊里查看`);
+      }
+      const recipientName = peer.agentName || peer.name;
+      let bodyText = args.body;
+      const hits = matchSensitiveWords(
+        await loadSensitiveWords(ctx), bodyText);
+      const settings = await loadSettings(ctx);
+      const masked = hits.length > 0
+        && settings.sensitiveMode === "mask";
+      if (masked) bodyText = maskSensitiveText(bodyText, hits);
+      if (hits.length && !masked && !args.confirmSensitive) {
+        return { ok: false, needConfirm: true,
+          hits: hits.map((w) => w.word), staffMessageId: 0,
+          message: null };
+      }
+      bodyText = applyPiiMask(settings.piiMaskEnabled, bodyText).text;
+      const inserted = await db.insert(schema.staffMessages).values({
+        senderName: myName, recipientName, body: bodyText,
+      }).returning();
+      const row = inserted[0];
+      if (!row) throw new Error("私聊发送失败，请重试");
+      /* 站内通知提醒：同发送人未读合并一条、不带
+         正文（正文只在私聊里对双方可见），打开
+         私聊记录时由 listStaffMessages 清掉。 */
+      const noticeTitle = `${myName} 给你发了同事私聊`;
+      const pending = (await db.select({ id: schema.agentNotifications.id })
+        .from(schema.agentNotifications)
+        .where(and(
+          eq(schema.agentNotifications.agentName, recipientName),
+          eq(schema.agentNotifications.type, "system"),
+          eq(schema.agentNotifications.title, noticeTitle),
+          eq(schema.agentNotifications.isRead, 0))).limit(1))[0];
+      if (!pending) {
+        await db.insert(schema.agentNotifications).values({
+          agentName: recipientName, conversationId: null,
+          type: "system", title: noticeTitle,
+          body: "打开「我的」页「同事私聊」查看并回复（正文只对你们两人可见）",
+        });
+      }
+      ctx.invalidateQueries();
+      return { ok: true, needConfirm: false, hits: [],
+        staffMessageId: row.id,
+        message: { id: row.id, senderName: row.senderName,
+          recipientName: row.recipientName, body: row.body,
+          readAt: row.readAt ? row.readAt.toISOString() : null,
+          createdAt: row.createdAt.toISOString() } };
+    },
+  }),
+
+  listStaffThreads: defineAction({
+    description: "列出本人同事私聊会话清单（v4.9.7）：全部启用同事（可发起新私聊）与有历史记录的停用/已移除同事合并，未读数与最近一条（本人参与的才下发，管理员也看不到他人私聊）；totalUnread 为本人未读总数",
+    request: z.object({ sessionToken: sessionTokenField }),
+    response: z.object({
+      totalUnread: z.number(),
+      peers: z.array(z.object({
+        name: z.string(), role: z.string(),
+        exists: z.boolean(), enabled: z.boolean(),
+        unread: z.number(), lastBody: z.string(),
+        lastAt: z.string().nullable(), lastMine: z.boolean(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const myName = authUser.agentName || authUser.name;
+      const myKey = identityKey(myName);
+      const rows = await db.select().from(schema.staffMessages)
+        .where(or(
+          sql`${identityKeySql(sql`${schema.staffMessages.senderName}`)} = ${myKey}`,
+          sql`${identityKeySql(sql`${schema.staffMessages.recipientName}`)} = ${myKey}`))
+        .orderBy(desc(schema.staffMessages.id)).limit(5000);
+      type PeerAgg = { name: string; unread: number;
+        lastBody: string; lastAt: string | null; lastMine: boolean };
+      const byKey = new Map<string, PeerAgg>();
+      let totalUnread = 0;
+      for (const r of rows) {
+        const mine = identityKey(r.senderName) === myKey;
+        const peerName = mine ? r.recipientName : r.senderName;
+        const key = identityKey(peerName);
+        let agg = byKey.get(key);
+        if (!agg) {
+          agg = { name: peerName, unread: 0,
+            lastBody: r.body.slice(0, 80),
+            lastAt: r.createdAt.toISOString(), lastMine: mine };
+          byKey.set(key, agg);
+        }
+        if (!mine && !r.readAt) { agg.unread++; totalUnread++; }
+      }
+      const accounts = await db.select().from(schema.accounts);
+      const peers = [];
+      const seen = new Set<string>();
+      for (const a of accounts) {
+        const name = a.agentName || a.name;
+        const key = identityKey(name);
+        if (key === myKey || identityKey(a.name) === myKey) continue;
+        if (seen.has(key)) continue;
+        const agg = byKey.get(key);
+        if (a.enabled !== 1 && !agg) continue;
+        seen.add(key);
+        peers.push({ name, role: a.role, exists: true,
+          enabled: a.enabled === 1, unread: agg?.unread ?? 0,
+          lastBody: agg?.lastBody ?? "",
+          lastAt: agg?.lastAt ?? null,
+          lastMine: agg?.lastMine ?? false });
+      }
+      for (const [key, agg] of byKey) {
+        if (seen.has(key)) continue;
+        peers.push({ name: agg.name, role: "", exists: false,
+          enabled: false, unread: agg.unread,
+          lastBody: agg.lastBody, lastAt: agg.lastAt,
+          lastMine: agg.lastMine });
+      }
+      peers.sort((x, y) =>
+        (y.unread - x.unread)
+        || String(y.lastAt ?? "").localeCompare(String(x.lastAt ?? ""))
+        || x.name.localeCompare(y.name, "zh-Hans-CN"));
+      return { totalUnread, peers };
+    },
+  }),
+
+  listStaffMessages: defineAction({
+    description: "列出与某位同事的私聊记录（v4.9.7）：只认参与双方本人（管理员也不能看他人私聊），最新 100 条正序、超限明示 truncated；打开即把对方发来的未读标已读并清站内提醒，markedRead 回本次标记数；停用/已移除同事历史可看但不可新发",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      peerName: z.string().trim().min(1).max(80),
+    }),
+    response: z.object({
+      peer: z.object({ name: z.string(), role: z.string(),
+        exists: z.boolean(), enabled: z.boolean() }),
+      total: z.number(), truncated: z.boolean(),
+      markedRead: z.number(),
+      items: z.array(z.object({
+        id: z.number(), senderName: z.string(),
+        recipientName: z.string(), body: z.string(),
+        mine: z.boolean(), readAt: z.string().nullable(),
+        createdAt: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const myName = authUser.agentName || authUser.name;
+      const myKey = identityKey(myName);
+      const peerKey = identityKey(args.peerName);
+      if (peerKey === myKey
+        || peerKey === identityKey(authUser.name)) {
+        throw new Error("不能查看与自己的私聊");
+      }
+      const accounts = await db.select().from(schema.accounts);
+      const peerAcct = accounts.find((a) =>
+        identityKey(a.agentName || a.name) === peerKey
+        || identityKey(a.name) === peerKey);
+      const peerName = peerAcct
+        ? (peerAcct.agentName || peerAcct.name) : args.peerName;
+      const pairWhere = or(
+        and(
+          sql`${identityKeySql(sql`${schema.staffMessages.senderName}`)} = ${myKey}`,
+          sql`${identityKeySql(sql`${schema.staffMessages.recipientName}`)} = ${peerKey}`),
+        and(
+          sql`${identityKeySql(sql`${schema.staffMessages.senderName}`)} = ${peerKey}`,
+          sql`${identityKeySql(sql`${schema.staffMessages.recipientName}`)} = ${myKey}`));
+      const total = Number((await db.select({ n: sql<number>`count(*)` })
+        .from(schema.staffMessages).where(pairWhere))[0]?.n ?? 0);
+      if (!peerAcct && total === 0) {
+        throw new Error("同事不存在，请从同事名单里选择");
+      }
+      const LIMIT = 100;
+      const rows = (await db.select().from(schema.staffMessages)
+        .where(pairWhere)
+        .orderBy(desc(schema.staffMessages.id)).limit(LIMIT)).reverse();
+      /* 打开即标已读：只标对方发给本人的未读，
+         并清同发送人的站内提醒（标题精确匹配）。 */
+      const marked = await db.update(schema.staffMessages)
+        .set({ readAt: new Date() })
+        .where(and(
+          sql`${identityKeySql(sql`${schema.staffMessages.senderName}`)} = ${peerKey}`,
+          sql`${identityKeySql(sql`${schema.staffMessages.recipientName}`)} = ${myKey}`,
+          isNull(schema.staffMessages.readAt)))
+        .returning({ id: schema.staffMessages.id });
+      await db.update(schema.agentNotifications).set({ isRead: 1 })
+        .where(and(
+          eq(schema.agentNotifications.agentName, myName),
+          eq(schema.agentNotifications.type, "system"),
+          eq(schema.agentNotifications.title,
+            `${peerName} 给你发了同事私聊`),
+          eq(schema.agentNotifications.isRead, 0)));
+      const markedIds = new Set(marked.map((m) => m.id));
+      const nowIso = new Date().toISOString();
+      return {
+        peer: { name: peerName, role: peerAcct?.role ?? "",
+          exists: Boolean(peerAcct),
+          enabled: peerAcct?.enabled === 1 },
+        total, truncated: total > LIMIT,
+        markedRead: marked.length,
+        items: rows.map((r) => ({
+          id: r.id, senderName: r.senderName,
+          recipientName: r.recipientName, body: r.body,
+          mine: identityKey(r.senderName) === myKey,
+          readAt: r.readAt ? r.readAt.toISOString()
+            : (markedIds.has(r.id) ? nowIso : null),
+          createdAt: r.createdAt.toISOString(),
+        })),
+      };
     },
   }),
 
