@@ -734,6 +734,7 @@ const READ_ONLY = new Set([
   "listLegalHolds", "exportLegalHoldsCsv", // v4.8.9 数据保全台账只读（仅管理员）
   "listVisitorDataExports", "exportVisitorDataExportsCsv", // v4.9.0 数据副本导出台账只读（仅管理员）
   "listMemberInvites", "getMemberInvite", // v4.9.3 邀请清单/预览只读（创建/撤销/接受走全局写锁）
+  "listStaffThreads", // v4.9.7 同事私聊清单只读（发送/打开标已读走全局写锁）
 ]);
 const locks = new Map<string, Promise<unknown>>();
 const lockDepths = new Map<string, number>();
@@ -836,6 +837,7 @@ const AUDIT_LABELS: Record<string, string> = {
   eraseCustomerData: "擦除客户数据", // v4.3.7 只记计数不记客户标识
   scheduleMessage: "创建定时发送", cancelScheduledMessage: "取消定时发送", // v4.4.1 只记会话编号不记正文
   updateScheduledMessage: "改期编辑定时发送", // v4.9.6 只记定时消息/会话编号，不记正文
+  sendStaffMessage: "发送同事私聊", // v4.9.7 只记消息编号，不记正文/收件人
   saveSavedView: "保存筛选视图", deleteSavedView: "删除筛选视图", // v4.4.2 只记视图编号不记名称/关键词
   saveRecurringTicket: "保存周期工单计划", deleteRecurringTicket: "删除周期工单计划", // v4.4.9 只记计划编号不记标题/联系方式
   mergeTickets: "合并重复工单", // v4.5.0 只记 sourceId/targetId 编号与迁入计数，不记标题/描述/联系方式
@@ -903,6 +905,7 @@ const AUDIT_DETAIL_NUM_FIELDS = [
   "conversations", "messages", "tickets", "notes", "fieldValues",
   "derivedQuestions", "financeRetained", "blocklistRetained", "removedMembers",
   "remindedCount", // v4.8.3 催读只记人数不记名单/正文
+  "staffMessageId", // v4.9.7 同事私聊审计只记消息编号不记正文/收件人
 ];
 function auditTargetOf(actionName: string, args: any): string {
   const parts: string[] = [];

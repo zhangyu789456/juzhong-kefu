@@ -1898,3 +1898,21 @@ export const legalHolds = sqliteTable("legal_holds", {
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
+
+/* 同事私聊（迁移 0109，v4.9.7）：坐席间点对点
+   内部消息——发送只经 sendStaffMessage、会话
+   清单只经 listStaffThreads、记录只经
+   listStaffMessages（打开即标已读）。只有参与
+   双方可见，管理员也不能偷看他人私聊，访客
+   永不可见；敏感号码落库前打码、敏感词同客服
+   消息口径。改名连带收发人，停用成员不可新发、
+   移除成员历史保留原名供对方查看；不进 AI/
+   设置迁移包/开放 API/CSV。 */
+export const staffMessages = sqliteTable("staff_messages", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  senderName: text("sender_name").notNull(),
+  recipientName: text("recipient_name").notNull(),
+  body: text("body").notNull(),
+  readAt: integer("read_at", { mode: "timestamp_ms" }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
