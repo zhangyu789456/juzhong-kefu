@@ -1,4 +1,4 @@
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const settings = sqliteTable("settings", {
   id: integer("id").primaryKey(),
@@ -96,6 +96,21 @@ export const conversations = sqliteTable("conversations", {
   mergedIntoId: integer("merged_into_id"),
   mergedAt: integer("merged_at", { mode: "timestamp_ms" }),
   mergedBy: text("merged_by").notNull().default(""),
+  // 会话结单小结（迁移 0087，v4.7.3）：已结束会话由接待
+  // 客服/管理员填结构化咨询分类（认 settings.wrapupCategories
+  // 清单）与处理结果（服务端固定枚举），供统计页分类/结果
+  // 分布与解决率；空=未填。重开进入新一轮随旧评价一并
+  // 清空，访客模式不下发（内部运营分类）。
+  wrapupCategory: text("wrapup_category").notNull().default(""),
+  wrapupOutcome: text("wrapup_outcome").notNull().default(""),
+  wrapupBy: text("wrapup_by").notNull().default(""),
+  wrapupAt: integer("wrapup_at", { mode: "timestamp_ms" }),
+  // 久未回复升级提醒认领键（迁移 0094，v4.8.1）：
+  // "<首封未回复访客消息 id>:<阶段 1|2>"，同一轮待
+  // 回复每阶段只提醒一次（条件更新认领防并发重复）；
+  // 新一轮待回复首封消息 id 不同，旧键自动失效不误报
+  // 阶段。空=本轮未提醒。访客模式不下发阶段。
+  unansweredAlertKey: text("unanswered_alert_key").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
@@ -215,6 +230,12 @@ export const knowledge = sqliteTable("knowledge", {
   // 工作台搜索参考，访客侧一律不检索/不下发/不计数）。
   visibility: text("visibility", { enum: ["public", "internal"] })
     .notNull().default("public"),
+  // 适用语言（迁移 0103，v4.9.1）：空=通用/不限语言
+  // （存量默认、行为不变）；非空认访客 8 种语言枚举
+  // （zh-CN/en/zh-TW/ja/ko/es/fr/de），访客 AI/
+  // 自助问答/客服建议只检索通用与访客语言一致的
+  // 条目，英文政策不再答给中文访客、反之亦然。
+  locale: text("locale").notNull().default(""),
   // 演示标记：1=模板问答（载入常用模板/演示数据），用户改过内容后清零
   isDemo: integer("is_demo").notNull().default(0),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
@@ -261,7 +282,7 @@ export const knowledgeImportItems = sqliteTable("knowledge_import_items", {
 // （命中数递增不留档、演示模板不留档），全部写入口同
 // 口径；管理员可查看并恢复任一旧版，误删条目可按原编号
 // 找回。operator 手动保存/删除/恢复回填，导入等批量操作
-// 留空。快照 JSON 含问题/答案/分类/别名/图片/启停/有效期/可见范围（v4.6.1）。
+// 留空。快照 JSON 含问题/答案/分类/别名/图片/启停/有效期/可见范围（v4.6.1）/适用语言（v4.9.1）。
 export const knowledgeVersions = sqliteTable("knowledge_versions", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   knowledgeId: integer("knowledge_id").notNull(),
@@ -390,6 +411,30 @@ export const tickets = sqliteTable("tickets", {
   // 不变（仍待处理/处理中），不新增状态枚举。
   waitingCustomerSince: integer("waiting_customer_since", { mode: "timestamp_ms" }),
   slaPausedTotalMs: integer("sla_paused_total_ms").notNull().default(0),
+  // 工单满意度（迁移 0079，v4.6.5）：访客凭关联会话令牌
+  // 在已解决/已关闭后评一次（1-5）；satisfaction_owner 为
+  // 评价时负责人快照（绩效归属，之后转交不改、改名连带），
+  // satisfaction_at 为评价时刻（绩效按此归期）。
+  satisfaction: integer("satisfaction"),
+  satisfactionComment: text("satisfaction_comment").notNull().default(""),
+  satisfactionAt: integer("satisfaction_at", { mode: "timestamp_ms" }),
+  satisfactionOwner: text("satisfaction_owner").notNull().default(""),
+  // 访客催单（迁移 0089，v4.7.5）：待处理/处理中工单
+  // 访客凭关联会话令牌「催一下」，urge_count 累计次数、
+  // last_urge_at 最近催单时刻（4 小时冷却认它，条件
+  // 更新防并发双催）；催单不抬优先级、不改 SLA 到期。
+  urgeCount: integer("urge_count").notNull().default(0),
+  lastUrgeAt: integer("last_urge_at", { mode: "timestamp_ms" }),
+  // 工单解决确认与未解决重开（迁移 0096，v4.8.4）：
+  // 已解决工单访客凭关联会话令牌确认解决（关单并记
+  // resolution_confirmed_at）或点「还没解决」重开回
+  // 处理中/待处理（reopen_count 累计、last_reopen_at
+  // 记最近重开时刻，重开清 sla_resolved_at 与旧评价
+  // 进入新一轮）。客服状态仍只向前流转，重开只经
+  // respondTicketResolution 访客入口。
+  resolutionConfirmedAt: integer("resolution_confirmed_at", { mode: "timestamp_ms" }),
+  reopenCount: integer("reopen_count").notNull().default(0),
+  lastReopenAt: integer("last_reopen_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
@@ -464,6 +509,26 @@ export const qaSamples = sqliteTable("qa_samples", {
   ruleType: text("rule_type", { enum: ["random", "agent", "tag", "manual"] }).notNull().default("manual"),
   sampledBy: text("sampled_by").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 质检申诉（迁移 0080，v4.6.6）：已复核最终分被评分客服
+// 7 天内可申诉一次（每会话质检一条，conversation_id 唯一），
+// originalScore 为申诉时最终分快照；status pending 待裁定 /
+// upheld 维持 / adjusted 改判，裁定即最终结论（裁定后不可
+// 再申诉、不可绕过裁定重新复核覆写）。申诉理由只对申诉人/
+// 复核人/管理员可见，访客永不可见；演示会话不接受申诉。
+export const qaAppeals = sqliteTable("qa_appeals", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  conversationId: integer("conversation_id").notNull().unique(),
+  appellant: text("appellant").notNull(),
+  reason: text("reason").notNull(),
+  originalScore: integer("original_score").notNull(),
+  status: text("status", { enum: ["pending", "upheld", "adjusted"] }).notNull().default("pending"),
+  adjudicator: text("adjudicator").notNull().default(""),
+  adjudicationComment: text("adjudication_comment").notNull().default(""),
+  adjudicatedScore: integer("adjudicated_score"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  adjudicatedAt: integer("adjudicated_at", { mode: "timestamp_ms" }),
 });
 
 // 敏感词日志（迁移 0016）：每次命中留痕。action：flagged 访客消息命中提醒 /
@@ -575,6 +640,35 @@ export const sessions = sqliteTable("sessions", {
   expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
   lastSeenAt: integer("last_seen_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  // v4.9.2 登录设备记账（迁移 0104）：登录时来源 IP 与
+  // User-Agent（截断），供本人清单辨认/精准下线陌生会话；
+  // 存量会话为空、升级后首次请求回填当前值。只对本人下发。
+  ip: text("ip").notNull().default(""),
+  userAgent: text("user_agent").notNull().default(""),
+});
+
+// 成员邀请链接（迁移 0105，v4.9.3）：管理员预设登录
+// 账号/姓名/角色生成一次性限时邀请，受邀人凭链接
+// 自设密码开通，不再代设初始密码经聊天转交。
+// token_hash 只存令牌 SHA-256（明文只在创建响应给
+// 管理员一次）；accepted_at/revoked_at 非空或
+// expires_at 过期即作废；邀请人被停用/移除/降级后
+// 待接受邀请同样失效（接受时复检邀请人仍为启用
+// 管理员）。邀请本身不占坐席，接受开通自动登录按登录口径
+// 占席（满席明示、账号已开通可稍后登录）。
+export const memberInvites = sqliteTable("member_invites", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  tokenHash: text("token_hash").notNull().unique(),
+  account: text("account").notNull(),
+  name: text("name").notNull(),
+  role: text("role", { enum: ["admin", "agent"] }).notNull().default("agent"),
+  createdById: integer("created_by_id").notNull().default(0),
+  createdByName: text("created_by_name").notNull().default(""),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  acceptedAt: integer("accepted_at", { mode: "timestamp_ms" }),
+  acceptedAccountId: integer("accepted_account_id").notNull().default(0),
+  revokedAt: integer("revoked_at", { mode: "timestamp_ms" }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 
 // 双重认证恢复码（迁移 0056，v4.3.8）：开启双重认证时
@@ -709,8 +803,15 @@ export const transferRecords = sqliteTable("transfer_records", {
   reason: text("reason").notNull(),
   summary: text("summary").notNull().default(""),
   todo: text("todo").notNull().default(""),
-  status: text("status", { enum: ["pending", "accepted", "rejected", "fallback"] }).notNull().default("pending"),
+  status: text("status", { enum: ["pending", "accepted", "rejected", "fallback", "cancelled"] }).notNull().default("pending"),
   rejectReason: text("reject_reason").notNull().default(""),
+  // 撤回留痕（迁移 0107，v4.9.5）：发起人/管理员撤回
+  // 待接手转接时落撤回原因（敏感号码打码）/撤回人/
+  // 撤回时刻，状态 cancelled 与拒绝 rejected、会话
+  // 关闭自动取消 fallback 区分；存量记录为空。
+  cancelReason: text("cancel_reason").notNull().default(""),
+  cancelledBy: text("cancelled_by").notNull().default(""),
+  cancelledAt: integer("cancelled_at", { mode: "timestamp_ms" }),
   // 交接摘要快照（迁移 0033）：转接时自动生成随记录走，接手前一屏看全
   handoffSummary: text("handoff_summary").notNull().default(""),
   handoffSummarySource: text("handoff_summary_source").notNull().default(""),
@@ -809,12 +910,18 @@ export const afterSales = sqliteTable("after_sales", {
   type: text("type", { enum: ["refund", "deduction"] }).notNull().default("refund"),
   amountCents: integer("amount_cents").notNull(),
   reason: text("reason").notNull(),
-  status: text("status", { enum: ["pending", "processing", "completed", "failed"] })
+  // cancelled=已作废（迁移 0106，v4.9.4）：待处理单填错/
+  // 客户撤回时作废释放可退额度，不占额度、不可再打款/
+  // 凭证确认；作废人/原因/时刻落单留痕。
+  status: text("status", { enum: ["pending", "processing", "completed", "failed", "cancelled"] })
     .notNull().default("pending"),
   operator: text("operator").notNull().default(""),
   voucherNo: text("voucher_no").notNull().default(""),
   providerRef: text("provider_ref").notNull().default(""),
   failureReason: text("failure_reason").notNull().default(""),
+  cancelledAt: integer("cancelled_at", { mode: "timestamp_ms" }),
+  cancelledBy: text("cancelled_by").notNull().default(""),
+  cancelReason: text("cancel_reason").notNull().default(""),
   // 建单幂等键（迁移 0038）：服务端加作用域前缀后存储、部分唯一索引
   clientRequestId: text("client_request_id").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
@@ -824,7 +931,8 @@ export const afterSales = sqliteTable("after_sales", {
 // 资金账本（迁移 0014）：所有资金动作都写账本。
 // ref_type: transfer 转账 / redpacket 红包 / refund 退款 / deduction 扣款；
 // direction in 入账（待领取资金）/ out 出账（打款/退回）；
-// status: pending 待处理 / processing 处理中 / completed 已完成 / failed 失败。
+// status: pending 待处理 / processing 处理中 / completed 已完成 /
+// failed 失败 / cancelled 已作废（v4.9.4 售后单作废同步账本）。
 export const ledger = sqliteTable("ledger", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   refType: text("ref_type", { enum: ["transfer", "redpacket", "refund", "deduction"] }).notNull(),
@@ -833,7 +941,7 @@ export const ledger = sqliteTable("ledger", {
   amountCents: integer("amount_cents").notNull(),
   reason: text("reason").notNull().default(""),
   operator: text("operator").notNull().default(""),
-  status: text("status", { enum: ["pending", "processing", "completed", "failed"] })
+  status: text("status", { enum: ["pending", "processing", "completed", "failed", "cancelled"] })
     .notNull().default("pending"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
@@ -979,6 +1087,10 @@ export const scheduledMessages = sqliteTable("scheduled_messages", {
   sensitiveHits: text("sensitive_hits").notNull().default(""),
   failReason: text("fail_reason").notNull().default(""),
   sentMessageId: integer("sent_message_id"),
+  // v4.9.6 改期编辑留痕（迁移 0108）：最近改动人/时刻与累计改动次数
+  editedAt: integer("edited_at", { mode: "timestamp_ms" }),
+  editedBy: text("edited_by").notNull().default(""),
+  editCount: integer("edit_count").notNull().default(0),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
@@ -1172,6 +1284,11 @@ export const systemNotices = sqliteTable("system_notices", {
   createdBy: text("created_by").notNull().default(""),
   expiresAt: integer("expires_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  // v4.8.3 已读回执催读（迁移 0095）：上次催读时刻
+  // （4 小时冷却、条件更新认领防并发重复催读）与累计
+  // 催读次数；回执名单复用 system_notice_reads 聚合。
+  lastRemindedAt: integer("last_reminded_at", { mode: "timestamp_ms" }),
+  remindCount: integer("remind_count").notNull().default(0),
 });
 export const systemNoticeReads = sqliteTable("system_notice_reads", {
   noticeId: integer("notice_id").notNull(),
@@ -1221,6 +1338,29 @@ export const aiQuotaLedger = sqliteTable("ai_quota_ledger", {
    唯一索引在迁移 0070）。contact 为访客主动留的
    回访联系方式，只对客服下发（他人已认领/已完结
    时对普通客服脱敏），访客模式只见脱敏。 */
+/* 访客个人数据副本导出台账（迁移 0102，v4.9.0）：
+   访客凭本对话令牌在访客窗导出自己的结构化
+   JSON 副本（资料/消息/关联工单/评价/隐私同意/
+   预约回访）时落一行快照，管理员查台账举证已
+   履行数据副本请求。只经 exportMyData 落账、
+   listVisitorDataExports/exportVisitorDataExportsCsv
+   查阅导出（仅管理员、联系方式脱敏）；客服/管理
+   员不能代访客导出。合并迁入保留会话，删会话/
+   清演示/客户擦除连带删行；演示会话不可导出、
+   不写台账，不进 AI/设置迁移包。 */
+export const visitorDataExports = sqliteTable("visitor_data_exports", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  conversationId: integer("conversation_id").notNull(),
+  visitorName: text("visitor_name").notNull().default(""),
+  contact: text("contact").notNull().default(""),
+  memberId: text("member_id").notNull().default(""),
+  messageCount: integer("message_count").notNull().default(0),
+  ticketCount: integer("ticket_count").notNull().default(0),
+  consentCount: integer("consent_count").notNull().default(0),
+  callbackCount: integer("callback_count").notNull().default(0),
+  truncated: integer("truncated").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
 export const callbackRequests = sqliteTable("callback_requests", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   conversationId: integer("conversation_id").notNull(),
@@ -1247,6 +1387,30 @@ export const apiKeys = sqliteTable("api_keys", {
   expiresAt: integer("expires_at", { mode: "timestamp_ms" }),
   lastUsedAt: integer("last_used_at", { mode: "timestamp_ms" }),
   revokedAt: integer("revoked_at", { mode: "timestamp_ms" }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+/* v4.8.8 开放 API 调用审计台账：此前密钥只有
+   last_used_at，成功同步/越权被拒/吊销后仍被调
+   用/伪造密钥尝试全部无账，密钥泄露被静默同步
+   工单会话无从发现。runner 开放 API 入口每次调
+   用尝试落一行（迁移 0100），只记密钥编号与前
+   缀、接口、范围、状态码、结果、下发条数、来源
+   IP 与客户端标识，绝不存密钥明文/哈希与下发内
+   容；未知密钥 apiKeyId 为空、不存所呈密钥片段。
+   台账只经 listApiKeyUsage/exportApiKeyUsageCsv
+   供管理员查阅导出，开放 API 本身不下发台账。 */
+export const apiKeyUsageLogs = sqliteTable("api_key_usage_logs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  apiKeyId: integer("api_key_id"),
+  keyPrefix: text("key_prefix").notNull().default(""),
+  endpoint: text("endpoint").notNull().default(""),
+  scope: text("scope").notNull().default(""),
+  statusCode: integer("status_code").notNull().default(0),
+  outcome: text("outcome").notNull().default(""),
+  itemCount: integer("item_count"),
+  ip: text("ip").notNull().default(""),
+  userAgent: text("user_agent").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 
@@ -1350,4 +1514,387 @@ export const inboundEmails = sqliteTable("inbound_emails", {
     .notNull().default("created"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull().$defaultFn(() => new Date()),
+});
+
+// 客服请假与代班（迁移 0081，v4.6.7）：请假时段内
+// 自动分配/直派/转接/触发器/宏不派新对话、工单不
+// 转交、本人不能上线、登录不自动上线；代班人承接
+// 工单 SLA 临期/逾期提醒。生效判定唯一口径
+// activeLeaveFor/onLeaveKeys（未取消且
+// starts_at<=now<ends_at）；reason 只对本人/管理员
+// 下发，取消留 cancelled_at/cancelled_by 不删行。
+export const agentLeaves = sqliteTable("agent_leaves", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  agentName: text("agent_name").notNull(),
+  delegateName: text("delegate_name").notNull().default(""),
+  reason: text("reason").notNull().default(""),
+  startsAt: integer("starts_at", { mode: "timestamp_ms" }).notNull(),
+  endsAt: integer("ends_at", { mode: "timestamp_ms" }).notNull(),
+  createdBy: text("created_by").notNull().default(""),
+  cancelledAt: integer("cancelled_at", { mode: "timestamp_ms" }),
+  cancelledBy: text("cancelled_by").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 工单模板（迁移 0082，v4.6.8）：退货退款/发票重开/
+// 设备维修等高频售后此前每次建单都要手填标题/描述/
+// 优先级、建完再等认领，口径靠个人习惯（实测 v4.6.7
+// 调 listTicketTemplates/saveTicketTemplate/
+// deleteTicketTemplate 均回 400 未知接口，saveTicket
+// 带 templateId 且标题留空被标题校验拒绝）。模板由
+// 管理员维护、全员套用新建工单（全档位基础协作），
+// 只存标题/描述/优先级/默认负责人，绝不存客户联系
+// 方式（防模板把某位客户信息带给下一位客户）；标题/
+// 描述认 {日期}/{月份}/{年份} 变量、未知占位保存拒绝。
+// name_key 为 identityKey 归一唯一键（大小写/全半角
+// 异写法不重名）；enabled=0 停用后不可套用（普通客服
+// 清单不下发停用模板，管理员可见可再启用）；use_count/
+// last_used_at 记套用次数供管理员清理闲置模板，删模板
+// 不影响已建工单（工单不存模板外键，只在处理记录留名）。
+export const ticketTemplates = sqliteTable("ticket_templates", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull(),
+  nameKey: text("name_key").notNull(),
+  title: text("title").notNull(),
+  description: text("description").notNull().default(""),
+  priority: text("priority", { enum: ["低", "普通", "高", "紧急"] })
+    .notNull().default("普通"),
+  defaultOwner: text("default_owner").notNull().default(""),
+  enabled: integer("enabled").notNull().default(1),
+  useCount: integer("use_count").notNull().default(0),
+  lastUsedAt: integer("last_used_at", { mode: "timestamp_ms" }),
+  createdBy: text("created_by").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 交接班记录（迁移 0083，v4.6.9）：多班次团队下班
+// 交代此前只能靠口头/外部群聊——实测 v4.6.8 调
+// listShiftHandovers/saveShiftHandover/
+// ackShiftHandover/deleteShiftHandover 均回 400
+// 未知接口，接班人看没看过没有任何回执，夜班漏看
+// 「等客户补照片」「已承诺明早回电」直接漏单。
+// author_name_key/agent_name_key 为 identityKey
+// 归一键（未确认筛选与一人一确认唯一索引认它）；
+// expires_at 到期后只作历史、不可再确认；编辑标题/
+// 正文重置全部确认（改了内容必须重读），只改重要
+// 程度/有效期不重置。删记录连带删确认行；移除成员
+// 删其确认行、其发布的记录保留作团队资产（管理员
+// 可删）。访客无入口、不进 AI、不进设置迁移包。
+export const shiftHandovers = sqliteTable("shift_handovers", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  title: text("title").notNull(),
+  body: text("body").notNull().default(""),
+  priority: text("priority", { enum: ["普通", "重要"] })
+    .notNull().default("普通"),
+  authorName: text("author_name").notNull(),
+  authorNameKey: text("author_name_key").notNull(),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+export const shiftHandoverAcks = sqliteTable("shift_handover_acks", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  handoverId: integer("handover_id").notNull(),
+  agentName: text("agent_name").notNull(),
+  agentNameKey: text("agent_name_key").notNull(),
+  ackedAt: integer("acked_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+/* 工单关注人（迁移 0084，v4.7.0）：此前工单只有
+   负责人一人收转交/SLA 通知，仓库/财务等协作者想
+   跟进他人负责的售后工单无任何入口（实测 v4.6.9
+   setTicketWatcher 等三接口均 400 未知接口、列表
+   无 watchers 字段、负责人加备注/改状态后协作者
+   通知为 0）。关注人经 setTicketWatcher 唯一口径
+   增删：本人可关注/取消，抄送他人仅管理员/负责
+   人；负责人不兼任关注人（认领/转交/批量指派给
+   关注人自动解除其关注行）；单工单上限 20 人；
+   演示/已合并工单不接受关注，访客无入口、不进
+   AI。agent_name_key 为 identityKey 归一键（同工
+   单同人唯一索引认它，我关注的筛选认它）；added_by
+   记抄送人（本人关注即本人），改名连带两者、移除
+   成员删其关注行，删工单/清演示/客户擦除连带删，
+   重复工单合并迁入保留单去重。 */
+/* v4.7.1 工单自定义字段：管理员定义售后结构化字段
+   （订单号/产品型号/故障类型/保修状态等），客服建单/
+   编辑时填写；定义与客户自定义字段分开（客户字段记
+   人、工单字段记事），required=客服手工建单必填。 */
+export const ticketFieldDefs = sqliteTable("ticket_field_defs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull(),
+  type: text("type", { enum: ["text", "select", "number"] }).notNull().default("text"),
+  options: text("options").notNull().default("[]"),
+  required: integer("required").notNull().default(0),
+  enabled: integer("enabled").notNull().default(1),
+  sortOrder: integer("sort_order").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+export const ticketFieldValues = sqliteTable("ticket_field_values", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  ticketId: integer("ticket_id").notNull(),
+  fieldId: integer("field_id").notNull(),
+  value: text("value").notNull().default(""),
+  updatedBy: text("updated_by").notNull().default(""),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+export const ticketWatchers = sqliteTable("ticket_watchers", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  ticketId: integer("ticket_id").notNull(),
+  agentName: text("agent_name").notNull(),
+  agentNameKey: text("agent_name_key").notNull(),
+  addedBy: text("added_by").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+/* 每日运营简报订阅（迁移 0086，v4.7.2）：一人一行
+   （account_id 与 agent_name_key 双唯一索引兜底），
+   enabled+send_time（HH:MM，认工作时间时区）决定
+   每日生成时刻，last_digest_date 为已生成日期
+   （YYYY-MM-DD，同日只生成一次、条件更新认领防
+   并发重复）。到点由通知轮询懒扫描生成站内通知
+   简报（管理员团队口径、普通客服本人待办口径，
+   只报聚合计数不带访客姓名/联系方式/消息正文），
+   不发邮件/短信、不冒充外部送达。改名连带
+   agent_name/agent_name_key，移除成员删行（同名
+   新账号不继承前任订阅），不进设置迁移包。 */
+export const reportDigestSubscriptions = sqliteTable(
+  "report_digest_subscriptions", {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    accountId: integer("account_id").notNull(),
+    agentName: text("agent_name").notNull(),
+    agentNameKey: text("agent_name_key").notNull(),
+    enabled: integer("enabled").notNull().default(0),
+    sendTime: text("send_time").notNull().default("09:00"),
+    lastDigestDate: text("last_digest_date").notNull().default(""),
+    lastDigestAt: integer("last_digest_at", { mode: "timestamp_ms" }),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  });
+
+/* 客服月度绩效目标（迁移 0088，v4.7.4）：每位客服
+   每月一行（agent_name_key+month 唯一索引兜底），
+   四项目标空=该项不设；实际值复用客服绩效明细
+   computeAgentPerformance 同一聚合按月窗口算达成
+   进度，不另算一套。仅管理员设定/删除，普通客服
+   只看自己一行；改名连带 agent_name/agent_name_key/
+   created_by，移除成员删行（同名新账号不继承前任
+   目标），不进设置迁移包。 */
+export const agentGoals = sqliteTable("agent_goals", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  agentName: text("agent_name").notNull(),
+  agentNameKey: text("agent_name_key").notNull(),
+  month: text("month").notNull(),
+  targetConversations: integer("target_conversations"),
+  targetSatisfaction: real("target_satisfaction"),
+  targetFirstResponseSeconds: integer("target_first_response_seconds"),
+  targetSlaRate: real("target_sla_rate"),
+  createdBy: text("created_by").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+/* 工单上门服务预约（迁移 0090，v4.7.6）：售后安装/
+   维修/检测上门此前只能靠备注约定时间——没有时段、
+   上门人、地址台账，同人撞单、请假撞期、临近无提醒、
+   访客不知道师傅何时来。预约只经 saveTicketAppointment
+   新建/改期、setTicketAppointmentStatus 完成/取消/
+   未上门；地址与内部备注只对管理员/工单负责人/未认领
+   工单查看者/上门人本人下发，访客只见类型与时段，
+   通知与处理记录不带地址。演示/已合并/子工单/低分
+   内部跟进工单不接受预约；合并迁入保留单，删工单/
+   清演示/客户擦除连带删行，改名连带上门人/创建人/
+   更新人，移除/停用成员清未完成预约上门人并通知
+   管理员改派，不进设置迁移包。 */
+/* 工单审批（迁移 0091，v4.7.7）：退款/补偿/优惠/
+   换货等处理方案此前只能靠备注约定「等主管点头」，
+   没有申请/批准/驳回台账，负责人可直接把退款单改
+   已解决、事后无从核对谁批的、批了多少钱。审批只经
+   requestTicketApproval 申请、decideTicketApproval
+   批准/驳回/撤销，单工单同时至多一条待审批，待审批
+   期间工单不能已解决/已关闭（三入口同守卫），申请
+   人不能自批（审批人须是另一位坐席）。金额/理由/批
+   复意见只对管理员/负责人/未认领查看者/申请人/审
+   批人下发，访客永不可见；演示/已合并/子工单/低分
+   内部跟进不接受审批，合并迁入保留单（双待审批时
+   源单待审批自动撤销），删工单/清演示/客户擦除连
+   带删行，改名连带申请人/审批人/批复人，移除/停用
+   审批人清待审批审批人并通知管理员接批，不进设置
+   迁移包。 */
+export const ticketApprovals = sqliteTable("ticket_approvals", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  ticketId: integer("ticket_id").notNull(),
+  type: text("type", {
+    enum: ["退款审批", "补偿审批", "优惠审批", "换货审批", "其他审批"],
+  }).notNull().default("退款审批"),
+  amountCents: integer("amount_cents"),
+  reason: text("reason").notNull().default(""),
+  requesterName: text("requester_name").notNull().default(""),
+  approverName: text("approver_name").notNull().default(""),
+  approverKey: text("approver_key").notNull().default(""),
+  status: text("status", {
+    enum: ["pending", "approved", "rejected", "cancelled"],
+  }).notNull().default("pending"),
+  decidedBy: text("decided_by").notNull().default(""),
+  decisionNote: text("decision_note").notNull().default(""),
+  decidedAt: integer("decided_at", { mode: "timestamp_ms" }),
+  remindedAt: integer("reminded_at", { mode: "timestamp_ms" }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+export const ticketAppointments = sqliteTable("ticket_appointments", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  ticketId: integer("ticket_id").notNull(),
+  serviceType: text("service_type", {
+    enum: ["上门维修", "安装调试", "现场检测", "取件送件", "其他上门"],
+  }).notNull().default("上门维修"),
+  startsAt: integer("starts_at", { mode: "timestamp_ms" }).notNull(),
+  endsAt: integer("ends_at", { mode: "timestamp_ms" }).notNull(),
+  address: text("address").notNull().default(""),
+  note: text("note").notNull().default(""),
+  assigneeName: text("assignee_name").notNull().default(""),
+  assigneeKey: text("assignee_key").notNull().default(""),
+  status: text("status", {
+    enum: ["scheduled", "completed", "cancelled", "no_show"],
+  }).notNull().default("scheduled"),
+  remindedAt: integer("reminded_at", { mode: "timestamp_ms" }),
+  completedAt: integer("completed_at", { mode: "timestamp_ms" }),
+  createdBy: text("created_by").notNull().default(""),
+  updatedBy: text("updated_by").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// 访客自助问答答案反馈（迁移 0092，v4.7.8）：访客在
+// 帮助中心展开答案后点「已解决/未解决」，同一访客
+// 同一条目唯一一行（重复提交幂等、改选更新原行）。
+// visitorKeyHash 只存访客匿名标识的 SHA-256 哈希，
+// 不存原文、不带联系方式；计数只经本表聚合，禁止
+// 在 knowledge 上另维护计数字段防漂移。删条目/清
+// 演示连带删行（cascadeKnowledgeRemoved/clearDemo）。
+/* 工单依赖关系（迁移 0093，v4.7.9）：跨工单先后
+   顺序此前只能靠备注约定「先修好再补偿」，后置单
+   可在前置单未处理时直接办结。依赖只经
+   setTicketDependency 增删、listTicketDependencies
+   查看；前置未已解决/已关闭时后置单不能办结（三
+   入口共用 assertTicketDependenciesDone），成环拒
+   绝，演示与真实不混挂，已合并源单请在保留单设。
+   访客永不可见、不回流系统消息；合并迁入保留单
+   （自环/重复/成环边丢弃），删工单/清演示/客户
+   擦除连带删行，改名连带创建人，不进设置迁移包。 */
+export const ticketDependencies = sqliteTable("ticket_dependencies", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  ticketId: integer("ticket_id").notNull(),
+  dependsOnTicketId: integer("depends_on_ticket_id").notNull(),
+  createdBy: text("created_by").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+export const helpCenterFeedback = sqliteTable("help_center_feedback", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  knowledgeId: integer("knowledge_id").notNull(),
+  visitorKeyHash: text("visitor_key_hash").notNull(),
+  result: text("result", { enum: ["resolved", "unresolved"] })
+    .notNull().default("resolved"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+/* 未接来电回拨待办（迁移 0097，v4.8.5）：访客来电
+   被拒接/响铃超时/挂断未接通只经
+   recordMissedCallCallback 生成（同会话已有待回拨
+   合并累计 repeatCount、lastCallId 记最近一通），
+   处理只经 handleMissedCallCallback，后续通话接通
+   自动完结。客服发起未接通、演示/已合并/已关闭
+   会话不生成；访客永不可见、不进 AI/设置迁移包。
+   删会话/清演示/客户擦除连带删行，合并迁入保留
+   会话，改名连带接待快照/处理人，停用/移除释放
+   待回拨回公共池。 */
+export const missedCallCallbacks = sqliteTable("missed_call_callbacks", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  callId: integer("call_id").notNull(),
+  lastCallId: integer("last_call_id").notNull().default(0),
+  conversationId: integer("conversation_id").notNull(),
+  callType: text("call_type", { enum: ["voice", "video"] })
+    .notNull().default("voice"),
+  reason: text("reason", { enum: ["rejected", "missed", "expired"] })
+    .notNull().default("missed"),
+  status: text("status", { enum: ["pending", "done", "dismissed"] })
+    .notNull().default("pending"),
+  repeatCount: integer("repeat_count").notNull().default(1),
+  assigneeName: text("assignee_name").notNull().default(""),
+  handledBy: text("handled_by").notNull().default(""),
+  handledAt: integer("handled_at", { mode: "timestamp_ms" }),
+  note: text("note").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+/* 会话消息置顶（迁移 0098，v4.8.6）：长会话里的
+   订单号/地址/承诺由客服置顶，双方聊天顶部常驻
+   置顶条。只经 setMessagePinned 增删（管理员/接待
+   客服/无人接待公共池，与标签备注同口径），系统/
+   未送达/已撤回消息不可置顶，内部备注不在消息表
+   天然不可置顶；访客只看置顶内容不见置顶人。
+   撤回连带删行，合并迁入保留会话，删会话/清演示/
+   客户擦除连带删行，改名连带 pinnedBy、移除成员
+   保留原名作审计痕迹。不进设置迁移包/AI。 */
+export const pinnedMessages = sqliteTable("pinned_messages", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  conversationId: integer("conversation_id").notNull(),
+  messageId: integer("message_id").notNull(),
+  pinnedBy: text("pinned_by").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+/* 访客隐私同意台账（迁移 0099，v4.8.7）：管理员
+   开启同意门后，访客勾选同意当前隐私说明版本才
+   建会话/接受邀请，版本/说明快照/链接/语言/渠道/
+   来源与同意时刻落本表供管理员查台账举证。默认
+   关闭存量行为不变，存量会话不回填同意。合并迁
+   入保留会话，删会话/清演示/客户擦除连带删行；
+   演示会话不写台账，台账不进 AI/设置迁移包（设
+   置本身进包，同意记录是客户数据不进包）。 */
+export const visitorConsents = sqliteTable("visitor_consents", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  conversationId: integer("conversation_id").notNull(),
+  policyVersion: text("policy_version").notNull().default(""),
+  policyText: text("policy_text").notNull().default(""),
+  policyUrl: text("policy_url").notNull().default(""),
+  locale: text("locale").notNull().default(""),
+  channel: text("channel").notNull().default(""),
+  source: text("source", { enum: ["visitor_start", "invite"] })
+    .notNull().default("visitor_start"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+/* 数据保全锁定（迁移 0101，v4.8.9）：退款纠纷/
+   投诉举证/监管核查期间，管理员把会话锁定保全
+   ——保留清理、客户擦除、会话合并、消息撤回/
+   编辑、关联工单删除全部拦截，证据不被自动
+   清理或误操作删掉。只经 setLegalHold 设置、
+   releaseLegalHold 解除（均仅管理员，原因必填
+   且敏感号码打码），台账只经 listLegalHolds/
+   exportLegalHoldsCsv（仅管理员）。每会话同时
+   至多一条 active（部分唯一索引兜底），解除
+   保留 released 历史行供核对；演示会话不可
+   保全，已合并会话请在保留会话保全。普通客服
+   只见已保全标记与时刻、不见原因，访客永不
+   可见；改名连带保全人/解除人，移除成员保留
+   原名作审计痕迹；不进 AI/设置迁移包。 */
+export const legalHolds = sqliteTable("legal_holds", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  conversationId: integer("conversation_id").notNull(),
+  status: text("status", { enum: ["active", "released"] })
+    .notNull().default("active"),
+  reason: text("reason").notNull().default(""),
+  heldBy: text("held_by").notNull().default(""),
+  heldAt: integer("held_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  releasedBy: text("released_by").notNull().default(""),
+  releasedAt: integer("released_at", { mode: "timestamp_ms" }),
+  releaseReason: text("release_reason").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });

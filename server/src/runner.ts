@@ -608,6 +608,7 @@ const STAFF_AUTH_ACTIONS = new Set([
   "login", "register", "sendVerificationCode", "loginWithCode",
   "quickLogin", "resetPasswordWithCode", "verifyTwoFactorLogin",
   "wechatLoginExchange",
+  "getMemberInvite", "acceptMemberInvite", // v4.9.3 邀请开通同登录口径认白名单
 ]);
 let staffIpAllowlistCache: { enabled: boolean; list: string[]; at: number } | null = null;
 function staffIpAllowlistConfig(): { enabled: boolean; list: string[] } {
@@ -645,11 +646,12 @@ function assertStaffIpAllowed(ip: string): void {
 }
 function makeCtx(
   declared: readonly PrivilegedContract[] | undefined,
-  requestHost = "", requestIp = "",
+  requestHost = "", requestIp = "", requestUserAgent = "",
 ): Ctx {
   return {
     requestHost,
     requestIp,
+    requestUserAgent,
     db: () => db,
     blobs,
     inference,
@@ -666,6 +668,7 @@ function makeCtx(
    - 其余写动作（账号/设置/资金/知识库等）走全局写锁，保住校验-写入原子性。 */
 const READ_ONLY = new Set([
   "authStatus", "getSession", "getSettings", "getVersionInfo", "checkUpdate",
+  "listMySessions", // v4.9.2 本人登录会话清单只读（下线走全局写锁）
   "listAccounts", "listAccountEvents", "mySummary", "listConversations",
   "listVisitors", "getVisitorHistory", "listSkillGroups", "listTransfers",
   "listConversationEvents", "listOccupancy", "listNotifications",
@@ -714,6 +717,23 @@ const READ_ONLY = new Set([
   "listCustomerOrganizations", // v4.5.7 客户组织清单只读聚合（维护/归属走全局写锁）
   "listEventWebhooks", // v4.5.8 事件通知通道清单只读（保存/删除/测试走全局写锁）
   "getInboundEmailConfig", // v4.6.0 邮件转工单配置只读（保存走全局写锁）
+  "listMyQualityReviews", // v4.6.6 我的质检只读（申诉/裁定走会话锁）
+  "listAgentLeaves", // v4.6.7 请假清单只读（登记/取消走全局写锁）
+  "listTicketTemplates", // v4.6.8 工单模板清单只读（保存/删除走全局写锁）
+  "listShiftHandovers", // v4.6.9 交接班清单只读（发布/确认/删除走全局写锁）
+  "getReportDigestSubscription", "previewReportDigest", // v4.7.2 简报订阅读取/预览只读（保存走全局写锁，生成经通知轮询懒扫描条件认领）
+  "getWrapupStats", // v4.7.3 结单小结统计只读聚合（填写走会话锁）
+  "listAgentGoals", "exportAgentGoalsCsv", // v4.7.4 月度绩效目标清单/导出只读聚合（设定/删除走全局写锁）
+  "listTicketAppointments", // v4.7.6 上门预约清单只读（新建/改期/状态走全局写锁）
+  "listTicketApprovals", // v4.7.7 工单审批清单只读（申请/批复走全局写锁）
+  "listTicketDependencies", // v4.7.9 工单依赖清单只读（设置/解除走全局写锁）
+  "getSystemNoticeReceipts", // v4.8.3 系统通知已读回执只读聚合（催读走全局写锁）
+  "listMissedCallCallbacks", // v4.8.5 未接来电待回拨清单只读（处理走全局写锁）
+  "listVisitorConsents", "exportVisitorConsentsCsv", // v4.8.7 隐私同意台账只读（仅管理员）
+  "listApiKeyUsage", "exportApiKeyUsageCsv", // v4.8.8 开放 API 调用台账只读（仅管理员）
+  "listLegalHolds", "exportLegalHoldsCsv", // v4.8.9 数据保全台账只读（仅管理员）
+  "listVisitorDataExports", "exportVisitorDataExportsCsv", // v4.9.0 数据副本导出台账只读（仅管理员）
+  "listMemberInvites", "getMemberInvite", // v4.9.3 邀请清单/预览只读（创建/撤销/接受走全局写锁）
 ]);
 const locks = new Map<string, Promise<unknown>>();
 const lockDepths = new Map<string, number>();
@@ -741,6 +761,12 @@ function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
 }
 function lockKeyFor(actionName: string, args: any): string | null {
   if (READ_ONLY.has(actionName)) return null;
+  /* v4.8.9：设/解数据保全走全局写锁，与保留清理/
+     客户擦除/删工单（全局写锁）串行，防保全刚设
+     上就被清理/擦除/删工单竞态删掉证据；撤回/
+     编辑走会话锁，靠条件更新认无保全兜底。 */
+  if (actionName === "setLegalHold"
+    || actionName === "releaseLegalHold") return "write";
   const convId = Number(args?.conversationId ?? (actionName === "getConversation" || actionName === "updateConversation" ? args?.id : NaN));
   if (Number.isInteger(convId) && convId > 0) return `conv:${convId}`;
   if (actionName === "getConversation") return null; // id 不合法时让校验报错，不占锁
@@ -759,8 +785,11 @@ const AUDIT_LABELS: Record<string, string> = {
   login: "登录", loginWithCode: "验证码登录", resetPasswordWithCode: "验证码重置密码",
   saveSettings: "保存系统设置", importSettingsBundle: "导入设置迁移包",
   exportSettingsBundle: "导出设置迁移包", cleanupExpiredData: "清理过期数据",
+  maskHistoricalPii: "补打历史敏感号码",
   activateLicence: "激活授权", removeLicence: "移除授权", applyUpdate: "应用在线更新",
   createAccount: "添加成员", updateAccount: "修改成员", resetAccountPassword: "重置成员密码",
+  createMemberInvite: "生成成员邀请", revokeMemberInvite: "撤销成员邀请",
+  acceptMemberInvite: "接受成员邀请开通", // v4.9.3 只记账号/编号，令牌永不进审计
   setAccountEnabled: "停用/启用成员", deleteAccount: "移除成员",
   forceOfflineAccount: "强制下线成员", changeAccountPassword: "修改本人密码",
   changeAccountPhone: "修改绑定手机", changeAccountEmail: "修改绑定邮箱",
@@ -789,11 +818,16 @@ const AUDIT_LABELS: Record<string, string> = {
   setAiQuotaMode: "AI 额度模式开关",
   savePayConfig: "保存支付配置", executeTransferPayout: "执行转账打款",
   executeAfterSalePayout: "执行售后打款",
+  createAfterSale: "创建售后单", // v4.9.4 对象只记订单编号，不记原因（大额二次确认提示含金额）
+  cancelAfterSale: "作废售后单", // v4.9.4 只记售后单编号，不记作废原因
+  cancelTransfer: "撤回待接手转接", // v4.9.5 只记转接记录编号，不记撤回原因
+  confirmAfterSaleVoucher: "凭证确认售后单", // v4.9.4 只记售后单编号，不记凭证号
   mergeConversations: "合并重复会话", batchUpdateConversations: "批量处理会话",
   batchUpdateTickets: "批量处理工单",
   saveCustomerFieldDef: "保存客户字段", deleteCustomerFieldDef: "删除客户字段",
   deleteSkillGroup: "删除技能组",
   publishSystemNotice: "发布系统公告", deactivateSystemNotice: "停用系统公告",
+  remindSystemNoticeUnread: "催读系统通知", // v4.8.3 只记通知编号与催读人数
   saveAiFlow: "保存 AI 流程", deleteAiFlow: "删除 AI 流程",
   loadDemo: "载入演示数据", clearDemo: "清除演示数据", loadStarter: "载入入门数据",
   exportAuditLogsCsv: "导出审计日志",
@@ -801,6 +835,7 @@ const AUDIT_LABELS: Record<string, string> = {
   manualBackup: "手动备份数据", verifyBackup: "校验备份与恢复演练", // v4.3.6
   eraseCustomerData: "擦除客户数据", // v4.3.7 只记计数不记客户标识
   scheduleMessage: "创建定时发送", cancelScheduledMessage: "取消定时发送", // v4.4.1 只记会话编号不记正文
+  updateScheduledMessage: "改期编辑定时发送", // v4.9.6 只记定时消息/会话编号，不记正文
   saveSavedView: "保存筛选视图", deleteSavedView: "删除筛选视图", // v4.4.2 只记视图编号不记名称/关键词
   saveRecurringTicket: "保存周期工单计划", deleteRecurringTicket: "删除周期工单计划", // v4.4.9 只记计划编号不记标题/联系方式
   mergeTickets: "合并重复工单", // v4.5.0 只记 sourceId/targetId 编号与迁入计数，不记标题/描述/联系方式
@@ -824,17 +859,50 @@ const AUDIT_LABELS: Record<string, string> = {
   setTicketWaitingCustomer: "工单等待客户标记", // v4.6.3 只记工单编号
   addTicketTimeLog: "登记工单工时", // v4.6.4 只记工单编号，不记工作说明
   deleteTicketTimeLog: "删除工单工时", // v4.6.4 只记登记编号
+  rateTicket: "访客评价工单", // v4.6.5 只记工单编号，不记评价留言
+  urgeTicket: "访客催单", // v4.7.5 只记工单编号，不记催单留言
+  respondTicketResolution: "访客确认工单解决", // v4.8.4 只记工单编号，不记确认/重开说明
+  handleMissedCallCallback: "处理未接来电回拨", // v4.8.5 只记待办编号，不记处理备注/联系方式
+  setMessagePinned: "置顶/取消置顶消息", // v4.8.6 只记会话/消息编号，不记消息正文
+  exportVisitorConsentsCsv: "导出隐私同意台账", // v4.8.7 只记条数，不记访客标识/说明内容
+  exportApiKeyUsageCsv: "导出开放 API 调用台账", // v4.8.8 只记条数，不记密钥/IP/客户端标识
+  setLegalHold: "设置数据保全锁定", // v4.8.9 只记会话编号，不记保全原因
+  releaseLegalHold: "解除数据保全锁定", // v4.8.9 只记会话编号，不记解除说明
+  exportLegalHoldsCsv: "导出数据保全台账", // v4.8.9 只记条数，不记原因/联系方式
+  exportMyData: "访客导出个人数据副本", // v4.9.0 只记会话编号，不记副本内容/联系方式
+  exportVisitorDataExportsCsv: "导出数据副本导出台账", // v4.9.0 只记条数，不记访客标识
+  saveTicketAppointment: "保存上门预约", // v4.7.6 只记工单编号，不记地址/备注
+  setTicketAppointmentStatus: "标记上门预约状态", // v4.7.6 只记预约编号
+  requestTicketApproval: "申请工单审批", // v4.7.7 只记工单编号，不记金额/理由
+  decideTicketApproval: "批复工单审批", // v4.7.7 只记审批编号，不记批复意见
+  setTicketDependency: "设置工单依赖", // v4.7.9 只记工单/前置编号，不记标题
+  appealQuality: "质检申诉", // v4.6.6 只记会话编号，不记申诉理由
+  adjudicateQualityAppeal: "裁定质检申诉", // v4.6.6 只记会话编号，不记裁定评语
+  saveAgentLeave: "登记客服请假", // v4.6.7 只记结果，不记请假理由
+  cancelAgentLeave: "取消客服请假", // v4.6.7 只记请假编号
+  saveTicketTemplate: "保存工单模板", deleteTicketTemplate: "删除工单模板", // v4.6.8 只记模板编号不记文案
+  saveShiftHandover: "保存交接班记录", ackShiftHandover: "确认交接班记录", deleteShiftHandover: "删除交接班记录", // v4.6.9 只记记录编号不记标题正文
+  setTicketWatcher: "设置工单关注人", // v4.7.0 只记 ticketId 编号，不记关注人姓名
+  saveTicketFieldDef: "保存工单字段", deleteTicketFieldDef: "删除工单字段", // v4.7.1 只记编号不记字段名
+  setTicketFieldValues: "填写工单字段", // v4.7.1 只记 ticketId 编号，不记字段值
+  saveReportDigestSubscription: "保存每日运营简报订阅", // v4.7.2 只记结果，不记发送时刻
+  setConversationWrapup: "填写结单小结", // v4.7.3 成功只记 conversationId 编号，不记分类/结果
+  saveAgentGoal: "设定月度绩效目标", deleteAgentGoal: "删除月度绩效目标", exportAgentGoalsCsv: "导出月度绩效目标", // v4.7.4 只记编号/条数，不记目标值与客服姓名
 };
 const AUDIT_TARGET_NUM_FIELDS = [
   "id", "conversationId", "messageId", "sourceId", "targetId", "ticketId",
+  "dependsOnTicketId", // v4.7.9 工单依赖审计只记编号
   "accountId", "fieldId", "ruleId", "macroId", "groupId", "organizationId",
+  "afterSaleId", "transactionId", // v4.9.4 资金审计只记编号
+  "recordId", // v4.9.5 转接撤回审计只记记录编号
 ];
 const AUDIT_DETAIL_NUM_FIELDS = [
   "count", "total", "updated", "deleted", "removed", "created",
   "imported", "skipped", "invalid", "notFound", "unchanged",
-  "movedMessages", "movedNotes", "movedTickets", "movedEvents", "movedChildren", "movedAttachments", "movedTimeLogs", "ticketTimeLogs", "fieldValuesSkipped",
+  "movedMessages", "movedNotes", "movedTickets", "movedEvents", "movedChildren", "movedAttachments", "movedTimeLogs", "ticketTimeLogs", "ticketAppointments", "ticketApprovals", "fieldValuesSkipped", "movedFieldValues", "movedAppointments", "movedApprovals", "movedDependencies", "ticketDependencies", "deletedValues",
   "conversations", "messages", "tickets", "notes", "fieldValues",
   "derivedQuestions", "financeRetained", "blocklistRetained", "removedMembers",
+  "remindedCount", // v4.8.3 催读只记人数不记名单/正文
 ];
 function auditTargetOf(actionName: string, args: any): string {
   const parts: string[] = [];
@@ -847,7 +915,8 @@ function auditTargetOf(actionName: string, args: any): string {
   }
   /* 登录/添加成员的对象是登录账号（成员操作记录同口径存账号）；
      其余动作不取 name/account，避免把客户姓名联系方式写进审计 */
-  if (["login", "loginWithCode", "resetPasswordWithCode", "createAccount"]
+  if (["login", "loginWithCode", "resetPasswordWithCode", "createAccount",
+    "createMemberInvite"]
       .includes(actionName) && typeof args?.account === "string" && args.account) {
     parts.push(`account=${args.account.slice(0, 80)}`);
   }
@@ -929,7 +998,7 @@ function recordAuditLog(actionName: string, args: any, result: any,
 }
 
 let inFlight = 0;
-async function dispatch(actionName: string, args: unknown, requestHost = "", ip = "") {
+async function dispatch(actionName: string, args: unknown, requestHost = "", ip = "", userAgent = "") {
   const def: any = (Actions as Record<string, any>)[actionName];
   if (!def || typeof def.handler !== "function" || !def.request || !def.response) {
     const err: any = new Error(`未知接口: ${actionName}`);
@@ -970,7 +1039,7 @@ async function dispatch(actionName: string, args: unknown, requestHost = "", ip 
       err.status = 504;
       throw err;
     }
-    return def.handler(makeCtx(def.privileged, requestHost, ip), parsedArgs);
+    return def.handler(makeCtx(def.privileged, requestHost, ip, userAgent), parsedArgs);
   };
   /* v4.3.2 重复会话合并同时占两条会话锁（按 id 升序防
      死锁）：合并迁消息期间访客/客服对任一会话发消息须
@@ -1026,6 +1095,7 @@ const AUTH_ACTIONS = new Set([
   "beginTwoFactorSetup", "confirmTwoFactorSetup",
   "regenerateTwoFactorRecoveryCodes", "resetAccountTwoFactor",
   "verifyTwoFactorLogin",
+  "getMemberInvite", "acceptMemberInvite", // v4.9.3 邀请令牌试探进 auth 限流
 ]);
 /* 访客高频动作（发消息/心跳，多访客共用出口 IP 时量大）与低频敏感动作
    （建会话/领令牌/回应邀请，防刷）分开限流 */
@@ -1048,8 +1118,14 @@ const VISITOR_SENSITIVE_ACTIONS = new Set([
   /* v4.4.4：自助问答展开计数是写动作（不进 READ_ONLY），
      未登录可调，进敏感桶防刷知识命中数。 */
   "recordHelpCenterView",
+  /* v4.7.8：自助答案反馈未登录可写，进敏感桶防刷
+     解决率（同一访客同条目唯一一行兜底）。 */
+  "submitHelpCenterFeedback",
   /* v4.5.6：访客预约回访留联系方式进敏感桶防刷回访池。 */
   "requestCallback",
+  "rateTicket", // v4.6.5 访客评价工单进敏感桶防刷评价
+  "urgeTicket", // v4.7.5 访客催单进敏感桶防刷催单
+  "respondTicketResolution", // v4.8.4 访客确认/重开进敏感桶防刷重开
   /* v4.6.0：邮件入站建工单进敏感桶（默认 30 次/
      分钟/IP）防刷单，邮件服务商正常转发够用。 */
   "inboundEmail",
@@ -1078,6 +1154,10 @@ const VISITOR_MODE_SENSITIVE_ACTIONS = new Set([
   /* v4.2.6：访客导出完整聊天记录是低频大响应，进敏感桶防刷；
      带 visitorToken 一律访客模式计，客服导出不带令牌不受影响。 */
   "exportConversationTranscript",
+  /* v4.9.0：访客导出个人数据副本是低频大响应，
+     进敏感桶防刷（带 visitorToken 一律访客模式
+     计，无令牌的代导尝试同样进桶）。 */
+  "exportMyData",
 ]);
 function rateLimit(
   ip: string, action: string, args?: any,
@@ -1976,37 +2056,84 @@ const OPEN_API_SCOPES: Record<string, string> = {
 };
 function handleOpenApi(req: Request, url: URL, ip: string): Response {
   const path = url.pathname;
-  const scope = OPEN_API_SCOPES[path];
-  if (!scope) {
-    return openApiJson({ error: "开放 API 路径不存在，可用：/open-api/v1/tickets、/open-api/v1/conversations、/open-api/v1/stats" }, 404);
-  }
-  if (req.method !== "GET") {
-    return openApiJson({ error: "开放 API 只读，只支持 GET" }, 405);
-  }
-  const bearer = (req.headers.get("authorization") ?? "")
-    .replace(/^Bearer\s+/i, "").trim();
+  const scope = OPEN_API_SCOPES[path] ?? "";
+  /* v4.8.8 开放 API 调用审计台账：先认密钥再判定，
+     每次调用尝试只经 logOpenApiUsage 落一行（迁移
+     0100 api_key_usage_logs）——成功/无效密钥/已吊
+     销/已过期/范围不足/限流/参数错/路径不存在/方
+     法不允许都记，只记密钥编号与前缀、接口、范围、
+     状态码、结果、下发条数、来源 IP 与客户端标识，
+     绝不存密钥明文/哈希与下发内容；未知密钥不存
+     所呈密钥任何片段。对外错误文案不变（无效/吊
+     销/过期同回 401 不向调用方泄露区分，台账内部
+     区分供管理员排查）。落账失败不阻断同步（与
+     last_used_at 同口径，界面明示）。保留 180 天且
+     总量上限 20000 条，落账时每 100 条节流清理，
+     防伪造密钥洪泛把台账刷爆。 */
+  const authHeader = req.headers.get("authorization") ?? "";
+  const bearer = authHeader.replace(/^Bearer\s+/i, "").trim();
   const plain = (req.headers.get("x-api-key") ?? "").trim() || bearer;
   let keyRow: any = null;
   if (plain && plain.length <= 200) {
     try {
       const hash = createHash("sha256").update(plain).digest("hex");
       keyRow = sqlite.query(
-        `SELECT id, scopes, expires_at AS expiresAt,
+        `SELECT id, key_prefix AS keyPrefix, scopes,
+                expires_at AS expiresAt,
                 revoked_at AS revokedAt, last_used_at AS lastUsedAt
          FROM api_keys WHERE key_hash = ?`).get(hash) as any;
     } catch { keyRow = null; }
   }
   const now = Date.now();
+  const logOpenApiUsage = (statusCode: number, outcome: string,
+    itemCount: number | null = null) => {
+    try {
+      const userAgent = (req.headers.get("user-agent") ?? "")
+        .replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 200);
+      const inserted = sqlite.query(
+        `INSERT INTO api_key_usage_logs
+           (api_key_id, key_prefix, endpoint, scope, status_code,
+            outcome, item_count, ip, user_agent, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         RETURNING id`).get(
+        keyRow ? Number(keyRow.id) : null,
+        keyRow ? String(keyRow.keyPrefix ?? "") : "",
+        path.slice(0, 200), scope, statusCode, outcome,
+        itemCount, String(ip ?? "").slice(0, 100), userAgent,
+        now) as any;
+      if (Number(inserted?.id ?? 0) % 100 === 0) {
+        sqlite.query(
+          "DELETE FROM api_key_usage_logs WHERE created_at < ?")
+          .run(now - 180 * 86400000);
+        sqlite.query(
+          `DELETE FROM api_key_usage_logs WHERE id NOT IN
+             (SELECT id FROM api_key_usage_logs
+              ORDER BY id DESC LIMIT 20000)`).run();
+      }
+    } catch { /* 台账落库失败不阻断开放 API 读取 */ }
+  };
+  if (!scope) {
+    logOpenApiUsage(404, "not_found");
+    return openApiJson({ error: "开放 API 路径不存在，可用：/open-api/v1/tickets、/open-api/v1/conversations、/open-api/v1/stats" }, 404);
+  }
+  if (req.method !== "GET") {
+    logOpenApiUsage(405, "method_not_allowed");
+    return openApiJson({ error: "开放 API 只读，只支持 GET" }, 405);
+  }
   const valid = Boolean(keyRow && !keyRow.revokedAt
     && (!keyRow.expiresAt || Number(keyRow.expiresAt) > now));
   if (!openApiRateOk(valid ? `key:${keyRow.id}` : `ip:${ip}`)) {
+    logOpenApiUsage(429, "rate_limited");
     return openApiJson({ error: "开放 API 请求过于频繁，请稍后重试" }, 429);
   }
   if (!valid) {
+    logOpenApiUsage(401, !keyRow ? "invalid_key"
+      : keyRow.revokedAt ? "revoked" : "expired");
     return openApiJson({ error: "API 密钥无效或已过期" }, 401);
   }
   const scopes = String(keyRow.scopes || "").split(",").filter(Boolean);
   if (!scopes.includes(scope)) {
+    logOpenApiUsage(403, "scope_denied");
     return openApiJson({ error: `该密钥没有 ${scope} 范围，请管理员重新创建带此范围的密钥` }, 403);
   }
   try {
@@ -2026,6 +2153,7 @@ function handleOpenApi(req: Request, url: URL, ip: string): Response {
   if (sinceRaw) {
     sinceMs = /^\d+$/.test(sinceRaw) ? Number(sinceRaw) : Date.parse(sinceRaw);
     if (!Number.isFinite(sinceMs) || sinceMs < 0) {
+      logOpenApiUsage(400, "bad_request");
       return openApiJson({ error: "updatedSince 应为 ISO 时间或毫秒时间戳" }, 400);
     }
   }
@@ -2034,6 +2162,7 @@ function handleOpenApi(req: Request, url: URL, ip: string): Response {
   if (path === "/open-api/v1/tickets") {
     const status = (url.searchParams.get("status") ?? "").trim();
     if (status && !["待处理", "处理中", "已解决", "已关闭"].includes(status)) {
+      logOpenApiUsage(400, "bad_request");
       return openApiJson({ error: "status 只认：待处理/处理中/已解决/已关闭" }, 400);
     }
     const where = ["is_demo = 0"];
@@ -2053,6 +2182,65 @@ function handleOpenApi(req: Request, url: URL, ip: string): Response {
               sla_resolved_at AS slaResolvedAt,
               waiting_customer_since AS waitingCustomerSince,
               sla_paused_total_ms AS slaPausedTotalMs,
+              satisfaction,
+              satisfaction_comment AS satisfactionComment,
+              satisfaction_at AS satisfactionAt,
+              satisfaction_owner AS satisfactionOwner,
+              urge_count AS urgeCount,
+              last_urge_at AS lastUrgeAt,
+              resolution_confirmed_at AS resolutionConfirmedAt,
+              reopen_count AS reopenCount,
+              last_reopen_at AS lastReopenAt,
+              (SELECT service_type FROM ticket_appointments
+                WHERE ticket_id = tickets.id
+                  AND status = 'scheduled'
+                ORDER BY starts_at ASC, id ASC LIMIT 1)
+                AS nextAppointmentType,
+              (SELECT starts_at FROM ticket_appointments
+                WHERE ticket_id = tickets.id
+                  AND status = 'scheduled'
+                ORDER BY starts_at ASC, id ASC LIMIT 1)
+                AS nextAppointmentStartsAt,
+              (SELECT ends_at FROM ticket_appointments
+                WHERE ticket_id = tickets.id
+                  AND status = 'scheduled'
+                ORDER BY starts_at ASC, id ASC LIMIT 1)
+                AS nextAppointmentEndsAt,
+              (SELECT assignee_name FROM ticket_appointments
+                WHERE ticket_id = tickets.id
+                  AND status = 'scheduled'
+                ORDER BY starts_at ASC, id ASC LIMIT 1)
+                AS nextAppointmentAssignee,
+              (SELECT type FROM ticket_approvals
+                WHERE ticket_id = tickets.id
+                  AND status = 'pending'
+                ORDER BY id ASC LIMIT 1)
+                AS pendingApprovalType,
+              (SELECT approver_name FROM ticket_approvals
+                WHERE ticket_id = tickets.id
+                  AND status = 'pending'
+                ORDER BY id ASC LIMIT 1)
+                AS pendingApprovalApprover,
+              (SELECT created_at FROM ticket_approvals
+                WHERE ticket_id = tickets.id
+                  AND status = 'pending'
+                ORDER BY id ASC LIMIT 1)
+                AS pendingApprovalCreatedAt,
+              (SELECT GROUP_CONCAT(depends_on_ticket_id)
+                 FROM ticket_dependencies
+                WHERE ticket_id = tickets.id)
+                AS dependencyIdsRaw,
+              (SELECT COUNT(*) FROM ticket_dependencies
+                WHERE ticket_id = tickets.id)
+                AS dependencyCount,
+              (SELECT COUNT(*) FROM ticket_dependencies d
+                 JOIN tickets pt ON pt.id = d.depends_on_ticket_id
+                WHERE d.ticket_id = tickets.id
+                  AND pt.status IN ('待处理', '处理中'))
+                AS openDependencyCount,
+              (SELECT COUNT(*) FROM ticket_dependencies
+                WHERE depends_on_ticket_id = tickets.id)
+                AS dependentCount,
               (SELECT COALESCE(SUM(minutes), 0)
                  FROM ticket_time_logs
                 WHERE ticket_id = tickets.id)
@@ -2064,15 +2252,56 @@ function handleOpenApi(req: Request, url: URL, ip: string): Response {
        FROM tickets WHERE ${where.join(" AND ")}
        ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?`)
       .all(...(params as any[]), limit, offset) as any[];
+    /* v4.7.1：工单自定义字段值随开放 API 同步
+       （fieldValues 只带已填项，外部 CRM/ERP 按
+       订单号/故障类型对账） */
+    const fvRows = rows.length ? sqlite.query(
+      `SELECT fv.ticket_id AS ticketId, fv.field_id AS fieldId,
+              fd.name AS name, fd.type AS type, fv.value AS value
+       FROM ticket_field_values fv
+       JOIN ticket_field_defs fd ON fd.id = fv.field_id
+       WHERE fv.value <> '' AND fv.ticket_id IN (${rows.map(() => "?").join(",")})
+       ORDER BY fd.sort_order, fd.id`)
+      .all(...rows.map((r) => r.id)) as any[] : [];
+    const fvByTicket = new Map<number, any[]>();
+    for (const f of fvRows) {
+      const arr = fvByTicket.get(f.ticketId) ?? [];
+      arr.push({ fieldId: f.fieldId, name: f.name,
+        type: f.type, value: f.value });
+      fvByTicket.set(f.ticketId, arr);
+    }
+    logOpenApiUsage(200, "success", rows.length);
     return openApiJson({
       items: rows.map((r) => ({
         ...r,
+        fieldValues: fvByTicket.get(r.id) ?? [],
         slaFirstResponseDueAt: iso(r.slaFirstResponseDueAt),
         slaResolveDueAt: iso(r.slaResolveDueAt),
         slaFirstResponseAt: iso(r.slaFirstResponseAt),
         slaResolvedAt: iso(r.slaResolvedAt),
         // v4.6.3：等待客户回复中（SLA 暂停）供外部系统同步
         waitingCustomerSince: iso(r.waitingCustomerSince),
+        // v4.6.5 工单满意度供外部系统同步（空=未评价）
+        satisfactionAt: iso(r.satisfactionAt),
+        // v4.7.5 访客催单供外部系统同步（空=未催）
+        lastUrgeAt: iso(r.lastUrgeAt),
+        // v4.8.4 访客确认解决/未解决重开供外部系统
+        // 同步（确认时刻空=未确认，重开说明不下发）
+        resolutionConfirmedAt: iso(r.resolutionConfirmedAt),
+        lastReopenAt: iso(r.lastReopenAt),
+        // v4.7.6 下一上门预约供外部派单系统同步
+        // （类型/时段/上门人，地址永不进开放 API）
+        nextAppointmentStartsAt: iso(r.nextAppointmentStartsAt),
+        nextAppointmentEndsAt: iso(r.nextAppointmentEndsAt),
+        // v4.7.7 待审批供外部系统同步（类型/审批人/
+        // 申请时刻，金额与理由永不进开放 API）
+        pendingApprovalCreatedAt: iso(r.pendingApprovalCreatedAt),
+        // v4.7.9 工单依赖供外部系统同步处理顺序
+        // （前置编号数组/未完成数，不带标题与联系方式）
+        dependencyIds: r.dependencyIdsRaw
+          ? String(r.dependencyIdsRaw).split(",").map(Number)
+          : [],
+        dependencyIdsRaw: undefined,
         createdAt: iso(r.createdAt), updatedAt: iso(r.updatedAt),
       })),
       total, limit, offset, truncated: offset + rows.length < total,
@@ -2081,6 +2310,7 @@ function handleOpenApi(req: Request, url: URL, ip: string): Response {
   if (path === "/open-api/v1/conversations") {
     const status = (url.searchParams.get("status") ?? "").trim();
     if (status && !["bot", "waiting", "active", "closed", "snoozed"].includes(status)) {
+      logOpenApiUsage(400, "bad_request");
       return openApiJson({ error: "status 只认：bot/waiting/active/closed/snoozed" }, 400);
     }
     const where = ["is_demo = 0", "merged_into_id IS NULL"];
@@ -2096,14 +2326,82 @@ function handleOpenApi(req: Request, url: URL, ip: string): Response {
               assignee, tags, satisfaction, locale,
               utm_source AS utmSource, utm_medium AS utmMedium,
               utm_campaign AS utmCampaign,
+              wrapup_category AS wrapupCategory,
+              wrapup_outcome AS wrapupOutcome,
+              wrapup_by AS wrapupBy, wrapup_at AS wrapupAt,
+              unanswered_alert_key AS unansweredAlertKey,
+              (SELECT MIN(id) FROM messages
+                WHERE conversation_id = conversations.id
+                  AND sender = 'visitor' AND recalled_at IS NULL
+                  AND id > COALESCE((SELECT MAX(id) FROM messages
+                    WHERE conversation_id = conversations.id
+                      AND sender IN ('agent', 'ai')
+                      AND recalled_at IS NULL
+                      AND delivery_status <> 'failed'), 0))
+                AS unansweredAnchorId,
+              (SELECT sender FROM messages
+                WHERE conversation_id = conversations.id
+                  AND sender <> 'system' AND recalled_at IS NULL
+                  AND delivery_status <> 'failed'
+                ORDER BY id DESC LIMIT 1) AS lastSender,
+              (SELECT COUNT(*) FROM missed_call_callbacks
+                WHERE conversation_id = conversations.id
+                  AND status = 'pending')
+                AS missedCallbackPendingCount,
+              (SELECT COUNT(*) FROM pinned_messages
+                WHERE conversation_id = conversations.id)
+                AS pinnedMessageCount,
+              (SELECT policy_version FROM visitor_consents
+                WHERE conversation_id = conversations.id
+                ORDER BY created_at DESC, id DESC LIMIT 1)
+                AS privacyConsentVersion,
+              (SELECT MAX(created_at) FROM visitor_consents
+                WHERE conversation_id = conversations.id)
+                AS privacyConsentAt,
+              (SELECT held_at FROM legal_holds
+                WHERE conversation_id = conversations.id
+                  AND status = 'active' LIMIT 1)
+                AS legalHoldAt,
+              (SELECT COUNT(*) FROM visitor_data_exports
+                WHERE conversation_id = conversations.id)
+                AS dataExportCount,
+              (SELECT MAX(created_at) FROM visitor_data_exports
+                WHERE conversation_id = conversations.id)
+                AS lastDataExportAt,
               created_at AS createdAt, updated_at AS updatedAt
        FROM conversations WHERE ${where.join(" AND ")}
        ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?`)
       .all(...(params as any[]), limit, offset) as any[];
+    logOpenApiUsage(200, "success", rows.length);
     return openApiJson({
       items: rows.map((r) => ({
         ...r,
         tags: String(r.tags || "").split(",").map((t: string) => t.trim()).filter(Boolean),
+        // v4.7.3 结单小结供外部 CRM/报表按分类与结果同步
+        wrapupAt: iso(r.wrapupAt),
+        // v4.8.7 隐私同意版本/时刻供外部系统同步
+        // （说明快照/链接不下发外部系统）
+        privacyConsentVersion: r.privacyConsentVersion ?? "",
+        privacyConsentAt: iso(r.privacyConsentAt),
+        // v4.8.9 数据保全标记供外部系统同步（原因/
+        // 保全人不下发外部系统）
+        legalHold: r.legalHoldAt != null,
+        legalHoldAt: iso(r.legalHoldAt),
+        // v4.9.0 数据副本导出次数/最近时刻供外部
+        // 系统同步（副本内容/台账明细不下发）
+        dataExportCount: Number(r.dataExportCount ?? 0),
+        lastDataExportAt: iso(r.lastDataExportAt),
+        // v4.8.1 久未回复提醒阶段（0/1/2，只认本轮锚点，
+        // 旧轮次键不误报；认领键原文不下发外部系统）
+        unansweredAlertStage:
+          (r.status === "waiting" || r.status === "active")
+            && r.lastSender === "visitor" && r.unansweredAnchorId != null
+            && r.unansweredAlertKey === `${r.unansweredAnchorId}:2` ? 2
+            : (r.status === "waiting" || r.status === "active")
+              && r.lastSender === "visitor" && r.unansweredAnchorId != null
+              && r.unansweredAlertKey === `${r.unansweredAnchorId}:1` ? 1 : 0,
+        unansweredAlertKey: undefined,
+        unansweredAnchorId: undefined, lastSender: undefined,
         createdAt: iso(r.createdAt), updatedAt: iso(r.updatedAt),
       })),
       total, limit, offset, truncated: offset + rows.length < total,
@@ -2120,10 +2418,21 @@ function handleOpenApi(req: Request, url: URL, ip: string): Response {
      WHERE is_demo = 0 GROUP BY status`).all() as any[]) {
     ticketByStatus[String(r.status)] = Number(r.c);
   }
+  /* v4.7.8 自助问答反馈汇总供外部报表同步解决率
+     （非演示公开条目，无样本解决率回 null）。 */
+  const helpFb = sqlite.query(
+    `SELECT SUM(CASE WHEN f.result = 'resolved' THEN 1 ELSE 0 END) AS resolved,
+            SUM(CASE WHEN f.result = 'unresolved' THEN 1 ELSE 0 END) AS unresolved
+     FROM help_center_feedback f
+     JOIN knowledge k ON k.id = f.knowledge_id
+     WHERE k.is_demo = 0 AND k.visibility = 'public'`).get() as any;
+  const helpResolved = Number(helpFb?.resolved ?? 0);
+  const helpUnresolved = Number(helpFb?.unresolved ?? 0);
   const sat = sqlite.query(
     `SELECT COUNT(satisfaction) AS c, AVG(satisfaction) AS avg
      FROM conversations WHERE is_demo = 0 AND merged_into_id IS NULL
        AND satisfaction IS NOT NULL`).get() as any;
+  logOpenApiUsage(200, "success");
   return openApiJson({
     version: VERSION,
     conversations: {
@@ -2134,6 +2443,13 @@ function handleOpenApi(req: Request, url: URL, ip: string): Response {
       total: Object.values(ticketByStatus).reduce((a, b) => a + b, 0),
       open: (ticketByStatus["待处理"] ?? 0) + (ticketByStatus["处理中"] ?? 0),
       byStatus: ticketByStatus,
+    },
+    helpCenter: {
+      resolved: helpResolved,
+      unresolved: helpUnresolved,
+      resolutionRate: helpResolved + helpUnresolved > 0
+        ? Math.round(helpResolved / (helpResolved + helpUnresolved) * 1000) / 10
+        : null,
     },
     satisfaction: {
       count: Number(sat?.c ?? 0),
@@ -2603,7 +2919,8 @@ const server = Bun.serve({
       inFlight++;
       try {
         const requestHost = (req.headers.get("host") || "").split(",")[0]?.trim() ?? "";
-        const data = await dispatch(actionName, body.args ?? {}, requestHost, ip);
+        const data = await dispatch(actionName, body.args ?? {}, requestHost, ip,
+          (req.headers.get("user-agent") ?? "").slice(0, 300));
         const ms = performance.now() - t0;
         if (ms > 1000) log("warn", "慢动作", { action: actionName, ms: Math.round(ms) });
         return Response.json({ data }, { headers: SECURITY_HEADERS });
