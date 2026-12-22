@@ -1,0 +1,12 @@
+-- v4.8.1 久未回复升级提醒：此前等待中只有专业版
+-- 触发器等待超时（须管理员自配规则），接待中访客
+-- 追问后接待客服久不回复没有任何提醒（实测本地
+-- v4.8.0 接待中会话待回复 3600 秒，接待客服与管理
+-- 员站内通知均为 0，保存 unansweredAlertMinutes 被
+-- 静默丢弃）。本迁移给 conversations 加
+-- unanswered_alert_key 认领键列（首封未回复访客消
+-- 息 id:阶段），同一轮待回复两阶段各提醒一次、
+-- 条件更新防并发重复；阈值存 settings JSON
+-- unansweredAlertMinutes（0=关闭默认，存量行为不
+-- 变）。ALTER 靠 __migrations 只执行一次。
+ALTER TABLE conversations ADD COLUMN unanswered_alert_key TEXT NOT NULL DEFAULT '';

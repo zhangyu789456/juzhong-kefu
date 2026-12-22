@@ -346,6 +346,7 @@ async function compareAll(base, admin, db, now, label) {
   eq(`${label} 质检队列计数`, queue.counts, {
     pending: report.overall.pending, reviewed: report.overall.reviewed,
     total: report.overall.total,
+    appealsPending: 0, // v4.6.6 申诉待裁定计数（种子无申诉）
   });
   const insights = await action(base, "getAiInsights", { sessionToken: admin });
   // 旧算法：知识缺口按 trim 后问题分组、评分/情绪全表聚合
