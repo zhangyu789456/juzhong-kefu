@@ -55,6 +55,28 @@ function foldFullWidth(v: string): string {
 function identityKey(v: string): string {
   return foldFullWidth(v).trim().toLowerCase();
 }
+/* 坐席接待语言（v4.8.2，与服务端 agentSpeaksLocale 同
+   口径）：标注认访客 8 种语言，未标注默认只认简体中文；
+   自动分配优先派给标注了访客语言的客服，手动转接只
+   明示标注与不匹配、不拦截。 */
+const AGENT_LANGUAGES = [
+  { code: "zh-CN", label: "简体中文" }, { code: "en", label: "英语" },
+  { code: "zh-TW", label: "繁体中文" }, { code: "ja", label: "日语" },
+  { code: "ko", label: "韩语" }, { code: "es", label: "西班牙语" },
+  { code: "fr", label: "法语" }, { code: "de", label: "德语" },
+] as const;
+type AgentLanguageCode = (typeof AGENT_LANGUAGES)[number]["code"];
+const agentLanguageLabel = (code: string) =>
+  AGENT_LANGUAGES.find((l) => l.code === code)?.label ?? code;
+function agentSpeaksLocale(
+  languages: readonly string[] | undefined, locale: string): boolean {
+  const langs = languages ?? [];
+  return langs.length === 0 ? locale === "zh-CN" : langs.includes(locale);
+}
+const agentLanguagesText = (languages: readonly string[] | undefined) =>
+  (languages ?? []).length
+    ? (languages ?? []).map(agentLanguageLabel).join("/")
+    : "未标注（默认简体中文）";
 /* v3.2.2：日期筛选/统计「今日」一律按查看者（浏览器）时区，与
    服务端 parseTimeFilter/stats 同口径；此前日期筛选按服务器时区，
    云主机 UTC 时与界面日期差 8 小时。取不到时回退 Asia/Shanghai。 */
@@ -82,6 +104,8 @@ type Kb = ApiResponse<typeof api, "listKnowledge">["items"][number];
 type Phrase = ApiResponse<typeof api, "listPhrases">["items"][number];
 type Ticket = ApiResponse<typeof api, "listTickets">["items"][number];
 type RecurringTicket = ApiResponse<typeof api, "listRecurringTickets">["items"][number];
+type TicketTemplate = ApiResponse<typeof api, "listTicketTemplates">["items"][number];
+type TicketFieldDef = ApiResponse<typeof api, "listTicketFieldDefs">["items"][number];
 type SkillGroup = ApiResponse<typeof api, "listSkillGroups">["items"][number];
 type View = "workbench" | "visitor" | "visitors" | "knowledge" | "tickets" | "customers" | "stats" | "docs" | "settings" | "mine" | "login" | "account" | "funds" | "qa";
 /* v2.7.5 路由历史：主页面写入地址栏 #/页面，可收藏/分享深链、刷新
@@ -329,20 +353,456 @@ function AnnouncementBanner({ vt, text, dark }: {
     </div>
   );
 }
-function LinkedTicketBanner({ vt, tickets, dark }: {
+/* 访客隐私同意勾选（v4.8.7）：管理员开启同意门后，
+   访客建会话/接受邀请前先看隐私说明（文本与/或
+   政策链接+版本）并勾选同意，未勾选开始/接受按钮
+   禁用，服务端再复检版本一致才建会话落台账。嵌
+   入窗认 getVisitorConfig.privacyConsent，访客端
+   预览认设置四字段同口径组装。 */
+type PrivacyConsentCfg = { required: boolean;
+  version: string; text: string; url: string };
+function privacyConsentCfgOf(s: Settings): PrivacyConsentCfg {
+  if (!s.privacyConsentEnabled) {
+    return { required: false, version: "", text: "", url: "" };
+  }
+  return { required: true,
+    version: (s.privacyConsentVersion ?? "").trim(),
+    text: (s.privacyConsentText ?? "").trim(),
+    url: (s.privacyConsentUrl ?? "").trim() };
+}
+function PrivacyConsentField({ vt, consent, checked,
+  onChange }: {
   vt: (typeof VISITOR_STRINGS)[VisitorLocale];
-  tickets: { id: number; status: string }[] | undefined;
-  dark?: boolean;
+  consent: PrivacyConsentCfg; checked: boolean;
+  onChange: (v: boolean) => void;
 }) {
+  if (!consent.required) return null;
+  return (
+    <div className="space-y-2 rounded-xl bg-[var(--surface2)] px-3 py-2.5 text-left">
+      {consent.text && (
+        <p className="max-h-28 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--dim)]">
+          {consent.text}
+        </p>
+      )}
+      <label className="flex items-start gap-2 text-sm">
+        <input type="checkbox" className="mt-0.5 shrink-0"
+          checked={checked} aria-label={vt.privacyConsentLabel}
+          onChange={(e) => onChange(e.target.checked)} />
+        <span>
+          {vt.privacyConsentLabel}
+          {consent.version ? `（${consent.version}）` : ""}
+          {consent.url && (
+            <>
+              {" "}
+              <a href={consent.url} target="_blank" rel="noreferrer"
+                className="font-medium text-[var(--accent)] underline"
+                onClick={(e) => e.stopPropagation()}>
+                {vt.privacyConsentView}
+              </a>
+            </>
+          )}
+        </span>
+      </label>
+    </div>
+  );
+}
+/* 隐私同意台账（v4.8.7，仅管理员）：查访客同意的
+   版本/时刻/来源与说明快照，联系方式脱敏，可搜
+   索与导出 CSV 举证。普通客服不渲染（服务端同
+   口径仅管理员）。 */
+function PrivacyConsentLedger({ toast }: {
+  toast: (text: string) => void;
+}) {
+  const [search, setSearch] = useState("");
+  const [applied, setApplied] = useState("");
+  const q = useQuery({
+    queryKey: ["visitorConsents", applied],
+    queryFn: () => api.listVisitorConsents({
+      search: applied, limit: 50 }),
+  });
+  const items = q.data?.items ?? [];
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <input aria-label="搜索隐私同意台账" className={`${inputCls} min-w-48 flex-1`}
+          value={search} placeholder="搜访客名 / 联系方式 / 同意版本 / 渠道"
+          onChange={(e) => setSearch(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") setApplied(search.trim());
+          }} />
+        <button type="button" className={ghostCls}
+          onClick={() => setApplied(search.trim())}>搜索</button>
+        <button type="button" className={ghostCls}
+          onClick={() => void api.exportVisitorConsentsCsv({
+              search: applied })
+            .then((r) => {
+              downloadTextFile(r.filename, r.csv);
+              toast(`已导出隐私同意台账 ${r.count} 条${r.truncated ? "（记录较多，本次只导出前 5000 条）" : ""}`);
+            })
+            .catch((e) => toast(e instanceof Error && e.message
+              ? e.message : "导出隐私同意台账失败"))}>
+          导出台账 CSV
+        </button>
+      </div>
+      <p role="status" className="text-xs leading-relaxed text-[var(--dim)]">
+        {q.isLoading ? "正在加载同意台账…"
+          : q.isError ? "同意台账加载失败，请刷新后重试。"
+          : `共 ${q.data?.total ?? 0} 条同意记录${q.data?.truncated ? `，当前只显示最近 ${items.length} 条，可搜索缩小范围或导出 CSV` : ""}。联系方式脱敏展示，原文回会话资料区核对。`}
+      </p>
+      {items.length > 0 && (
+        <ul className="max-h-64 space-y-1.5 overflow-y-auto">
+          {items.map((it) => (
+            <li key={it.id} className="rounded-lg bg-[var(--surface)] px-3 py-2 text-xs leading-relaxed">
+              <span className="font-medium">{it.visitorName}</span>
+              <span className="text-[var(--dim)]">
+                {" "}· 会话 #{it.conversationId} · {it.contact}
+                {" "}· 同意版本 {it.policyVersion}
+                {" "}· {it.source === "invite" ? "接受主动邀请" : "访客建会话"}
+                {" "}· {it.channel} · {new Date(it.createdAt).toLocaleString("zh-CN", { hour12: false })}
+              </span>
+              {it.policyText && (
+                <span className="mt-0.5 block whitespace-pre-wrap break-words text-[var(--dim)]">
+                  说明快照：{it.policyText}
+                </span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+/* 数据保全台账（v4.8.9，仅管理员）：查保全中/
+   已解除记录与原因，联系方式脱敏，可搜索与
+   导出 CSV；设/解在会话资料区操作。普通客服
+   不渲染（服务端同口径仅管理员）。 */
+function LegalHoldLedger({ toast }: {
+  toast: (text: string) => void;
+}) {
+  const [status, setStatus] = useState<"active" | "released" | "all">("active");
+  const [search, setSearch] = useState("");
+  const [applied, setApplied] = useState("");
+  const q = useQuery({
+    queryKey: ["legalHolds", status, applied],
+    queryFn: () => api.listLegalHolds({
+      status, search: applied, limit: 50 }),
+  });
+  const items = q.data?.items ?? [];
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <select aria-label="保全状态筛选" className={`${inputCls} w-32`}
+          value={status}
+          onChange={(e) => setStatus(
+            e.target.value as "active" | "released" | "all")}>
+          <option value="active">保全中</option>
+          <option value="released">已解除</option>
+          <option value="all">全部</option>
+        </select>
+        <input aria-label="搜索数据保全台账" className={`${inputCls} min-w-48 flex-1`}
+          value={search} placeholder="搜访客名 / 联系方式 / 保全原因 / 保全人 / 会话号"
+          onChange={(e) => setSearch(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") setApplied(search.trim());
+          }} />
+        <button type="button" className={ghostCls}
+          onClick={() => setApplied(search.trim())}>搜索</button>
+        <button type="button" className={ghostCls}
+          onClick={() => void api.exportLegalHoldsCsv({
+              status, search: applied })
+            .then((r) => {
+              downloadTextFile(r.filename, r.csv);
+              toast(`已导出数据保全台账 ${r.count} 条${r.truncated ? "（记录较多，本次只导出前 5000 条）" : ""}`);
+            })
+            .catch((e) => toast(e instanceof Error && e.message
+              ? e.message : "导出数据保全台账失败"))}>
+          导出台账 CSV
+        </button>
+      </div>
+      <p role="status" className="text-xs leading-relaxed text-[var(--dim)]">
+        {q.isLoading ? "正在加载保全台账…"
+          : q.isError ? "保全台账加载失败，请刷新后重试。"
+          : `保全中 ${q.data?.activeCount ?? 0} 条、已解除 ${q.data?.releasedCount ?? 0} 条（当前筛选共 ${q.data?.total ?? 0} 条${q.data?.truncated ? `，只显示最早 ${items.length} 条，可搜索缩小范围或导出 CSV` : ""}）。保全中按保全时刻升序，最久未解除的在前；联系方式脱敏展示。设/解保全在会话资料区操作。`}
+      </p>
+      {items.length > 0 && (
+        <ul className="max-h-64 space-y-1.5 overflow-y-auto">
+          {items.map((it) => (
+            <li key={it.id} className="rounded-lg bg-[var(--surface)] px-3 py-2 text-xs leading-relaxed">
+              <span className="font-medium">{it.visitorName}</span>
+              <span className="text-[var(--dim)]">
+                {" "}· 会话 #{it.conversationId} · {it.contact}
+                {" "}· {it.status === "active" ? "保全中" : "已解除"}
+                {" "}· {it.heldBy} 于 {new Date(it.heldAt).toLocaleString("zh-CN", { hour12: false })} 保全
+                {it.releasedAt
+                  ? ` · ${it.releasedBy} 于 ${new Date(it.releasedAt).toLocaleString("zh-CN", { hour12: false })} 解除`
+                  : ""}
+              </span>
+              <span className="mt-0.5 block whitespace-pre-wrap break-words text-[var(--dim)]">
+                原因：{it.reason}
+                {it.releaseReason ? `；解除说明：${it.releaseReason}` : ""}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+/* 个人数据副本导出台账（v4.9.0，仅管理员）：查
+   访客本人导出数据副本的留痕（谁/何时/导出多少
+   条），联系方式脱敏，可搜索与导出 CSV 举证已
+   履行。普通客服不渲染（服务端同口径仅管理员）。 */
+function VisitorDataExportLedger({ toast }: {
+  toast: (text: string) => void;
+}) {
+  const [search, setSearch] = useState("");
+  const [applied, setApplied] = useState("");
+  const q = useQuery({
+    queryKey: ["visitorDataExports", applied],
+    queryFn: () => api.listVisitorDataExports({
+      search: applied, limit: 50 }),
+  });
+  const items = q.data?.items ?? [];
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <input aria-label="搜索数据副本导出台账" className={`${inputCls} min-w-48 flex-1`}
+          value={search} placeholder="搜访客名 / 联系方式 / 会员标识 / 会话号"
+          onChange={(e) => setSearch(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") setApplied(search.trim());
+          }} />
+        <button type="button" className={ghostCls}
+          onClick={() => setApplied(search.trim())}>搜索</button>
+        <button type="button" className={ghostCls}
+          onClick={() => void api.exportVisitorDataExportsCsv({
+              search: applied })
+            .then((r) => {
+              downloadTextFile(r.filename, r.csv);
+              toast(`已导出数据副本导出台账 ${r.count} 条${r.truncated ? "（记录较多，本次只导出前 5000 条）" : ""}`);
+            })
+            .catch((e) => toast(e instanceof Error && e.message
+              ? e.message : "导出数据副本导出台账失败"))}>
+          导出台账 CSV
+        </button>
+      </div>
+      <p role="status" className="text-xs leading-relaxed text-[var(--dim)]">
+        {q.isLoading ? "正在加载导出台账…"
+          : q.isError ? "导出台账加载失败，请刷新后重试。"
+          : `共 ${q.data?.total ?? 0} 次访客数据副本导出${q.data?.truncated ? `，当前只显示最近 ${items.length} 条，可搜索缩小范围或导出 CSV` : ""}。访客在访客窗点「导出我的数据」自助导出结构化 JSON 副本（资料/消息/关联工单/评价/隐私同意/预约回访），客服与管理员不能代导；联系方式脱敏展示。`}
+      </p>
+      {items.length > 0 && (
+        <ul className="max-h-64 space-y-1.5 overflow-y-auto">
+          {items.map((it) => (
+            <li key={it.id} className="rounded-lg bg-[var(--surface)] px-3 py-2 text-xs leading-relaxed">
+              <span className="font-medium">{it.visitorName}</span>
+              <span className="text-[var(--dim)]">
+                {" "}· 会话 #{it.conversationId} · {it.contact}
+                {it.memberId ? ` · 会员 ${it.memberId}` : ""}
+                {" "}· 消息 {it.messageCount} 条 · 工单 {it.ticketCount} 张
+                {" "}· 同意 {it.consentCount} 条 · 回访 {it.callbackCount} 条
+                {it.truncated ? " · 已截断" : ""}
+                {" "}· {new Date(it.createdAt).toLocaleString("zh-CN", { hour12: false })}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+function LinkedTicketBanner({ vt, tickets, dark, conversationId,
+  toast, invalidate }: {
+  vt: (typeof VISITOR_STRINGS)[VisitorLocale];
+  tickets: { id: number; status: string;
+    satisfaction?: number | null;
+    satisfactionComment?: string;
+    urgeCount?: number; lastUrgeAt?: string | null;
+    urgeCooldownUntil?: string | null;
+    resolutionConfirmedAt?: string | null;
+    reopenCount?: number;
+    nextAppointment?: { serviceType: string;
+      startsAt: string; endsAt: string } | null }[] | undefined;
+  dark?: boolean;
+  conversationId?: number | null;
+  toast?: (msg: string) => void;
+  invalidate?: () => void;
+}) {
+  /* v4.6.5 工单满意度：已解决/已关闭且未评价的工单
+     在进度条下出星级评价（只评一次，服务端同判定）；
+     已评价明示分数，不再出入口。 */
+  const [score, setScore] = useState(0);
+  const [comment, setComment] = useState("");
+  const [busy, setBusy] = useState(false);
+  /* v4.7.5 访客催单：待处理/处理中工单出「催一下」
+     +选填留言，冷却中按钮禁用并明示（服务端同判定） */
+  const [urgeNote, setUrgeNote] = useState("");
+  const [urgeBusy, setUrgeBusy] = useState(false);
+  /* v4.8.4 工单解决确认：已解决工单出「已解决/
+     还没解决」二选一+选填说明（服务端同判定） */
+  const [confirmNote, setConfirmNote] = useState("");
+  const [confirmBusy, setConfirmBusy] = useState(false);
   if (!tickets?.length) return null;
   const statusLabel = (status: string) => status === "处理中" ? vt.ticketStatusProcessing
     : status === "已解决" ? vt.ticketStatusResolved
     : status === "已关闭" ? vt.ticketStatusClosed : vt.ticketStatusPending;
   const latest = tickets[0] as { id: number; status: string };
+  const rateable = conversationId != null ? tickets.find((x) =>
+    (x.status === "已解决" || x.status === "已关闭")
+    && x.satisfaction == null) : undefined;
+  const rated = tickets.find((x) => x.satisfaction != null);
+  const urgeable = conversationId != null ? tickets.find((x) =>
+    x.status === "待处理" || x.status === "处理中") : undefined;
+  const urgeCooling = Boolean(urgeable?.urgeCooldownUntil
+    && Date.parse(urgeable.urgeCooldownUntil) > Date.now());
+  const confirmable = conversationId != null ? tickets.find((x) =>
+    x.status === "已解决") : undefined;
+  const confirmed = tickets.find((x) =>
+    x.status === "已关闭" && x.resolutionConfirmedAt);
+  const submitConfirm = async (resolved: boolean) => {
+    if (!confirmable || confirmBusy
+      || conversationId == null) return;
+    setConfirmBusy(true);
+    try {
+      await api.respondTicketResolution({
+        ticketId: confirmable.id, resolved,
+        note: confirmNote.trim(),
+        visitorToken: storedVisitorToken(conversationId),
+      });
+      setConfirmNote("");
+      toast?.(resolved ? vt.ticketConfirmDone
+        : vt.ticketReopenDone);
+      invalidate?.();
+    } catch (e) {
+      toast?.(e instanceof Error && e.message
+        ? e.message : vt.ticketConfirmFail);
+    } finally { setConfirmBusy(false); }
+  };
+  const submitUrge = async () => {
+    if (!urgeable || urgeBusy || urgeCooling
+      || conversationId == null) return;
+    setUrgeBusy(true);
+    try {
+      await api.urgeTicket({
+        ticketId: urgeable.id, note: urgeNote.trim(),
+        visitorToken: storedVisitorToken(conversationId),
+      });
+      setUrgeNote("");
+      toast?.(vt.ticketUrgeDone);
+      invalidate?.();
+    } catch (e) {
+      toast?.(e instanceof Error && e.message
+        ? e.message : vt.ticketUrgeFail);
+    } finally { setUrgeBusy(false); }
+  };
+  const submit = async () => {
+    if (!rateable || !score || busy || conversationId == null) return;
+    setBusy(true);
+    try {
+      await api.rateTicket({
+        ticketId: rateable.id, score, comment: comment.trim(),
+        visitorToken: storedVisitorToken(conversationId),
+      });
+      setScore(0); setComment("");
+      toast?.(vt.thanksRate);
+      invalidate?.();
+    } catch (e) {
+      toast?.(e instanceof Error && e.message
+        ? e.message : vt.ticketRateFail);
+    } finally { setBusy(false); }
+  };
   return (
     <div role="status" className={`shrink-0 border-b px-4 py-2 text-xs leading-relaxed ${dark ? "border-white/10 bg-white/5 text-white/85" : "border-[var(--border)] bg-[var(--surface2)]/70 text-[var(--dim)]"}`}>
       {vt.ticketProgress(latest.id, statusLabel(latest.status))}
       {tickets.length > 1 ? ` · ${tickets.slice(1).map((x) => `#${x.id} ${statusLabel(x.status)}`).join(" · ")}` : ""}
+      {(() => {
+        /* v4.7.6 上门预约：进度条明示最近一条待上门
+           类型与时段（服务端不下发地址/上门人） */
+        const appt = tickets.find((x) => x.nextAppointment)
+          ?.nextAppointment;
+        if (!appt) return null;
+        const fmt = (iso: string) => new Date(iso)
+          .toLocaleString(undefined, { hour12: false });
+        return (
+          <div className="mt-1">
+            {vt.ticketAppointment(appt.serviceType,
+              `${fmt(appt.startsAt)}–${new Date(appt.endsAt)
+                .toLocaleTimeString(undefined,
+                  { hour12: false })}`)}
+          </div>
+        );
+      })()}
+      {urgeable ? (
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          {(urgeable.urgeCount ?? 0) > 0 ? (
+            <span>{vt.ticketUrged(urgeable.urgeCount as number)}</span>
+          ) : null}
+          <input aria-label={vt.ticketUrgeNotePh} maxLength={200}
+            className={`${inputCls} !w-auto min-w-36 flex-1 !px-2 !py-1 text-xs`}
+            placeholder={vt.ticketUrgeNotePh} value={urgeNote}
+            disabled={urgeCooling}
+            onChange={(e) => setUrgeNote(e.target.value)} />
+          <button type="button" className={`${btnCls} !px-2.5 !py-1 text-xs`}
+            disabled={urgeBusy || urgeCooling}
+            onClick={() => void submitUrge()}>
+            {urgeBusy ? vt.submitting
+              : urgeCooling ? vt.ticketUrgeCooldown : vt.ticketUrge}
+          </button>
+        </div>
+      ) : null}
+      {confirmable ? (
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          <span>{vt.ticketConfirmAsk(confirmable.id)}</span>
+          {(confirmable.reopenCount ?? 0) > 0 ? (
+            <span>{vt.ticketReopened(confirmable.reopenCount as number)}</span>
+          ) : null}
+          <input aria-label={vt.ticketConfirmNotePh} maxLength={300}
+            className={`${inputCls} !w-auto min-w-36 flex-1 !px-2 !py-1 text-xs`}
+            placeholder={vt.ticketConfirmNotePh} value={confirmNote}
+            onChange={(e) => setConfirmNote(e.target.value)} />
+          <button type="button" className={`${btnCls} !px-2.5 !py-1 text-xs`}
+            disabled={confirmBusy}
+            onClick={() => void submitConfirm(true)}>
+            {confirmBusy ? vt.submitting : vt.ticketConfirmYes}
+          </button>
+          <button type="button" className={`${btnCls} !px-2.5 !py-1 text-xs`}
+            disabled={confirmBusy}
+            onClick={() => void submitConfirm(false)}>
+            {confirmBusy ? vt.submitting : vt.ticketConfirmNo}
+          </button>
+        </div>
+      ) : confirmed ? (
+        <div className="mt-1">{vt.ticketConfirmed}</div>
+      ) : urgeable && (urgeable.reopenCount ?? 0) > 0 ? (
+        <div className="mt-1">
+          {vt.ticketReopened(urgeable.reopenCount as number)}
+        </div>
+      ) : null}
+      {rateable ? (
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          <span>{vt.ticketRateLabel(rateable.id)}</span>
+          {[1, 2, 3, 4, 5].map((n) => (
+            <button key={n} type="button" aria-label={vt.rateAria(n)}
+              aria-pressed={score === n}
+              className={`rounded px-1 text-base leading-none ${n <= score ? "text-amber-500" : "opacity-40"}`}
+              onClick={() => setScore(n)}>★</button>
+          ))}
+          <input aria-label={vt.rateCommentPh} maxLength={300}
+            className={`${inputCls} !w-auto min-w-36 flex-1 !px-2 !py-1 text-xs`}
+            placeholder={vt.rateCommentPh} value={comment}
+            onChange={(e) => setComment(e.target.value)} />
+          <button type="button" className={`${btnCls} !px-2.5 !py-1 text-xs`}
+            disabled={!score || busy} onClick={() => void submit()}>
+            {busy ? vt.submitting : vt.submitRate}
+          </button>
+        </div>
+      ) : rated ? (
+        <div className="mt-1">
+          {vt.ticketRated(rated.satisfaction as number)}
+          {rated.satisfactionComment
+            ? `「${rated.satisfactionComment}」` : ""}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -451,8 +911,10 @@ function CallbackBar({ vt, dark, color, conversationId, current,
    点搜索/切分类），不逐字请求，配合服务端 visitor-sensitive
    限流；答案折叠展开，分类与常用问题来自 searchHelpCenter
    同一口径（启用且未过期、非演示）。 */
-function HelpCenterPanel({ vt, dark, color, onClose }: {
+function HelpCenterPanel({ vt, locale, dark, color, onClose }: {
   vt: (typeof VISITOR_STRINGS)[VisitorLocale];
+  /* v4.9.1：当前访客语言，只下发通用与该语言知识 */
+  locale: VisitorLocale;
   dark?: boolean; color: string; onClose: () => void;
 }) {
   const [draftQ, setDraftQ] = useState("");
@@ -463,16 +925,36 @@ function HelpCenterPanel({ vt, dark, color, onClose }: {
      统计），同一条目本次打开只上报一次，失败静默不
      打扰访客看答案。 */
   const viewedRef = useRef<Set<number>>(new Set());
+  /* v4.7.8 自助答案反馈：展开答案后点已解决/未
+     解决，同一访客同条目服务端唯一一行（重复点
+     幂等、可改选）；本机选择存 localStorage 供重
+     开面板回显，失败静默不打扰看答案。 */
+  const [feedback, setFeedback] = useState<Record<number, string>>(() => {
+    try {
+      return JSON.parse(localStorage.getItem("juzhong-help-feedback") ?? "{}");
+    } catch { return {}; }
+  });
+  const submitFeedback = (id: number, result: "resolved" | "unresolved") => {
+    setFeedback((prev) => {
+      const next = { ...prev, [id]: result };
+      try { localStorage.setItem("juzhong-help-feedback", JSON.stringify(next)); }
+      catch { /* 存储不可用时仅本次回显 */ }
+      return next;
+    });
+    void api.submitHelpCenterFeedback({
+      id, result, visitorKey: storedVisitorId(), locale,
+    }).catch(() => { /* 反馈失败不影响看答案与问客服 */ });
+  };
   const toggleArticle = (id: number) => {
     if (openId !== id && !viewedRef.current.has(id)) {
       viewedRef.current.add(id);
-      void api.recordHelpCenterView({ id }).catch(() => { /* 计数失败不影响看答案 */ });
+      void api.recordHelpCenterView({ id, locale }).catch(() => { /* 计数失败不影响看答案 */ });
     }
     setOpenId(openId === id ? null : id);
   };
   const helpQ = useQuery({
-    queryKey: ["helpCenter", query, category],
-    queryFn: () => api.searchHelpCenter({ query, category }),
+    queryKey: ["helpCenter", query, category, locale],
+    queryFn: () => api.searchHelpCenter({ query, category, locale }),
     placeholderData: keepPreviousData,
   });
   const data = helpQ.data;
@@ -527,6 +1009,26 @@ function HelpCenterPanel({ vt, dark, color, onClose }: {
               <div className="px-3 pb-3">
                 <p className="whitespace-pre-wrap text-sm leading-relaxed opacity-90">{a.answer}</p>
                 <p className="mt-1.5 text-[11px] opacity-50">{a.category}</p>
+                {/* v4.7.8 答案反馈：已解决/未解决二选一，
+                    选中态回显，点后致谢；未解决仍可点
+                    底部「没解决，问客服」进聊天。 */}
+                <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                  <span className="text-xs opacity-70">{vt.helpFeedbackQ}</span>
+                  {(["resolved", "unresolved"] as const).map((r) => (
+                    <button key={r} type="button"
+                      aria-pressed={feedback[a.id] === r}
+                      className={`rounded-full border px-2.5 py-1 text-xs ${feedback[a.id] === r
+                        ? "text-white" : dark ? "border-white/25 text-white/85" : "border-gray-200 text-gray-600"}`}
+                      style={feedback[a.id] === r
+                        ? { background: color, borderColor: color } : undefined}
+                      onClick={() => submitFeedback(a.id, r)}>
+                      {r === "resolved" ? vt.helpResolved : vt.helpUnresolved}
+                    </button>
+                  ))}
+                  {feedback[a.id] && (
+                    <span className="text-xs opacity-60">{vt.helpFeedbackThanks}</span>
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -1509,6 +2011,19 @@ export function App() {
   // 登录会话：令牌存浏览器（记住登录=localStorage），刷新后用 getSession 恢复；
   // 未登录只显示登录页，工作台任何页面都进不去；初始密码未改时先强制改密。
   const [sessionToken, setSessionToken] = useState(storedSessionToken);
+  /* v4.9.3 成员邀请链接（/?juzhong-invite=令牌）：受邀人
+     打开先到邀请开通页自设密码，不进登录卡片；开通或
+     返回登录后清掉地址栏令牌，避免链接留在历史里。 */
+  const [inviteToken, setInviteToken] = useState(() =>
+    new URLSearchParams(window.location.search)
+      .get("juzhong-invite") ?? "");
+  const closeInvite = () => {
+    setInviteToken("");
+    const u = new URL(window.location.href);
+    u.searchParams.delete("juzhong-invite");
+    window.history.replaceState(null, "",
+      u.pathname + u.search + u.hash);
+  };
   const authStatusQ = useQuery({ queryKey: ["authStatus"], queryFn: () => api.authStatus({}) });
   const sessionQ = useQuery({
     queryKey: ["session", sessionToken], enabled: sessionToken !== "",
@@ -1891,7 +2406,7 @@ export function App() {
   const navGroups = ["接待", "业务", "分析", "系统"];
   // 手机底栏只放 5 个高频入口，其余收进「我的」，跟手机 App 一样
   // 未读提示统一小红点：对话 / 工单 / 我的同一式样，不再混用数字角标
-  const visibleNav = isAdmin ? nav : nav.filter((n) => ["workbench", "visitors", "tickets", "funds", "stats"].includes(n.key));
+  const visibleNav = isAdmin ? nav : nav.filter((n) => ["workbench", "visitors", "tickets", "funds", "stats", "qa"].includes(n.key)); // v4.6.6 普通客服进质检中心只看「我的质检」申诉
   const mobileNav: { key: View; label: string; icon: string; dot?: boolean }[] = isAdmin ? [
     { key: "workbench", label: t.navChats, icon: "chat", dot: chatBadge > 0 },
     { key: "tickets", label: t.navTickets, icon: "ticket", dot: openTicketCount > 0 },
@@ -1934,6 +2449,19 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, settingsDirty]);
 
+  // 成员邀请链接：先开通账号（已登录者打开也会切到受邀账号，开通页明示预设身份）
+  if (inviteToken) {
+    return (
+      <LocaleContext.Provider value={{ locale, t, setLocale: applyLocale }}>
+        <MemberInvitePage token={inviteToken}
+          brandName={authStatusQ.data?.brandName ?? "聚众客服"}
+          onLogin={(token, remember) => {
+            closeInvite(); handleLogin(token, remember);
+          }}
+          onClose={closeInvite} />
+      </LocaleContext.Provider>
+    );
+  }
   // 未登录：只显示登录页（注册/找回密码/验证码/微信扫码都在登录页内）
   if (!sessionToken || (sessionQ.isSuccess && !currentUser)) {
     return (
@@ -2195,6 +2723,114 @@ function QuickLoginIcon({ provider }: { provider: QuickLoginProvider }) {
   return (
     <img src={provider === "wechat" ? wechatLogoImg : qqLogoImg} alt="" aria-hidden
       className="h-8 w-8 object-contain" draggable={false} />
+  );
+}
+/* v4.9.3 成员邀请开通页：预设姓名/角色/脱敏账号由
+   服务端预览下发，受邀人只自设密码；链接无效/过期/
+   已用明示原因并可返回登录。独立页面，不改登录卡片
+   尺寸（h-[330px]+max-w-[420px]）。 */
+function MemberInvitePage({ token, brandName, onLogin, onClose }: {
+  token: string; brandName: string;
+  onLogin: (token: string, remember: boolean) => void;
+  onClose: () => void;
+}) {
+  const inviteQ = useQuery({
+    queryKey: ["memberInvite", token],
+    queryFn: () => api.getMemberInvite({ token }),
+    retry: false,
+  });
+  const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const invite = inviteQ.data;
+  const submit = async () => {
+    setError("");
+    if (!password) { setError("请设置你的登录密码"); return; }
+    if (password !== confirmPassword) {
+      setError("两次输入的密码不一致，请重新输入"); return;
+    }
+    setBusy(true);
+    try {
+      const r = await api.acceptMemberInvite({
+        token, password, confirmPassword, remember: true,
+      });
+      if (r.ok && r.sessionToken) {
+        onLogin(r.sessionToken, true); return;
+      }
+      /* 满席时账号与自设密码已生效、邀请已使用，
+         明示稍后用自设密码登录，不让受邀人重试链接。 */
+      setError(r.seatFull
+        ? `${r.message}账号已开通，请稍后点「返回登录」用刚设置的密码登录，不要重复使用邀请链接。`
+        : r.message || "开通失败，请重试");
+    } catch (e) {
+      setError(e instanceof Error && e.message
+        ? e.message : "开通失败，请重试");
+    } finally { setBusy(false); }
+  };
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-[var(--bg)] px-4 py-8">
+      <section aria-label="成员邀请开通"
+        className="w-full max-w-[420px] space-y-4 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6 shadow-xl">
+        <div>
+          <p className="text-xs font-medium text-[var(--dim)]">{brandName}</p>
+          <h1 className="mt-1 text-xl font-bold">接受邀请开通账号</h1>
+        </div>
+        {inviteQ.isLoading ? (
+          <p className="text-sm text-[var(--dim)]">正在确认邀请链接…</p>
+        ) : !invite?.ok ? (
+          <>
+            <p role="alert" className="rounded-xl bg-red-500/10 px-3.5 py-2.5 text-sm font-medium leading-relaxed text-red-700 dark:text-red-300">
+              {invite?.message || "邀请链接无效，请联系管理员重新生成邀请"}
+            </p>
+            <button className={`${btnCls} w-full`} onClick={onClose}>
+              返回登录
+            </button>
+          </>
+        ) : (
+          <>
+            <p className="text-sm leading-relaxed text-[var(--dim)]">
+              {invite.createdByName} 邀请你以
+              <span className="font-semibold text-[var(--text)]">
+                {invite.name}（{invite.role === "admin" ? "管理员" : "普通客服"}）
+              </span>
+              身份加入，登录账号 {invite.accountMasked}
+              {invite.expiresAt
+                ? `，链接有效期至 ${fmtTime(invite.expiresAt)}` : ""}
+              。账号与角色已由管理员预设不能更改，你只需设置自己的登录密码，开通后自动登录。
+            </p>
+            <AuthField label="设置登录密码">
+              <input {...FIELDS.acceptMemberInvite.password}
+                aria-label="设置登录密码" type="password"
+                autoComplete="new-password" className={authInputCls}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)} />
+            </AuthField>
+            <AuthField label="确认登录密码">
+              <input {...FIELDS.acceptMemberInvite.confirmPassword}
+                aria-label="确认登录密码" type="password"
+                autoComplete="new-password" className={authInputCls}
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)} />
+            </AuthField>
+            <p className="text-xs leading-relaxed text-[var(--dim)]">
+              密码须符合管理员设置的密码策略（默认至少 8 位且非常见弱口令）；不合规会明示原因，同一链接可改后重试。链接只能使用一次，请勿转发他人。
+            </p>
+            {error && (
+              <p role="alert" className="rounded-xl bg-red-500/10 px-3.5 py-2.5 text-sm font-medium text-red-700 dark:text-red-300">{error}</p>
+            )}
+            <button className={`${btnCls} w-full`} disabled={busy}
+              onClick={() => void submit()}>
+              {busy ? "开通中…" : "设置密码并开通"}
+            </button>
+            <button className={`${ghostCls} w-full`} disabled={busy}
+              onClick={onClose}>
+              不是我邀请，返回登录
+            </button>
+          </>
+        )}
+      </section>
+    </div>
   );
 }
 function LoginPage({ status, statusLoading, onLogin }: {
@@ -3087,6 +3723,24 @@ function AccountStatusCard({ currentUser, toast, invalidate, go }: {
     onSuccess: () => { toast("系统通知已下线"); void noticesQ.refetch(); invalidate(); },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "下线失败，请重试"),
   });
+  /* v4.8.3 已读回执与未读催读：管理员在人工通知列表逐条
+     展开回执（应读/已读/未读名单与已读率，服务端唯一
+     口径），未读可一键催读（4 小时冷却，服务端认领防
+     重复）；普通客服无此入口、看不到同事已读状态。 */
+  const [receiptsId, setReceiptsId] = useState<number | null>(null);
+  const receiptsQ = useQuery({
+    queryKey: ["systemNoticeReceipts", receiptsId],
+    queryFn: () => api.getSystemNoticeReceipts({ id: receiptsId ?? 0 }),
+    enabled: receiptsId != null && currentUser.role === "admin",
+  });
+  const remind = useMutation({
+    mutationFn: (id: number) => api.remindSystemNoticeUnread({ id }),
+    onSuccess: (r) => {
+      toast(`已催读 ${r.remindedCount} 位未读成员（4 小时内不再重复催读）`);
+      void receiptsQ.refetch(); invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "催读失败，请重试"),
+  });
   const manualNotices = (noticesQ.data?.items ?? []).filter((n) => n.kind === "manual");
   if (!d) return null;
   const cls = d.severity === "critical"
@@ -3149,13 +3803,61 @@ function AccountStatusCard({ currentUser, toast, invalidate, go }: {
               <p className="text-xs font-semibold opacity-80">生效中的人工通知（可下线）</p>
               <ul className="mt-1.5 space-y-1.5">
                 {manualNotices.map((n) => (
-                  <li key={n.id} className="flex items-center gap-2 text-[13px]">
-                    <span className="min-w-0 flex-1 truncate">{n.title}
-                      <span className="opacity-60">（{n.audience === "admin" ? "仅管理员" : "全体客服"}）</span>
-                    </span>
-                    <button className="shrink-0 text-xs font-semibold underline"
-                      disabled={deactivate.isPending}
-                      onClick={() => deactivate.mutate(n.id)}>下线</button>
+                  <li key={n.id} className="text-[13px]">
+                    <div className="flex items-center gap-2">
+                      <span className="min-w-0 flex-1 truncate">{n.title}
+                        <span className="opacity-60">（{n.audience === "admin" ? "仅管理员" : "全体客服"}）</span>
+                      </span>
+                      <button className="shrink-0 text-xs font-semibold underline"
+                        aria-expanded={receiptsId === n.id}
+                        onClick={() => setReceiptsId(receiptsId === n.id ? null : n.id)}>已读回执</button>
+                      <button className="shrink-0 text-xs font-semibold underline"
+                        disabled={deactivate.isPending}
+                        onClick={() => deactivate.mutate(n.id)}>下线</button>
+                    </div>
+                    {receiptsId === n.id && (
+                      <div className="mt-1.5 rounded-lg bg-[var(--surface2)] px-2.5 py-2 text-xs leading-relaxed">
+                        {receiptsQ.isLoading && <p className="opacity-70">回执加载中…</p>}
+                        {receiptsQ.isError && <p className="text-red-600">回执加载失败，请收起后重试</p>}
+                        {receiptsQ.data && receiptsQ.data.id === n.id && (
+                          <>
+                            <p className="font-semibold">
+                              应读 {receiptsQ.data.eligibleCount} 人 · 已读 {receiptsQ.data.readCount} 人
+                              · 未读 {receiptsQ.data.unreadCount} 人
+                              {receiptsQ.data.readRate != null
+                                ? ` · 已读率 ${receiptsQ.data.readRate}%` : " · 暂无应读成员"}
+                            </p>
+                            <p className="opacity-70">
+                              应读认当前启用成员（发布人本人不计入）；停用成员不计入，重新启用后原已读仍认。
+                            </p>
+                            {receiptsQ.data.readers.length > 0 && (
+                              <p>已读：{receiptsQ.data.readers.map((r) =>
+                                `${r.name}（${fmtTime(r.readAt)}）`).join("、")}</p>
+                            )}
+                            {receiptsQ.data.unread.length > 0 && (
+                              <p>未读：{receiptsQ.data.unread.map((r) => r.name).join("、")}</p>
+                            )}
+                            <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                              <button className={btnCls + " !px-2.5 !py-1 text-xs"}
+                                disabled={remind.isPending || receiptsQ.data.unreadCount === 0
+                                  || Boolean(receiptsQ.data.remindCooldownUntil)}
+                                onClick={() => remind.mutate(n.id)}>
+                                {remind.isPending ? "催读中…" : "催读未读成员"}
+                              </button>
+                              <span className="opacity-70">
+                                {receiptsQ.data.unreadCount === 0
+                                  ? "应读成员已全部已读"
+                                  : receiptsQ.data.remindCooldownUntil
+                                    ? `4 小时内已催读过，${fmtTime(receiptsQ.data.remindCooldownUntil)} 后可再催`
+                                    : "催读只发站内提醒，不自动标已读"}
+                                {receiptsQ.data.remindCount > 0
+                                  ? ` · 已催读 ${receiptsQ.data.remindCount} 次` : ""}
+                              </span>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    )}
                   </li>
                 ))}
               </ul>
@@ -3166,6 +3868,361 @@ function AccountStatusCard({ currentUser, toast, invalidate, go }: {
     </section>
   );
 }
+
+/* v4.6.7 请假与代班卡（「我的」页）：本人登记/取消
+   请假、指定代班人，团队生效中/即将开始请假可见
+   （理由只本人/管理员可见，服务端下发口径）；管理
+   员可代登记/取消全员。请假期间不派新对话/工单、
+   本人不能上线，工单 SLA 提醒改发代班人。 */
+function AgentLeaveCard({ settings, currentUser, toast, invalidate }: {
+  settings: Settings; currentUser: CurrentUser;
+  toast: (t: string) => void; invalidate: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const leavesQ = useQuery({
+    queryKey: ["agentLeaves"],
+    queryFn: () => api.listAgentLeaves({}),
+    refetchInterval: 60000,
+  });
+  const items = leavesQ.data?.items ?? [];
+  const myActive = items.find((l) => l.mine && l.status === "active");
+  const [agentName, setAgentName] = useState(currentUser.agentName);
+  const [startsAt, setStartsAt] = useState("");
+  const [endsAt, setEndsAt] = useState("");
+  const [delegateName, setDelegateName] = useState("");
+  const [reason, setReason] = useState("");
+  const save = useMutation({
+    mutationFn: () => api.saveAgentLeave({
+      agentName: currentUser.role === "admin" ? agentName : "",
+      startsAt: new Date(startsAt).toISOString(),
+      endsAt: new Date(endsAt).toISOString(),
+      delegateName, reason: reason.trim(),
+    }),
+    onSuccess: (r) => {
+      toast(r.status === "active"
+        ? "请假已登记并立即生效：坐席已置离线，新对话与工单不会派给你"
+        : "请假已登记，到开始时间自动生效");
+      setStartsAt(""); setEndsAt(""); setDelegateName(""); setReason("");
+      void leavesQ.refetch(); invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "请假登记失败，请重试"),
+  });
+  const cancel = useMutation({
+    mutationFn: (id: number) => api.cancelAgentLeave({ id }),
+    onSuccess: () => {
+      toast("请假已取消；取消后不会自动上线，需要接待时请手动上线");
+      void leavesQ.refetch(); invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "取消请假失败，请重试"),
+  });
+  const statusLabel = (st: string) => st === "active" ? "请假中"
+    : st === "upcoming" ? "即将开始" : st === "ended" ? "已结束" : "已取消";
+  const delegateOptions = settings.agents.filter((a) =>
+    a.enabled && identityKey(a.name) !== identityKey(
+      currentUser.role === "admin" ? agentName : currentUser.agentName));
+  return (
+    <div className="mt-4 overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
+      <button onClick={() => setOpen(!open)} aria-expanded={open}
+        className="flex w-full items-center gap-3 px-4 py-3.5 text-left active:bg-[var(--surface2)]">
+        <span className="flex h-9 w-9 items-center justify-center rounded-[10px] bg-sky-500/10 text-sky-600">
+          <Icon name="user" size={20} />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block text-[15px] font-medium">请假与代班</span>
+          <span className="block truncate text-xs text-[var(--dim)]">
+            {myActive
+              ? `你正在请假，至 ${fmtTime(myActive.endsAt)}${myActive.delegateName ? `，代班人 ${myActive.delegateName}` : ""}`
+              : "提前登记请假并指定代班人，请假期间不派新对话与工单"}
+          </span>
+        </span>
+        <span className="text-[var(--dim)]"><Icon name="chevron" size={18} /></span>
+      </button>
+      {open && (
+        <section aria-label="请假与代班" className="border-t border-[var(--border)] px-4 py-3">
+          <p className="text-xs leading-relaxed text-[var(--dim)]">
+            请假期间自动分配、转接、触发器与宏不会把新对话派给请假客服，工单也不能转交给他，
+            本人不能上线、登录也不会自动上线；其名下工单 SLA 临期/逾期提醒改发代班人
+            （未指定代班人时发启用管理员）。请假理由只有本人与管理员可见。登记前请先交接正在接待的会话。
+          </p>
+          {leavesQ.isError ? (
+            <p role="alert" className="mt-2 rounded-lg bg-red-500/10 px-3 py-2 text-sm text-red-700 dark:text-red-300">
+              请假清单加载失败
+              <button className="ml-2 font-semibold underline" onClick={() => void leavesQ.refetch()}>重试</button>
+            </p>
+          ) : items.length === 0 ? (
+            <p className="mt-2 text-sm text-[var(--dim)]">暂无请假登记。</p>
+          ) : (
+            <ul className="mt-2 space-y-1.5">
+              {items.map((l) => (
+                <li key={l.id} className="flex flex-wrap items-center gap-2 rounded-xl bg-[var(--surface2)] px-3 py-2 text-[13px]">
+                  <span className="font-semibold">{l.agentName}{l.mine ? "（我）" : ""}</span>
+                  <span className={l.status === "active"
+                    ? "rounded-full bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300"
+                    : "rounded-full bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--dim)]"}>
+                    {statusLabel(l.status)}
+                  </span>
+                  <span className="text-[var(--dim)]">
+                    {fmtTime(l.startsAt)} 至 {fmtTime(l.endsAt)}
+                    {l.delegateName ? ` · 代班 ${l.delegateName}` : " · 未指定代班人"}
+                    {l.reason ? ` · ${l.reason}` : ""}
+                  </span>
+                  {(l.status === "active" || l.status === "upcoming")
+                    && (l.mine || currentUser.role === "admin") && (
+                    <button className="ml-auto shrink-0 text-xs font-semibold underline"
+                      disabled={cancel.isPending}
+                      onClick={() => cancel.mutate(l.id)}>取消请假</button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          {leavesQ.data?.truncated && (
+            <p className="mt-1.5 text-xs text-amber-600">请假登记共 {leavesQ.data.total} 条，仅显示前 {leavesQ.data.limit} 条。</p>
+          )}
+          <div className="mt-3 space-y-2">
+            {currentUser.role === "admin" && (
+              <select aria-label="请假客服" className={inputCls} value={agentName}
+                onChange={(e) => setAgentName(e.target.value)}>
+                {settings.agents.filter((a) => a.enabled).map((a) => (
+                  <option key={a.name} value={a.name}>{a.name}{a.name === currentUser.agentName ? "（我）" : ""}</option>
+                ))}
+              </select>
+            )}
+            <div className="grid grid-cols-2 gap-2">
+              <label className="text-xs text-[var(--dim)]">开始时间
+                <input aria-label="请假开始时间" type="datetime-local" className={inputCls}
+                  value={startsAt} onChange={(e) => setStartsAt(e.target.value)} />
+              </label>
+              <label className="text-xs text-[var(--dim)]">结束时间
+                <input aria-label="请假结束时间" type="datetime-local" className={inputCls}
+                  value={endsAt} onChange={(e) => setEndsAt(e.target.value)} />
+              </label>
+            </div>
+            <select aria-label="代班人" className={inputCls} value={delegateName}
+              onChange={(e) => setDelegateName(e.target.value)}>
+              <option value="">不指定代班人（工单提醒发启用管理员）</option>
+              {delegateOptions.map((a) => (
+                <option key={a.name} value={a.name}>代班人：{a.name}</option>
+              ))}
+            </select>
+            <input aria-label="请假理由" className={inputCls} maxLength={200}
+              placeholder="请假理由（选填，只有本人与管理员可见）"
+              value={reason} onChange={(e) => setReason(e.target.value)} />
+            <button className={btnCls}
+              disabled={!startsAt || !endsAt || save.isPending}
+              onClick={() => save.mutate()}>
+              {save.isPending ? "登记中…" : "登记请假"}
+            </button>
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}
+
+/* v4.6.9 交接班记录卡（「我的」页）：下班前把未完
+   事项写给下一班，接班人逐条确认已阅留回执、发布
+   人看得到谁确认了；编辑标题/正文重置全部确认，
+   到期只作历史。与单会话转人工交接摘要不同，这是
+   班次级团队交代，不再靠口头/外部群聊。 */
+function ShiftHandoverCard({ currentUser, toast, invalidate }: {
+  currentUser: CurrentUser;
+  toast: (t: string) => void; invalidate: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [search, setSearch] = useState("");
+  const [onlyUnacked, setOnlyUnacked] = useState(false);
+  const listQ = useQuery({
+    queryKey: ["shiftHandovers", search, onlyUnacked],
+    queryFn: () => api.listShiftHandovers({ search, onlyUnacked }),
+    refetchInterval: 60000,
+  });
+  const items = listQ.data?.items ?? [];
+  const unackedCount = listQ.data?.unackedCount ?? 0;
+  const [editingId, setEditingId] = useState<number | undefined>(undefined);
+  const [title, setTitle] = useState("");
+  const [body, setBody] = useState("");
+  const [priority, setPriority] = useState<"普通" | "重要">("普通");
+  const [validDays, setValidDays] = useState(7);
+  const resetForm = () => {
+    setEditingId(undefined); setTitle(""); setBody("");
+    setPriority("普通"); setValidDays(7);
+  };
+  const save = useMutation({
+    mutationFn: () => api.saveShiftHandover({
+      id: editingId, title: title.trim(), body: body.trim(),
+      priority, validDays,
+    }),
+    onSuccess: (r) => {
+      toast(editingId
+        ? (r.acksReset
+          ? `交接班记录已更新，内容变更已重置 ${r.acksReset} 条确认，同事需重新确认`
+          : "交接班记录已更新")
+        : "交接班记录已发布，同事会收到站内通知并确认已阅");
+      resetForm();
+      void listQ.refetch(); invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "交接班记录保存失败，请重试"),
+  });
+  const ack = useMutation({
+    mutationFn: (id: number) => api.ackShiftHandover({ id }),
+    onSuccess: () => {
+      toast("已确认已阅，发布人会收到通知");
+      void listQ.refetch(); invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "确认失败，请重试"),
+  });
+  const remove = useMutation({
+    mutationFn: (id: number) => api.deleteShiftHandover({ id }),
+    onSuccess: () => {
+      toast("交接班记录已删除");
+      void listQ.refetch(); invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "删除失败，请重试"),
+  });
+  return (
+    <div className="mt-4 overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
+      <button onClick={() => setOpen(!open)} aria-expanded={open}
+        className="flex w-full items-center gap-3 px-4 py-3.5 text-left active:bg-[var(--surface2)]">
+        <span className="relative flex h-9 w-9 items-center justify-center rounded-[10px] bg-violet-500/10 text-violet-600">
+          <Icon name="file" size={20} />
+          {unackedCount > 0 && (
+            <span aria-hidden className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-bold text-white">
+              {unackedCount}
+            </span>
+          )}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block text-[15px] font-medium">交接班记录</span>
+          <span className="block truncate text-xs text-[var(--dim)]">
+            {unackedCount > 0
+              ? `有 ${unackedCount} 条交接班记录待你确认已阅`
+              : "下班交代未完事项，接班人确认已阅留回执"}
+          </span>
+        </span>
+        <span className="text-[var(--dim)]"><Icon name="chevron" size={18} /></span>
+      </button>
+      {open && (
+        <section aria-label="交接班记录" className="border-t border-[var(--border)] px-4 py-3">
+          <p className="text-xs leading-relaxed text-[var(--dim)]">
+            下班前把未完事项（等客户补资料、已承诺回电、设备故障跟进等）写在这里，
+            下一班逐条确认已阅、发布人看得到谁确认了。编辑标题或正文会重置全部确认，
+            同事需重新确认；到期后只作历史查看。记录只对团队可见，访客看不到。
+          </p>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <input aria-label="搜索交接班记录" className={`${inputCls} min-w-40 flex-1`}
+              maxLength={80} placeholder="搜索标题 / 正文 / 发布人"
+              value={search} onChange={(e) => setSearch(e.target.value)} />
+            <label className="flex items-center gap-1.5 text-xs text-[var(--dim)]">
+              <input type="checkbox" checked={onlyUnacked}
+                onChange={(e) => setOnlyUnacked(e.target.checked)} />
+              只看我未确认
+            </label>
+          </div>
+          {listQ.isError ? (
+            <p role="alert" className="mt-2 rounded-lg bg-red-500/10 px-3 py-2 text-sm text-red-700 dark:text-red-300">
+              交接班记录加载失败
+              <button className="ml-2 font-semibold underline" onClick={() => void listQ.refetch()}>重试</button>
+            </p>
+          ) : items.length === 0 ? (
+            <p className="mt-2 text-sm text-[var(--dim)]">
+              {onlyUnacked ? "没有待你确认的交接班记录。" : "暂无交接班记录。"}
+            </p>
+          ) : (
+            <ul className="mt-2 space-y-2">
+              {items.map((h) => (
+                <li key={h.id} className={`rounded-xl bg-[var(--surface2)] px-3 py-2.5 text-[13px] ${h.expired ? "opacity-60" : ""}`}>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold">{h.title}</span>
+                    {h.priority === "重要" && (
+                      <span className="rounded-full bg-red-500/15 px-2 py-0.5 text-[11px] font-medium text-red-700 dark:text-red-300">重要</span>
+                    )}
+                    {h.expired && (
+                      <span className="rounded-full bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--dim)]">已到期</span>
+                    )}
+                    {!h.mine && !h.expired && (h.ackedByMe ? (
+                      <span className="rounded-full bg-green-500/15 px-2 py-0.5 text-[11px] font-medium text-green-700 dark:text-green-300">我已确认</span>
+                    ) : (
+                      <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">待我确认</span>
+                    ))}
+                  </div>
+                  <p className="mt-1 whitespace-pre-wrap leading-relaxed">{h.body}</p>
+                  <p className="mt-1 text-xs text-[var(--dim)]">
+                    {h.authorName}{h.mine ? "（我）" : ""} · {fmtTime(h.createdAt)} 发布
+                    · 有效期至 {fmtTime(h.expiresAt)}
+                    · 已确认 {h.ackCount} 人{h.ackedBy.length ? `（${h.ackedBy.join("、")}）` : ""}
+                  </p>
+                  <div className="mt-1.5 flex flex-wrap gap-3">
+                    {!h.mine && !h.expired && !h.ackedByMe && (
+                      <button className="text-xs font-semibold underline"
+                        disabled={ack.isPending}
+                        onClick={() => ack.mutate(h.id)}>确认已阅</button>
+                    )}
+                    {(h.mine || currentUser.role === "admin") && (
+                      <>
+                        <button className="text-xs font-semibold underline"
+                          onClick={() => {
+                            setEditingId(h.id); setTitle(h.title);
+                            setBody(h.body); setPriority(h.priority);
+                          }}>编辑</button>
+                        <button className="text-xs font-semibold text-red-600 underline"
+                          disabled={remove.isPending}
+                          onClick={() => {
+                            if (window.confirm(`删除交接班记录「${h.title}」？确认回执一并删除。`)) {
+                              remove.mutate(h.id);
+                            }
+                          }}>删除</button>
+                      </>
+                    )}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+          {listQ.data?.truncated && (
+            <p className="mt-1.5 text-xs text-amber-600">交接班记录共 {listQ.data.total} 条，仅显示前 {listQ.data.limit} 条。</p>
+          )}
+          <div className="mt-3 space-y-2">
+            <input aria-label="交接班标题" className={inputCls} maxLength={80}
+              placeholder="标题，如：夜班注意：两张工单等客户补照片"
+              value={title} onChange={(e) => setTitle(e.target.value)} />
+            <textarea aria-label="交接班正文" className={inputCls} rows={3} maxLength={3000}
+              placeholder="未完事项、已承诺的时间、要盯的工单/对话编号…"
+              value={body} onChange={(e) => setBody(e.target.value)} />
+            <div className="flex flex-wrap items-center gap-2">
+              <select aria-label="重要程度" className={`${inputCls} w-auto`}
+                value={priority}
+                onChange={(e) => setPriority(e.target.value as "普通" | "重要")}>
+                <option value="普通">普通</option>
+                <option value="重要">重要</option>
+              </select>
+              <select aria-label="有效期天数" className={`${inputCls} w-auto`}
+                value={validDays}
+                onChange={(e) => setValidDays(Number(e.target.value))}>
+                {[1, 3, 7, 14, 30].map((d) => (
+                  <option key={d} value={d}>有效 {d} 天</option>
+                ))}
+              </select>
+              <button className={btnCls}
+                disabled={!title.trim() || !body.trim() || save.isPending}
+                onClick={() => save.mutate()}>
+                {save.isPending ? "保存中…" : editingId ? "保存修改" : "发布交接班记录"}
+              </button>
+              {editingId && (
+                <button className="text-xs font-semibold underline"
+                  onClick={resetForm}>取消编辑</button>
+              )}
+            </div>
+            {editingId && (
+              <p className="text-xs text-amber-600">改标题或正文会重置全部确认回执，同事需重新确认；只改重要程度/有效期不重置。</p>
+            )}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}
+
 
 function Mine({ settings, currentUser, go, toast, invalidate, notifications, setNotifications, onLogout }: {
   settings: Settings; conversations: Conv[]; currentUser: CurrentUser; go: (v: View) => void;
@@ -3198,7 +4255,7 @@ function Mine({ settings, currentUser, go, toast, invalidate, notifications, set
     { key: "customers", label: t.navCustomers, icon: "users", hint: t.hintCustomers },
     { key: "funds", label: "交易资金", icon: "wallet", hint: "订单、售后退款/扣款与资金账本" },
     { key: "stats", label: t.navStats, icon: "chart", hint: t.hintStats },
-    { key: "qa", label: "质检中心", icon: "shield", hint: "抽检、复核与服务评分报表" },
+    { key: "qa", label: "质检中心", icon: "shield", hint: "抽检、复核、申诉裁定与服务评分报表" },
     { key: "knowledge", label: t.navKnowledge, icon: "book", hint: t.hintKnowledge },
     { key: "visitor", label: t.visitorPreview, icon: "window", hint: t.hintVisitor },
     { key: "docs", label: t.navDocs, icon: "code", hint: t.hintDocs },
@@ -3207,7 +4264,7 @@ function Mine({ settings, currentUser, go, toast, invalidate, notifications, set
     { key: "login", label: t.wechatLogin, icon: "bolt", hint: t.wechatLoginHint },
   ];
   const menu = currentUser.role === "admin" ? allMenu
-    : allMenu.filter((m) => ["workbench", "visitors", "tickets", "funds", "stats", "account"].includes(m.key));
+    : allMenu.filter((m) => ["workbench", "visitors", "tickets", "funds", "stats", "qa", "account"].includes(m.key)); // v4.6.6 同桌面导航
   return (
     <div className="mx-auto max-w-2xl px-4 pb-10 pt-safe">
       <div className="flex items-center gap-3.5 pt-6">
@@ -3241,6 +4298,8 @@ function Mine({ settings, currentUser, go, toast, invalidate, notifications, set
       </div>
 
       <AccountStatusCard currentUser={currentUser} toast={toast} invalidate={invalidate} go={go} />
+      <AgentLeaveCard settings={settings} currentUser={currentUser} toast={toast} invalidate={invalidate} />
+      <ShiftHandoverCard currentUser={currentUser} toast={toast} invalidate={invalidate} />
       <div className="mt-4 overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
         <button onClick={() => setShowNotifications(!showNotifications)} aria-expanded={showNotifications}
           className="flex w-full items-center gap-3 px-4 py-3.5 text-left active:bg-[var(--surface2)]">
@@ -3641,7 +4700,8 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
   isAdmin = false, onConfirmCollection, onPayoutTransfer, demoMode = false,
   pendingImages = [], pendingFiles = [], onQuote, onRecall, onTranslate, translateLabels,
   onAiFeedback, aiFeedbackLabels, fileLabels, readReceipt,
-  onEdit, editLabels, canEditMessage }: {
+  onEdit, editLabels, canEditMessage,
+  pinnedMessages = [], onTogglePin, pinLabels }: {
   messages: Msg[]; agentLabel: string; threadKey?: number | null;
   toast?: (t: string) => void; onRetry?: (messageId: number) => void;
   onQuote?: (q: QuoteTarget) => void; onRecall?: (messageId: number) => void;
@@ -3654,6 +4714,13 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
   editLabels?: { edit: string; edited: string; save: string;
     cancel: string; done: string; fail: string; original: string };
   canEditMessage?: (m: Msg) => boolean;
+  /* 消息置顶（v4.8.6）：置顶条常驻聊天顶部、点按跳回
+     原消息，双方同见；onTogglePin 只客服侧传（权限
+     与标签备注同口径由调用方判定），访客只看不置顶，
+     pinLabels 访客窗传 8 语言「置顶消息」。 */
+  pinnedMessages?: Conv["pinnedMessages"];
+  onTogglePin?: (messageId: number, pinned: boolean) => void;
+  pinLabels?: { pinned: string };
   /* 双向翻译（v2.8.0）：对方文本消息下「翻译/原文」切换；未开启/
      未配置时服务端如实回状态，界面 toast 明示且保持原文。 */
   onTranslate?: (messageId: number) => Promise<TranslateResult>;
@@ -3831,6 +4898,20 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
   const senderName = (m: Msg) =>
     m.sender === "visitor" ? (visitorName || t.visitor)
       : m.sender === "ai" ? t.aiAgent : (m.agentName || agentLabel);
+  const pinnedIds = new Set(pinnedMessages.map((x) => x.messageId));
+  const pinLabel = pinLabels?.pinned ?? "置顶消息";
+  /* 点置顶条跳回原消息：不在当前可见窗口时先扩窗
+     再滚动定位（长会话置顶的正是早期消息）。 */
+  const jumpToMessage = (messageId: number) => {
+    const idx = flow.findIndex((x) => x.msg?.id === messageId);
+    if (idx >= 0 && idx < flow.length - visibleCount) {
+      setVisibleCount(flow.length - idx);
+    }
+    requestAnimationFrame(() => {
+      ref.current?.querySelector(`[data-msg-id="${messageId}"]`)
+        ?.scrollIntoView({ block: "center", behavior: "smooth" });
+    });
+  };
   return (
     <div ref={ref} className="scrollthin min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4 max-md:space-y-2.5 max-md:px-3.5 max-md:py-3"
       onScroll={(e) => {
@@ -3838,6 +4919,36 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
         nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
         if (el.scrollTop < 40 && hasEarlier) loadEarlier();
       }}>
+      {pinnedMessages.length > 0 && (
+        <div className="sticky top-0 z-10 -mx-1 space-y-1 rounded-xl border border-[var(--accent)]/30 bg-[var(--surface)]/95 px-3 py-2 shadow-sm backdrop-blur"
+          role="region" aria-label={pinLabel}>
+          {pinnedMessages.map((x) => (
+            <p key={x.messageId} className="flex min-w-0 items-center gap-2 text-xs">
+              <span className="shrink-0 rounded bg-[var(--accent)]/12 px-1.5 py-0.5 font-semibold text-[var(--accent)]">
+                {pinLabel}
+              </span>
+              <button className="min-w-0 flex-1 truncate text-left text-[var(--text)] hover:text-[var(--accent)]"
+                title={x.body}
+                aria-label={`${pinLabel}：${x.body.slice(0, 40)}`}
+                onClick={() => jumpToMessage(x.messageId)}>
+                {x.body}
+              </button>
+              {perspective !== "visitor" && x.pinnedBy && (
+                <span className="shrink-0 text-[11px] text-[var(--dim)]">
+                  {x.pinnedBy} 置顶
+                </span>
+              )}
+              {onTogglePin && (
+                <button className="shrink-0 rounded-full px-1.5 py-0.5 font-medium text-[var(--dim)] hover:bg-[var(--surface2)] hover:text-[var(--danger)]"
+                  aria-label={`取消置顶：${x.body.slice(0, 20)}`}
+                  onClick={() => onTogglePin(x.messageId, false)}>
+                  取消置顶
+                </button>
+              )}
+            </p>
+          ))}
+        </div>
+      )}
       {hasEarlier && (
         <p className="text-center">
           <button className="rounded-full bg-[var(--surface2)] px-3 py-1.5 text-xs text-[var(--dim)]" onClick={loadEarlier}>
@@ -3888,7 +4999,7 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
         const orderNo = extractOrderNo(m.body);
         const sticker = m.kind === "image" ? stickerImg(m.imageUrl) : null;
         return (
-          <div key={m.id}>
+          <div key={m.id} data-msg-id={m.id}>
             {showTime && (
               <p className="mb-2 text-center"><span className="rounded-full bg-black/[0.04] px-2.5 py-0.5 text-[11px] text-[var(--dim)] num dark:bg-white/10">{timeDividerLabel(m.createdAt, locale)}</span></p>
             )}
@@ -4080,9 +5191,9 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                       </p>
                     );
                   })()}
-                {m.sender === "visitor" && m.sensitiveHits && perspective !== "visitor" && (
+                {m.sensitiveHits && perspective !== "visitor" && (
                   <p className="mt-1 flex items-center gap-1.5 text-xs font-medium text-red-600" role="alert">
-                    <span>含敏感词：{m.sensitiveHits}</span>
+                    <span>含敏感内容：{m.sensitiveHits}</span>
                   </p>
                 )}
                 {m.kind === "text" && !m.recalledAt && perspective !== "visitor"
@@ -4098,7 +5209,14 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                     </button>
                   </p>
                 )}
-                {!m.recalledAt && (onQuote || onRecall || onEdit || (onTranslate && !own && m.kind === "text")) && (
+                {!m.recalledAt && pinnedIds.has(m.id) && (
+                  <p className={`mt-1 flex ${own ? "justify-end" : ""}`}>
+                    <span className="rounded bg-[var(--accent)]/12 px-1.5 py-0.5 text-[11px] font-semibold text-[var(--accent)]">
+                      {pinLabel}
+                    </span>
+                  </p>
+                )}
+                {!m.recalledAt && (onQuote || onRecall || onEdit || onTogglePin || (onTranslate && !own && m.kind === "text")) && (
                   <p className={`mt-1 flex items-center gap-2 text-[11px] text-[var(--dim)] ${own ? "justify-end" : ""}`}>
                     {onQuote && m.deliveryStatus !== "failed" && (
                       <button className="rounded-full px-1.5 py-0.5 font-medium hover:bg-[var(--surface2)] hover:text-[var(--accent)]"
@@ -4126,6 +5244,13 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                         aria-label={`${editL.edit}（5 分钟内）`}
                         onClick={() => { setEditingId(m.id); setEditDraft(m.body); }}>
                         {editL.edit}</button>
+                    )}
+                    {onTogglePin && m.deliveryStatus !== "failed" && (
+                      <button className="rounded-full px-1.5 py-0.5 font-medium hover:bg-[var(--surface2)] hover:text-[var(--accent)]"
+                        aria-pressed={pinnedIds.has(m.id)}
+                        aria-label={`${pinnedIds.has(m.id) ? "取消置顶" : "置顶"}这条消息：${m.body.slice(0, 20)}`}
+                        onClick={() => onTogglePin(m.id, !pinnedIds.has(m.id))}>
+                        {pinnedIds.has(m.id) ? "取消置顶" : "置顶"}</button>
                     )}
                     {onRecall
                       && (perspective === "visitor" ? m.sender === "visitor" : m.sender === "agent")
@@ -5355,6 +6480,26 @@ function AiQualityCard({ conversationId }: { conversationId: number }) {
               <dd className="min-w-0 text-right">{quality.reviewComment}</dd>
             </div>
           )}
+          {/* v4.6.6 质检申诉状态：理由/裁定服务端只对
+              管理员/申诉人/复核人下发，此处只显状态。 */}
+          {quality.appeal && (
+            <div className="flex items-start justify-between gap-2">
+              <dt className="shrink-0 text-[var(--dim)]">质检申诉</dt>
+              <dd className="min-w-0 text-right">
+                {quality.appeal.status === "pending"
+                  ? <Pill tone="amber">申诉待裁定 · {quality.appeal.appellant}</Pill>
+                  : quality.appeal.status === "adjusted"
+                    ? <Pill tone="blue">申诉改判 {quality.appeal.originalScore} → {quality.appeal.adjudicatedScore} 分</Pill>
+                    : <Pill tone="gray">申诉维持原判</Pill>}
+              </dd>
+            </div>
+          )}
+          {quality.appealable && (
+            <p className="pt-1 text-xs text-[var(--dim)]">
+              你是本会话接待人，如对复核分有异议，可在质检中心「我的质检」申诉
+              {quality.appealDeadline ? `（截止 ${fmtTime(quality.appealDeadline, "zh-CN")}）` : ""}。
+            </p>
+          )}
           {quality.source === "sampled" && (
             <p className="pt-1 text-xs text-[var(--dim)]">
               抽检入队{quality.sampleRule ? `（${quality.sampleRule}）` : ""}{quality.sampledBy ? ` · 抽检人 ${quality.sampledBy}` : ""}
@@ -5459,13 +6604,20 @@ function TransferPanel({ conv, skillGroups, groupsLoading, candidates, onClose, 
   /* v3.8.0：候选不列当前接待客服（服务端同口径拒绝
      转回原接待人）；选组时只列组内成员，与服务端
      「组+人须一致」校验对齐。 */
+  /* v4.8.2：转接候选按访客语言匹配靠前（同为可选时），
+     选项明示可接待语言与不匹配，手动转接不拦截。 */
   const agentOptions = (group
     ? group.members.map((name) => candidateOf(name) ?? {
-        agent: { name, group: group.name, online: false, account: "", presence: "offline" as const, enabled: true, capacity: 5 },
+        agent: { name, group: group.name, online: false, account: "", presence: "offline" as const, enabled: true, capacity: 5, languages: [] as AgentLanguageCode[] },
         load: 0, blockedReason: "离线",
       })
     : candidates).filter(({ agent: a }) =>
-      identityKey(a.name) !== identityKey(conv.assignee));
+      identityKey(a.name) !== identityKey(conv.assignee))
+    .map((c, i) => ({ ...c, order: i }))
+    .sort((x, y) =>
+      Number(agentSpeaksLocale(y.agent.languages, conv.locale))
+        - Number(agentSpeaksLocale(x.agent.languages, conv.locale))
+      || x.order - y.order);
   const submit = useMutation({
     mutationFn: () => api.transferConversation({
       conversationId: conv.id, toGroup: groupName, toAgent: agentName,
@@ -5528,7 +6680,7 @@ function TransferPanel({ conv, skillGroups, groupsLoading, candidates, onClose, 
               <option value="">{group ? "只选组，进公共池等待接手" : "请选择客服"}</option>
               {agentOptions.map(({ agent: a, load, blockedReason }) => (
                 <option key={a.name} value={a.name} disabled={Boolean(blockedReason)}>
-                  {a.name}（{a.presence === "online" ? "在线" : a.presence === "busy" ? "忙碌" : "离线"} · 接待 {load}/{a.capacity}{blockedReason ? ` · ${blockedReason}` : ""}）
+                  {a.name}（{a.presence === "online" ? "在线" : a.presence === "busy" ? "忙碌" : "离线"} · 接待 {load}/{a.capacity} · 可接待{agentLanguagesText(a.languages)}{agentSpeaksLocale(a.languages, conv.locale) ? "" : ` · 未标注${agentLanguageLabel(conv.locale)}`}{blockedReason ? ` · ${blockedReason}` : ""}）
                 </option>
               ))}
             </select>
@@ -5695,6 +6847,13 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const [showSchedule, setShowSchedule] = useState(false);
   const [scheduleForm, setScheduleForm] = useState({ at: "" });
   const [scheduleHits, setScheduleHits] = useState<string[]>([]);
+  /* v4.9.6 定时发送改期编辑/未发出重约：只本人行出
+     入口（管理员看他人行只有取消，服务端同口径） */
+  const [editSchedule, setEditSchedule] = useState<{
+    id: number; body: string; at: string;
+    status: "pending" | "failed";
+  } | null>(null);
+  const [editScheduleHits, setEditScheduleHits] = useState<string[]>([]);
   /* v4.3.2 重复会话合并：弹窗选一条同强标识的重复会话
      并入当前保留会话，二次确认后不可撤销 */
   const [showMerge, setShowMerge] = useState(false);
@@ -5703,6 +6862,11 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   const [showMyReminders, setShowMyReminders] = useState(false);
   const [rejecting, setRejecting] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
+  /* v4.9.5 待接手转接撤回：发起人/管理员在交接卡片
+     撤回（原因选填），转错人或对方长期不接手不用等
+     对方拒绝；去向以服务端 fallback 为准不假报回落 */
+  const [cancellingTransfer, setCancellingTransfer] = useState(false);
+  const [cancelTransferReason, setCancelTransferReason] = useState("");
   const [showSuggest, setShowSuggest] = useState(false);
   const [pull, setPull] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
@@ -6059,6 +7223,23 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
     if (r.ok) invalidate();
     return r;
   };
+  /* 消息置顶（v4.8.6）：重要消息置顶常驻双方聊天
+     顶部；权限与标签备注同口径，非接待客服不传
+     onTogglePin 只看置顶条（服务端同口径复检）。 */
+  const togglePin = useMutation({
+    mutationFn: (args: { messageId: number; pinned: boolean }) =>
+      api.setMessagePinned({
+        conversationId: selected ?? 0, ...args,
+      }),
+    onSuccess: (r) => {
+      toast(r.pinned
+        ? "已置顶，双方聊天顶部常驻显示（访客也能看到）"
+        : "已取消置顶");
+      invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message
+      ? e.message : "置顶操作失败，请重试"),
+  });
   /* v3.4.4：已结束会话重新开启——有原接待人恢复接待中（服务端
      查账号到期/坐席已满与坐席可分配，拒绝弹错），无人接待回
      等待队列，不再造「接待中无人」假状态。 */
@@ -6135,6 +7316,35 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
     onSuccess: () => { toast("已取消这条定时消息"); invalidate(); },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : t.opFail),
   });
+  /* v4.9.6 改期编辑/未发出重约：needConfirm 时留在
+     弹窗确认坚持发送，不关窗不丢已改内容 */
+  const updateScheduled = useMutation({
+    mutationFn: (args: { id: number; conversationId: number;
+      body: string; sendAt: string; confirmSensitive?: boolean }) =>
+      api.updateScheduledMessage({
+        ...args, confirmSensitive: args.confirmSensitive ?? false }),
+    onSuccess: (r) => {
+      if (r.needConfirm) { setEditScheduleHits(r.hits); return; }
+      setEditScheduleHits([]);
+      setEditSchedule(null);
+      toast(r.changed
+        ? `已改期：${r.scheduled ? fmtTime(r.scheduled.sendAt, locale) : ""} 自动送达访客，你离线也会发出；到期发不出会站内通知你`
+        : "内容与时间未变化，定时消息保持原样");
+      invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : t.opFail),
+  });
+  const openEditSchedule = (m: (typeof scheduledItems)[number]) => {
+    const base = new Date(m.sendAt).getTime() > Date.now() + 60000
+      ? new Date(m.sendAt) : new Date(Date.now() + 3600000);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    setEditSchedule({
+      id: m.id, body: m.body,
+      at: `${base.getFullYear()}-${pad(base.getMonth() + 1)}-${pad(base.getDate())}T${pad(base.getHours())}:${pad(base.getMinutes())}`,
+      status: m.status === "failed" ? "failed" : "pending",
+    });
+    setEditScheduleHits([]);
+  };
   /* v4.4.2 保存筛选视图清单与保存/删除/应用 */
   const savedViewsQ = useQuery({
     queryKey: ["savedViews"],
@@ -6340,6 +7550,11 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
     onSuccess: (r) => { toast(r.fallback === "agent" ? "已拒绝转接，会话回落原客服" : r.fallback === "kept" ? "已拒绝转接，会话仍由当前客服接待" : "已拒绝转接，会话已回到等待队列"); setRejecting(false); setRejectReason(""); invalidate(); },
     onError: (e) => { toast(e instanceof Error && e.message ? e.message : "拒绝失败，请重试"); invalidate(); },
   });
+  const cancelTransfer = useMutation({
+    mutationFn: (v: { recordId: number; reason: string }) => api.cancelTransfer(v),
+    onSuccess: (r) => { toast(r.fallback === "agent" ? "已撤回转接，会话回落原客服继续处理" : r.fallback === "kept" ? "已撤回转接，会话仍由当前客服接待" : "已撤回转接，会话已回到等待队列"); setCancellingTransfer(false); setCancelTransferReason(""); invalidate(); },
+    onError: (e) => { toast(e instanceof Error && e.message ? e.message : "撤回失败，请重试"); invalidate(); },
+  });
   // AI 建议回复：只填入输入框待客服确认，永不自动发送
   const suggest = useMutation({
     mutationFn: (v: { conversationId: number; draft: string }) =>
@@ -6507,9 +7722,19 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   /* v2.9.7：接待量用服务端精确计数，窗口外接待不再漏算致误判未接满 */
   const seatLoadOf = (name: string) => bucketQ.data?.counts?.activeLoads?.[name]
     ?? conversations.filter((c) => !c.isDemo && c.status === "active" && c.assignee === name).length;
+  /* v4.6.7：转接候选认请假登记，请假中不可选（服务
+     端 assertAssignable 同口径拒绝，不靠前端自觉）。 */
+  const leavesQ = useQuery({
+    queryKey: ["agentLeaves"],
+    queryFn: () => api.listAgentLeaves({}),
+    refetchInterval: 60000,
+  });
+  const onLeaveNames = new Set((leavesQ.data?.items ?? [])
+    .filter((l) => l.status === "active")
+    .map((l) => identityKey(l.agentName)));
   const transferCandidates = [...settings.agents].map((a) => {
     const load = seatLoadOf(a.name);
-    const blockedReason = !a.enabled ? "已停用" : a.presence === "offline" ? "离线" : load >= a.capacity ? "接待已满" : "";
+    const blockedReason = !a.enabled ? "已停用" : onLeaveNames.has(identityKey(a.name)) ? "请假中" : a.presence === "offline" ? "离线" : load >= a.capacity ? "接待已满" : "";
     return { agent: a, load, blockedReason };
   }).sort((x, y) => {
     const rank = (v: typeof x) => v.blockedReason ? 2 : v.agent.presence === "busy" ? 1 : 0;
@@ -6672,6 +7897,9 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
         <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfStatus}</dt><dd style={{ color: statusStyle(conv.status).fg }} className="font-medium">{t.status[conv.status]}</dd></div>
         <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfAssignee}</dt><dd className="flex items-center gap-1.5">{conv.assignee || t.pfAiUnassigned}{conv.occupancy && <Pill tone="green">处理中</Pill>}</dd></div>
         <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfGroup}</dt><dd>{conv.routingGroup || t.pfNotSet}</dd></div>
+        {/* 访客语言（v4.8.2）：自动分配按此优先派给标注了
+            该语言的客服，资料区明示供人工指派判断 */}
+        <div className="flex justify-between"><dt className="text-[var(--dim)]">访客语言</dt><dd>{agentLanguageLabel(conv.locale)}</dd></div>
         <div className="flex justify-between"><dt className="text-[var(--dim)]">{t.pfSource}</dt><dd className="max-w-[55%] truncate">{conv.sourcePage || "—"}</dd></div>
         {(conv.utmCampaign || conv.utmSource || conv.utmMedium) && (
           <div className="flex justify-between"><dt className="text-[var(--dim)]">来源活动</dt><dd className="max-w-[55%] truncate" title={[conv.utmCampaign, conv.utmSource, conv.utmMedium].filter(Boolean).join(" · ")}>{[conv.utmCampaign, conv.utmSource, conv.utmMedium].filter(Boolean).join(" · ")}</dd></div>
@@ -6707,6 +7935,8 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
               <p className="mt-1 flex items-center gap-1.5 text-[11px] text-[var(--dim)]">
                 <Pill tone={waitingTone(conv.waitingSince)}>待回复</Pill>
                 <span className="num">{waitingLabel(conv.waitingSince)}</span>
+                {conv.unansweredAlertStage === 2 && <Pill tone="red">久未回复已升级管理员</Pill>}
+                {conv.unansweredAlertStage === 1 && <Pill tone="amber">久未回复已提醒</Pill>}
               </p>
             )}
           </>
@@ -6740,7 +7970,27 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
             ? "身份未验证：姓名/联系方式/会员标识为访客自报，未验证会话不继承会员等级；核对订单、地址等敏感信息前请先核实身份。"
             : "身份自报：未开启访客身份签名验证，姓名/联系方式/会员标识由访客填写。"}
       </p>
+      <p className="text-xs text-[var(--dim)]">
+        {conv.privacyConsent
+          ? `隐私同意：访客已同意版本「${conv.privacyConsent.version}」（${conv.privacyConsent.source === "invite" ? "接受主动邀请" : "建会话"}时勾选，${fmtTime(conv.privacyConsent.agreedAt, locale)}），说明快照在设置「访客隐私同意」台账可查。`
+          : settings.privacyConsentEnabled
+            ? "隐私同意：本会话无同意记录（同意门开启前建的存量会话或演示会话），不冒充已同意。"
+            : "隐私同意：未开启同意门，本会话无同意留痕。"}
+      </p>
+      <p className="text-xs text-[var(--dim)]">
+        {conv.dataExport
+          ? `个人数据副本：访客已自助导出 ${conv.dataExport.count} 次，最近一次 ${fmtTime(conv.dataExport.lastAt, locale)}（导出台账在设置「个人数据副本导出」可查）。`
+          : "个人数据副本：访客尚未导出过（访客可在访客窗点「导出我的数据」自助导出结构化副本，客服不能代导）。"}
+      </p>
+      <LegalHoldPanel key={`legal-hold-${conv.id}-${conv.legalHold?.heldAt ?? ""}`}
+        conv={conv} isAdmin={currentUser.role === "admin"}
+        toast={toast} invalidate={invalidate} />
       <ProfileEditor key={conv.id} conv={conv} canEdit={canEditInternals} onSave={(tags, note) => update.mutate({ id: conv.id, tags, note }, { onSuccess: () => toast(t.profileSaved) })} />
+      {conv.status === "closed" && !conv.isDemo && !conv.mergedIntoId && (
+        <WrapupEditor key={`wrapup-${conv.id}-${conv.wrapupCategory}-${conv.wrapupOutcome}`}
+          conv={conv} categories={settings.wrapupCategories ?? []}
+          canEdit={canEditInternals} toast={toast} invalidate={invalidate} />
+      )}
       <CustomerFieldEditor key={`fields-${conv.id}`} conversationId={conv.id}
         settings={settings} toast={toast} invalidate={invalidate} />
       {/* 会话关闭后显示 AI 摘要卡片；质检卡片常驻资料区，无记录显示暂无质检 */}
@@ -7310,6 +8560,9 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                     {c.followingByMe && <span aria-label="我已关注" title="我已关注该会话，访客发新消息会通知我" className="shrink-0 rounded bg-[var(--accent)]/10 px-1.5 py-0.5 text-[11px] font-semibold text-[var(--accent)]">已关注</span>}
                     {c.myReminder && <span aria-label={c.myReminder.due ? "跟进提醒已到期" : "已设跟进提醒"} title={`${c.myReminder.due ? "跟进提醒已到期" : "已设跟进提醒"}：${fmtTime(c.myReminder.remindAt, locale)}${c.myReminder.note ? ` · ${c.myReminder.note}` : ""}`} className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold ${c.myReminder.due ? "bg-red-500/15 text-red-600 dark:text-red-400" : "bg-[var(--accent)]/10 text-[var(--accent)]"}`}>{c.myReminder.due ? "待跟进" : "已设提醒"}</span>}
                     {c.callbackRequest && <span aria-label={c.callbackRequest.overdue ? "预约回访已逾期" : c.callbackRequest.status === "claimed" ? "预约回访已认领" : "有待认领预约回访"} title={`预约回访：期望 ${fmtTime(c.callbackRequest.preferredAt, locale)}${c.callbackRequest.claimedBy ? ` · ${c.callbackRequest.claimedBy} 已认领` : " · 待认领"}${c.callbackRequest.topic ? ` · ${c.callbackRequest.topic}` : ""}，到工单页「预约回访」处理`} className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold ${c.callbackRequest.overdue ? "bg-red-500/15 text-red-600 dark:text-red-400" : "bg-[var(--accent)]/10 text-[var(--accent)]"}`}>{c.callbackRequest.overdue ? "回访逾期" : c.callbackRequest.status === "claimed" ? "回访已认领" : "待回访"}</span>}
+                    {c.pinnedMessageCount > 0 && <span aria-label="有置顶消息" title={`本会话已置顶 ${c.pinnedMessageCount} 条重要消息，双方聊天顶部常驻`} className="shrink-0 rounded bg-[var(--accent)]/10 px-1.5 py-0.5 text-[11px] font-semibold text-[var(--accent)]">置顶消息{c.pinnedMessageCount > 1 ? ` ${c.pinnedMessageCount}` : ""}</span>}
+                    {c.legalHold && <span aria-label="已数据保全锁定" title={`本会话已被管理员数据保全锁定（${fmtTime(c.legalHold.heldAt, locale)}）：消息不能撤回/编辑，会话不能合并或被清理删除，关联工单不能删除；正常接待照常`} className="shrink-0 rounded bg-red-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-red-600 dark:text-red-400">已保全</span>}
+                    {c.missedCallbackPending > 0 && <span aria-label="有未接来电待回拨" title={`访客未接来电 ${c.missedCallbackPending} 条待回拨，到工单页「未接来电」处理`} className="shrink-0 rounded bg-red-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-red-600 dark:text-red-400">待回拨{c.missedCallbackPending > 1 ? ` ${c.missedCallbackPending}` : ""}</span>}
                     {c.priority === "紧急" && <Pill tone="red">紧急</Pill>}
                     {c.priority === "高" && <Pill tone="amber">高优先级</Pill>}
                     <span className="hidden shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium sm:inline" style={{ background: statusStyle(c.status).bg, color: statusStyle(c.status).fg }}>{t.status[c.status]}</span>
@@ -7365,6 +8618,8 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                       {/* v3.4.6：非接待中保留的接待人不是正在接待，
                           禁止显示「接待中」误导（等待/暂停显示已指派） */}
                       {c.assignee && <span>· {c.assignee} {c.status === "active" ? "接待中" : "已指派"}</span>}
+                      {c.unansweredAlertStage === 2 && <Pill tone="red">已升级管理员</Pill>}
+                      {c.unansweredAlertStage === 1 && <Pill tone="amber">久未回复已提醒</Pill>}
                     </span>
                   )}
                   {c.occupancy && c.occupancy.by !== me && (
@@ -7731,7 +8986,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                       </div>
                     )}
                   </dl>
-                  <p className="mt-2 text-xs text-[var(--dim)]">待接手期间请通过本卡片接手或拒绝；直接接入、回复、宏、通话与触发器指派不能绕过指定客服或技能组（管理员介入除外）。</p>
+                  <p className="mt-2 text-xs text-[var(--dim)]">待接手期间请通过本卡片接手或拒绝；转错人或对方长期不接手时，发起人或管理员可撤回转接（会话回落原客服或等待队列）；直接接入、回复、宏、通话与触发器指派不能绕过指定客服或技能组（管理员介入除外）。</p>
                   {/* v3.7.9：交接摘要编辑按钮与服务端口径一致——
                       管理员/发起人/指定客服/技能组成员（成员表或
                       坐席所属组）才可编辑确认，其余客服只读 */}
@@ -7746,7 +9001,21 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                         && (skillGroups.some((g) => g.name === latestTransfer.toGroup
                           && g.members.includes(me))
                           || mySeat?.group === latestTransfer.toGroup))} />
-                  {rejecting ? (
+                  {cancellingTransfer ? (
+                    <div className="mt-3 space-y-2">
+                      <input aria-label="撤回转接原因" className={inputCls}
+                        placeholder="撤回原因（选填，如转错人、对方请假），撤回后会话回落原客服或等待队列"
+                        value={cancelTransferReason} onChange={(e) => setCancelTransferReason(e.target.value)} />
+                      <div className="flex flex-wrap justify-end gap-2">
+                        <button className={ghostCls} onClick={() => setCancellingTransfer(false)}>取消</button>
+                        <button className="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+                          disabled={cancelTransfer.isPending}
+                          onClick={() => cancelTransfer.mutate({ recordId: latestTransfer.id, reason: cancelTransferReason.trim() })}>
+                          {cancelTransfer.isPending ? "撤回中…" : "确认撤回转接"}
+                        </button>
+                      </div>
+                    </div>
+                  ) : rejecting ? (
                     <div className="mt-3 space-y-2">
                       <input {...FIELDS.rejectTransfer.reason} aria-label="拒绝转接原因" className={inputCls}
                         placeholder="拒绝原因（必填），原客服可接待时回落、否则回等待队列"
@@ -7771,6 +9040,11 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                         <p className="mb-2 text-xs text-[var(--dim)]">演示会话的待接手转接不能接手，请拒绝结案或一键清除演示数据。</p>
                       )}
                       <div className="flex flex-wrap justify-end gap-2">
+                        {(currentUser.role === "admin"
+                          || (Boolean(latestTransfer.fromAgent)
+                            && identityKey(me) === identityKey(latestTransfer.fromAgent))) && (
+                          <button className={ghostCls} onClick={() => setCancellingTransfer(true)}>撤回转接</button>
+                        )}
                         <button className={ghostCls} onClick={() => setRejecting(true)}>拒绝</button>
                         <button className={btnCls} disabled={acceptTransfer.isPending || conv.isDemo
                           || (conv.status === "active" && Boolean(conv.assignee) && conv.assignee !== me)}
@@ -7873,6 +9147,11 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                 onQuote={(q) => setQuote(q)}
                 onRecall={(id) => recall.mutate(id)}
                 onEdit={editMsg}
+                pinnedMessages={conv.pinnedMessages ?? []}
+                onTogglePin={canEditInternals
+                  ? (messageId, pinned) =>
+                    togglePin.mutate({ messageId, pinned })
+                  : undefined}
                 canEditMessage={(m) => m.sender === "agent"
                   && (m.agentName ? m.agentName === me : conv.assignee === me)}
                 onTranslate={(messageId) => api.translateMessage({
@@ -8068,9 +9347,14 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                       <div key={m.id} className={`flex items-start gap-2 rounded-lg p-2.5 text-xs leading-relaxed ${m.status === "failed" ? "bg-red-500/10 text-red-600 dark:text-red-400" : "bg-[var(--accent)]/10"}`}>
                         <span className="min-w-0 flex-1">
                           {m.status === "pending"
-                            ? <>定时发送 · {fmtTime(m.sendAt, locale)} 送达{m.agentName !== currentUser.agentName ? `（${m.agentName} 约的）` : ""}：「{m.body.slice(0, 80)}{m.body.length > 80 ? "…" : ""}」</>
+                            ? <>定时发送 · {fmtTime(m.sendAt, locale)} 送达{m.agentName !== currentUser.agentName ? `（${m.agentName} 约的）` : ""}{m.editCount > 0 ? `（已改期 ${m.editCount} 次）` : ""}：「{m.body.slice(0, 80)}{m.body.length > 80 ? "…" : ""}」</>
                             : <>定时消息未发出 · 原约 {fmtTime(m.sendAt, locale)}：{m.failReason}。原文：「{m.body.slice(0, 80)}{m.body.length > 80 ? "…" : ""}」</>}
                         </span>
+                        {m.agentName === currentUser.agentName && (
+                          <button className="shrink-0 font-medium text-[var(--accent)] underline"
+                            aria-label={`${m.status === "failed" ? "改期重约" : "改期编辑"}定时消息 ${m.id}`}
+                            onClick={() => openEditSchedule(m)}>{m.status === "failed" ? "改期重约" : "改期编辑"}</button>
+                        )}
                         {m.status === "pending" && (
                           <button className="shrink-0 font-medium text-[var(--accent)] underline"
                             disabled={cancelScheduled.isPending}
@@ -8222,6 +9506,58 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                   confirmSensitive: scheduleHits.length > 0,
                 })}>
                 {scheduleMsg.isPending ? "保存中…" : scheduleHits.length > 0 ? "确认坚持定时发送" : "确认定时发送"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* v4.9.6 定时发送改期编辑/未发出重约弹窗：
+          改内容与时刻，敏感词命中先确认再保存 */}
+      {editSchedule && conv && (
+        <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true" aria-label="改期编辑定时消息">
+          <div className="w-full max-w-sm rounded-2xl bg-[var(--surface)] p-5 shadow-2xl">
+            <h2 className="font-bold">{editSchedule.status === "failed" ? "改期重约这条未发出的定时消息" : "改期编辑这条定时消息"}</h2>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+              {editSchedule.status === "failed"
+                ? "保存后重新进入待发送，到点自动送达访客；请先确认未发出原因已解决（如会话已恢复由你接待）。"
+                : "保存后按新内容与新时间送达访客，原约时间不再发送。"}
+              只有你本人能改，访客看不到待发内容。
+            </p>
+            <label className="mt-3 block text-xs font-medium text-[var(--dim)]" htmlFor="edit-schedule-body">发送内容</label>
+            <textarea id="edit-schedule-body" rows={3} maxLength={2000}
+              className={`${inputCls} mt-1 w-full resize-none`}
+              value={editSchedule.body}
+              onChange={(e) => setEditSchedule({ ...editSchedule, body: e.target.value })} />
+            <label className="mt-3 block text-xs font-medium text-[var(--dim)]" htmlFor="edit-schedule-at">发送时间（30 秒后至 7 天内）</label>
+            <input id="edit-schedule-at" type="datetime-local" className={`${inputCls} mt-1`}
+              value={editSchedule.at}
+              onChange={(e) => setEditSchedule({ ...editSchedule, at: e.target.value })} />
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {([["1 小时后", 3600000], ["明天上午 9 点", -1], ["3 天后上午 9 点", -3]] as [string, number][]).map(([label, v]) => (
+                <button key={label} className={`${ghostCls} !px-2.5 !py-1 text-xs`} onClick={() => {
+                  const d = v > 0 ? new Date(Date.now() + v) : (() => {
+                    const x = new Date(); x.setDate(x.getDate() + (v === -1 ? 1 : 3)); x.setHours(9, 0, 0, 0); return x;
+                  })();
+                  const pad = (n: number) => String(n).padStart(2, "0");
+                  setEditSchedule({ ...editSchedule, at: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}` });
+                }}>{label}</button>
+              ))}
+            </div>
+            {editScheduleHits.length > 0 && (
+              <p className="mt-3 rounded-lg bg-red-500/10 p-2.5 text-sm leading-relaxed text-red-600 dark:text-red-400">
+                内容命中敏感词（{editScheduleHits.join("、")}），尚未保存。修改内容后重新保存，或确认坚持发送。
+              </p>
+            )}
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
+              <button className={ghostCls} onClick={() => setEditSchedule(null)}>关闭</button>
+              <button className={btnCls} disabled={updateScheduled.isPending || !editSchedule.at || !editSchedule.body.trim()}
+                onClick={() => updateScheduled.mutate({
+                  id: editSchedule.id, conversationId: conv.id,
+                  body: editSchedule.body.trim(),
+                  sendAt: new Date(editSchedule.at).toISOString(),
+                  confirmSensitive: editScheduleHits.length > 0,
+                })}>
+                {updateScheduled.isPending ? "保存中…" : editScheduleHits.length > 0 ? "确认坚持发送" : editSchedule.status === "failed" ? "确认改期重约" : "确认改期保存"}
               </button>
             </div>
           </div>
@@ -9121,6 +10457,182 @@ function PresenceRecords({ currentUser }: { currentUser: CurrentUser }) {
   );
 }
 
+/* v4.7.3 会话结单小结编辑（工作台资料区，已结束会话）：
+   咨询分类认设置清单、处理结果认服务端固定枚举，填写
+   后统计页出分类/结果分布与解决率；访客不可见。 */
+const WRAPUP_OUTCOME_OPTIONS = ["已解决", "部分解决", "未解决转工单",
+  "客户无响应", "无效咨询"];
+/* 数据保全锁定面板（v4.8.9）：管理员在资料区设/
+   解保全（原因必填），普通客服只见已保全标记
+   与时刻不见原因；保全期间撤回/编辑/合并/
+   清理/擦除/删关联工单服务端同口径拦截。 */
+function LegalHoldPanel({ conv, isAdmin, toast, invalidate }: {
+  conv: Conv; isAdmin: boolean;
+  toast: (t: string) => void; invalidate: () => void;
+}) {
+  const { locale } = useLocale();
+  const [reason, setReason] = useState(conv.legalHold?.reason ?? "");
+  const [releaseReason, setReleaseReason] = useState("");
+  const [error, setError] = useState("");
+  const held = Boolean(conv.legalHold);
+  const setHold = useMutation({
+    mutationFn: () => api.setLegalHold({
+      conversationId: conv.id, reason: reason.trim() }),
+    onSuccess: () => {
+      setError("");
+      toast("会话已数据保全锁定：清理/擦除/合并/撤回编辑/删关联工单已拦截，正常接待照常");
+      invalidate();
+    },
+    onError: (e) => setError(e instanceof Error && e.message
+      ? e.message : "设置数据保全失败，请重试"),
+  });
+  const releaseHold = useMutation({
+    mutationFn: () => api.releaseLegalHold({
+      conversationId: conv.id,
+      releaseReason: releaseReason.trim() }),
+    onSuccess: () => {
+      setError(""); setReleaseReason("");
+      toast("数据保全已解除，清理/擦除/合并/撤回编辑恢复正常口径");
+      invalidate();
+    },
+    onError: (e) => setError(e instanceof Error && e.message
+      ? e.message : "解除数据保全失败，请重试"),
+  });
+  if (!held && !isAdmin) return null;
+  if (conv.isDemo || conv.mergedIntoId) return null;
+  return (
+    <div className="space-y-2 rounded-xl bg-[var(--surface2)] px-3 py-2.5"
+      aria-label="数据保全锁定">
+      <p className="flex flex-wrap items-center gap-2 text-xs font-semibold text-[var(--dim)]">
+        数据保全锁定（纠纷举证）
+        {held ? <Pill tone="red">已保全</Pill>
+          : <Pill tone="amber">未保全</Pill>}
+      </p>
+      <p className="text-xs leading-relaxed text-[var(--dim)]">
+        {held
+          ? `本会话已于 ${fmtTime(conv.legalHold!.heldAt, locale)} 被数据保全锁定${isAdmin && conv.legalHold!.heldBy ? `（${conv.legalHold!.heldBy}）` : ""}：保留清理、客户擦除、会话合并、消息撤回/编辑、关联工单删除全部拦截，正常接待照常。${isAdmin ? "" : "保全原因只有管理员可见，如需处理请联系管理员。"}`
+          : "退款纠纷、投诉举证或监管核查期间可锁定本会话，证据不被自动清理或误操作删掉；锁定后正常接待照常，只有管理员可设/解。"}
+      </p>
+      {isAdmin && (
+        <>
+          <input aria-label="保全原因" className={inputCls}
+            value={reason} maxLength={300}
+            placeholder="保全原因（必填，如：退款纠纷举证，敏感号码自动打码）"
+            onChange={(e) => setReason(e.target.value)} />
+          <div className="flex flex-wrap items-center gap-2">
+            <button className={btnCls}
+              disabled={setHold.isPending || !reason.trim()}
+              onClick={() => setHold.mutate()}>
+              {setHold.isPending ? "处理中…"
+                : held ? "更新保全原因" : "锁定保全"}
+            </button>
+          </div>
+          {held && (
+            <>
+              <input aria-label="解除说明" className={inputCls}
+                value={releaseReason} maxLength={300}
+                placeholder="解除说明（选填，如：纠纷已结案）"
+                onChange={(e) => setReleaseReason(e.target.value)} />
+              <button className={ghostCls}
+                disabled={releaseHold.isPending}
+                onClick={() => {
+                  if (!window.confirm("解除保全后，本会话可被保留清理、客户擦除、合并删除，消息可撤回/编辑。确认解除吗？")) return;
+                  releaseHold.mutate();
+                }}>
+                {releaseHold.isPending ? "处理中…" : "解除保全"}
+              </button>
+            </>
+          )}
+        </>
+      )}
+      {error && (
+        <p role="alert" className="rounded-lg bg-red-500/10 px-3 py-1.5 text-sm text-red-700 dark:text-red-300">{error}</p>
+      )}
+    </div>
+  );
+}
+
+function WrapupEditor({ conv, categories, canEdit, toast, invalidate }: {
+  conv: Conv; categories: string[]; canEdit: boolean;
+  toast: (t: string) => void; invalidate: () => void;
+}) {
+  const { locale } = useLocale();
+  const [category, setCategory] = useState(conv.wrapupCategory);
+  const [outcome, setOutcome] = useState(conv.wrapupOutcome);
+  const [error, setError] = useState("");
+  const save = useMutation({
+    mutationFn: (args: { category: string; outcome: string }) =>
+      api.setConversationWrapup({ conversationId: conv.id, ...args }),
+    onSuccess: (r) => {
+      setError("");
+      setCategory(r.wrapupCategory); setOutcome(r.wrapupOutcome);
+      toast(r.wrapupCategory
+        ? `结单小结已保存：${r.wrapupCategory} · ${r.wrapupOutcome}`
+        : "结单小结已清空");
+      invalidate();
+    },
+    onError: (e) => setError(e instanceof Error && e.message
+      ? e.message : "保存结单小结失败，请重试"),
+  });
+  const options = category && !categories.includes(category)
+    ? [category, ...categories] : categories;
+  return (
+    <div className="space-y-2 rounded-xl bg-[var(--surface2)] px-3 py-2.5"
+      aria-label="结单小结">
+      <p className="flex flex-wrap items-center gap-2 text-xs font-semibold text-[var(--dim)]">
+        结单小结（咨询分类 · 处理结果）
+        {conv.wrapupCategory
+          ? <Pill tone="green">已填</Pill> : <Pill tone="amber">未填</Pill>}
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <select aria-label="咨询分类" className={`${inputCls} min-w-32 flex-1`}
+          value={category} disabled={!canEdit || save.isPending}
+          onChange={(e) => setCategory(e.target.value)}>
+          <option value="">选择咨询分类</option>
+          {options.map((c) => (
+            <option key={c} value={c}>
+              {c}{categories.includes(c) ? "" : "（已移出清单）"}
+            </option>
+          ))}
+        </select>
+        <select aria-label="处理结果" className={`${inputCls} min-w-32 flex-1`}
+          value={outcome} disabled={!canEdit || save.isPending}
+          onChange={(e) => setOutcome(e.target.value)}>
+          <option value="">选择处理结果</option>
+          {WRAPUP_OUTCOME_OPTIONS.map((o) => (
+            <option key={o} value={o}>{o}</option>
+          ))}
+        </select>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <button className={btnCls}
+          disabled={!canEdit || save.isPending || !category || !outcome}
+          onClick={() => save.mutate({ category, outcome })}>
+          {save.isPending ? "保存中…" : "保存小结"}
+        </button>
+        {conv.wrapupCategory && (
+          <button className={ghostCls}
+            disabled={!canEdit || save.isPending}
+            onClick={() => save.mutate({ category: "", outcome: "" })}>
+            清空小结
+          </button>
+        )}
+      </div>
+      <p className="text-xs leading-relaxed text-[var(--dim)]">
+        {conv.wrapupCategory
+          ? `由 ${conv.wrapupBy || "客服"} 于 ${conv.wrapupAt ? fmtTime(conv.wrapupAt, locale) : ""} 填写；`
+          : "会话已结束，填上分类与结果后统计页才能按咨询类型复盘；"}
+        分类清单由管理员在设置「基础与聊天窗口」维护，小结只供内部统计、访客看不到；会话被重新开启后小结随旧评价一并清空。
+        {!canEdit && conv.assignee
+          ? ` 本会话由 ${conv.assignee} 接待，只有接待客服或管理员可填。` : ""}
+      </p>
+      {error && (
+        <p role="alert" className="rounded-lg bg-red-500/10 px-3 py-1.5 text-sm text-red-700 dark:text-red-300">{error}</p>
+      )}
+    </div>
+  );
+}
+
 function ProfileEditor({ conv, canEdit, onSave }: { conv: Conv; canEdit: boolean; onSave: (tags: string, note: string) => void }) {
   const { t } = useLocale();
   const [tags, setTags] = useState(conv.tags);
@@ -9261,6 +10773,7 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
   const visitorIdRef = useRef(storedVisitorId());
   const [pendingInvite, setPendingInvite] = useState<{ id: number; agentName: string } | null>(null);
   const [pendingCard, setPendingCard] = useState<{ card: MessageCard; text: string; seq: number } | null>(null);
+  const [consentChecked, setConsentChecked] = useState(false); // v4.8.7 隐私同意勾选
   const pendingCardRef = useRef(pendingCard);
   pendingCardRef.current = pendingCard;
   const inviteSeenRef = useRef(0);
@@ -9421,6 +10934,8 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
       identitySignature: identity.signature,
       monitorVisitorId: visitorIdRef.current,
       monitorHeartbeatToken: storedHeartbeatToken(),
+      consentAccepted: consentChecked,
+      consentVersion: cfg?.privacyConsent.version ?? "",
       ...(pendingCardRef.current
         ? { card: pendingCardRef.current.card, contextNote: pendingCardRef.current.text } : {}),
     }),
@@ -9444,6 +10959,9 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
      预载阶段 open=false，不建会话；渠道全关时不建、界面明示。 */
   useEffect(() => {
     if (!open || params.form || convId != null || !cfg || autoStartedRef.current) return;
+    /* v4.8.7：同意门开启时不自动建会话，先让访客
+       看隐私说明并勾选同意，再点开始咨询。 */
+    if (cfg.privacyConsent.required) return;
     if (cfg.channels.every((c) => !c.enabled)) return;
     autoStartedRef.current = true;
     const enabled = cfg.channels.find((c) => c.enabled)?.name;
@@ -9511,6 +11029,20 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
     onSuccess: (r) => downloadTextFile(r.filename, r.text),
     onError: (e) => showToast(e instanceof Error && e.message ? e.message : vt.downloadTranscriptFail),
   });
+  /* v4.9.0：访客导出自己的个人数据副本（结构化
+     JSON，凭本对话令牌；服务端只下发本人可见
+     数据并落导出台账）。 */
+  const downloadMyData = useMutation({
+    mutationFn: () => api.exportMyData({
+      conversationId: convId ?? 0,
+      visitorToken: storedVisitorToken(convId ?? 0),
+    }),
+    onSuccess: (r) => {
+      downloadTextFile(r.filename, r.json);
+      showToast(vt.dataExportDone);
+    },
+    onError: (e) => showToast(e instanceof Error && e.message ? e.message : vt.dataExportFail),
+  });
   const endConv = useMutation({
     mutationFn: () => api.updateConversation({
       id: convId ?? 0, status: "closed", visitorToken: storedVisitorToken(convId ?? 0),
@@ -9548,7 +11080,7 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
   });
   const respondInvite = useMutation({
     mutationFn: (response: "accepted" | "declined" | "ignored") =>
-      api.respondInvite({ inviteId: pendingInvite?.id ?? 0, visitorId: visitorIdRef.current, heartbeatToken: storedHeartbeatToken(), response, locale: visitorLocale }),
+      api.respondInvite({ inviteId: pendingInvite?.id ?? 0, visitorId: visitorIdRef.current, heartbeatToken: storedHeartbeatToken(), response, locale: visitorLocale, consentAccepted: consentChecked, consentVersion: cfg?.privacyConsent.version ?? "" }),
     onSuccess: (r, response) => {
       if (response === "accepted" && r.conversationId) {
         /* v3.8.3：接受邀请新建会话时服务端签发 visitorToken，
@@ -9567,7 +11099,13 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
       } else if (response === "declined") { setPendingInvite(null); showToast(vt.inviteDeclined); }
       else { setPendingInvite(null); showToast(vt.inviteIgnored); }
     },
-    onError: () => { setPendingInvite(null); showToast(vt.inviteFail); },
+    onError: (e) => {
+      /* v4.8.7：未同意/版本更新被拒时邀请仍待回应，
+         保留卡片让访客勾选后重试，不假装已处理。 */
+      const msg = e instanceof Error ? e.message : "";
+      if (msg.includes("隐私说明")) { showToast(msg); return; }
+      setPendingInvite(null); showToast(vt.inviteFail);
+    },
   });
 
   /* 实时访客心跳：上报宿主页面（source/title 由 embed.js 传入），
@@ -9719,7 +11257,8 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
       </div>
 
       <AnnouncementBanner vt={vt} text={cfg?.announcement ?? ""} dark={dark} />
-      <LinkedTicketBanner vt={vt} tickets={conv?.linkedTickets} dark={dark} />
+      <LinkedTicketBanner vt={vt} tickets={conv?.linkedTickets} dark={dark}
+        conversationId={convId} toast={showToast} invalidate={invalidate} />
       {convId != null && (
         <CallbackBar vt={vt} dark={dark} color={color}
           conversationId={convId} current={conv?.callbackRequest}
@@ -9727,7 +11266,7 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
           invalidate={invalidate} />
       )}
       {showHelp && cfg?.helpCenterEnabled ? (
-        <HelpCenterPanel vt={vt} dark={dark} color={color} onClose={() => setShowHelp(false)} />
+        <HelpCenterPanel vt={vt} locale={visitorLocale} dark={dark} color={color} onClose={() => setShowHelp(false)} />
       ) : configQ.isError ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
           <p className="text-sm opacity-70">{vt.loadFail}</p>
@@ -9739,6 +11278,8 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
           {offHoursBanner}
           <p className="text-sm leading-relaxed">{cfg.welcome}</p>
+          <PrivacyConsentField vt={vt} consent={cfg.privacyConsent}
+            checked={consentChecked} onChange={setConsentChecked} />
           {params.form ? (
             <>
               <Field label={vt.yourName}>
@@ -9763,7 +11304,8 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
                 <p className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-700 dark:bg-amber-500/10 dark:text-amber-300">{vt.noChannel}</p>
               )}
               <button className={`${btnCls} w-full`} style={{ background: color, color: onColor(color) }}
-                disabled={start.isPending || noChannel}
+                disabled={start.isPending || noChannel
+                  || (cfg.privacyConsent.required && !consentChecked)}
                 onClick={() => {
                   const enabled = cfg.channels.find((c) => c.enabled)?.name;
                   if (enabled) setChannel(enabled);
@@ -9773,6 +11315,16 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
               </button>
               <button className={`${ghostCls} w-full`} onClick={() => setShowLeave(!showLeave)}>{vt.leaveUs}</button>
             </>
+          ) : cfg.privacyConsent.required ? (
+            <button className={`${btnCls} w-full`} style={{ background: color, color: onColor(color) }}
+              disabled={start.isPending || noChannel || !consentChecked}
+              onClick={() => {
+                const enabled = cfg.channels.find((c) => c.enabled)?.name;
+                if (enabled) setChannel(enabled);
+                start.mutate();
+              }}>
+              {start.isPending ? vt.connecting : vt.startChat}
+            </button>
           ) : (
             <p role="status" className="text-sm opacity-60">
               {noChannel ? vt.noChannel : start.isError ? vt.startFail : vt.connecting}
@@ -9799,6 +11351,8 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
             editLabels={{ edit: vt.editMessage, edited: vt.editedMark,
               save: vt.editSave, cancel: vt.editCancel,
               done: vt.editDone, fail: vt.editFail, original: vt.showOriginal }}
+            pinnedMessages={conv?.pinnedMessages ?? []}
+            pinLabels={{ pinned: vt.pinnedMsg }}
             onTranslate={(messageId) => api.translateMessage({
               conversationId: convId, messageId, targetLocale: visitorLocale,
               visitorToken: storedVisitorToken(convId),
@@ -9878,6 +11432,7 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
               <button onClick={() => setShowLeave(!showLeave)}>{vt.leave}</button>
               {conv?.status !== "closed" && <button onClick={() => endConv.mutate()}>{vt.endConv}</button>}
               <button disabled={downloadTranscript.isPending} onClick={() => downloadTranscript.mutate()}>{vt.downloadTranscript}</button>
+              <button disabled={downloadMyData.isPending} onClick={() => downloadMyData.mutate()}>{vt.dataExport}</button>
               <button onClick={() => {
                 setConvId(null); localStorage.removeItem("visitor-conv"); clearVisitorToken();
                 setRated(false); setDraft(""); autoStartedRef.current = false;
@@ -9910,8 +11465,16 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
               <p className="mt-0.5 text-sm leading-relaxed text-[var(--dim)]">{vt.inviteBody(pendingInvite.agentName)}</p>
             </div>
           </div>
+          {cfg && (
+            <div className="mt-3">
+              <PrivacyConsentField vt={vt} consent={cfg.privacyConsent}
+                checked={consentChecked} onChange={setConsentChecked} />
+            </div>
+          )}
           <div className="mt-3 flex gap-2">
-            <button className={`${btnCls} flex-1`} style={{ background: color, color: onColor(color) }} disabled={respondInvite.isPending}
+            <button className={`${btnCls} flex-1`} style={{ background: color, color: onColor(color) }}
+              disabled={respondInvite.isPending
+                || Boolean(cfg?.privacyConsent.required && !consentChecked)}
               onClick={() => respondInvite.mutate("accepted")}>{vt.inviteAccept}</button>
             <button className={`${ghostCls} flex-1`} disabled={respondInvite.isPending}
               onClick={() => respondInvite.mutate("declined")}>{vt.inviteDecline}</button>
@@ -9956,6 +11519,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
   const [draft, setDraft] = useState("");
   const [showLeave, setShowLeave] = useState(false);
   const [showHelp, setShowHelp] = useState(false); // v4.3.9 自助问答面板
+  const [consentChecked, setConsentChecked] = useState(false); // v4.8.7 隐私同意勾选
   const [leaveText, setLeaveText] = useState("");
   const [rated, setRated] = useState(false);
   const [rateScore, setRateScore] = useState(0);
@@ -10007,7 +11571,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
   const inviteSeenRef = useRef(0);
   const respondInvite = useMutation({
     mutationFn: (response: "accepted" | "declined" | "ignored") =>
-      api.respondInvite({ inviteId: pendingInvite?.id ?? 0, visitorId: visitorIdRef.current, heartbeatToken: storedHeartbeatToken(), response, locale: visitorLocale }),
+      api.respondInvite({ inviteId: pendingInvite?.id ?? 0, visitorId: visitorIdRef.current, heartbeatToken: storedHeartbeatToken(), response, locale: visitorLocale, consentAccepted: consentChecked, consentVersion: privacyConsentCfgOf(settings).version }),
     onSuccess: (r, response) => {
       if (response === "accepted" && r.conversationId) {
         /* v3.8.3：同嵌入窗——接受邀请新建会话的 visitorToken
@@ -10024,7 +11588,11 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
       } else if (response === "declined") { setPendingInvite(null); toast(vt.inviteDeclined); }
       else { setPendingInvite(null); toast(vt.inviteIgnored); }
     },
-    onError: () => { setPendingInvite(null); toast(vt.inviteFail); },
+    onError: (e) => {
+      const msg = e instanceof Error ? e.message : "";
+      if (msg.includes("隐私说明")) { toast(msg); return; }
+      setPendingInvite(null); toast(vt.inviteFail);
+    },
   });
   useEffect(() => {
     const send = async () => {
@@ -10169,6 +11737,8 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
       identitySignature: sdk.identitySignature,
       locale: visitorLocale, monitorVisitorId: visitorIdRef.current,
       monitorHeartbeatToken: storedHeartbeatToken(),
+      consentAccepted: consentChecked,
+      consentVersion: privacyConsentCfgOf(settings).version,
       ...(sdk.pendingCard ? { card: sdk.pendingCard.card, contextNote: sdk.pendingCard.text } : {}),
     }),
     onSuccess: (r) => {
@@ -10238,6 +11808,19 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
     }),
     onSuccess: (r) => downloadTextFile(r.filename, r.text),
     onError: (e) => toast(e instanceof Error && e.message ? e.message : vt.downloadTranscriptFail),
+  });
+  /* v4.9.0：访客导出自己的个人数据副本（同嵌入
+     窗口径，结构化 JSON 凭本对话令牌）。 */
+  const downloadMyData = useMutation({
+    mutationFn: () => api.exportMyData({
+      conversationId: convId ?? 0,
+      visitorToken: storedVisitorToken(convId ?? 0),
+    }),
+    onSuccess: (r) => {
+      downloadTextFile(r.filename, r.json);
+      toast(vt.dataExportDone);
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : vt.dataExportFail),
   });
   const endConv = useMutation({
     mutationFn: () => api.updateConversation({
@@ -10341,7 +11924,8 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
             </div>
 
             <AnnouncementBanner vt={vt} text={activeAnnouncementOf(settings)} dark={dark} />
-            <LinkedTicketBanner vt={vt} tickets={conv?.linkedTickets} dark={dark} />
+            <LinkedTicketBanner vt={vt} tickets={conv?.linkedTickets} dark={dark}
+              conversationId={convId} toast={toast} invalidate={invalidate} />
             {convId != null && (
               <CallbackBar vt={vt} dark={dark} color={settings.widgetColor}
                 conversationId={convId} current={conv?.callbackRequest}
@@ -10349,7 +11933,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                 invalidate={invalidate} />
             )}
             {showHelp && settings.helpCenterEnabled ? (
-              <HelpCenterPanel vt={vt} dark={dark} color={settings.widgetColor} onClose={() => setShowHelp(false)} />
+              <HelpCenterPanel vt={vt} locale={visitorLocale} dark={dark} color={settings.widgetColor} onClose={() => setShowHelp(false)} />
             ) : convId == null ? (
               <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 max-md:space-y-4 max-md:p-6">
                 {offHoursBanner}
@@ -10384,8 +11968,12 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                 {settings.channels.every((c) => !c.enabled) && (
                   <p className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-700 dark:bg-amber-500/10 dark:text-amber-300">{vt.noChannel}</p>
                 )}
+                <PrivacyConsentField vt={vt}
+                  consent={privacyConsentCfgOf(settings)}
+                  checked={consentChecked} onChange={setConsentChecked} />
                 <button className={`${btnCls} w-full max-md:rounded-full max-md:py-3 max-md:text-base`}
-                  disabled={start.isPending || settings.channels.every((c) => !c.enabled)}
+                  disabled={start.isPending || settings.channels.every((c) => !c.enabled)
+                    || (settings.privacyConsentEnabled && !consentChecked)}
                   onClick={() => { setChannel((settings.channels.find((c) => c.enabled)?.name ?? channel) as (typeof CHANNELS)[number]); start.mutate(); }}>
                   {start.isPending ? vt.connecting : vt.startChat}
                 </button>
@@ -10407,6 +11995,8 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                   editLabels={{ edit: vt.editMessage, edited: vt.editedMark,
                     save: vt.editSave, cancel: vt.editCancel,
                     done: vt.editDone, fail: vt.editFail, original: vt.showOriginal }}
+                  pinnedMessages={conv?.pinnedMessages ?? []}
+                  pinLabels={{ pinned: vt.pinnedMsg }}
                   onTranslate={(messageId) => api.translateMessage({
                     conversationId: convId, messageId, targetLocale: visitorLocale,
                     visitorToken: storedVisitorToken(convId),
@@ -10485,6 +12075,7 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                     <button onClick={() => setShowLeave(!showLeave)}>{vt.leave}</button>
                     {conv?.status !== "closed" && <button onClick={() => endConv.mutate()}>{vt.endConv}</button>}
               <button disabled={downloadTranscript.isPending} onClick={() => downloadTranscript.mutate()}>{vt.downloadTranscript}</button>
+              <button disabled={downloadMyData.isPending} onClick={() => downloadMyData.mutate()}>{vt.dataExport}</button>
                     <button onClick={() => { setConvId(null); localStorage.removeItem("visitor-conv"); clearVisitorToken(); setRated(false); setDraft(""); }}>{vt.newConv}</button>
                     {/* 双向翻译状态：未开启/未配置明示，配置后消息下点「翻译」 */}
                     <button onClick={() => toast(
@@ -10526,8 +12117,15 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                 <p className="mt-0.5 text-sm leading-relaxed text-[var(--dim)]">{vt.inviteBody(pendingInvite.agentName)}</p>
               </div>
             </div>
+            <div className="mt-3">
+              <PrivacyConsentField vt={vt}
+                consent={privacyConsentCfgOf(settings)}
+                checked={consentChecked} onChange={setConsentChecked} />
+            </div>
             <div className="mt-3 flex gap-2">
-              <button className={`${btnCls} flex-1`} disabled={respondInvite.isPending}
+              <button className={`${btnCls} flex-1`}
+                disabled={respondInvite.isPending
+                  || (settings.privacyConsentEnabled && !consentChecked)}
                 onClick={() => respondInvite.mutate("accepted")}>{vt.inviteAccept}</button>
               <button className={`${ghostCls} flex-1`} disabled={respondInvite.isPending}
                 onClick={() => respondInvite.mutate("declined")}>{vt.inviteDecline}</button>
@@ -10564,6 +12162,26 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
   );
 }
 
+/* v4.9.1 知识库分语言：空=通用/不限语言，非空认
+   访客 8 种语言；管理端中文标签与服务端同口径。 */
+const KB_LOCALE_LABELS: Record<string, string> = {
+  "": "通用", "zh-CN": "简体中文", en: "英语", "zh-TW": "繁体中文",
+  ja: "日语", ko: "韩语", es: "西班牙语", fr: "法语", de: "德语",
+};
+function KbLocaleSelect({ value, onChange, ariaLabel }: {
+  value: string; onChange: (v: string) => void; ariaLabel: string;
+}) {
+  return (
+    <select aria-label={ariaLabel} className={inputCls} value={value}
+      onChange={(e) => onChange(e.target.value)}>
+      <option value="">通用（不限语言）</option>
+      {VISITOR_LOCALES.map((loc) => (
+        <option key={loc} value={loc}>{KB_LOCALE_LABELS[loc]}</option>
+      ))}
+    </select>
+  );
+}
+
 /* ---- AI 知识闭环（v2.7.12）：未匹配问题工作流 + 历史对话提炼审核 ----
    未匹配问题来自 AI 未命中/低置信/知识库为空的真实访客提问，
    管理员可新建 FAQ、加为别名问法、忽略/找回；历史对话提炼只出
@@ -10577,8 +12195,8 @@ function KnowledgeLoop({ kbItems, toast, invalidate }: {
   const [uSearch, setUSearch] = useState("");
   const [cSearch, setCSearch] = useState("");
   const [notice, setNotice] = useState("");
-  const [uDrafts, setUDrafts] = useState<Record<number, { answer: string; category: string; knowledgeId: string }>>({});
-  const [cDrafts, setCDrafts] = useState<Record<number, { question: string; answer: string; category: string }>>({});
+  const [uDrafts, setUDrafts] = useState<Record<number, { answer: string; category: string; knowledgeId: string; locale: string }>>({});
+  const [cDrafts, setCDrafts] = useState<Record<number, { question: string; answer: string; category: string; locale: string }>>({});
   const uq = useQuery({
     queryKey: ["unmatched-questions", uStatus, uSearch.trim()],
     /* v3.0.2：搜索传参服务端全量匹配——此前服务端有 search 却未接
@@ -10593,11 +12211,12 @@ function KnowledgeLoop({ kbItems, toast, invalidate }: {
     toast(e instanceof Error && e.message ? e.message : fallback);
   const resolve = useMutation({
     mutationFn: (v: { id: number; mode: "create" | "alias" | "ignore" | "restore" }) => {
-      const d = uDrafts[v.id] ?? { answer: "", category: "通用", knowledgeId: "" };
+      const d = uDrafts[v.id] ?? { answer: "", category: "通用", knowledgeId: "", locale: "" };
       return api.resolveUnmatchedQuestion({
         id: v.id, mode: v.mode,
         answer: d.answer.trim(), category: d.category.trim() || "通用",
         knowledgeId: d.knowledgeId ? Number(d.knowledgeId) : null,
+        locale: d.locale as "" | VisitorLocale,
       });
     },
     onSuccess: (r) => { toast(r.message); invalidate(); },
@@ -10615,8 +12234,8 @@ function KnowledgeLoop({ kbItems, toast, invalidate }: {
   });
   const review = useMutation({
     mutationFn: (v: { id: number; decision: "approve" | "reject";
-      question: string; answer: string; category: string }) =>
-      api.reviewFaqCandidate(v),
+      question: string; answer: string; category: string; locale: string }) =>
+      api.reviewFaqCandidate({ ...v, locale: v.locale as "" | VisitorLocale }),
     onSuccess: (r) => { toast(r.message); invalidate(); },
     onError: errToast("审核失败"),
   });
@@ -10671,7 +12290,7 @@ function KnowledgeLoop({ kbItems, toast, invalidate }: {
             : (uq.data?.items.length ?? 0) === 0
             ? <p className="text-sm text-[var(--dim)]">暂无{uStatus === "pending" ? "待处理" : uStatus === "ignored" ? "已忽略" : "已解决"}的未匹配问题。AI 未命中或低置信的访客问题会出现在这里。</p>
             : uq.data!.items.map((u) => {
-              const d = uDrafts[u.id] ?? { answer: "", category: "通用", knowledgeId: "" };
+              const d = uDrafts[u.id] ?? { answer: "", category: "通用", knowledgeId: "", locale: "" };
               const setD = (patch: Partial<typeof d>) =>
                 setUDrafts((prev) => ({ ...prev, [u.id]: { ...d, ...patch } }));
               return (
@@ -10697,6 +12316,12 @@ function KnowledgeLoop({ kbItems, toast, invalidate }: {
                               onChange={(e) => setD({ category: e.target.value })} />
                           </Field>
                         </div>
+                        <div className="w-36">
+                          <Field label="适用语言">
+                            <KbLocaleSelect ariaLabel="新建 FAQ 适用语言" value={d.locale}
+                              onChange={(locale) => setD({ locale })} />
+                          </Field>
+                        </div>
                         <button className={btnCls} disabled={resolve.isPending}
                           onClick={() => {
                             if (!d.answer.trim()) { toast("请先填写 FAQ 答案"); return; }
@@ -10711,7 +12336,7 @@ function KnowledgeLoop({ kbItems, toast, invalidate }: {
                               <option value="">选择知识条目…</option>
                               {kbItems.map((k) => (
                                 <option key={k.id} value={k.id} disabled={!k.enabled || k.visibility === "internal"}>
-                                  {k.question}（问法 {k.aliases.length}/5{!k.enabled ? "，已停用，启用后才能加问法" : k.visibility === "internal" ? "，仅内部，访客 AI 不检索" : ""}）
+                                  {k.question}（问法 {k.aliases.length}/5{k.locale ? `，${KB_LOCALE_LABELS[k.locale]}` : ""}{!k.enabled ? "，已停用，启用后才能加问法" : k.visibility === "internal" ? "，仅内部，访客 AI 不检索" : ""}）
                                 </option>
                               ))}
                             </select>
@@ -10759,7 +12384,7 @@ function KnowledgeLoop({ kbItems, toast, invalidate }: {
             : (cq.data?.items.length ?? 0) === 0
             ? <p className="text-sm text-[var(--dim)]">暂无{cStatus === "pending" ? "待审核" : cStatus === "approved" ? "已通过" : "已驳回"}候选。点右上角「从近30天对话提炼候选」生成。</p>
             : cq.data!.items.map((c) => {
-              const d = cDrafts[c.id] ?? { question: c.question, answer: c.answer, category: c.category };
+              const d = cDrafts[c.id] ?? { question: c.question, answer: c.answer, category: c.category, locale: "" };
               const setD = (patch: Partial<typeof d>) =>
                 setCDrafts((prev) => ({ ...prev, [c.id]: { ...d, ...patch } }));
               return (
@@ -10788,6 +12413,12 @@ function KnowledgeLoop({ kbItems, toast, invalidate }: {
                           <Field label="分类">
                             <input aria-label="候选分类" className={inputCls} value={d.category}
                               onChange={(e) => setD({ category: e.target.value })} />
+                          </Field>
+                        </div>
+                        <div className="w-36">
+                          <Field label="适用语言">
+                            <KbLocaleSelect ariaLabel="候选适用语言" value={d.locale}
+                              onChange={(locale) => setD({ locale })} />
                           </Field>
                         </div>
                         <span className="ml-auto flex gap-2">
@@ -10948,30 +12579,33 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
   const [cat, setCat] = useState("全部");
   /* v4.4.4 知识使用统计：按命中排序/筛长期未用，排序与
      筛选都走服务端同一口径（listKnowledge sort/usage）。 */
-  const [kbSort, setKbSort] = useState<"recent" | "hits_desc" | "hits_asc" | "stale_first">("recent");
-  const [kbUsage, setKbUsage] = useState<"all" | "never" | "stale">("all");
+  const [kbSort, setKbSort] = useState<"recent" | "hits_desc" | "hits_asc" | "stale_first" | "help_unresolved_desc">("recent");
+  const [kbUsage, setKbUsage] = useState<"all" | "never" | "stale" | "unresolved">("all");
   /* v4.6.1 知识可见范围筛选：公开=访客 AI/自助问答可
      检索，仅内部=底价/审批等内部口径只供客服参考。 */
   const [kbVisibility, setKbVisibility] =
     useState<"all" | "public" | "internal">("all");
+  /* v4.9.1 适用语言筛选：全部/通用/8 种语言。 */
+  const [kbLocale, setKbLocale] =
+    useState<"all" | "any" | VisitorLocale>("all");
   /* v3.0.4：搜索/分类传参服务端全量匹配——此前整库拉回前端
      过滤，知识库越大越慢；分类页签用服务端全量 categories。 */
   const q = useQuery({
-    queryKey: ["knowledge", debouncedSearch, cat, kbSort, kbUsage, kbVisibility],
+    queryKey: ["knowledge", debouncedSearch, cat, kbSort, kbUsage, kbVisibility, kbLocale],
     queryFn: () => api.listKnowledge({
       search: debouncedSearch, ...(cat !== "全部" ? { category: cat } : {}),
-      sort: kbSort, usage: kbUsage, visibility: kbVisibility,
+      sort: kbSort, usage: kbUsage, visibility: kbVisibility, locale: kbLocale,
     }),
   });
   const [editing, setEditing] = useState<Kb | null>(null);
-  const [form, setForm] = useState({ question: "", answer: "", category: "通用", enabled: true, aliases: "", imageUrl: "", imagePreviewUrl: "", expiresAt: "", visibility: "public" as "public" | "internal" });
+  const [form, setForm] = useState({ question: "", answer: "", category: "通用", enabled: true, aliases: "", imageUrl: "", imagePreviewUrl: "", expiresAt: "", visibility: "public" as "public" | "internal", locale: "" as "" | VisitorLocale });
   const [showForm, setShowForm] = useState(false);
   const save = useMutation({
     mutationFn: () => api.saveKnowledge({ id: editing?.id, question: form.question, answer: form.answer, category: form.category, enabled: form.enabled,
       imageUrl: form.imageUrl,
       /* v4.2.4 有效期：选了日期=当天 23:59:59 到期，留空=长期 */
       expiresAt: form.expiresAt ? new Date(`${form.expiresAt}T23:59:59`).toISOString() : null,
-      visibility: form.visibility,
+      visibility: form.visibility, locale: form.locale,
       aliases: form.aliases.split(/[、,，\n]/).map((a) => a.trim()).filter(Boolean).slice(0, 5) }),
     onSuccess: () => { toast(t.kbSavedToast); setShowForm(false); setEditing(null); invalidate(); },
     /* v3.6.0：保存被拒要明示原因（如问法已在其它条目中），
@@ -11195,7 +12829,7 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
           </button>
           <button className={ghostCls} aria-expanded={showDeletedKb} onClick={() => setShowDeletedKb((v) => !v)}>已删除条目</button>
           <button className={ghostCls} aria-expanded={showImport} onClick={() => setShowImport((v) => !v)}>{t.kbImport}</button>
-          <button className={btnCls} onClick={() => { setEditing(null); setForm({ question: "", answer: "", category: "通用", enabled: true, aliases: "", imageUrl: "", imagePreviewUrl: "", expiresAt: "", visibility: "public" }); setShowForm(true); }}>{t.kbAdd}</button>
+          <button className={btnCls} onClick={() => { setEditing(null); setForm({ question: "", answer: "", category: "通用", enabled: true, aliases: "", imageUrl: "", imagePreviewUrl: "", expiresAt: "", visibility: "public", locale: "" }); setShowForm(true); }}>{t.kbAdd}</button>
         </span>
       </div>
       <KnowledgeLoop kbItems={q.data?.items ?? []} toast={toast} invalidate={invalidate} />
@@ -11227,6 +12861,9 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
                       <span className="rounded-full bg-[var(--surface2)] px-2 py-0.5 text-xs text-[var(--dim)]">{v.category}</span>
                       {v.visibility === "internal" && (
                         <span className="rounded-full bg-purple-100 px-2 py-0.5 text-xs text-purple-700">仅内部</span>
+                      )}
+                      {v.locale && (
+                        <span className="rounded-full bg-sky-100 px-2 py-0.5 text-xs text-sky-700">{KB_LOCALE_LABELS[v.locale]}</span>
                       )}
                       <span className="text-xs text-[var(--dim)]">
                         {new Date(v.createdAt).toLocaleString(locale === "en" ? "en-US" : "zh-CN")}
@@ -11278,7 +12915,7 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
                       <span className="text-xs text-[var(--dim)]">
                         {new Date(v.createdAt).toLocaleString(locale === "en" ? "en-US" : "zh-CN")}
                         {v.operator ? ` · ${v.operator}` : " · 导入/系统操作"}
-                        {` · ${v.category} · ${v.enabled ? "启用" : "停用"}${v.visibility === "internal" ? " · 仅内部" : ""}`}
+                        {` · ${v.category} · ${v.enabled ? "启用" : "停用"}${v.visibility === "internal" ? " · 仅内部" : ""}${v.locale ? ` · ${KB_LOCALE_LABELS[v.locale]}` : ""}`}
                         {v.expiresAt ? ` · 有效期至 ${v.expiresAt.slice(0, 10)}` : ""}
                       </span>
                       <span className="ml-auto">
@@ -11541,6 +13178,10 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
           <span className="text-[var(--dim)]">从未命中 <span className="num font-semibold text-[var(--text)]">{q.data.usageSummary.neverHitEnabled}</span> 条</span>
           <span className="text-[var(--dim)]">长期未用 <span className="num font-semibold text-[var(--text)]">{q.data.usageSummary.staleEnabled}</span> 条</span>
           <span className="text-[var(--dim)]">仅内部 <span className="num font-semibold text-[var(--text)]">{q.data.usageSummary.internalCount}</span> 条（访客不可见）</span>
+          <span className="text-[var(--dim)]">分语言 <span className="num font-semibold text-[var(--text)]">{q.data.usageSummary.localizedCount}</span> 条 · 通用 <span className="num font-semibold text-[var(--text)]">{q.data.usageSummary.anyLocaleCount}</span> 条</span>
+          {/* v4.7.8 自助解决率：无反馈样本明示暂无，
+              不拿 0% 冒充分流效果。 */}
+          <span className="text-[var(--dim)]">自助问答已解决 <span className="num font-semibold text-[var(--text)]">{q.data.usageSummary.helpResolved}</span> / 未解决 <span className="num font-semibold text-[var(--text)]">{q.data.usageSummary.helpUnresolved}</span>{q.data.usageSummary.helpResolutionRate == null ? "（暂无反馈）" : `（解决率 ${q.data.usageSummary.helpResolutionRate}%）`}</span>
           <span className="ml-auto flex flex-wrap gap-2">
             <select aria-label="知识排序" className={inputCls} value={kbSort}
               onChange={(e) => setKbSort(e.target.value as typeof kbSort)}>
@@ -11548,6 +13189,7 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
               <option value="hits_desc">命中最多</option>
               <option value="hits_asc">命中最少</option>
               <option value="stale_first">长期未用优先</option>
+              <option value="help_unresolved_desc">自助未解决最多</option>
             </select>
             <select aria-label="知识可见范围筛选" className={inputCls} value={kbVisibility}
               onChange={(e) => setKbVisibility(e.target.value as typeof kbVisibility)}>
@@ -11555,11 +13197,20 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
               <option value="public">公开（访客可见）</option>
               <option value="internal">仅内部</option>
             </select>
+            <select aria-label="知识适用语言筛选" className={inputCls} value={kbLocale}
+              onChange={(e) => setKbLocale(e.target.value as typeof kbLocale)}>
+              <option value="all">全部适用语言</option>
+              <option value="any">通用（不限语言）</option>
+              {VISITOR_LOCALES.map((loc) => (
+                <option key={loc} value={loc}>{KB_LOCALE_LABELS[loc]}</option>
+              ))}
+            </select>
             <select aria-label="知识使用筛选" className={inputCls} value={kbUsage}
               onChange={(e) => setKbUsage(e.target.value as typeof kbUsage)}>
               <option value="all">全部使用情况</option>
               <option value="never">从未命中</option>
               <option value="stale">长期未用</option>
+              <option value="unresolved">有自助未解决反馈</option>
             </select>
           </span>
         </div>
@@ -11618,6 +13269,10 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
                 <option value="public">公开（访客 AI / 自助问答可见）</option>
                 <option value="internal">仅内部（只供客服参考）</option>
               </select></Field></div>
+            <div className="w-64"><Field label="适用语言（分语言条目只答该语言访客，通用对全部访客可见）">
+              <KbLocaleSelect ariaLabel="知识适用语言" value={form.locale}
+                onChange={(locale) => setForm({ ...form, locale: locale as "" | VisitorLocale })} />
+            </Field></div>
             <div className="ml-auto flex gap-2">
               <button type="button" className={ghostCls} onClick={() => setShowForm(false)}>{t.cancel}</button>
               <button type="submit" className={btnCls} disabled={save.isPending}>{t.save}</button>
@@ -11644,6 +13299,9 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
                 {k.visibility === "internal" && (
                   <span className="rounded-full bg-purple-100 px-2 py-0.5 text-xs text-purple-700">仅内部（访客不可见）</span>
                 )}
+                {k.locale && (
+                  <span className="rounded-full bg-sky-100 px-2 py-0.5 text-xs text-sky-700">{KB_LOCALE_LABELS[k.locale]}（只答该语言访客）</span>
+                )}
                 <span className={`rounded-full px-2 py-0.5 text-xs ${k.enabled ? "bg-green-100 text-green-700" : "bg-gray-100 text-gray-500"}`}>{k.enabled ? t.kbEnabledBadge : t.kbDisabledBadge}</span>
                 {k.expired
                   ? <span className="rounded-full bg-red-100 px-2 py-0.5 text-xs text-red-700">已过期（AI 不再作答）</span>
@@ -11651,6 +13309,13 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
                     ? <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs text-amber-700">有效期至 {k.expiresAt.slice(0, 10)}</span>
                     : null}
                 <span className="text-xs text-[var(--dim)] num">{t.kbHits(k.hits)}</span>
+                {/* v4.7.8 自助反馈胶囊：未解决多者优先
+                    改答案；无反馈不占位。 */}
+                {(k.helpResolved > 0 || k.helpUnresolved > 0) && (
+                  <span className={`rounded-full px-2 py-0.5 text-xs num ${k.helpUnresolved > 0 ? "bg-red-100 text-red-700" : "bg-green-100 text-green-700"}`}>
+                    自助已解决 {k.helpResolved} / 未解决 {k.helpUnresolved}
+                  </span>
+                )}
                 {/* v4.4.4 最近命中/长期未用：历史命中无时刻
                     明示未知，不冒充从未命中。 */}
                 {k.stale
@@ -11666,7 +13331,7 @@ function Knowledge({ toast, invalidate }: { toast: (t: string) => void; invalida
                     <button className={ghostCls} aria-expanded={historyFor?.id === k.id}
                       onClick={() => { setRestoreArming(null); setHistoryFor(historyFor?.id === k.id ? null : k); }}>版本历史</button>
                   )}
-                  <button className={ghostCls} onClick={() => { setEditing(k); setForm({ question: k.question, answer: k.answer, category: k.category, enabled: k.enabled, aliases: k.aliases.join("、"), imageUrl: k.imageUrl, imagePreviewUrl: k.imagePreviewUrl, expiresAt: k.expiresAt ? k.expiresAt.slice(0, 10) : "", visibility: k.visibility }); setShowForm(true); }}>{t.edit}</button>
+                  <button className={ghostCls} onClick={() => { setEditing(k); setForm({ question: k.question, answer: k.answer, category: k.category, enabled: k.enabled, aliases: k.aliases.join("、"), imageUrl: k.imageUrl, imagePreviewUrl: k.imagePreviewUrl, expiresAt: k.expiresAt ? k.expiresAt.slice(0, 10) : "", visibility: k.visibility, locale: k.locale }); setShowForm(true); }}>{t.edit}</button>
                   <ConfirmDelete onConfirm={() => del.mutate(k.id)} />
                 </span>
               </div>
@@ -11921,6 +13586,665 @@ function TicketTimeLogs({ ticket, currentAgent, isAdmin, toast, invalidate }: {
     </div>
   );
 }
+/* v4.7.6 工单上门服务预约：安装/维修/检测上门
+   时段、上门人、地址台账（撞单/请假服务端拦截），
+   开始前 2 小时提醒上门人，访客进度条同步类型与
+   时段。地址只对管理员/负责人/未认领查看者/上门
+   人显示（服务端 addressHidden 同判定），其余客服
+   只见类型/时段/上门人/状态。 */
+const TICKET_APPOINTMENT_TYPES_UI = [
+  "上门维修", "安装调试", "现场检测", "取件送件", "其他上门",
+] as const;
+const TICKET_APPOINTMENT_STATUS_LABEL: Record<string, string> = {
+  scheduled: "待上门", completed: "已完成",
+  cancelled: "已取消", no_show: "未上门",
+};
+function TicketAppointments({ ticket, canHandle, currentAgent,
+  agentNames, toast, invalidate }: {
+  ticket: Ticket; canHandle: boolean; currentAgent: string;
+  agentNames: string[];
+  toast: (t: string) => void; invalidate: () => void;
+}) {
+  const q = useQuery({
+    queryKey: ["ticketAppointments", ticket.id],
+    queryFn: () => api.listTicketAppointments({ ticketId: ticket.id }),
+  });
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [serviceType, setServiceType] =
+    useState<(typeof TICKET_APPOINTMENT_TYPES_UI)[number]>("上门维修");
+  const [startsAt, setStartsAt] = useState("");
+  const [endsAt, setEndsAt] = useState("");
+  const [address, setAddress] = useState("");
+  const [note, setNote] = useState("");
+  const [assigneeName, setAssigneeName] = useState("");
+  const errToast = (fallback: string) => (e: unknown) =>
+    toast(e instanceof Error && e.message ? e.message : fallback);
+  const resetForm = () => {
+    setEditingId(null); setServiceType("上门维修");
+    setStartsAt(""); setEndsAt(""); setAddress("");
+    setNote(""); setAssigneeName("");
+  };
+  const save = useMutation({
+    mutationFn: () => {
+      if (!startsAt || !endsAt) {
+        throw new Error("请选择上门开始与结束时间");
+      }
+      if (address.trim().length < 4) {
+        throw new Error("请填写上门地址（至少 4 个字，如小区/楼栋/门牌）");
+      }
+      return api.saveTicketAppointment({
+        ticketId: ticket.id,
+        ...(editingId ? { id: editingId } : {}),
+        serviceType,
+        startsAt: new Date(startsAt).toISOString(),
+        endsAt: new Date(endsAt).toISOString(),
+        address: address.trim(), note: note.trim(),
+        assigneeName,
+      });
+    },
+    onSuccess: (r) => {
+      toast(r.changed
+        ? (editingId
+          ? "上门预约已改期，访客进度已同步"
+          : "上门预约已创建，访客进度已同步、开始前 2 小时提醒上门人")
+        : "已有相同预约，未重复创建");
+      resetForm(); void q.refetch(); invalidate();
+    },
+    onError: errToast("上门预约保存失败，请重试"),
+  });
+  const setStatus = useMutation({
+    mutationFn: (v: { id: number;
+      status: "scheduled" | "completed" | "cancelled" | "no_show" }) =>
+      api.setTicketAppointmentStatus(v),
+    onSuccess: (r) => {
+      toast(`上门预约已标记「${TICKET_APPOINTMENT_STATUS_LABEL[r.appointment.status]}」`);
+      void q.refetch(); invalidate();
+    },
+    onError: errToast("上门预约状态标记失败，请重试"),
+  });
+  const items = q.data?.items ?? [];
+  const limit = q.data?.limit ?? 5;
+  const openTicket = ticket.status === "待处理"
+    || ticket.status === "处理中";
+  const canBook = canHandle && openTicket && !ticket.isDemo
+    && !ticket.parentId && ticket.source !== "low_rating";
+  return (
+    <div>
+      <h3 className="mt-4 text-sm font-semibold">
+        上门服务预约（{q.data
+          ? `待上门 ${q.data.scheduledCount}/${limit} · 共 ${q.data.total} 条`
+          : "加载中…"}）
+      </h3>
+      <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+        安装、维修、检测等需要上门的售后在这里约时段与上门人：同一人撞单、预约时段请假会被服务端拦截，开始前 2 小时站内提醒上门人；访客在聊天窗进度条能看到服务类型与时间（看不到地址与内部备注），地址只对管理员、工单负责人与上门人显示。改期/取消/完成都会同步访客并留处理记录。
+      </p>
+      {q.isError ? (
+        <p className="mt-2 text-sm text-[var(--dim)]" role="alert">
+          上门预约列表加载失败，请收起详情后重新展开重试。
+        </p>
+      ) : items.length === 0 ? (
+        <p className="mt-2 text-sm text-[var(--dim)]">暂无上门预约。</p>
+      ) : (
+        <ul className="mt-2 space-y-1.5">
+          {items.map((a) => {
+            const mine = a.assigneeName === currentAgent;
+            const canMark = !ticket.mergedIntoId
+              && (canHandle || mine);
+            return (
+              <li key={a.id} className="rounded-lg bg-[var(--surface2)] px-3 py-2 text-sm">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium">{a.serviceType}</span>
+                  <span className="text-xs text-[var(--dim)]">
+                    {fmtTime(a.startsAt)}–{new Date(a.endsAt)
+                      .toLocaleTimeString("zh-CN", { hour12: false })}
+                    {" · "}上门人 {a.assigneeName || "未指派（待改派）"}
+                    {" · "}{TICKET_APPOINTMENT_STATUS_LABEL[a.status]}
+                  </span>
+                  <span className="ml-auto flex flex-wrap gap-1.5">
+                    {a.status === "scheduled" && canHandle && openTicket && (
+                      <button className={`${ghostCls} !px-2.5 !py-1 text-xs`}
+                        onClick={() => {
+                          setEditingId(a.id);
+                          setServiceType(a.serviceType);
+                          setStartsAt(isoToLocalInput(a.startsAt));
+                          setEndsAt(isoToLocalInput(a.endsAt));
+                          setAddress(a.address); setNote(a.note);
+                          setAssigneeName(a.assigneeName);
+                        }}>改期/编辑</button>
+                    )}
+                    {a.status === "scheduled" && canMark && (
+                      <>
+                        <button className={`${ghostCls} !px-2.5 !py-1 text-xs`}
+                          disabled={setStatus.isPending}
+                          onClick={() => setStatus.mutate(
+                            { id: a.id, status: "completed" })}>
+                          已完成</button>
+                        <button className={`${ghostCls} !px-2.5 !py-1 text-xs`}
+                          disabled={setStatus.isPending}
+                          onClick={() => setStatus.mutate(
+                            { id: a.id, status: "no_show" })}>
+                          未上门</button>
+                        <button className={`${ghostCls} !px-2.5 !py-1 text-xs`}
+                          disabled={setStatus.isPending}
+                          onClick={() => setStatus.mutate(
+                            { id: a.id, status: "cancelled" })}>
+                          取消预约</button>
+                      </>
+                    )}
+                    {a.status !== "scheduled" && canMark && openTicket && (
+                      <button className={`${ghostCls} !px-2.5 !py-1 text-xs`}
+                        disabled={setStatus.isPending}
+                        onClick={() => setStatus.mutate(
+                          { id: a.id, status: "scheduled" })}>
+                        恢复待上门</button>
+                    )}
+                  </span>
+                </div>
+                {a.addressHidden ? (
+                  <p className="mt-1 text-xs text-[var(--dim)]">
+                    上门地址仅管理员、工单负责人与上门人可见。
+                  </p>
+                ) : (
+                  <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                    地址：{a.address}{a.note ? ` · 备注：${a.note}` : ""}
+                  </p>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {ticket.mergedIntoId ? (
+        <p className="mt-2 text-xs text-[var(--dim)]">
+          本单上门预约已迁入保留工单 #{ticket.mergedIntoId}，请到保留单查看与预约。
+        </p>
+      ) : ticket.isDemo ? (
+        <p className="mt-2 text-xs text-[var(--dim)]">
+          演示工单不能预约上门，请在真实工单上预约。
+        </p>
+      ) : ticket.parentId ? (
+        <p className="mt-2 text-xs text-[var(--dim)]">
+          子工单是内部拆分单，上门预约请在父工单 #{ticket.parentId} 上安排。
+        </p>
+      ) : ticket.source === "low_rating" ? (
+        <p className="mt-2 text-xs text-[var(--dim)]">
+          内部跟进单不能预约上门，请在客户的售后工单上预约。
+        </p>
+      ) : !openTicket ? (
+        <p className="mt-2 text-xs text-[var(--dim)]">
+          工单已{ticket.status}，不能新建/改期上门预约；已约的上门仍可在上方标记完成/取消。
+        </p>
+      ) : !canHandle ? (
+        <p className="mt-2 text-xs text-[var(--dim)]">
+          已被 {ticket.owner} 认领，只有负责人或管理员可以预约/改期上门；你是上门人时可标记自己那条完成/未上门。
+        </p>
+      ) : (
+        <div className="mt-3 space-y-2">
+          <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+            <select aria-label={`给工单 ${ticket.title} 选择上门服务类型`}
+              className={`${inputCls} sm:w-36`} value={serviceType}
+              onChange={(e) => setServiceType(
+                e.target.value as typeof serviceType)}>
+              {TICKET_APPOINTMENT_TYPES_UI.map((x) => (
+                <option key={x} value={x}>{x}</option>
+              ))}
+            </select>
+            <input aria-label={`给工单 ${ticket.title} 选择上门开始时间`}
+              className={`${inputCls} sm:w-56`} type="datetime-local"
+              value={startsAt}
+              onChange={(e) => setStartsAt(e.target.value)} />
+            <input aria-label={`给工单 ${ticket.title} 选择上门结束时间`}
+              className={`${inputCls} sm:w-56`} type="datetime-local"
+              value={endsAt}
+              onChange={(e) => setEndsAt(e.target.value)} />
+            <select aria-label={`给工单 ${ticket.title} 选择上门人`}
+              className={`${inputCls} sm:w-44`} value={assigneeName}
+              onChange={(e) => setAssigneeName(e.target.value)}>
+              <option value="">
+                上门人：{ticket.owner || currentAgent}（默认）
+              </option>
+              {agentNames.map((n) => (
+                <option key={n} value={n}>{n}</option>
+              ))}
+            </select>
+          </div>
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <input aria-label={`给工单 ${ticket.title} 填写上门地址`}
+              className={`${inputCls} sm:flex-1`}
+              placeholder="上门地址，如：阳光小区 3 栋 502（仅负责人/管理员/上门人可见）"
+              maxLength={200} value={address}
+              onChange={(e) => setAddress(e.target.value)} />
+            <input aria-label={`给工单 ${ticket.title} 填写上门内部备注`}
+              className={`${inputCls} sm:flex-1`}
+              placeholder="内部备注（选填，如：带备用滤芯、门禁密码另行电话确认）"
+              maxLength={500} value={note}
+              onChange={(e) => setNote(e.target.value)} />
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button className={btnCls} disabled={save.isPending}
+              onClick={() => save.mutate()}>
+              {editingId ? "保存改期" : "预约上门"}
+            </button>
+            {editingId && (
+              <button className={ghostCls} onClick={resetForm}>
+                取消编辑
+              </button>
+            )}
+          </div>
+          {canBook && (q.data?.scheduledCount ?? 0) >= limit && !editingId && (
+            <p className="text-xs text-[var(--dim)]">
+              待上门预约已达上限 {limit} 条，先完成/取消不需要的预约再新建。
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+/* v4.7.7 工单审批：退款/补偿/优惠/换货处理方案先
+   申请、指定审批人批准/驳回（禁止自批），待审批期
+   间工单不能办结。金额/理由/批复意见只对管理员/
+   负责人/申请人/审批人显示（服务端 detailHidden 同
+   判定）；批准只代表内部同意方案，未配置在线支付、
+   退款打款仍走商家原渠道，界面明示不假装已退款。 */
+const TICKET_APPROVAL_TYPES_UI = [
+  "退款审批", "补偿审批", "优惠审批", "换货审批", "其他审批",
+] as const;
+const TICKET_APPROVAL_STATUS_LABEL: Record<string, string> = {
+  pending: "待审批", approved: "已批准",
+  rejected: "已驳回", cancelled: "已撤销",
+};
+function TicketApprovals({ ticket, canHandle, currentAgent,
+  isAdmin, agentNames, toast, invalidate }: {
+  ticket: Ticket; canHandle: boolean; currentAgent: string;
+  isAdmin: boolean; agentNames: string[];
+  toast: (t: string) => void; invalidate: () => void;
+}) {
+  const q = useQuery({
+    queryKey: ["ticketApprovals", ticket.id],
+    queryFn: () => api.listTicketApprovals({ ticketId: ticket.id }),
+  });
+  const [type, setType] =
+    useState<(typeof TICKET_APPROVAL_TYPES_UI)[number]>("退款审批");
+  const [amount, setAmount] = useState("");
+  const [reason, setReason] = useState("");
+  const [approverName, setApproverName] = useState("");
+  const [notes, setNotes] = useState<Record<number, string>>({});
+  const errToast = (fallback: string) => (e: unknown) =>
+    toast(e instanceof Error && e.message ? e.message : fallback);
+  const request = useMutation({
+    mutationFn: () => {
+      if (!approverName) throw new Error("请选择审批人（不能选自己，禁止自批）");
+      if (reason.trim().length < 2) {
+        throw new Error("请填写申请理由（至少 2 个字），审批人要按理由判断");
+      }
+      const amt = amount.trim() ? Number(amount) : null;
+      if (amt != null && (!Number.isFinite(amt) || amt <= 0)) {
+        throw new Error("审批金额须大于 0，请改好金额再申请");
+      }
+      return api.requestTicketApproval({
+        ticketId: ticket.id, type, amount: amt,
+        reason: reason.trim(), approverName,
+      });
+    },
+    onSuccess: (r) => {
+      toast(r.changed
+        ? "审批已申请，审批人已收站内通知；待审批期间工单不能办结"
+        : "已有相同待审批，未重复申请");
+      setAmount(""); setReason(""); setApproverName("");
+      void q.refetch(); invalidate();
+    },
+    onError: errToast("审批申请失败，请重试"),
+  });
+  const decide = useMutation({
+    mutationFn: (v: { id: number;
+      status: "approved" | "rejected" | "cancelled" }) =>
+      api.decideTicketApproval({
+        id: v.id, status: v.status,
+        note: (notes[v.id] ?? "").trim(),
+      }),
+    onSuccess: (r) => {
+      toast(`工单审批已${(TICKET_APPROVAL_STATUS_LABEL[r.approval.status] ?? "").slice(1)}`
+        + (r.approval.status === "approved"
+          ? "；批准只代表内部同意方案，退款打款仍走商家原渠道"
+          : ""));
+      void q.refetch(); invalidate();
+    },
+    onError: errToast("审批批复失败，请重试"),
+  });
+  const items = q.data?.items ?? [];
+  const pending = items.find((a) => a.status === "pending");
+  const openTicket = ticket.status === "待处理"
+    || ticket.status === "处理中";
+  const canRequest = canHandle && openTicket && !ticket.isDemo
+    && !ticket.parentId && ticket.source !== "low_rating"
+    && !pending;
+  return (
+    <div>
+      <h3 className="mt-4 text-sm font-semibold">
+        工单审批（{q.data
+          ? `待审批 ${q.data.pendingCount} · 共 ${q.data.total} 条`
+          : "加载中…"}）
+      </h3>
+      <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+        退款、补偿、优惠、换货等处理方案先在这里申请、指定审批人批准后再执行：申请人不能自己批，待审批期间工单不能改已解决/已关闭，超过 24 小时未批会提醒审批人。金额与理由只对管理员、工单负责人、申请人与审批人显示，访客看不到。批准只代表内部同意方案，本系统未配置在线支付，退款打款仍走商家原渠道。
+      </p>
+      {q.isError ? (
+        <p className="mt-2 text-sm text-[var(--dim)]" role="alert">
+          工单审批列表加载失败，请收起详情后重新展开重试。
+        </p>
+      ) : items.length === 0 ? (
+        <p className="mt-2 text-sm text-[var(--dim)]">暂无审批记录。</p>
+      ) : (
+        <ul className="mt-2 space-y-1.5">
+          {items.map((a) => {
+            const isApprover = a.approverName === currentAgent;
+            const adminFallback = !a.approverName && isAdmin
+              && a.requesterName !== currentAgent;
+            const canDecide = a.status === "pending"
+              && !ticket.mergedIntoId
+              && (isApprover || adminFallback);
+            const canCancel = a.status === "pending"
+              && !ticket.mergedIntoId
+              && (a.requesterName === currentAgent || isAdmin);
+            return (
+              <li key={a.id} className="rounded-lg bg-[var(--surface2)] px-3 py-2 text-sm">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium">{a.type}</span>
+                  <span className="text-xs text-[var(--dim)]">
+                    {TICKET_APPROVAL_STATUS_LABEL[a.status]}
+                    {" · "}{a.requesterName} 申请
+                    {" · "}审批人 {a.approverName || "待管理员接批"}
+                    {" · "}{fmtTime(a.createdAt)}
+                    {a.decidedBy
+                      ? ` · ${a.decidedBy} 批复 ${a.decidedAt ? fmtTime(a.decidedAt) : ""}`
+                      : ""}
+                  </span>
+                </div>
+                {a.detailHidden ? (
+                  <p className="mt-1 text-xs text-[var(--dim)]">
+                    金额与理由仅管理员、工单负责人、申请人与审批人可见。
+                  </p>
+                ) : (
+                  <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                    {a.amount != null ? `金额 ${a.amount.toFixed(2)} 元 · ` : ""}
+                    理由：{a.reason}
+                    {a.decisionNote ? ` · 批复意见：${a.decisionNote}` : ""}
+                  </p>
+                )}
+                {(canDecide || canCancel) && (
+                  <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+                    <input aria-label={`给工单 ${ticket.title} 的审批填写批复意见`}
+                      className={`${inputCls} sm:min-w-52 sm:flex-1`}
+                      placeholder="批复意见（驳回必填，如：金额超订单实付，请改按实付申请）"
+                      maxLength={500} value={notes[a.id] ?? ""}
+                      onChange={(e) => setNotes((prev) => ({
+                        ...prev, [a.id]: e.target.value }))} />
+                    {canDecide && (
+                      <>
+                        <button className={`${btnCls} shrink-0`}
+                          disabled={decide.isPending}
+                          onClick={() => decide.mutate(
+                            { id: a.id, status: "approved" })}>
+                          批准</button>
+                        <button className={`${ghostCls} shrink-0`}
+                          disabled={decide.isPending}
+                          onClick={() => decide.mutate(
+                            { id: a.id, status: "rejected" })}>
+                          驳回</button>
+                      </>
+                    )}
+                    {canCancel && (
+                      <button className={`${ghostCls} shrink-0`}
+                        disabled={decide.isPending}
+                        onClick={() => decide.mutate(
+                          { id: a.id, status: "cancelled" })}>
+                        撤销申请</button>
+                    )}
+                  </div>
+                )}
+                {a.status === "pending" && !canDecide && !canCancel && (
+                  <p className="mt-1 text-xs text-[var(--dim)]">
+                    等待 {a.approverName || "管理员"} 批复；待审批期间本工单不能办结。
+                  </p>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {ticket.mergedIntoId ? (
+        <p className="mt-2 text-xs text-[var(--dim)]">
+          本单审批已迁入保留工单 #{ticket.mergedIntoId}，请到保留单查看与申请。
+        </p>
+      ) : ticket.isDemo ? (
+        <p className="mt-2 text-xs text-[var(--dim)]">
+          演示工单不能申请审批，请在真实工单上申请。
+        </p>
+      ) : ticket.parentId ? (
+        <p className="mt-2 text-xs text-[var(--dim)]">
+          子工单是内部拆分单，审批请在父工单 #{ticket.parentId} 上申请。
+        </p>
+      ) : ticket.source === "low_rating" ? (
+        <p className="mt-2 text-xs text-[var(--dim)]">
+          内部跟进单不能申请审批，请在客户的售后工单上申请。
+        </p>
+      ) : !openTicket ? (
+        <p className="mt-2 text-xs text-[var(--dim)]">
+          工单已{ticket.status}，不能新申请审批。
+        </p>
+      ) : pending ? (
+        <p className="mt-2 text-xs text-[var(--dim)]">
+          已有一条待审批，批复或撤销后才能再申请；待审批期间工单不能办结。
+        </p>
+      ) : !canHandle ? (
+        <p className="mt-2 text-xs text-[var(--dim)]">
+          已被 {ticket.owner} 认领，只有负责人或管理员可以申请审批；你是审批人时可在上方批复。
+        </p>
+      ) : canRequest ? (
+        <div className="mt-3 space-y-2">
+          <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+            <select aria-label={`给工单 ${ticket.title} 选择审批类型`}
+              className={`${inputCls} sm:w-36`} value={type}
+              onChange={(e) => setType(
+                e.target.value as typeof type)}>
+              {TICKET_APPROVAL_TYPES_UI.map((x) => (
+                <option key={x} value={x}>{x}</option>
+              ))}
+            </select>
+            <input aria-label={`给工单 ${ticket.title} 填写审批金额`}
+              className={`${inputCls} sm:w-40`} type="number"
+              min={0} max={1000000} step="0.01" inputMode="decimal"
+              placeholder="金额（元，退款/补偿/优惠必填）"
+              value={amount}
+              onChange={(e) => setAmount(e.target.value)} />
+            <select aria-label={`给工单 ${ticket.title} 选择审批人`}
+              className={`${inputCls} sm:w-44`} value={approverName}
+              onChange={(e) => setApproverName(e.target.value)}>
+              <option value="">选择审批人（不能选自己）</option>
+              {agentNames.filter((n) => n !== currentAgent)
+                .map((n) => (
+                  <option key={n} value={n}>{n}</option>
+                ))}
+            </select>
+          </div>
+          <input aria-label={`给工单 ${ticket.title} 填写审批申请理由`}
+            className={`${inputCls} w-full`}
+            placeholder="申请理由，如：客户收到破损商品，按订单实付全额退款（仅负责人/管理员/审批人可见）"
+            maxLength={500} value={reason}
+            onChange={(e) => setReason(e.target.value)} />
+          <button className={btnCls} disabled={request.isPending}
+            onClick={() => request.mutate()}>
+            申请审批
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+/* v4.7.9 工单依赖关系：本单须等前置工单完成才
+   能办结（如先修好再补偿），成环服务端拒绝；依
+   赖只对客服可见，访客看不到内部处理顺序。前置
+   全部完成后负责人收站内通知可推进。 */
+function TicketDependencies({ ticket, canHandle, candidates,
+  toast, invalidate }: {
+  ticket: Ticket; canHandle: boolean;
+  candidates: Ticket[];
+  toast: (t: string) => void; invalidate: () => void;
+}) {
+  const q = useQuery({
+    queryKey: ["ticketDependencies", ticket.id],
+    queryFn: () => api.listTicketDependencies(
+      { ticketId: ticket.id }),
+  });
+  const [pick, setPick] = useState("");
+  const [manualId, setManualId] = useState("");
+  const errToast = (fallback: string) => (e: unknown) =>
+    toast(e instanceof Error && e.message ? e.message : fallback);
+  const setDep = useMutation({
+    mutationFn: (v: { dependsOnTicketId: number;
+      blocked: boolean }) => api.setTicketDependency({
+        ticketId: ticket.id,
+        dependsOnTicketId: v.dependsOnTicketId,
+        blocked: v.blocked,
+      }),
+    onSuccess: (r, v) => {
+      toast(!r.changed
+        ? (v.blocked ? "该依赖已存在，未重复设置"
+          : "该依赖已解除，未重复操作")
+        : v.blocked
+          ? (r.openDependencyCount > 0
+            ? `已设置依赖：前置未完成前本单不能办结（还有 ${r.openDependencyCount} 张未完成前置）`
+            : "已设置依赖：前置已完成，本单可正常办结")
+          : "已解除依赖，本单可按自身进度办结");
+      setPick(""); setManualId("");
+      void q.refetch(); invalidate();
+    },
+    onError: errToast("工单依赖操作失败，请重试"),
+  });
+  const deps = q.data?.dependencies ?? [];
+  const dependents = q.data?.dependents ?? [];
+  const openCount = q.data?.openDependencyCount ?? 0;
+  const openTicket = ticket.status === "待处理"
+    || ticket.status === "处理中";
+  const depIds = new Set(deps.map((d) => d.dependsOnTicketId));
+  const options = candidates.filter((c) => c.id !== ticket.id
+    && !c.mergedIntoId && c.isDemo === ticket.isDemo
+    && !depIds.has(c.id));
+  const add = () => {
+    const id = manualId.trim()
+      ? Number(manualId.trim()) : Number(pick);
+    if (!Number.isInteger(id) || id <= 0) {
+      toast("请选择前置工单，或填写前置工单编号");
+      return;
+    }
+    if (id === ticket.id) {
+      toast("工单不能依赖它自己，请选择另一张前置工单");
+      return;
+    }
+    setDep.mutate({ dependsOnTicketId: id, blocked: true });
+  };
+  return (
+    <div>
+      <h3 className="mt-4 text-sm font-semibold">
+        工单依赖（{q.data
+          ? openCount > 0
+            ? `被 ${openCount} 张未完成前置阻塞 · 共 ${q.data.total} 张前置`
+            : `前置 ${q.data.total} 张 · 无阻塞`
+          : "加载中…"}）
+      </h3>
+      <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+        跨工单先后顺序在这里设置：如「先修好设备再发补偿」，把修设备单设为本单前置，前置未已解决/已关闭前本单不能办结（编辑、单条与批量改状态都会拦截），互相等待成环会被拒绝；前置全部完成后负责人会收站内通知可推进。依赖只对客服可见，访客看不到内部处理顺序。
+      </p>
+      {q.isError ? (
+        <p className="mt-2 text-sm text-[var(--dim)]" role="alert">
+          工单依赖列表加载失败，请收起详情后重新展开重试。
+        </p>
+      ) : deps.length === 0 && dependents.length === 0 ? (
+        <p className="mt-2 text-sm text-[var(--dim)]">
+          暂无依赖关系，本单可按自身进度办结。
+        </p>
+      ) : (
+        <ul className="mt-2 space-y-1.5">
+          {deps.map((d) => (
+            <li key={d.id} className="rounded-lg bg-[var(--surface2)] px-3 py-2 text-sm">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium">
+                  前置 #{d.dependsOnTicketId}「{d.dependsOnTitle}」
+                </span>
+                <span className="text-xs text-[var(--dim)]">
+                  {d.dependsOnStatus}
+                  {" · "}{d.dependsOnOwner
+                    ? `负责人 ${d.dependsOnOwner}` : "未认领"}
+                  {" · "}{d.satisfied ? "已满足" : "未完成，本单暂不能办结"}
+                  {" · "}{d.createdBy} 设置
+                </span>
+                {canHandle && !ticket.mergedIntoId && (
+                  <button className={`${ghostCls} ml-auto shrink-0`}
+                    disabled={setDep.isPending}
+                    aria-label={`解除工单 ${ticket.title} 对前置工单 ${d.dependsOnTicketId} 的依赖`}
+                    onClick={() => setDep.mutate({
+                      dependsOnTicketId: d.dependsOnTicketId,
+                      blocked: false })}>
+                    解除依赖
+                  </button>
+                )}
+              </div>
+            </li>
+          ))}
+          {dependents.map((d) => (
+            <li key={`dep-${d.id}`} className="rounded-lg bg-[var(--surface2)] px-3 py-2 text-sm">
+              <span className="font-medium">
+                后置 #{d.ticketId}「{d.title}」
+              </span>
+              <span className="ml-2 text-xs text-[var(--dim)]">
+                {d.status}
+                {" · "}{d.owner ? `负责人 ${d.owner}` : "未认领"}
+                {" · "}在等本单完成后再办结
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {ticket.mergedIntoId ? (
+        <p className="mt-2 text-xs text-[var(--dim)]">
+          本单依赖已迁入保留工单 #{ticket.mergedIntoId}，请到保留单查看与设置。
+        </p>
+      ) : !openTicket ? (
+        <p className="mt-2 text-xs text-[var(--dim)]">
+          工单已{ticket.status}，不能新设依赖；上方前置记录只作顺序留痕。
+        </p>
+      ) : !canHandle ? (
+        <p className="mt-2 text-xs text-[var(--dim)]">
+          已被 {ticket.owner} 认领，只有负责人或管理员可以设置/解除依赖。
+        </p>
+      ) : (
+        <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+          <select aria-label={`给工单 ${ticket.title} 选择前置工单`}
+            className={`${inputCls} sm:min-w-64 sm:flex-1`}
+            value={pick} onChange={(e) => setPick(e.target.value)}>
+            <option value="">选择前置工单（当前列表内）</option>
+            {options.map((c) => (
+              <option key={c.id} value={c.id}>
+                #{c.id} {c.title}（{c.status}
+                {c.owner ? ` · ${c.owner}` : " · 未认领"}）
+              </option>
+            ))}
+          </select>
+          <input aria-label={`给工单 ${ticket.title} 填写前置工单编号`}
+            className={`${inputCls} sm:w-44`} inputMode="numeric"
+            placeholder="或填前置工单编号"
+            value={manualId}
+            onChange={(e) => setManualId(e.target.value)} />
+          <button className={`${btnCls} shrink-0`}
+            disabled={setDep.isPending} onClick={add}>
+            设为前置
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
 function Tickets({ settings, currentUser, toast, invalidate }: { settings: Settings; currentUser: CurrentUser; toast: (t: string) => void; invalidate: () => void }) {
   const { t: str } = useLocale();
   // 当前登录客服以会话账号为准（与工作台接待口径一致）
@@ -11928,13 +14252,27 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
   const [filter, setFilter] = useState("全部");
   const [showDemo, setShowDemo] = useState(false);
   const [search, setSearch] = useState("");
+  /* v4.7.1 工单自定义字段筛选（服务端下推） */
+  const [filterFieldId, setFilterFieldId] = useState(0);
+  const [filterFieldValue, setFilterFieldValue] = useState("");
   /* v3.0.1：筛选/搜索/演示开关下推服务端——此前只在 300 窗口
      内过滤，更早工单筛选/搜索查不到。 */
   const q = useQuery({
-    queryKey: ["tickets", filter, search.trim(), showDemo],
+    queryKey: ["tickets", filter, search.trim(), showDemo,
+      filterFieldId, filterFieldValue.trim()],
     queryFn: () => api.listTickets({
+      ...(filterFieldId > 0
+        ? { fieldId: filterFieldId,
+            fieldValue: filterFieldValue.trim() } : {}),
       /* v4.6.3：「等待客户」页签走服务端 waitingOnly */
       ...(filter === "等待客户" ? { waitingOnly: true }
+        : filter === "低分工单" ? { lowSatisfactionOnly: true }
+        : filter === "被催工单" ? { urgedOnly: true }
+        : filter === "重开工单" ? { reopenedOnly: true }
+        : filter === "上门预约" ? { appointmentOnly: true }
+        : filter === "待审批" ? { approvalOnly: true }
+        : filter === "被阻塞" ? { blockedOnly: true }
+        : filter === "我关注的" ? { watchedOnly: true }
         : filter !== "全部" ? { status: filter as Ticket["status"] } : {}),
       search: search.trim(), includeDemo: showDemo,
     }),
@@ -11962,12 +14300,27 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
   const canHandleTicket = (t: Ticket) => !t.mergedIntoId
     && (currentUser.role === "admin"
       || !t.owner || t.owner === currentAgent);
+  /* v4.7.1 表单内工单字段填写值（按字段 id） */
+  const [formFieldValues, setFormFieldValues] =
+    useState<Record<number, string>>({});
   const saveKeyRef = useRef<RequestKeySlot>(null);
+  const [formTemplateId, setFormTemplateId] = useState<number | null>(null);
   const save = useMutation({
     mutationFn: () => api.saveTicket({ id: editing?.id, title: form.title, description: form.description, contact: form.contact, priority: form.priority, status: form.status, parentId: form.parentId, conversationId: editing?.conversationId ?? null, agentName: currentAgent,
-      ...(editing ? {} : { clientRequestId: requestKeyFor(saveKeyRef,
-        `ticket:${form.title}|${form.description}|${form.contact}|${form.priority}|${form.status}`) }) }),
-    onSuccess: () => { saveKeyRef.current = null; toast("工单已保存"); setShowForm(false); setEditing(null); invalidate(); },
+      fieldValues: (fieldDefsQ.data?.items ?? [])
+        .filter((d) => d.enabled
+          || (formFieldValues[d.id] ?? "") !== "")
+        .map((d) => ({ fieldId: d.id,
+          value: formFieldValues[d.id] ?? "" })),
+      ...(editing ? {} : { ...(formTemplateId ? { templateId: formTemplateId } : {}),
+        clientRequestId: requestKeyFor(saveKeyRef,
+        `ticket:${formTemplateId ?? ""}|${form.title}|${form.description}|${form.contact}|${form.priority}|${form.status}|${JSON.stringify(formFieldValues)}`) }) }),
+    onSuccess: (r) => { saveKeyRef.current = null;
+      toast(r.templateName
+        ? `工单已按模板「${r.templateName}」创建${r.owner ? `，负责人 ${r.owner}` : "，未认领进公共池"}`
+        : "工单已保存");
+      setShowForm(false); setEditing(null); setFormTemplateId(null);
+      void templatesQ.refetch(); invalidate(); },
     onError: errToast("保存失败"),
   });
   const del = useMutation({ mutationFn: (id: number) => api.deleteTicket({ id }), onSuccess: () => { toast("工单已删除"); invalidate(); }, onError: (e) => { toast(e instanceof Error && e.message ? e.message : "删除工单失败，请重试"); invalidate(); } });
@@ -11979,6 +14332,8 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
     mutationFn: () => api.exportTicketsCsv({
       /* v4.6.3：「等待客户」不是状态，导出按全部状态 */
       ...(filter !== "全部" && filter !== "等待客户"
+        && filter !== "低分工单" && filter !== "被催工单" && filter !== "重开工单"
+        && filter !== "上门预约" && filter !== "待审批" && filter !== "被阻塞" && filter !== "我关注的"
         ? { status: filter as Ticket["status"] } : {}),
       search: search.trim(), includeDemo: showDemo,
     }),
@@ -12046,7 +14401,18 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
   const items = (q.data?.items ?? [])
     .filter((t) => (showDemo || !t.isDemo)
       && (filter === "全部" || t.status === filter
-        || (filter === "等待客户" && Boolean(t.waitingCustomerSince))))
+        || (filter === "等待客户" && Boolean(t.waitingCustomerSince))
+        || (filter === "低分工单" && t.satisfaction != null
+          && t.satisfaction <= 2)
+        || (filter === "被催工单" && t.urgeCount > 0
+          && (t.status === "待处理" || t.status === "处理中"))
+        || (filter === "重开工单" && t.reopenCount > 0
+          && (t.status === "待处理" || t.status === "处理中"))
+        || (filter === "上门预约" && t.appointmentCount > 0)
+        || (filter === "待审批" && Boolean(t.pendingApproval))
+        || (filter === "被阻塞" && t.openDependencyCount > 0
+          && (t.status === "待处理" || t.status === "处理中"))
+        || (filter === "我关注的" && t.watchedByMe)))
     .sort((a, b) => {
       const openA = a.status === "待处理" || a.status === "处理中" ? 0 : 1;
       const openB = b.status === "待处理" || b.status === "处理中" ? 0 : 1;
@@ -12072,6 +14438,24 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
       invalidate();
     },
     onError: (e) => { errToast("操作失败")(e); invalidate(); },
+  });
+  /* v4.7.0 工单关注人：本人关注/取消，负责人/管理员
+     抄送同事关注；进展站内通知关注人 */
+  const setWatcher = useMutation({
+    mutationFn: (v: { t: Ticket; agentName?: string; watching: boolean }) =>
+      api.setTicketWatcher({ ticketId: v.t.id,
+        agentName: v.agentName ?? "", watching: v.watching }),
+    onSuccess: (_r, v) => {
+      toast(v.watching
+        ? (v.agentName && v.agentName !== currentAgent
+          ? `已抄送 ${v.agentName} 关注，工单进展会站内通知对方`
+          : "已关注这张工单，进展会站内通知你")
+        : (v.agentName && v.agentName !== currentAgent
+          ? `已将 ${v.agentName} 移出关注人`
+          : "已取消关注这张工单"));
+      invalidate();
+    },
+    onError: (e) => { errToast("关注操作失败")(e); invalidate(); },
   });
   const ticketBatch = useMutation({
     mutationFn: (action: "assign" | "status" | "priority") =>
@@ -12165,6 +14549,141 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
     onError: errToast("周期计划启停失败，请重试"),
   });
 
+  /* v4.6.8 工单模板：管理员维护、全员套用新建（全档位
+     基础协作）；套用时标题/描述/优先级带入表单可改，
+     默认负责人由服务端复检挂名，模板不存联系方式。 */
+  const templatesQ = useQuery({
+    queryKey: ["ticketTemplates"],
+    queryFn: () => api.listTicketTemplates({}),
+  });
+  const [showTemplates, setShowTemplates] = useState(false);
+  const [templateEditing, setTemplateEditing] =
+    useState<TicketTemplate | null>(null);
+  const [templateForm, setTemplateForm] = useState({
+    name: "", title: "", description: "",
+    priority: "普通" as Ticket["priority"],
+    defaultOwner: "", enabled: true,
+  });
+  const openTemplateForm = (tpl: TicketTemplate | null) => {
+    setTemplateEditing(tpl);
+    setTemplateForm(tpl ? {
+      name: tpl.name, title: tpl.title,
+      description: tpl.description, priority: tpl.priority,
+      defaultOwner: tpl.defaultOwner, enabled: tpl.enabled,
+    } : { name: "", title: "", description: "",
+      priority: "普通", defaultOwner: "", enabled: true });
+  };
+  const saveTemplate = useMutation({
+    mutationFn: () => api.saveTicketTemplate({
+      id: templateEditing?.id, ...templateForm,
+    }),
+    onSuccess: () => {
+      toast("工单模板已保存，全员新建工单时可套用");
+      setTemplateEditing(null);
+      openTemplateForm(null);
+      void templatesQ.refetch();
+    },
+    onError: errToast("工单模板保存失败，请重试"),
+  });
+  const deleteTemplate = useMutation({
+    mutationFn: (id: number) => api.deleteTicketTemplate({ id }),
+    onSuccess: () => {
+      toast("工单模板已删除，已按模板建的工单保留继续处理");
+      void templatesQ.refetch();
+    },
+    onError: errToast("删除工单模板失败，请重试"),
+  });
+  const toggleTemplate = useMutation({
+    mutationFn: (tpl: TicketTemplate) => api.saveTicketTemplate({
+      id: tpl.id, name: tpl.name, title: tpl.title,
+      description: tpl.description, priority: tpl.priority,
+      defaultOwner: tpl.defaultOwner, enabled: !tpl.enabled,
+    }),
+    onSuccess: (_r, tpl) => {
+      toast(tpl.enabled
+        ? "工单模板已停用，不再可套用（模板保留）"
+        : "工单模板已启用，全员可套用");
+      void templatesQ.refetch();
+    },
+    onError: errToast("工单模板启停失败，请重试"),
+  });
+  const applyTemplateToForm = (id: number | null) => {
+    setFormTemplateId(id);
+    const tpl = (templatesQ.data?.items ?? []).find((x) => x.id === id);
+    if (tpl) {
+      setForm({ ...form, title: tpl.title,
+        description: tpl.description, priority: tpl.priority });
+    }
+  };
+
+  /* v4.7.1 工单自定义字段：管理员定义订单号/产品
+     型号/故障类型/保修状态等结构化字段（可必填），
+     全员建单/编辑时填写，列表可按字段筛选、搜索认
+     字段值；访客不填也不下发。 */
+  const fieldDefsQ = useQuery({
+    queryKey: ["ticketFieldDefs"],
+    queryFn: () => api.listTicketFieldDefs({}),
+  });
+  const [showFieldDefs, setShowFieldDefs] = useState(false);
+  const [fieldDefEditing, setFieldDefEditing] =
+    useState<TicketFieldDef | null>(null);
+  const [fieldDefForm, setFieldDefForm] = useState({
+    name: "", type: "text" as TicketFieldDef["type"],
+    optionsText: "", required: false, enabled: true,
+  });
+  const openFieldDefForm = (d: TicketFieldDef | null) => {
+    setFieldDefEditing(d);
+    setFieldDefForm(d ? {
+      name: d.name, type: d.type,
+      optionsText: d.options.join("\n"),
+      required: d.required, enabled: d.enabled,
+    } : { name: "", type: "text", optionsText: "",
+      required: false, enabled: true });
+  };
+  const saveFieldDef = useMutation({
+    mutationFn: () => api.saveTicketFieldDef({
+      id: fieldDefEditing?.id, name: fieldDefForm.name,
+      type: fieldDefForm.type,
+      options: fieldDefForm.optionsText.split(/\n|,|，/)
+        .map((x) => x.trim()).filter(Boolean),
+      required: fieldDefForm.required,
+      enabled: fieldDefForm.enabled,
+      sortOrder: fieldDefEditing?.sortOrder ?? 0,
+    }),
+    onSuccess: () => {
+      toast("工单字段已保存，全员建单/编辑工单时可填写");
+      setFieldDefEditing(null);
+      openFieldDefForm(null);
+      void fieldDefsQ.refetch();
+      invalidate();
+    },
+    onError: errToast("工单字段保存失败，请重试"),
+  });
+  const deleteFieldDef = useMutation({
+    mutationFn: (id: number) => api.deleteTicketFieldDef({ id }),
+    onSuccess: (r) => {
+      toast(`工单字段已删除，连带删除 ${r.deletedValues} 张工单的填写值`);
+      void fieldDefsQ.refetch();
+      invalidate();
+    },
+    onError: errToast("删除工单字段失败，请重试"),
+  });
+  const toggleFieldDef = useMutation({
+    mutationFn: (d: TicketFieldDef) => api.saveTicketFieldDef({
+      id: d.id, name: d.name, type: d.type, options: d.options,
+      required: d.required, enabled: !d.enabled,
+      sortOrder: d.sortOrder,
+    }),
+    onSuccess: (_r, d) => {
+      toast(d.enabled
+        ? "工单字段已停用，存量值保留展示、不能新填"
+        : "工单字段已启用，全员可填写");
+      void fieldDefsQ.refetch();
+      invalidate();
+    },
+    onError: errToast("工单字段启停失败，请重试"),
+  });
+
   /* v4.5.6 预约回访队列：访客留联系方式+期望时刻，
      客服认领后回访并记录结果；逾期 30 分钟未完结
      服务端站内通知认领人/管理员。全档位可用。 */
@@ -12198,6 +14717,35 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
     },
     onError: (e) => { errToast("预约回访操作失败，请重试")(e);
       void callbacksQ.refetch(); },
+  });
+  /* v4.8.5 未接来电回拨待办：访客来电未接通自动
+     生成，接待客服/管理员收通知；同会话合并累计
+     未接次数，后续通话接通自动完结。全档位可用。 */
+  const [showMissedCalls, setShowMissedCalls] = useState(false);
+  const [missedStatus, setMissedStatus] = useState<
+    "pending" | "done" | "dismissed" | "all">("pending");
+  const [missedSearch, setMissedSearch] = useState("");
+  const [missedNote, setMissedNote] =
+    useState<Record<number, string>>({});
+  const missedQ = useQuery({
+    queryKey: ["missedCallCallbacks", missedStatus, missedSearch],
+    queryFn: () => api.listMissedCallCallbacks({
+      status: missedStatus, search: missedSearch.trim(),
+    }),
+  });
+  const missedAct = useMutation({
+    mutationFn: (v: { id: number;
+      outcome: "done" | "dismissed" }) =>
+      api.handleMissedCallCallback({ id: v.id,
+        outcome: v.outcome,
+        note: (missedNote[v.id] ?? "").trim() }),
+    onSuccess: (_r, v) => {
+      toast(v.outcome === "done"
+        ? "未接来电已标记已回拨" : "未接来电已标记无需回拨");
+      void missedQ.refetch(); invalidate();
+    },
+    onError: (e) => { errToast("未接来电处理失败，请重试")(e);
+      void missedQ.refetch(); },
   });
   const openRecurringForm = (r: RecurringTicket | null) => {
     setRecurringEditing(r);
@@ -12245,7 +14793,7 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
               </label>
             </>
           )}
-          <button className={btnCls} onClick={() => { setEditing(null); setForm({ title: "", description: "", contact: "", priority: "普通", status: "待处理", parentId: null, parentTitle: "" }); setShowForm(true); }}>新建工单</button>
+          <button className={btnCls} onClick={() => { setEditing(null); setFormTemplateId(null); setFormFieldValues({}); setForm({ title: "", description: "", contact: "", priority: "普通", status: "待处理", parentId: null, parentTitle: "" }); setShowForm(true); }}>新建工单</button>
         </span>
       </div>
       {ticketCsv && (
@@ -12264,8 +14812,47 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
           </span>
         </div>
       )}
-      <input aria-label="搜索工单" className={`${inputCls} mt-4`} placeholder="搜索标题 / 描述 / 联系方式 / 负责人" value={search} onChange={(e) => setSearch(e.target.value)} />
-      <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">关联对话的工单状态变更（处理中/已解决/已关闭）会同步到访客会话，访客在聊天窗能看到工单进度（只报工单号与状态，不带标题、负责人与处理备注）；演示工单与低分评价内部跟进工单不回流访客。复杂售后可在工单上「建子工单」拆给仓库/财务等协作（只拆一层）：子工单是内部单、不向访客同步进度，父工单须等全部子工单完成才能解决/关闭，全部完成会通知父单负责人。同一客户重复建单可用每张工单上的「合并到…」把重复单并入保留单（描述/处理记录迁入、子工单改挂、优先级取高、SLA 到期取早，重复单关闭只作历史、不计办结，合并不可撤销需二次确认）。发票、破损照片等证据可在工单详情里「上传附件」挂单跟进（单个不超过 5MB、每单最多 20 个，仅客服可见，合并时附件迁入保留单）。已请客户补资料/确认、等客户回复时点「等待客户」标记：SLA 计时暂停、不发逾期提醒，客户在会话回复或邮件回信会自动恢复并顺延到期，等待时长不算客服逾期；「等待客户」页签可集中看卡在客户那边的单。</p>
+      <input aria-label="搜索工单" className={`${inputCls} mt-4`} placeholder="搜索标题 / 描述 / 联系方式 / 负责人 / 工单字段值（如订单号）" value={search} onChange={(e) => setSearch(e.target.value)} />
+      {(fieldDefsQ.data?.items ?? []).length > 0 && (
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <select aria-label="按工单字段筛选" className={`${inputCls} w-auto`}
+            value={filterFieldId}
+            onChange={(e) => { setFilterFieldId(Number(e.target.value)); setFilterFieldValue(""); }}>
+            <option value={0}>全部工单字段</option>
+            {(fieldDefsQ.data?.items ?? []).map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.name}{d.enabled ? "" : "（已停用）"}
+              </option>
+            ))}
+          </select>
+          {filterFieldId > 0 && (() => {
+            const def = (fieldDefsQ.data?.items ?? [])
+              .find((d) => d.id === filterFieldId);
+            return def?.type === "select" ? (
+              <select aria-label="工单字段筛选值" className={`${inputCls} w-auto`}
+                value={filterFieldValue}
+                onChange={(e) => setFilterFieldValue(e.target.value)}>
+                <option value="">已填该字段的工单</option>
+                {def.options.map((o) => <option key={o} value={o}>{o}</option>)}
+              </select>
+            ) : (
+              <input aria-label="工单字段筛选值" className={`${inputCls} w-56`}
+                value={filterFieldValue}
+                placeholder={def?.type === "number"
+                  ? "输入数字精确匹配，留空看已填的"
+                  : "输入关键词包含匹配，留空看已填的"}
+                onChange={(e) => setFilterFieldValue(e.target.value)} />
+            );
+          })()}
+          {filterFieldId > 0 && (
+            <button className={ghostCls}
+              onClick={() => { setFilterFieldId(0); setFilterFieldValue(""); }}>
+              清除字段筛选
+            </button>
+          )}
+        </div>
+      )}
+      <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">关联对话的工单状态变更（处理中/已解决/已关闭）会同步到访客会话，访客在聊天窗能看到工单进度（只报工单号与状态，不带标题、负责人与处理备注）；演示工单与低分评价内部跟进工单不回流访客。复杂售后可在工单上「建子工单」拆给仓库/财务等协作（只拆一层）：子工单是内部单、不向访客同步进度，父工单须等全部子工单完成才能解决/关闭，全部完成会通知父单负责人。同一客户重复建单可用每张工单上的「合并到…」把重复单并入保留单（描述/处理记录迁入、子工单改挂、优先级取高、SLA 到期取早，重复单关闭只作历史、不计办结，合并不可撤销需二次确认）。发票、破损照片等证据可在工单详情里「上传附件」挂单跟进（单个不超过 5MB、每单最多 20 个，仅客服可见，合并时附件迁入保留单）。已请客户补资料/确认、等客户回复时点「等待客户」标记：SLA 计时暂停、不发逾期提醒，客户在会话回复或邮件回信会自动恢复并顺延到期，等待时长不算客服逾期；「等待客户」页签可集中看卡在客户那边的单。仓库/财务等协作者可在工单上点「关注」跟进他人负责的单，负责人也可「抄送关注」给同事：认领/转交/状态变更/处理记录/客户回信等进展会站内通知关注人，「我关注的」页签集中看自己跟进的单；关注只提醒、不改变负责人权限。订单号、产品型号、故障类型、保修状态等售后结构化信息可用「工单字段」定义后建单填写（可设必填），卡片明示、搜索与筛选都认字段值，不再塞进描述靠翻找；字段值仅客服可见、不向访客下发。客户等得急可在访客窗对处理中工单「催一下」并留催单留言：负责人立即收站内通知（未认领通知管理员、第 3 次起同时通知管理员升级跟进），卡片标已催次数，「被催工单」页签集中优先跟进；同一工单 4 小时只能催一次防刷，催单不自动抬优先级。安装、维修、检测等需要上门的售后在工单详情「上门服务预约」约时段与上门人：撞单与请假撞期会被拦截，开始前 2 小时提醒上门人，访客进度条同步服务类型与时间（地址只对负责人/管理员/上门人可见），「上门预约」页签集中派单。退款、补偿、优惠、换货等处理方案在工单详情「工单审批」先申请、指定审批人批准后再执行：申请人不能自己批，待审批期间工单不能办结，超过 24 小时未批提醒审批人，「待审批」页签集中批复；批准只代表内部同意方案，退款打款仍走商家原渠道。跨工单先后顺序（先修好再补偿）可在工单详情「工单依赖」把另一张单设为前置：前置未完成前本单不能办结、成环会被拒绝，前置全部完成后负责人收通知可推进，「被阻塞」页签集中看卡在前置单上的工单；依赖只对客服可见。工单改「已解决」后访客会在聊天窗确认：点「已解决」工单关闭并记确认时刻，点「还没解决」工单自动重开回处理中并通知负责人（第 2 次起同时通知管理员），卡片标重开次数，「重开工单」页签集中优先跟进；客服不能代客户确认解决。</p>
       {demoCount > 0 && (
         <label className="mt-3 flex items-center gap-2 text-sm text-[var(--dim)]">
           <input type="checkbox" checked={showDemo} onChange={(e) => setShowDemo(e.target.checked)} />
@@ -12284,9 +14871,9 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
         </p>
       )}
       <div className="mt-3 flex flex-wrap gap-1.5" role="tablist" aria-label="工单状态筛选">
-        {["全部", "待处理", "处理中", "等待客户", "已解决", "已关闭"].map((s) => (
+        {["全部", "待处理", "处理中", "等待客户", "已解决", "已关闭", "低分工单", "被催工单", "重开工单", "上门预约", "待审批", "被阻塞", "我关注的"].map((s) => (
           <button key={s} role="tab" aria-selected={filter === s} onClick={() => setFilter(s)}
-            className={`rounded-full px-3 py-1.5 text-sm ${filter === s ? "bg-[var(--accent-bg)] font-semibold text-white" : "bg-[var(--surface)] text-[var(--dim)] border border-[var(--border)]"}`}>{s}{s === "等待客户" && (q.data?.waitingTotal ?? 0) > 0 ? ` ${q.data?.waitingTotal}` : ""}</button>
+            className={`rounded-full px-3 py-1.5 text-sm ${filter === s ? "bg-[var(--accent-bg)] font-semibold text-white" : "bg-[var(--surface)] text-[var(--dim)] border border-[var(--border)]"}`}>{s}{s === "等待客户" && (q.data?.waitingTotal ?? 0) > 0 ? ` ${q.data?.waitingTotal}` : ""}{s === "低分工单" && (q.data?.lowSatisfactionTotal ?? 0) > 0 ? ` ${q.data?.lowSatisfactionTotal}` : ""}{s === "被催工单" && (q.data?.urgedTotal ?? 0) > 0 ? ` ${q.data?.urgedTotal}` : ""}{s === "重开工单" && (q.data?.reopenedTotal ?? 0) > 0 ? ` ${q.data?.reopenedTotal}` : ""}{s === "上门预约" && (q.data?.appointmentTotal ?? 0) > 0 ? ` ${q.data?.appointmentTotal}` : ""}{s === "待审批" && (q.data?.approvalTotal ?? 0) > 0 ? ` ${q.data?.approvalTotal}` : ""}{s === "被阻塞" && (q.data?.blockedTotal ?? 0) > 0 ? ` ${q.data?.blockedTotal}` : ""}{s === "我关注的" && (q.data?.watchedTotal ?? 0) > 0 ? ` ${q.data?.watchedTotal}` : ""}</button>
         ))}
       </div>
       <div className="mt-3 flex items-center gap-2">
@@ -12369,6 +14956,20 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
             ? `（${recurringQ.data?.total} 个计划）` : ""}
         </button>
         <span className="text-xs text-[var(--dim)]">每月巡检/对账/回访到期自动建单并通知负责人，不再靠人记</span>
+        <button aria-pressed={showTemplates}
+          className={`rounded-full px-3 py-1.5 text-sm ${showTemplates ? "bg-[var(--accent-bg)] font-semibold text-white" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}
+          onClick={() => setShowTemplates(!showTemplates)}>
+          工单模板{(templatesQ.data?.total ?? 0) > 0
+            ? `（${templatesQ.data?.total} 个）` : ""}
+        </button>
+        <span className="text-xs text-[var(--dim)]">退货退款/发票重开等高频售后一键套用建单，默认负责人直接接单</span>
+        <button aria-pressed={showFieldDefs}
+          className={`rounded-full px-3 py-1.5 text-sm ${showFieldDefs ? "bg-[var(--accent-bg)] font-semibold text-white" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}
+          onClick={() => setShowFieldDefs(!showFieldDefs)}>
+          工单字段{(fieldDefsQ.data?.items.length ?? 0) > 0
+            ? `（${fieldDefsQ.data?.items.length} 个）` : ""}
+        </button>
+        <span className="text-xs text-[var(--dim)]">订单号/故障类型/保修状态结构化填写，可必填、可筛选</span>
         <button aria-pressed={showCallbacks}
           className={`rounded-full px-3 py-1.5 text-sm ${showCallbacks ? "bg-[var(--accent-bg)] font-semibold text-white" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}
           onClick={() => setShowCallbacks(!showCallbacks)}>
@@ -12376,6 +14977,13 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
             ? `（${callbacksQ.data?.counts.pending} 待认领${(callbacksQ.data?.counts.overdue ?? 0) > 0 ? ` · ${callbacksQ.data?.counts.overdue} 逾期` : ""}）` : ""}
         </button>
         <span className="text-xs text-[var(--dim)]">访客留联系方式与期望时刻，认领后回访并记录结果</span>
+        <button aria-pressed={showMissedCalls}
+          className={`rounded-full px-3 py-1.5 text-sm ${showMissedCalls ? "bg-[var(--accent-bg)] font-semibold text-white" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}
+          onClick={() => setShowMissedCalls(!showMissedCalls)}>
+          未接来电{(missedQ.data?.counts.pending ?? 0) > 0
+            ? `（${missedQ.data?.counts.pending} 待回拨${(missedQ.data?.counts.overdue ?? 0) > 0 ? ` · ${missedQ.data?.counts.overdue} 逾期` : ""}）` : ""}
+        </button>
+        <span className="text-xs text-[var(--dim)]">访客来电没接通自动生成待办，回拨后标记完成</span>
       </div>
       {showCallbacks && (
         <div className="mt-3 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface2)]/60 p-3" aria-label="预约回访队列">
@@ -12464,6 +15072,85 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
             })}
           {callbacksQ.data?.truncated && (
             <p className="text-xs text-[var(--dim)]">共 {callbacksQ.data.total} 条，只显示期望时刻最早 100 条，请用状态/搜索缩小范围。</p>
+          )}
+        </div>
+      )}
+      {showMissedCalls && (
+        <div className="mt-3 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface2)]/60 p-3" aria-label="未接来电回拨待办">
+          <p className="text-sm leading-relaxed text-[var(--dim)]">
+            访客发起语音/视频通话被拒接、响铃超时或挂断未接通后自动生成待回拨并通知接待客服（无人接待通知管理员）；同会话多次未接合并累计次数，后续任一通话接通自动完结。回拨或在会话里回复访客后标记「已回拨」，确认不用联系标记「无需回拨」；联系方式只对管理员与接待客服可见原文。
+            {missedQ.data ? ` 当前待回拨 ${missedQ.data.counts.pending} 条、逾期超 1 小时 ${missedQ.data.counts.overdue} 条、指派给我 ${missedQ.data.counts.mine} 条。` : ""}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            {([["pending", "待回拨"], ["done", "已回拨"],
+              ["dismissed", "无需回拨"], ["all", "全部"]] as const).map(([v, label]) => (
+              <button key={v} aria-pressed={missedStatus === v}
+                className={`rounded-full px-3 py-1.5 text-sm ${missedStatus === v ? "bg-[var(--accent-bg)] font-semibold text-white" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}
+                onClick={() => setMissedStatus(v)}>{label}</button>
+            ))}
+            <input aria-label="搜索未接来电" className={`${inputCls} min-w-44 flex-1`}
+              value={missedSearch} placeholder="搜访客名/联系方式/接待客服/处理人"
+              onChange={(e) => setMissedSearch(e.target.value)} />
+          </div>
+          {missedQ.isLoading
+            ? <p className="text-sm text-[var(--dim)]">正在加载未接来电…</p>
+            : missedQ.isError
+            ? <p className="text-sm text-[var(--dim)]">未接来电加载失败，请刷新重试。</p>
+            : (missedQ.data?.items ?? []).length === 0
+            ? <p className="text-sm text-[var(--dim)]">暂无符合条件的未接来电。访客来电没接通后会出现在这里。</p>
+            : (missedQ.data?.items ?? []).map((mc) => {
+              const canHandle = currentUser.role === "admin"
+                || !mc.assigneeName
+                || mc.assigneeName === currentAgent
+                || mc.conversationAssignee === currentAgent;
+              return (
+              <article key={mc.id} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="font-semibold">{mc.visitorName}</h3>
+                  <Pill tone={mc.overdue ? "red" : mc.status === "pending" ? "amber" : mc.status === "done" ? "green" : "blue"}>
+                    {mc.overdue ? "回拨逾期" : mc.status === "pending" ? "待回拨" : mc.status === "done" ? "已回拨" : "无需回拨"}
+                  </Pill>
+                  <span className="text-xs text-[var(--dim)]">
+                    {mc.callType === "video" ? "视频" : "语音"}通话
+                    {mc.reason === "rejected" ? "被拒接" : mc.reason === "expired" ? "响铃超时无人接听" : "未接通"}
+                    {mc.repeatCount > 1 ? ` · 未接 ${mc.repeatCount} 次` : ""}
+                    {" · "}{new Date(mc.createdAt).toLocaleString("zh-CN", { hour12: false })}
+                    {mc.status === "pending" && mc.waitingMinutes > 0 ? ` · 已等 ${mc.waitingMinutes} 分钟` : ""}
+                    {mc.contact ? ` · 联系方式 ${mc.contact}` : " · 未留联系方式，请在会话里回复"}
+                    {mc.assigneeName ? ` · 指派 ${mc.assigneeName}` : " · 公共池待认领"}
+                    {` · 对话 #${mc.conversationId}（${mc.conversationStatus}）`}
+                    {mc.handledBy ? ` · 处理人 ${mc.handledBy}` : ""}
+                  </span>
+                  {mc.status === "pending" && canHandle && (
+                    <span className="ml-auto flex flex-wrap gap-2">
+                      <button className={btnCls} disabled={missedAct.isPending}
+                        onClick={() => missedAct.mutate({ id: mc.id, outcome: "done" })}>
+                        已回拨
+                      </button>
+                      <button className={ghostCls} disabled={missedAct.isPending}
+                        onClick={() => missedAct.mutate({ id: mc.id, outcome: "dismissed" })}>
+                        无需回拨
+                      </button>
+                    </span>
+                  )}
+                </div>
+                {mc.status === "pending" && canHandle && (
+                  <input aria-label={`未接来电 #${mc.id} 处理备注`}
+                    className={`${inputCls} mt-2 w-full`}
+                    value={missedNote[mc.id] ?? ""}
+                    placeholder="处理备注（选填，如：已电话回拨，客户改约明天上午）"
+                    maxLength={500}
+                    onChange={(e) => setMissedNote(
+                      { ...missedNote, [mc.id]: e.target.value })} />
+                )}
+                {mc.note && (
+                  <p className="mt-1.5 text-xs text-[var(--dim)]">备注：{mc.note}</p>
+                )}
+              </article>
+              );
+            })}
+          {missedQ.data?.truncated && (
+            <p className="text-xs text-[var(--dim)]">共 {missedQ.data.total} 条，只显示最早 100 条，请用状态/搜索缩小范围。</p>
           )}
         </div>
       )}
@@ -12629,6 +15316,241 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
           )}
         </div>
       )}
+      {showFieldDefs && (
+        <div className="mt-3 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface2)]/60 p-3" aria-label="工单自定义字段">
+          <p className="text-sm leading-relaxed text-[var(--dim)]">
+            工单自定义字段（全档位可用）：管理员把订单号、产品型号、故障类型、保修状态等售后结构化信息定义成字段，全员建单/编辑工单时填写，卡片明示、搜索与按字段筛选都认字段值，CSV 导出每字段一列。设为必填后客服手工建单必须填写（访客留言/邮件/周期等自动建单不拦截、客服事后补填，访客不能自填字段值）。停用字段存量值保留展示、不能新填；删除字段连带删除全部填写值。字段值仅客服可见，不向访客下发。
+          </p>
+          {fieldDefsQ.isLoading
+            ? <p className="text-sm text-[var(--dim)]">正在加载工单字段…</p>
+            : (fieldDefsQ.data?.items ?? []).length === 0
+            ? <p className="text-sm text-[var(--dim)]">暂无工单字段。{currentUser.role === "admin" ? "点下方新建，如「订单号」必填文本、「故障类型」单选。" : "管理员新建后全员建单时可填写。"}</p>
+            : (fieldDefsQ.data?.items ?? []).map((d) => (
+              <article key={d.id} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="font-semibold">{d.name}</h3>
+                  <Pill tone={d.enabled ? "green" : "amber"}>
+                    {d.enabled ? "启用中" : "已停用"}
+                  </Pill>
+                  {d.required && <Pill tone="red">必填</Pill>}
+                  <span className="text-xs text-[var(--dim)]">
+                    {d.type === "text" ? "文本" : d.type === "select" ? `单选（${d.options.join(" / ")}）` : "数字"}
+                    {` · 已填 ${d.valueCount} 张工单`}
+                  </span>
+                  {currentUser.role === "admin" && (
+                    <span className="ml-auto flex gap-2">
+                      <button className={ghostCls}
+                        onClick={() => openFieldDefForm(d)}>编辑</button>
+                      <button className={ghostCls} disabled={toggleFieldDef.isPending}
+                        onClick={() => toggleFieldDef.mutate(d)}>
+                        {d.enabled ? "停用" : "启用"}
+                      </button>
+                      <button className={ghostCls} disabled={deleteFieldDef.isPending}
+                        onClick={() => { if (window.confirm(`删除工单字段「${d.name}」？连带删除 ${d.valueCount} 张工单的填写值，不可恢复。`)) deleteFieldDef.mutate(d.id); }}>
+                        删除
+                      </button>
+                    </span>
+                  )}
+                </div>
+              </article>
+            ))}
+          {currentUser.role === "admin" && (
+            <form className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3"
+              onSubmit={(e) => { e.preventDefault(); if (!fieldDefForm.name.trim()) { toast("请填写字段名"); return; } saveFieldDef.mutate(); }}>
+              <h3 className="font-semibold">
+                {fieldDefEditing ? `编辑工单字段「${fieldDefEditing.name}」` : "新建工单字段"}
+              </h3>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <Field label="字段名">
+                  <input aria-label="工单字段名" className={inputCls}
+                    value={fieldDefForm.name} placeholder="如：订单号"
+                    onChange={(e) => setFieldDefForm({ ...fieldDefForm, name: e.target.value })} />
+                </Field>
+                <Field label="类型">
+                  <select aria-label="工单字段类型" className={inputCls}
+                    value={fieldDefForm.type}
+                    onChange={(e) => setFieldDefForm({ ...fieldDefForm, type: e.target.value as TicketFieldDef["type"] })}>
+                    <option value="text">文本</option>
+                    <option value="select">单选</option>
+                    <option value="number">数字</option>
+                  </select>
+                </Field>
+                <label className="flex items-center gap-2 text-sm">
+                  <input type="checkbox" className="h-4 w-4"
+                    checked={fieldDefForm.required}
+                    onChange={(e) => setFieldDefForm({ ...fieldDefForm, required: e.target.checked })} />
+                  必填（手工建单必须填写）
+                </label>
+              </div>
+              {fieldDefForm.type === "select" && (
+                <Field label="选项（每行一个）">
+                  <textarea aria-label="工单字段选项" className={`${inputCls} resize-none`} rows={3}
+                    value={fieldDefForm.optionsText}
+                    placeholder={"保内\n保外\n待核实"}
+                    onChange={(e) => setFieldDefForm({ ...fieldDefForm, optionsText: e.target.value })} />
+                </Field>
+              )}
+              <div className="flex justify-end gap-2">
+                {fieldDefEditing && (
+                  <button type="button" className={ghostCls}
+                    onClick={() => { setFieldDefEditing(null); openFieldDefForm(null); }}>
+                    取消编辑
+                  </button>
+                )}
+                <button type="submit" className={btnCls} disabled={saveFieldDef.isPending}>
+                  保存工单字段
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
+      {showTemplates && (
+        <div className="mt-3 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface2)]/60 p-3" aria-label="工单模板">
+          <p className="text-sm leading-relaxed text-[var(--dim)]">
+            工单模板（全档位可用）：管理员把退货退款、发票重开、设备维修等高频售后的标题/描述/优先级/默认负责人存成模板，全员新建工单时一键套用，默认负责人直接接单并收站内通知，不再每次手填、建完等认领。标题/描述可写 {"{日期}"}、{"{月份}"}、{"{年份}"}，套用时按北京时间替换。模板不存客户联系方式（联系方式建单时逐单填写）；默认负责人已停用、不在坐席名单或正在请假时套用建单改为未认领进公共池并在处理记录明示。停用模板不可套用，删除模板不影响已建工单。
+          </p>
+          {templatesQ.isLoading
+            ? <p className="text-sm text-[var(--dim)]">正在加载工单模板…</p>
+            : (templatesQ.data?.items ?? []).length === 0
+            ? <p className="text-sm text-[var(--dim)]">暂无工单模板。{currentUser.role === "admin" ? "点下方新建，如「退货退款」模板。" : "管理员新建后全员可在新建工单时套用。"}</p>
+            : (templatesQ.data?.items ?? []).map((tpl) => (
+              <article key={tpl.id} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="font-semibold">{tpl.name}</h3>
+                  <Pill tone={tpl.enabled ? "green" : "amber"}>
+                    {tpl.enabled ? "启用中" : "已停用"}
+                  </Pill>
+                  <span className="text-xs text-[var(--dim)]">
+                    标题「{tpl.title}」 · 优先级 {tpl.priority}
+                    {" · "}默认负责人 {tpl.defaultOwner || "未认领（公共池）"}
+                    {` · 已套用 ${tpl.useCount} 次`}
+                    {tpl.lastUsedAt ? ` · 最近套用 ${new Date(tpl.lastUsedAt).toLocaleString("zh-CN", { hour12: false })}` : ""}
+                  </span>
+                  <span className="ml-auto flex flex-wrap gap-2">
+                    {tpl.enabled && (
+                      <button className={btnCls}
+                        onClick={() => { setEditing(null);
+                          setForm({ title: "", description: "", contact: "",
+                            priority: "普通", status: "待处理",
+                            parentId: null, parentTitle: "" });
+                          setShowForm(true);
+                          setFormTemplateId(tpl.id);
+                          setForm({ title: tpl.title,
+                            description: tpl.description, contact: "",
+                            priority: tpl.priority, status: "待处理",
+                            parentId: null, parentTitle: "" });
+                        }}>
+                        套用建单
+                      </button>
+                    )}
+                    {currentUser.role === "admin" && (
+                      <>
+                        <button className={ghostCls}
+                          disabled={toggleTemplate.isPending}
+                          onClick={() => toggleTemplate.mutate(tpl)}>
+                          {tpl.enabled ? "停用" : "启用"}
+                        </button>
+                        <button className={ghostCls}
+                          onClick={() => openTemplateForm(tpl)}>编辑</button>
+                        <ConfirmDelete
+                          onConfirm={() => deleteTemplate.mutate(tpl.id)} />
+                      </>
+                    )}
+                  </span>
+                </div>
+                {tpl.description && (
+                  <p className="mt-1.5 whitespace-pre-wrap text-sm text-[var(--dim)]">{tpl.description}</p>
+                )}
+              </article>
+            ))}
+          {currentUser.role === "admin" && (
+            <form className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!templateForm.name.trim()) {
+                  toast("请填写模板名"); return;
+                }
+                if (!templateForm.title.trim()) {
+                  toast("请填写模板工单标题"); return;
+                }
+                saveTemplate.mutate();
+              }}>
+              <p className="text-sm font-semibold">
+                {templateEditing
+                  ? `编辑工单模板「${templateEditing.name}」`
+                  : "新建工单模板"}
+              </p>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Field label="模板名（全员选模板时看）">
+                  <input aria-label="工单模板名" className={inputCls}
+                    value={templateForm.name} maxLength={40}
+                    placeholder="如：退货退款"
+                    onChange={(e) => setTemplateForm(
+                      { ...templateForm, name: e.target.value })} required />
+                </Field>
+                <Field label="工单标题（可写 {日期}/{月份}/{年份}）">
+                  <input aria-label="工单模板标题" className={inputCls}
+                    value={templateForm.title} maxLength={200}
+                    placeholder="如：退货退款处理"
+                    onChange={(e) => setTemplateForm(
+                      { ...templateForm, title: e.target.value })} required />
+                </Field>
+              </div>
+              <Field label="描述（处理要点/需客户补的资料，不要写客户联系方式）">
+                <textarea aria-label="工单模板描述"
+                  className={`${inputCls} resize-none`} rows={2}
+                  value={templateForm.description}
+                  placeholder="如：先核对订单号与退货单号，再确认退款原路返回"
+                  onChange={(e) => setTemplateForm(
+                    { ...templateForm, description: e.target.value })} />
+              </Field>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Field label="优先级">
+                  <select aria-label="工单模板优先级" className={inputCls}
+                    value={templateForm.priority}
+                    onChange={(e) => setTemplateForm({ ...templateForm,
+                      priority: e.target.value as Ticket["priority"] })}>
+                    {["低", "普通", "高", "紧急"].map(
+                      (x) => <option key={x}>{x}</option>)}
+                  </select>
+                </Field>
+                <Field label="默认负责人（留空未认领）">
+                  <select aria-label="工单模板默认负责人" className={inputCls}
+                    value={templateForm.defaultOwner}
+                    onChange={(e) => setTemplateForm(
+                      { ...templateForm, defaultOwner: e.target.value })}>
+                    <option value="">未认领（公共池）</option>
+                    {settings.agents.filter((a) => a.enabled).map((a) => (
+                      <option key={a.name} value={a.name}>
+                        {a.name}{a.group ? `（${a.group}）` : ""}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+              </div>
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={templateForm.enabled}
+                  onChange={(e) => setTemplateForm(
+                    { ...templateForm, enabled: e.target.checked })} />
+                启用（停用保留模板、不可套用，普通客服清单不显示）
+              </label>
+              <div className="flex justify-end gap-2">
+                {templateEditing && (
+                  <button type="button" className={ghostCls}
+                    onClick={() => openTemplateForm(null)}>
+                    改为新建
+                  </button>
+                )}
+                <button type="submit" className={btnCls}
+                  disabled={saveTemplate.isPending}>
+                  {saveTemplate.isPending ? "保存中…" : "保存工单模板"}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
       {showForm && (
         <form className="mt-4 space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4"
           onSubmit={(e) => { e.preventDefault(); if (!form.title.trim()) { toast("请填写工单标题"); return; } save.mutate(); }}>
@@ -12636,6 +15558,23 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
             <p role="status" className="rounded-xl bg-[var(--surface2)] px-3 py-2 text-sm leading-relaxed">
               子工单 · 父工单 #{form.parentId}{form.parentTitle ? `「${form.parentTitle}」` : ""}：内部拆分协作，不关联对话、不向访客同步进度；联系方式已带入父单的，可改。父工单须等全部子工单已解决/已关闭后才能解决/关闭。
             </p>
+          )}
+          {!editing && (templatesQ.data?.items ?? []).some((x) => x.enabled) && (
+            <Field label="工单模板（选填，套用后标题/描述/优先级带入可改，默认负责人直接接单）">
+              <select aria-label="选择工单模板" className={inputCls}
+                value={formTemplateId ?? ""}
+                onChange={(e) => applyTemplateToForm(
+                  e.target.value ? Number(e.target.value) : null)}>
+                <option value="">不套用模板，手动填写</option>
+                {(templatesQ.data?.items ?? []).filter((x) => x.enabled)
+                  .map((tpl) => (
+                    <option key={tpl.id} value={tpl.id}>
+                      {tpl.name}（{tpl.priority}
+                      {tpl.defaultOwner ? ` · 负责人 ${tpl.defaultOwner}` : " · 未认领"}）
+                    </option>
+                  ))}
+              </select>
+            </Field>
           )}
           <Field label="标题"><input {...FIELDS.saveTicket.title} aria-label="工单标题" className={inputCls} value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} required /></Field>
           <Field label="描述"><textarea {...FIELDS.saveTicket.description} aria-label="工单描述" className={`${inputCls} resize-none`} rows={3} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} /></Field>
@@ -12653,6 +15592,37 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
               </select>
             </Field>
           </div>
+          {(fieldDefsQ.data?.items ?? []).some((d) => d.enabled
+            || (formFieldValues[d.id] ?? "") !== "") && (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              {(fieldDefsQ.data?.items ?? [])
+                .filter((d) => d.enabled
+                  || (formFieldValues[d.id] ?? "") !== "")
+                .map((d) => (
+                  <Field key={d.id}
+                    label={`${d.name}${d.required && d.enabled ? "（必填）" : ""}${d.enabled ? "" : "（已停用）"}`}>
+                    {d.type === "select" ? (
+                      <select aria-label={`工单字段 ${d.name}`} className={inputCls}
+                        value={formFieldValues[d.id] ?? ""}
+                        disabled={!d.enabled}
+                        onChange={(e) => setFormFieldValues({
+                          ...formFieldValues, [d.id]: e.target.value })}>
+                        <option value="">请选择</option>
+                        {d.options.map((o) => <option key={o} value={o}>{o}</option>)}
+                      </select>
+                    ) : (
+                      <input aria-label={`工单字段 ${d.name}`} className={inputCls}
+                        value={formFieldValues[d.id] ?? ""}
+                        disabled={!d.enabled}
+                        inputMode={d.type === "number" ? "decimal" : undefined}
+                        placeholder={d.type === "number" ? "填写数字" : `填写${d.name}`}
+                        onChange={(e) => setFormFieldValues({
+                          ...formFieldValues, [d.id]: e.target.value })} />
+                    )}
+                  </Field>
+                ))}
+            </div>
+          )}
           <div className="flex justify-end gap-2">
             <button type="button" className={ghostCls} onClick={() => setShowForm(false)}>取消</button>
             <button type="submit" className={btnCls} disabled={save.isPending}>保存工单</button>
@@ -12710,6 +15680,54 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
                 {t.timeLogTotalMinutes > 0 && (
                   <Pill tone="green">工时 {ticketTimeText(t.timeLogTotalMinutes)}</Pill>
                 )}
+                {t.watchers.length > 0 && (
+                  <Pill tone="violet">关注人 {t.watchers.length}{t.watchedByMe ? " · 我已关注" : ""}</Pill>
+                )}
+                {t.fieldValues.map((f) => (
+                  <Pill key={f.fieldId} tone="blue">{f.name}：{f.value}</Pill>
+                ))}
+                {t.urgeCount > 0 && (
+                  <Pill tone={t.urgeCount >= 3 ? "red" : "amber"}>
+                    客户已催 {t.urgeCount} 次{t.lastUrgeAt ? ` · 最近 ${new Date(t.lastUrgeAt).toLocaleString("zh-CN", { hour12: false })}` : ""}
+                  </Pill>
+                )}
+                {t.reopenCount > 0 && (
+                  <Pill tone={t.reopenCount >= 2 ? "red" : "amber"}>
+                    客户已重开 {t.reopenCount} 次{t.lastReopenAt ? ` · 最近 ${new Date(t.lastReopenAt).toLocaleString("zh-CN", { hour12: false })}` : ""}
+                  </Pill>
+                )}
+                {t.resolutionConfirmedAt && (
+                  <Pill tone="green">
+                    客户已确认解决 · {new Date(t.resolutionConfirmedAt).toLocaleString("zh-CN", { hour12: false })}
+                  </Pill>
+                )}
+                {t.pendingApproval && (
+                  <Pill tone="amber">
+                    待审批 {t.pendingApproval.type} · {t.pendingApproval.requesterName} 申请 · 审批人 {t.pendingApproval.approverName || "待管理员接批"}
+                  </Pill>
+                )}
+                {t.openDependencyCount > 0
+                  && (t.status === "待处理"
+                    || t.status === "处理中") && (
+                  <Pill tone="red">
+                    被阻塞 · {t.openDependencyCount} 张前置未完成
+                  </Pill>
+                )}
+                {t.dependentCount > 0 && (
+                  <Pill tone="violet">
+                    被 {t.dependentCount} 张工单依赖
+                  </Pill>
+                )}
+                {t.nextAppointment && (
+                  <Pill tone="blue">
+                    上门预约 {t.nextAppointment.serviceType} · {new Date(t.nextAppointment.startsAt).toLocaleString("zh-CN", { hour12: false })}{t.nextAppointment.assigneeName ? ` · ${t.nextAppointment.assigneeName}` : " · 待改派"}{t.appointmentCount > 1 ? ` · 共 ${t.appointmentCount} 条待上门` : ""}
+                  </Pill>
+                )}
+                {t.satisfaction != null && (
+                  <Pill tone={t.satisfaction <= 2 ? "red" : "green"}>
+                    满意度 {t.satisfaction}/5{t.satisfactionComment ? `「${t.satisfactionComment}」` : ""}
+                  </Pill>
+                )}
                 {t.childTotal > 0 && (
                   <Pill tone={t.childOpen > 0 ? "amber" : "green"}>
                     子工单 {t.childDone}/{t.childTotal} 已完成{t.childOpen > 0 ? ` · ${t.childOpen} 张未完成` : ""}
@@ -12733,7 +15751,7 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
                   {canHandleTicket(t) && !t.parentId && t.status !== "已关闭" && (
                     <button className={ghostCls} aria-label={`在工单 ${t.title} 下建子工单`}
                       title="把复杂售后拆成子工单给同事协作（如仓库确认/财务退款/开票），父单须等子工单全部完成才能解决/关闭"
-                      onClick={() => { setEditing(null); setForm({ title: "", description: "", contact: t.contact, priority: t.priority, status: "待处理", parentId: t.id, parentTitle: t.title }); setShowForm(true); }}>
+                      onClick={() => { setEditing(null); setFormTemplateId(null); setFormFieldValues({}); setForm({ title: "", description: "", contact: t.contact, priority: t.priority, status: "待处理", parentId: t.id, parentTitle: t.title }); setShowForm(true); }}>
                       建子工单
                     </button>
                   )}
@@ -12767,7 +15785,7 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
                       {t.waitingCustomerSince ? "恢复处理" : "等待客户"}
                     </button>
                   )}
-                  {canHandleTicket(t) && <button className={ghostCls} onClick={() => { setEditing(t); setForm({ title: t.title, description: t.description, contact: t.contact, priority: t.priority, status: t.status, parentId: t.parentId, parentTitle: t.parentTitle }); setShowForm(true); }}>编辑</button>}
+                  {canHandleTicket(t) && <button className={ghostCls} onClick={() => { setEditing(t); setFormTemplateId(null); setFormFieldValues(Object.fromEntries(t.fieldValues.map((f) => [f.fieldId, f.value]))); setForm({ title: t.title, description: t.description, contact: t.contact, priority: t.priority, status: t.status, parentId: t.parentId, parentTitle: t.parentTitle }); setShowForm(true); }}>编辑</button>}
                   {currentUser.role === "admin" && <ConfirmDelete onConfirm={() => del.mutate(t.id)} />}
                 </span>
               </div>
@@ -12823,6 +15841,53 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
                   </>
                 )}
               </div>
+              {!t.isDemo && !t.mergedIntoId && (
+                <div className="mt-2 flex flex-wrap items-center gap-2 text-sm">
+                  <span className="text-[var(--dim)]">关注人：{t.watchers.length ? t.watchers.join("、") : "暂无"}</span>
+                  {t.owner !== currentAgent && (
+                    <button className={ghostCls} disabled={setWatcher.isPending}
+                      aria-label={t.watchedByMe ? `取消关注工单 ${t.title}` : `关注工单 ${t.title}`}
+                      title={t.watchedByMe
+                        ? "取消关注后不再收这张工单的进展通知"
+                        : "关注后认领/转交/状态变更/处理记录/客户回信等进展会站内通知你"}
+                      onClick={() => setWatcher.mutate({ t, watching: !t.watchedByMe })}>
+                      {t.watchedByMe ? "取消关注" : "关注"}
+                    </button>
+                  )}
+                  {(currentUser.role === "admin" || t.owner === currentAgent)
+                    && settings.agents.some((a) => a.name !== t.owner
+                      && !t.watchers.includes(a.name)) && (
+                    <>
+                      <label className="sr-only" htmlFor={`ticket-watcher-${t.id}`}>抄送同事关注</label>
+                      <select id={`ticket-watcher-${t.id}`} aria-label={`抄送同事关注工单 ${t.title}`}
+                        className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm disabled:opacity-50"
+                        disabled={setWatcher.isPending} value=""
+                        title="抄送后对方收这张工单的进展站内通知，可在「我关注的」集中跟进"
+                        onChange={(e) => { if (e.target.value) setWatcher.mutate({ t, agentName: e.target.value, watching: true }); }}>
+                        <option value="">抄送关注给…</option>
+                        {settings.agents.filter((a) => a.name !== t.owner
+                          && !t.watchers.includes(a.name))
+                          .map((a) => <option key={a.name} value={a.name}>{a.name}{a.group ? `（${a.group}）` : ""}</option>)}
+                      </select>
+                    </>
+                  )}
+                  {(currentUser.role === "admin" || t.owner === currentAgent)
+                    && t.watchers.some((n) => n !== currentAgent) && (
+                    <>
+                      <label className="sr-only" htmlFor={`ticket-watcher-remove-${t.id}`}>移除关注人</label>
+                      <select id={`ticket-watcher-remove-${t.id}`} aria-label={`移除工单 ${t.title} 的关注人`}
+                        className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm disabled:opacity-50"
+                        disabled={setWatcher.isPending} value=""
+                        title="移除后对方不再收这张工单的进展通知"
+                        onChange={(e) => { if (e.target.value) setWatcher.mutate({ t, agentName: e.target.value, watching: false }); }}>
+                        <option value="">移除关注人…</option>
+                        {t.watchers.filter((n) => n !== currentAgent)
+                          .map((n) => <option key={n} value={n}>{n}</option>)}
+                      </select>
+                    </>
+                  )}
+                </div>
+              )}
               <p className="mt-2 flex flex-wrap items-center gap-2 text-xs text-[var(--dim)]">
                 <SlaPill ticket={t} />
                 {ticketSlaDue(t)
@@ -12880,6 +15945,23 @@ function Tickets({ settings, currentUser, toast, invalidate }: { settings: Setti
                       )}
                     </>
                   )}
+                  <TicketApprovals ticket={t}
+                    canHandle={canHandleTicket(t)}
+                    currentAgent={currentAgent}
+                    isAdmin={currentUser.role === "admin"}
+                    agentNames={settings.agents
+                      .filter((a) => a.enabled).map((a) => a.name)}
+                    toast={toast} invalidate={invalidate} />
+                  <TicketDependencies ticket={t}
+                    canHandle={canHandleTicket(t)}
+                    candidates={items}
+                    toast={toast} invalidate={invalidate} />
+                  <TicketAppointments ticket={t}
+                    canHandle={canHandleTicket(t)}
+                    currentAgent={currentAgent}
+                    agentNames={settings.agents
+                      .filter((a) => a.enabled).map((a) => a.name)}
+                    toast={toast} invalidate={invalidate} />
                   <TicketAttachments ticket={t}
                     canHandle={canHandleTicket(t)}
                     currentAgent={currentAgent}
@@ -13814,6 +16896,405 @@ function fmtDuration(seconds: number | null, t: ReturnType<typeof useLocale>["t"
   }
   return t.durHours(Math.round((seconds / 3600) * 10) / 10);
 }
+/* v4.7.2 每日运营简报订阅面板（统计页）：本人订阅
+   本人简报，管理员团队口径、普通客服本人待办口径；
+   到点站内通知生成，可先预览今日内容（零副作用）。 */
+/* v4.7.3 结单小结统计面板（统计页，与上方同范围/同
+   作用域）：咨询分类与处理结果分布、填写覆盖率与
+   解决率，未填数明示不静默。 */
+function WrapupStatsPanel({ currentUser, range }: {
+  currentUser: CurrentUser; range: StatsRange;
+}) {
+  const q = useQuery({
+    queryKey: ["wrapupStats", range],
+    queryFn: () => api.getWrapupStats({
+      range, timeZone: viewerTimeZone() }),
+    refetchInterval: 10000,
+    placeholderData: keepPreviousData,
+  });
+  const d = q.data;
+  const bar = (rows: { name: string; value: number }[],
+    total: number) => (
+    <ul className="space-y-1.5">
+      {rows.map((r) => (
+        <li key={r.name} className="flex items-center gap-2.5 text-sm">
+          <span className="w-28 shrink-0 truncate">{r.name}</span>
+          <span className="h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--surface-hover)]">
+            <span className="block h-full rounded-full bg-[var(--accent)]"
+              style={{ width: `${total ? Math.max(4, r.value / total * 100) : 0}%` }} />
+          </span>
+          <span className="num shrink-0 text-[var(--dim)]">
+            {r.value} 条{total ? ` · ${Math.round(r.value / total * 1000) / 10}%` : ""}
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+  return (
+    <section aria-label="结单小结统计" className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <h2 className="font-semibold">结单小结统计</h2>
+        {currentUser.role !== "admin" && <Pill tone="gray">仅你的数据</Pill>}
+        {d && d.unwrapped > 0 && (
+          <Pill tone="amber">{d.unwrapped} 条已结束未填小结</Pill>
+        )}
+      </div>
+      <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">
+        已结束会话在工作台资料区填咨询分类与处理结果后，这里按同范围汇总：
+        哪类咨询最多、解决率多少、还有多少没填。演示与已合并会话不计入，
+        分类清单由管理员在设置里维护，历史分类移出清单后仍按原值统计。
+      </p>
+      {q.isError ? (
+        <ErrorState text="结单小结统计加载失败，请检查网络后重试。"
+          onRetry={() => void q.refetch()} />
+      ) : !d ? (
+        <SkeletonRows rows={3} label="正在加载结单小结统计…" />
+      ) : d.closedTotal === 0 ? (
+        <p className="mt-3 text-sm text-[var(--dim)]">
+          本范围暂无已结束会话。会话结束并填写结单小结后，这里会出现分类与结果分布。
+        </p>
+      ) : (
+        <>
+          <div className="mt-3 flex flex-wrap gap-2 text-sm">
+            <Pill tone="gray">已结束 {d.closedTotal} 条</Pill>
+            <Pill tone="gray">已填小结 {d.wrapped} 条</Pill>
+            <Pill tone={d.coverageRate != null && d.coverageRate >= 80
+              ? "green" : "amber"}>
+              填写覆盖率 {d.coverageRate == null ? "—" : `${d.coverageRate}%`}
+            </Pill>
+            <Pill tone="gray">
+              解决率 {d.resolvedRate == null ? "暂无样本" : `${d.resolvedRate}%`}
+            </Pill>
+          </div>
+          {d.wrapped === 0 ? (
+            <p className="mt-3 text-sm text-[var(--dim)]">
+              本范围已结束会话都还没填结单小结。到工作台打开已结束会话，在资料区选咨询分类与处理结果保存即可。
+            </p>
+          ) : (
+            <div className="mt-4 grid gap-5 md:grid-cols-2">
+              <div>
+                <h3 className="mb-2 text-sm font-semibold">咨询分类分布</h3>
+                {bar(d.byCategory, d.wrapped)}
+              </div>
+              <div>
+                <h3 className="mb-2 text-sm font-semibold">处理结果分布</h3>
+                {bar(d.byOutcome, d.wrapped)}
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+function ReportDigestPanel({ currentUser }: { currentUser: CurrentUser }) {
+  const subQ = useQuery({
+    queryKey: ["reportDigestSubscription"],
+    queryFn: () => api.getReportDigestSubscription({}),
+  });
+  const [enabled, setEnabled] = useState(false);
+  const [sendTime, setSendTime] = useState("09:00");
+  const [preview, setPreview] = useState("");
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (subQ.data) {
+      setEnabled(subQ.data.enabled);
+      setSendTime(subQ.data.sendTime);
+    }
+  }, [subQ.data]);
+  const save = useMutation({
+    mutationFn: () => api.saveReportDigestSubscription({ enabled, sendTime }),
+    onSuccess: (r) => {
+      setError("");
+      setNotice(r.enabled
+        ? `已开启：每天 ${r.sendTime}（${r.timezone}）生成站内简报，今日时刻已过时下一次通知轮询补发当日一份。`
+        : "已关闭每日运营简报，不再生成。");
+      void subQ.refetch();
+    },
+    onError: (e) => {
+      setNotice("");
+      setError(e instanceof Error && e.message
+        ? e.message : "保存简报订阅失败，请重试");
+    },
+  });
+  const previewMut = useMutation({
+    mutationFn: () => api.previewReportDigest({}),
+    onSuccess: (r) => { setError(""); setPreview(r.body); },
+    onError: (e) => setError(e instanceof Error && e.message
+      ? e.message : "预览简报失败，请重试"),
+  });
+  return (
+    <section aria-label="每日运营简报" className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <h2 className="font-semibold">每日运营简报</h2>
+        <Pill tone={enabled ? "green" : "gray"}>
+          {enabled ? "已开启" : "未开启"}
+        </Pill>
+        {currentUser.role !== "admin" && <Pill tone="gray">仅你的待办</Pill>}
+      </div>
+      <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">
+        每天到设定时刻生成一条站内通知简报：
+        {currentUser.role === "admin"
+          ? "昨日团队会话/工单/满意度与低分、AI 未匹配待处理，加上当前待接入与逾期工单积压"
+          : "昨日你回复的会话与负责工单，加上当前待接入、你接待中与逾期工单、到期跟进提醒"}
+        ，不用每天翻统计页。简报只报聚合计数、不带访客信息，演示数据不计入；
+        是站内通知，不发邮件/短信。没人打开工作台时不生成，下次打开补发当日一份（不补历史多日）。
+        {subQ.data?.lastDigestDate
+          ? `上次生成：${subQ.data.lastDigestDate}。` : ""}
+      </p>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={enabled}
+            onChange={(e) => setEnabled(e.target.checked)} />
+          开启简报
+        </label>
+        <label className="flex items-center gap-2 text-sm">
+          发送时刻
+          <input type="time" aria-label="简报发送时刻" value={sendTime}
+            onChange={(e) => setSendTime(e.target.value)}
+            className="rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm text-[var(--text)]" />
+        </label>
+        <span className="text-xs text-[var(--dim)]">
+          时区 {subQ.data?.timezone ?? "Asia/Shanghai"}
+        </span>
+        <button className={ghostCls} disabled={save.isPending || subQ.isLoading}
+          onClick={() => save.mutate()}>
+          {save.isPending ? "保存中…" : "保存订阅"}
+        </button>
+        <button className={ghostCls} disabled={previewMut.isPending}
+          onClick={() => previewMut.mutate()}>
+          {previewMut.isPending ? "生成预览中…" : "预览今日简报"}
+        </button>
+      </div>
+      {notice && (
+        <p role="status" className="mt-2 rounded-lg bg-emerald-500/10 px-3 py-1.5 text-sm text-emerald-700 dark:text-emerald-300">{notice}</p>
+      )}
+      {error && (
+        <p role="alert" className="mt-2 rounded-lg bg-red-500/10 px-3 py-1.5 text-sm text-red-700 dark:text-red-300">{error}</p>
+      )}
+      {preview && (
+        <p className="mt-2 rounded-lg bg-[var(--surface-hover)] px-3 py-2 text-sm leading-relaxed">
+          {preview}
+        </p>
+      )}
+    </section>
+  );
+}
+/* v4.7.4 月度绩效目标：此前统计页绩效明细只有实际值，
+   管理员定月度考核靠表格外对照、客服不知道离目标差
+   多少。现按自然月逐人显示四项目标/实际/达成率，
+   管理员在面板内设定/修改/删除，普通客服只看自己
+   一行（服务端作用域，前端不另算口径）。 */
+function AgentGoalsPanel({ currentUser }: { currentUser: CurrentUser }) {
+  const isAdmin = currentUser.role === "admin";
+  const now = new Date();
+  const [month, setMonth] = useState(
+    `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`);
+  const q = useQuery({
+    queryKey: ["agentGoals", month],
+    queryFn: () => api.listAgentGoals({ month, timeZone: viewerTimeZone() }),
+    refetchInterval: 10000,
+    placeholderData: keepPreviousData,
+  });
+  const [agentName, setAgentName] = useState("");
+  const [tConv, setTConv] = useState("");
+  const [tSat, setTSat] = useState("");
+  const [tFr, setTFr] = useState("");
+  const [tSla, setTSla] = useState("");
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const numOrNull = (v: string) => v.trim() === "" ? null : Number(v);
+  const save = useMutation({
+    mutationFn: () => api.saveAgentGoal({
+      agentName, month, timeZone: viewerTimeZone(),
+      targetConversations: numOrNull(tConv),
+      targetSatisfaction: numOrNull(tSat),
+      targetFirstResponseSeconds: numOrNull(tFr),
+      targetSlaRate: numOrNull(tSla),
+    }),
+    onSuccess: (r) => {
+      setError("");
+      setNotice(`已保存 ${r.agentName} 的 ${r.month} 月度目标，对方会在站内通知里收到。`);
+      void q.refetch();
+    },
+    onError: (e) => {
+      setNotice("");
+      setError(e instanceof Error && e.message
+        ? e.message : "保存月度目标失败，请重试");
+    },
+  });
+  const del = useMutation({
+    mutationFn: (id: number) => api.deleteAgentGoal({ id }),
+    onSuccess: () => {
+      setError(""); setNotice("已删除该月度目标。"); void q.refetch();
+    },
+    onError: (e) => {
+      setNotice("");
+      setError(e instanceof Error && e.message
+        ? e.message : "删除月度目标失败，请重试");
+    },
+  });
+  const exportCsv = useMutation({
+    mutationFn: () => api.exportAgentGoalsCsv({
+      month, timeZone: viewerTimeZone() }),
+    onSuccess: (r) => { setError(""); downloadCsvFile(r.filename, r.csv); },
+    onError: (e) => setError(e instanceof Error && e.message
+      ? e.message : "导出月度目标失败，请重试"),
+  });
+  const rows = q.data?.rows ?? [];
+  const cell = (m: { target: number | null; actual: number | null;
+    attainment: number | null; met: boolean | null },
+    fmt: (v: number) => string) => (
+    <span className="inline-flex flex-wrap items-center gap-1.5">
+      <span>{m.actual == null ? "暂无样本" : fmt(m.actual)}
+        {m.target != null ? ` / 目标 ${fmt(m.target)}` : " / 未设目标"}</span>
+      {m.attainment != null && (
+        <Pill tone={m.met ? "green" : "amber"}>
+          {m.attainment}%{m.met ? " 已达标" : ""}
+        </Pill>
+      )}
+    </span>
+  );
+  const editRow = (r: (typeof rows)[number]) => {
+    setAgentName(r.name);
+    setTConv(r.conversations.target?.toString() ?? "");
+    setTSat(r.satisfaction.target?.toString() ?? "");
+    setTFr(r.firstResponse.target?.toString() ?? "");
+    setTSla(r.sla.target?.toString() ?? "");
+    setNotice(`正在编辑 ${r.name} 的 ${month} 目标，改好后点保存。`);
+    setError("");
+  };
+  return (
+    <section aria-label="月度绩效目标" className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <h2 className="font-semibold">月度绩效目标</h2>
+        {!isAdmin && <Pill tone="gray">仅你的目标</Pill>}
+        <label className="ml-auto flex items-center gap-2 text-sm">
+          月份
+          <input type="month" aria-label="绩效目标月份" value={month}
+            onChange={(e) => setMonth(e.target.value)}
+            className="rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm text-[var(--text)]" />
+        </label>
+        <button className={`${ghostCls} !px-2.5 !py-1.5 text-xs`}
+          disabled={exportCsv.isPending || !month}
+          onClick={() => exportCsv.mutate()}>
+          {exportCsv.isPending ? "导出中…" : "导出目标 CSV"}
+        </button>
+      </div>
+      <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">
+        {isAdmin
+          ? "为每位客服设定当月接待量、满意度、平均首响与工单 SLA 目标，实际值与上方绩效明细同口径按自然月计算；保存后对方收站内通知。"
+          : "这是管理员为你设定的当月目标与当前达成进度，实际值与上方绩效明细同口径按自然月计算。"}
+        演示数据不计入，无评价/首响/SLA 样本时显示暂无样本不写 0；平均首响越低越好。
+      </p>
+      {notice && (
+        <p role="status" className="mt-2 rounded-lg bg-emerald-500/10 px-3 py-1.5 text-sm text-emerald-700 dark:text-emerald-300">{notice}</p>
+      )}
+      {error && (
+        <p role="alert" className="mt-2 rounded-lg bg-red-500/10 px-3 py-1.5 text-sm text-red-700 dark:text-red-300">{error}</p>
+      )}
+      {q.isError ? (
+        <ErrorState text="月度绩效目标加载失败，请检查网络后重试。"
+          onRetry={() => void q.refetch()} />
+      ) : !q.data ? (
+        <SkeletonRows rows={3} label="正在加载月度绩效目标…" />
+      ) : rows.length === 0 ? (
+        <p className="mt-3 text-sm text-[var(--dim)]">
+          本月暂无客服名单。添加坐席后，这里可逐人设定月度目标。
+        </p>
+      ) : (
+        <div className="mt-3 overflow-x-auto">
+          <table className="w-full min-w-[760px] text-sm num">
+            <thead>
+              <tr className="border-b border-[var(--border)] text-left text-xs text-[var(--dim)]">
+                <th className="py-2 pr-3 font-medium">客服</th>
+                <th className="py-2 pr-3 font-medium">接待量（实际 / 目标）</th>
+                <th className="py-2 pr-3 font-medium">满意度</th>
+                <th className="py-2 pr-3 font-medium">平均首响</th>
+                <th className="py-2 pr-3 font-medium">工单 SLA 达成率</th>
+                {isAdmin && <th className="py-2 font-medium">操作</th>}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={r.name} className="border-b border-[var(--border)]/60 last:border-0">
+                  <td className="py-2 pr-3">
+                    <span className="flex items-center gap-2">
+                      <Avatar name={r.name} size={28} interactive={false} />
+                      <span className="font-medium">{r.name}</span>
+                      {r.goalId == null && <Pill tone="gray">未设目标</Pill>}
+                    </span>
+                  </td>
+                  <td className="py-2 pr-3">{cell(r.conversations, (v) => `${v} 条`)}</td>
+                  <td className="py-2 pr-3">{cell(r.satisfaction, (v) => `${v} 分`)}</td>
+                  <td className="py-2 pr-3">{cell(r.firstResponse, (v) => `${v} 秒`)}</td>
+                  <td className="py-2 pr-3">{cell(r.sla, (v) => `${v}%`)}</td>
+                  {isAdmin && (
+                    <td className="py-2">
+                      <span className="flex gap-1.5">
+                        <button className={`${ghostCls} !px-2 !py-1 text-xs`}
+                          onClick={() => editRow(r)}>设定/修改</button>
+                        {r.goalId != null && (
+                          <button className={`${ghostCls} !px-2 !py-1 text-xs`}
+                            disabled={del.isPending}
+                            onClick={() => {
+                              if (window.confirm(`删除 ${r.name} 的 ${month} 月度目标？`)) {
+                                del.mutate(r.goalId!);
+                              }
+                            }}>删除</button>
+                        )}
+                      </span>
+                    </td>
+                  )}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {isAdmin && rows.length > 0 && (
+        <div className="mt-3 flex flex-wrap items-end gap-2">
+          <label className="text-sm">
+            <span className="mb-1 block text-xs text-[var(--dim)]">客服</span>
+            <select aria-label="目标客服" value={agentName}
+              onChange={(e) => setAgentName(e.target.value)}
+              className="rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm text-[var(--text)]">
+              <option value="">请选择</option>
+              {rows.map((r) => (
+                <option key={r.name} value={r.name}>{r.name}</option>
+              ))}
+            </select>
+          </label>
+          {([
+            ["接待量目标（条）", tConv, setTConv, "如 200"],
+            ["满意度目标（1–5 分）", tSat, setTSat, "如 4.5"],
+            ["平均首响目标（秒）", tFr, setTFr, "如 60"],
+            ["工单 SLA 目标（%）", tSla, setTSla, "如 90"],
+          ] as const).map(([label, value, setter, ph]) => (
+            <label key={label} className="text-sm">
+              <span className="mb-1 block text-xs text-[var(--dim)]">{label}</span>
+              <input type="number" aria-label={label} value={value}
+                placeholder={ph} min={0}
+                onChange={(e) => setter(e.target.value)}
+                className="w-32 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-sm text-[var(--text)]" />
+            </label>
+          ))}
+          <button className={ghostCls}
+            disabled={save.isPending || !agentName || !month}
+            onClick={() => save.mutate()}>
+            {save.isPending ? "保存中…" : `保存 ${month} 目标`}
+          </button>
+          <span className="text-xs text-[var(--dim)]">
+            至少填一项，留空项不设目标；同人同月重复保存即修改。
+          </span>
+        </div>
+      )}
+    </section>
+  );
+}
+
 function Stats({ currentUser }: { currentUser: CurrentUser }) {
   const { t } = useLocale();
   const STATS_RANGES: { key: StatsRange; label: string }[] = [
@@ -14180,6 +17661,8 @@ function Stats({ currentUser }: { currentUser: CurrentUser }) {
           );
         })()}
       </section>
+      <WrapupStatsPanel currentUser={currentUser} range={range} />
+      <ReportDigestPanel currentUser={currentUser} />
       {/* v4.3.4 客服绩效明细：此前这里只有每位客服对话量排行，
           首响/满意度/工单 SLA 无从按人复盘、也不能导出。现同
           范围逐人明细表 + CSV 导出；管理员全员（含零接待现任
@@ -14219,7 +17702,8 @@ function Stats({ currentUser }: { currentUser: CurrentUser }) {
                   <th className="py-2 pr-3 font-medium">满意度</th>
                   <th className="py-2 pr-3 font-medium">工单（未结 / 已解决）</th>
                   <th className="py-2 pr-3 font-medium">工单 SLA 达成率</th>
-                  <th className="py-2 font-medium">工单工时</th>
+                  <th className="py-2 pr-3 font-medium">工单工时</th>
+                  <th className="py-2 font-medium">工单满意度</th>
                 </tr>
               </thead>
               <tbody>
@@ -14247,9 +17731,12 @@ function Stats({ currentUser }: { currentUser: CurrentUser }) {
                     <td className="py-2 pr-3">{r.slaResolveRate != null
                       ? `${r.slaResolveRate}%（样本 ${r.slaResolvedCount}）`
                       : t.noData}</td>
-                    <td className="py-2">{r.ticketTimeMinutes > 0
+                    <td className="py-2 pr-3">{r.ticketTimeMinutes > 0
                       ? `${ticketTimeText(r.ticketTimeMinutes)}（${r.ticketTimeLogCount} 条）`
                       : "未登记"}</td>
+                    <td className="py-2">{r.ticketSatisfactionAvg != null
+                      ? `${r.ticketSatisfactionAvg} / 5（${r.ticketSatisfactionCount} 条评价）`
+                      : t.noRating}</td>
                   </tr>
                 ))}
               </tbody>
@@ -14257,24 +17744,28 @@ function Stats({ currentUser }: { currentUser: CurrentUser }) {
           </div>
         )}
         <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
-          按对话与工单创建时间归入所选范围（工单工时按实际工作时刻归期），状态为当前状态；演示数据不计入，AI 接待与无人接待汇总为「AI/未分配」不算到个人头上，无首响/评价/SLA 样本时显示暂无数据不写 0。导出 CSV 与本表同口径并进操作审计。
+          按对话与工单创建时间归入所选范围（工单工时按实际工作时刻、工单满意度按评价时刻归期，归属认评价时负责人），状态为当前状态；演示数据不计入，AI 接待与无人接待汇总为「AI/未分配」不算到个人头上，无首响/评价/SLA 样本时显示暂无数据不写 0。导出 CSV 与本表同口径并进操作审计。
         </p>
       </section>
+      <AgentGoalsPanel currentUser={currentUser} />
     </div>
   );
 }
 
 /* ---------------- 质检中心（v1.7.0 Track 5） ----------------
-   质检队列（AI 打分待复核 + 抽检入队）/ 服务评分报表 / 敏感词库。
-   仅管理员可见（导航已按角色过滤）。AI 未评分时留空不编造；
-   复核分覆盖最终分，AI 原分保留；复核人/时间/评语留痕。 */
+   质检队列（AI 打分待复核 + 抽检入队）/ 服务评分报表 / 敏感词库
+   仅管理员；「我的质检」全员可见（v4.6.6 被评分客服看自己
+   的复核结论并在 7 天内申诉，管理员在队列裁定）。AI 未评分
+   时留空不编造；复核分覆盖最终分，AI 原分保留；复核人/
+   时间/评语与申诉/裁定全程留痕。 */
 type QaQueueItem = ApiResponse<typeof api, "listQaQueue">["items"][number];
 type QaRule = ApiResponse<typeof api, "listQaSampleRules">["rules"][number];
 function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
   currentUser: CurrentUser; toast: (t: string) => void; invalidate: () => void;
   openConversation: (id: number) => void;
 }) {
-  const [tab, setTab] = useState<"queue" | "report" | "words">("queue");
+  const [tab, setTab] = useState<"queue" | "report" | "words" | "mine">(
+    currentUser.role === "admin" ? "queue" : "mine");
   const isAdmin = currentUser.role === "admin";
 
   /* ---------- 质检队列 ---------- */
@@ -14284,26 +17775,27 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
   /* v3.0.8：质检队列关键词搜索传参服务端——此前只能按状态/
      客服/技能组筛，靠后待复核按访客/敏感词/会话号无从定位。 */
   const [qSearch, setQSearch] = useState("");
+  const [qAppealOnly, setQAppealOnly] = useState(false);
   const queueQ = useQuery({
-    queryKey: ["qaQueue", qStatus, qAgent, qGroup, qSearch.trim()],
-    queryFn: () => api.listQaQueue({ status: qStatus, agent: qAgent, group: qGroup, search: qSearch.trim() }),
-    refetchInterval: 10000,
+    queryKey: ["qaQueue", qStatus, qAgent, qGroup, qSearch.trim(), qAppealOnly],
+    queryFn: () => api.listQaQueue({ status: qStatus, appealOnly: qAppealOnly, agent: qAgent, group: qGroup, search: qSearch.trim() }),
+    refetchInterval: 10000, enabled: isAdmin,
   });
   const queue = queueQ.data?.items ?? [];
-  const counts = queueQ.data?.counts ?? { pending: 0, reviewed: 0, total: 0 };
+  const counts = queueQ.data?.counts ?? { pending: 0, reviewed: 0, total: 0, appealsPending: 0 };
   const groupsQ = useQuery({ queryKey: ["skillGroups"], queryFn: () => api.listSkillGroups({}) });
   const skillGroups = groupsQ.data?.items ?? [];
   // 客服下拉不过滤：取全量队列的接待人，避免筛选中途下拉收窄
   const agentsQ = useQuery({
     queryKey: ["qaQueue", "all", "", ""],
     queryFn: () => api.listQaQueue({ status: "all" }),
-    refetchInterval: 10000,
+    refetchInterval: 10000, enabled: isAdmin,
   });
   /* v2.9.7：客服下拉用服务端全量名单，不再只含最近 500 条窗口 */
   const agentNames = agentsQ.data?.agents?.length
     ? agentsQ.data.agents
     : [...new Set((agentsQ.data?.items ?? []).map((x) => x.assignee).filter(Boolean))].sort();
-  const rulesQ = useQuery({ queryKey: ["qaSampleRules"], queryFn: () => api.listQaSampleRules({}) });
+  const rulesQ = useQuery({ queryKey: ["qaSampleRules"], queryFn: () => api.listQaSampleRules({}), enabled: isAdmin });
   const rules = rulesQ.data?.rules ?? [];
   const [ruleSearch, setRuleSearch] = useState("");
   const visibleRules = rules.filter((r) => configSearchHit(ruleSearch,
@@ -14374,6 +17866,58 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "复核失败"),
   });
 
+  /* ---------- 质检申诉裁定（v4.6.6，管理员） ---------- */
+  const [adjudicatingId, setAdjudicatingId] = useState<number | null>(null);
+  const [adjDecision, setAdjDecision] = useState<"uphold" | "adjust">("uphold");
+  const [adjScore, setAdjScore] = useState(5);
+  const [adjResolved, setAdjResolved] = useState<"" | "yes" | "no">("");
+  const [adjComment, setAdjComment] = useState("");
+  const startAdjudicate = (item: QaQueueItem) => {
+    setAdjudicatingId(item.conversationId);
+    setAdjDecision("uphold");
+    setAdjScore(item.finalScore ?? 5);
+    setAdjResolved("");
+    setAdjComment("");
+  };
+  const submitAdjudicate = useMutation({
+    mutationFn: () => api.adjudicateQualityAppeal({
+      conversationId: adjudicatingId ?? 0,
+      decision: adjDecision,
+      ...(adjDecision === "adjust" ? { finalScore: adjScore } : {}),
+      ...(adjDecision === "adjust" && adjResolved
+        ? { finalResolved: adjResolved === "yes" } : {}),
+      comment: adjComment.trim(),
+    }),
+    onSuccess: (r) => {
+      toast(r.status === "adjusted"
+        ? `申诉已改判，最终评分 ${r.finalScore ?? "未评分"} 分`
+        : "申诉已裁定，维持原判");
+      setAdjudicatingId(null); setAdjComment("");
+      invalidate(); void queueQ.refetch(); void mineQ.refetch();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "裁定失败"),
+  });
+
+  /* ---------- 我的质检与申诉（v4.6.6，全员） ---------- */
+  const mineQ = useQuery({
+    queryKey: ["myQualityReviews"],
+    queryFn: () => api.listMyQualityReviews({}),
+    refetchInterval: 10000, enabled: tab === "mine",
+  });
+  const [appealingId, setAppealingId] = useState<number | null>(null);
+  const [appealReason, setAppealReason] = useState("");
+  const submitAppeal = useMutation({
+    mutationFn: () => api.appealQuality({
+      conversationId: appealingId ?? 0, reason: appealReason.trim(),
+    }),
+    onSuccess: () => {
+      toast("质检申诉已提交，等待管理员裁定");
+      setAppealingId(null); setAppealReason("");
+      invalidate(); void mineQ.refetch(); void queueQ.refetch();
+    },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "申诉失败"),
+  });
+
   /* ---------- 服务评分报表 ---------- */
   const [repAgent, setRepAgent] = useState("");
   const [repGroup, setRepGroup] = useState("");
@@ -14382,7 +17926,7 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
   const reportQ = useQuery({
     queryKey: ["qualityReport", repAgent, repGroup, repFrom, repTo],
     queryFn: () => api.getQualityReport({ agent: repAgent, group: repGroup, from: repFrom, to: repTo, timeZone: viewerTimeZone() }),
-    refetchInterval: 10000,
+    refetchInterval: 10000, enabled: isAdmin,
   });
   const rep = reportQ.data;
   const exportCsv = useMutation({
@@ -14412,6 +17956,7 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
   const wordsQ = useQuery({
     queryKey: ["sensitiveWords", debouncedWordSearch],
     queryFn: () => api.listSensitiveWords({ search: debouncedWordSearch, limit: 500 }),
+    enabled: isAdmin,
   });
   const words = wordsQ.data?.words ?? [];
   const [newWord, setNewWord] = useState("");
@@ -14437,34 +17982,27 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
   const logsQ = useQuery({
     queryKey: ["sensitiveLogs", logSearch.trim()],
     queryFn: () => api.listSensitiveLogs({ search: logSearch.trim() }),
-    enabled: tab === "words",
+    enabled: tab === "words" && isAdmin,
   });
   const sensitiveActionLabel: Record<string, string> = {
     flagged: "访客命中标红", warned: "客服发送前提醒",
     confirmed_send: "客服确认坚持发送", masked: "已打码发送",
   };
 
-  if (!isAdmin) {
-    return (
-      <div className="mx-auto max-w-5xl px-4 pb-10 pt-safe">
-        <p className="px-6 py-16 text-center text-sm text-[var(--dim)]">质检中心仅管理员可见。</p>
-      </div>
-    );
-  }
   const scoreText = (s: number | null) => s == null ? "未评分" : `${s} / 5`;
   return (
     <div className="mx-auto max-w-5xl px-4 pb-10 pt-safe">
       <div className="flex flex-wrap items-center gap-3 pt-5">
         <div>
           <h1 className="text-xl font-bold">质检中心</h1>
-          <p className="mt-1 text-sm text-[var(--dim)]">AI 全量打分打底，人工复核定稿；敏感词规则匹配，不依赖大模型。</p>
+          <p className="mt-1 text-sm text-[var(--dim)]">{isAdmin ? "AI 全量打分打底，人工复核定稿；被评分客服 7 天内可申诉，裁定留痕；敏感词规则匹配，不依赖大模型。" : "查看自己接待会话的质检复核结论；对最终分有异议可在复核后 7 天内申诉一次，管理员裁定后为最终结论。"}</p>
         </div>
       </div>
       <div className="mt-4 flex gap-2" role="tablist" aria-label="质检中心">
-        {(["queue", "report", "words"] as const).map((k) => (
+        {(isAdmin ? (["queue", "report", "words", "mine"] as const) : (["mine"] as const)).map((k) => (
           <button key={k} role="tab" aria-selected={tab === k} onClick={() => setTab(k)}
             className={`rounded-lg px-3 py-2 text-sm ${tab === k ? "bg-[var(--accent-bg)] font-semibold text-[var(--on-accent)]" : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"}`}>
-            {k === "queue" ? `质检队列（待复核 ${counts.pending}）` : k === "report" ? "服务评分报表" : "敏感词库"}
+            {k === "queue" ? `质检队列（待复核 ${counts.pending}${counts.appealsPending ? ` · 申诉待裁定 ${counts.appealsPending}` : ""}）` : k === "report" ? "服务评分报表" : k === "words" ? "敏感词库" : "我的质检"}
           </button>
         ))}
       </div>
@@ -14534,7 +18072,7 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
           <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="font-semibold">质检队列</h2>
-              <span className="text-sm text-[var(--dim)]">共 {counts.total} 条 · 待复核 {counts.pending} · 已复核 {counts.reviewed}</span>
+              <span className="text-sm text-[var(--dim)]">共 {counts.total} 条 · 待复核 {counts.pending} · 已复核 {counts.reviewed} · 申诉待裁定 {counts.appealsPending}</span>
               <span className="ml-auto flex flex-wrap gap-2">
                 <input type="search" maxLength={80} aria-label="搜索质检队列" className={inputCls}
                   placeholder="搜访客/敏感词/标签/会话号（服务端全量匹配）"
@@ -14553,6 +18091,10 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
                   <option value="">全部技能组</option>
                   {skillGroups.map((g) => <option key={g.id} value={g.name}>{g.name}</option>)}
                 </select>
+                <label className="flex items-center gap-1.5 text-sm text-[var(--dim)]">
+                  <input type="checkbox" checked={qAppealOnly} onChange={(e) => setQAppealOnly(e.target.checked)} />
+                  只看申诉
+                </label>
                 <button className={ghostCls} onClick={() => void queueQ.refetch()}>刷新</button>
               </span>
             </div>
@@ -14580,9 +18122,18 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
                       {item.source === "sampled" && item.sampleRule && <span className="text-xs text-[var(--dim)]">{item.sampleRule}{item.sampledBy ? ` · ${item.sampledBy}` : ""}</span>}
                       <span className="ml-auto flex items-center gap-2">
                         {item.reviewStatus === "reviewed" ? <Pill tone="green">已复核</Pill> : <Pill tone="amber">待复核</Pill>}
-                        <button className={ghostCls} onClick={() => startReview(item)}>
-                          {item.reviewStatus === "reviewed" ? "重新复核" : "复核"}
-                        </button>
+                        {item.appeal?.status === "pending" && <Pill tone="amber">申诉待裁定</Pill>}
+                        {item.appeal?.status === "adjusted" && <Pill tone="blue">申诉改判</Pill>}
+                        {item.appeal?.status === "upheld" && <Pill tone="gray">申诉维持</Pill>}
+                        {/* v4.6.6 有申诉不再给重新复核（服务端同样拒绝覆写） */}
+                        {!item.appeal && (
+                          <button className={ghostCls} onClick={() => startReview(item)}>
+                            {item.reviewStatus === "reviewed" ? "重新复核" : "复核"}
+                          </button>
+                        )}
+                        {item.appeal?.status === "pending" && (
+                          <button className={ghostCls} onClick={() => startAdjudicate(item)}>裁定申诉</button>
+                        )}
                       </span>
                     </div>
                     <dl className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-sm text-[var(--dim)]">
@@ -14595,6 +18146,62 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
                     </dl>
                     {item.reviewStatus === "reviewed" && (
                       <p className="mt-1.5 text-sm text-[var(--dim)]">复核：{item.reviewer}{item.reviewedAt ? ` · ${fmtTime(item.reviewedAt, "zh-CN")}` : ""}{item.reviewComment ? ` · 「${item.reviewComment}」` : ""}</p>
+                    )}
+                    {item.appeal && (
+                      <p className="mt-1.5 text-sm text-[var(--dim)]">
+                        申诉：{item.appeal.appellant} · {fmtTime(item.appeal.createdAt, "zh-CN")} · 原最终分 {item.appeal.originalScore} 分 · 「{item.appeal.reason}」
+                        {item.appeal.status !== "pending" && (
+                          <>；裁定：{item.appeal.adjudicator}
+                            {item.appeal.adjudicatedAt ? ` · ${fmtTime(item.appeal.adjudicatedAt, "zh-CN")}` : ""}
+                            {item.appeal.status === "adjusted" ? ` · 改判 ${item.appeal.adjudicatedScore} 分` : " · 维持原判"}
+                            {item.appeal.adjudicationComment ? ` · 「${item.appeal.adjudicationComment}」` : ""}</>
+                        )}
+                      </p>
+                    )}
+                    {adjudicatingId === item.conversationId && item.appeal?.status === "pending" && (
+                      <div className="mt-3 rounded-xl bg-[var(--surface2)] p-3">
+                        <p className="text-sm font-medium">裁定申诉 #{item.conversationId} {item.visitorName}（申诉人 {item.appeal.appellant}，原最终分 {item.appeal.originalScore} 分）</p>
+                        <div className="mt-2 flex flex-wrap gap-4 text-sm">
+                          <label className="flex items-center gap-2">
+                            <input type="radio" name={`adj-${item.conversationId}`} checked={adjDecision === "uphold"}
+                              onChange={() => setAdjDecision("uphold")} />
+                            维持原判
+                          </label>
+                          <label className="flex items-center gap-2">
+                            <input type="radio" name={`adj-${item.conversationId}`} checked={adjDecision === "adjust"}
+                              onChange={() => setAdjDecision("adjust")} />
+                            改判
+                          </label>
+                        </div>
+                        {adjDecision === "adjust" && (
+                          <div className="mt-2 flex flex-wrap gap-2">
+                            <Field label="改判最终分">
+                              <select className={inputCls} value={adjScore} onChange={(e) => setAdjScore(Number(e.target.value))}>
+                                {[1, 2, 3, 4, 5].map((s) => <option key={s} value={s}>{s} 分</option>)}
+                              </select>
+                            </Field>
+                            <Field label="是否解决">
+                              <select className={inputCls} value={adjResolved} onChange={(e) => setAdjResolved(e.target.value as typeof adjResolved)}>
+                                <option value="">保持复核判定</option>
+                                <option value="yes">已解决</option>
+                                <option value="no">未解决</option>
+                              </select>
+                            </Field>
+                          </div>
+                        )}
+                        <div className="mt-2">
+                          <Field label="裁定评语（必填）">
+                            <input className={`${inputCls} w-96 max-w-full`} value={adjComment} maxLength={500}
+                              onChange={(e) => setAdjComment(e.target.value)} placeholder="如：核对录音后客户问题确已解决，改判 4 分" />
+                          </Field>
+                        </div>
+                        <div className="mt-3 flex gap-2">
+                          <button className={btnCls} disabled={!adjComment.trim() || submitAdjudicate.isPending}
+                            onClick={() => submitAdjudicate.mutate()}>提交裁定</button>
+                          <button className={ghostCls} onClick={() => setAdjudicatingId(null)}>取消</button>
+                        </div>
+                        <p className="mt-2 text-xs text-[var(--dim)]">裁定为最终结论：裁定后不能再次申诉，也不能重新复核覆写；改判分同步进质检报表。</p>
+                      </div>
                     )}
                     {reviewingId === item.conversationId && reviewing && (
                       <div className="mt-3 rounded-xl bg-[var(--surface2)] p-3">
@@ -14634,6 +18241,89 @@ function QualityCenter({ currentUser, toast, invalidate, openConversation }: {
                             onClick={() => submitReview.mutate()}>提交复核</button>
                           <button className={ghostCls} onClick={() => setReviewingId(null)}>取消</button>
                         </div>
+                      </div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </div>
+      )}
+
+      {tab === "mine" && (
+        <div className="mt-4 space-y-4">
+          <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="font-semibold">我的质检</h2>
+              <span className="text-sm text-[var(--dim)]">
+                共 {mineQ.data?.counts.total ?? 0} 条 · 已复核 {mineQ.data?.counts.reviewed ?? 0}
+                {(mineQ.data?.counts.appealsPending ?? 0) > 0
+                  ? ` · 申诉待裁定 ${mineQ.data?.counts.appealsPending}` : ""}
+              </span>
+              <button className={`${ghostCls} ml-auto`} onClick={() => void mineQ.refetch()}>刷新</button>
+            </div>
+            <p className="mt-1 text-sm text-[var(--dim)]">只显示你接待会话的质检。对已复核最终分有异议，可在复核后 7 天内申诉一次并写明理由；管理员裁定（维持或改判）后为最终结论。</p>
+            {mineQ.isLoading ? (
+              <p className="py-8 text-center text-sm text-[var(--dim)]">正在加载我的质检…</p>
+            ) : mineQ.isError ? (
+              <p className="py-8 text-center text-sm text-[var(--dim)]">加载失败。<button className="font-medium text-[var(--accent)] underline" onClick={() => void mineQ.refetch()}>重试</button></p>
+            ) : (mineQ.data?.items.length ?? 0) === 0 ? (
+              <Empty text="暂无你的质检记录。会话关闭后自动生成质检，复核定稿后会出现在这里。" />
+            ) : (
+              <ul className="mt-3 space-y-2">
+                {(mineQ.data?.items ?? []).map((item) => (
+                  <li key={item.conversationId} className="rounded-xl border border-[var(--border)] px-3 py-3">
+                    <div className="flex flex-wrap items-center gap-2 text-sm">
+                      <button className="font-semibold text-[var(--accent)]" onClick={() => openConversation(item.conversationId)}>
+                        #{item.conversationId} {item.visitorName}
+                      </button>
+                      <span className="ml-auto flex items-center gap-2">
+                        {item.reviewStatus === "reviewed" ? <Pill tone="green">已复核</Pill> : <Pill tone="amber">待复核</Pill>}
+                        {item.appeal?.status === "pending" && <Pill tone="amber">申诉待裁定</Pill>}
+                        {item.appeal?.status === "adjusted" && <Pill tone="blue">申诉改判</Pill>}
+                        {item.appeal?.status === "upheld" && <Pill tone="gray">申诉维持</Pill>}
+                        {item.appealable && appealingId !== item.conversationId && (
+                          <button className={ghostCls} onClick={() => { setAppealingId(item.conversationId); setAppealReason(""); }}>申诉</button>
+                        )}
+                      </span>
+                    </div>
+                    <dl className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-sm text-[var(--dim)]">
+                      <span>AI 评分：<span className="font-medium text-[var(--text)] num">{scoreText(item.qualityScore)}</span></span>
+                      <span>最终评分：<span className="font-medium text-[var(--text)] num">{scoreText(item.finalScore)}</span></span>
+                      <span>是否解决：{(item.finalResolved ?? item.resolved) == null ? "未判定" : (item.finalResolved ?? item.resolved) ? "已解决" : "未解决"}</span>
+                      <span>{fmtTime(item.createdAt, "zh-CN")}</span>
+                    </dl>
+                    {item.reviewStatus === "reviewed" && (
+                      <p className="mt-1.5 text-sm text-[var(--dim)]">复核：{item.reviewer}{item.reviewedAt ? ` · ${fmtTime(item.reviewedAt, "zh-CN")}` : ""}{item.reviewComment ? ` · 「${item.reviewComment}」` : ""}</p>
+                    )}
+                    {item.appealable && item.appealDeadline && appealingId !== item.conversationId && (
+                      <p className="mt-1 text-xs text-[var(--dim)]">申诉截止 {fmtTime(item.appealDeadline, "zh-CN")}，每条质检只能申诉一次。</p>
+                    )}
+                    {item.appeal && (
+                      <p className="mt-1.5 text-sm text-[var(--dim)]">
+                        我的申诉：{fmtTime(item.appeal.createdAt, "zh-CN")} · 原最终分 {item.appeal.originalScore} 分 · 「{item.appeal.reason}」
+                        {item.appeal.status !== "pending" && (
+                          <>；裁定：{item.appeal.adjudicator}
+                            {item.appeal.adjudicatedAt ? ` · ${fmtTime(item.appeal.adjudicatedAt, "zh-CN")}` : ""}
+                            {item.appeal.status === "adjusted" ? ` · 改判 ${item.appeal.adjudicatedScore} 分` : " · 维持原判"}
+                            {item.appeal.adjudicationComment ? ` · 「${item.appeal.adjudicationComment}」` : ""}</>
+                        )}
+                      </p>
+                    )}
+                    {appealingId === item.conversationId && (
+                      <div className="mt-3 rounded-xl bg-[var(--surface2)] p-3">
+                        <Field label="申诉理由（必填）">
+                          <textarea className={`${inputCls} w-full`} rows={3} maxLength={500} value={appealReason}
+                            onChange={(e) => setAppealReason(e.target.value)}
+                            placeholder="如：客户问题已在电话中解决并确认满意，聊天记录未体现，请核对通话记录" />
+                        </Field>
+                        <div className="mt-3 flex gap-2">
+                          <button className={btnCls} disabled={!appealReason.trim() || submitAppeal.isPending}
+                            onClick={() => submitAppeal.mutate()}>提交申诉</button>
+                          <button className={ghostCls} onClick={() => setAppealingId(null)}>取消</button>
+                        </div>
+                        <p className="mt-2 text-xs text-[var(--dim)]">提交后通知复核人与管理员；裁定前最终分不变，裁定后为最终结论，不能再次申诉。</p>
                       </div>
                     )}
                   </li>
@@ -15023,6 +18713,7 @@ const AFTERSALE_STATUS_META: Record<AfterSale["status"], { label: string; tone: 
   processing: { label: "处理中", tone: "blue" },
   completed: { label: "已完成", tone: "green" },
   failed: { label: "失败", tone: "red" },
+  cancelled: { label: "已作废", tone: "gray" }, // v4.9.4 作废释放额度
 };
 const LEDGER_TYPE_LABEL: Record<LedgerItem["refType"], string> = {
   transfer: "转账", redpacket: "红包", refund: "退款", deduction: "扣款",
@@ -15175,6 +18866,16 @@ function Funds({ currentUser, toast, invalidate }: {
     }),
     onSuccess: () => { toast("已凭凭证确认完成"); invalidate(); },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "确认失败，请重试"),
+  });
+  /* v4.9.4 售后单作废：待处理单填错/客户撤回时作废释放
+     额度（管理员任意单、申请人本人单），原因必填留痕 */
+  const [cancelReasons, setCancelReasons] = useState<Record<number, string>>({});
+  const cancelAfter = useMutation({
+    mutationFn: (afterSaleId: number) => api.cancelAfterSale({
+      afterSaleId, reason: (cancelReasons[afterSaleId] ?? "").trim(),
+    }),
+    onSuccess: (r) => { toast(r.message); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message ? e.message : "作废失败，请重试"),
   });
 
   /* 账本筛选已下推服务端（见 ledgerQ），此处直接展示返回窗口 */
@@ -15448,6 +19149,7 @@ function Funds({ currentUser, toast, invalidate }: {
               <option value="processing">处理中</option>
               <option value="completed">已完成</option>
               <option value="failed">失败</option>
+              <option value="cancelled">已作废</option>
             </select>
             <input type="search" maxLength={80} aria-label="搜索售后单" className={`${inputCls} min-w-52 flex-1`}
               placeholder="搜索订单号 / 商品 / 买卖方 / 原因 / 凭证号 / 渠道交易号"
@@ -15526,7 +19228,9 @@ function Funds({ currentUser, toast, invalidate }: {
                     {afterSales.map((item, i) => {
                       const meta = AFTERSALE_STATUS_META[item.status];
                       const tx = txById.get(item.transactionId);
-                      const steps = ["待处理", "处理中", item.status === "failed" ? "失败" : "已完成"];
+                      const steps = ["待处理", "处理中",
+                        item.status === "failed" ? "失败"
+                        : item.status === "cancelled" ? "已作废" : "已完成"];
                       const stepIndex = item.status === "pending" ? 0 : item.status === "processing" ? 1 : 2;
                       return (
                         <li key={item.id} className={`px-4 py-3.5 ${i > 0 ? "border-t border-[var(--border)]" : ""}`}>
@@ -15551,10 +19255,18 @@ function Funds({ currentUser, toast, invalidate }: {
                             ))}
                             <span className="ml-1 text-[11px] text-[var(--dim)] num">更新 {fmtTime(item.updatedAt, locale)}</span>
                           </ol>
+                          {item.status === "cancelled" && (
+                            <p className="mt-1.5 text-xs text-[var(--dim)]">
+                              已作废{item.cancelledBy ? ` · 作废人 ${item.cancelledBy}` : ""}
+                              {item.cancelledAt ? ` · ${fmtTime(item.cancelledAt, locale)}` : ""}
+                              {item.cancelReason ? ` · 原因：${item.cancelReason}` : ""}
+                              {" "}· 额度已释放，如需继续处理请按正确金额重新建单
+                            </p>
+                          )}
                           {item.voucherNo && <p className="mt-1.5 text-xs text-[var(--dim)]">打款凭证号：{item.voucherNo}</p>}
                           {item.providerRef && <p className="mt-1.5 text-xs text-[var(--dim)]">渠道交易号：{item.providerRef}</p>}
                           {item.failureReason && <p className="mt-1.5 text-xs text-red-600" role="alert">{item.failureReason}</p>}
-                          {isAdmin && item.status !== "completed" && (
+                          {isAdmin && (item.status === "pending" || item.status === "failed") && (
                             <div className="mt-3 grid gap-2 sm:grid-cols-2">
                               <span className="flex gap-2">
                                 <input {...FIELDS.executeAfterSalePayout.payeeAccount} aria-label={`售后单 ${item.id} 收款账号`} className={inputCls}
@@ -15579,7 +19291,26 @@ function Funds({ currentUser, toast, invalidate }: {
                               </span>
                             </div>
                           )}
-                          {!isAdmin && item.status !== "completed" && (
+                          {item.status === "pending"
+                            && (isAdmin || item.operator === currentUser.agentName) && (
+                            <div className="mt-2 flex gap-2">
+                              <input {...FIELDS.cancelAfterSale.reason}
+                                aria-label={`售后单 ${item.id} 作废原因`} className={inputCls}
+                                placeholder="作废原因（必填，如金额填错、客户撤回申请）"
+                                value={cancelReasons[item.id] ?? ""}
+                                onChange={(e) => setCancelReasons({ ...cancelReasons, [item.id]: e.target.value })} />
+                              <button className={`${ghostCls} shrink-0`}
+                                disabled={cancelAfter.isPending || !(cancelReasons[item.id] ?? "").trim()}
+                                onClick={() => cancelAfter.mutate(item.id)}>
+                                作废此单
+                              </button>
+                            </div>
+                          )}
+                          {!isAdmin && item.status === "pending"
+                            && item.operator !== currentUser.agentName && (
+                            <p className="mt-2 text-xs text-[var(--dim)]">等待管理员执行打款或确认完成；填错的单可联系管理员作废释放额度。</p>
+                          )}
+                          {!isAdmin && (item.status === "processing" || item.status === "failed") && (
                             <p className="mt-2 text-xs text-[var(--dim)]">等待管理员执行打款或确认完成。</p>
                           )}
                         </li>
@@ -15604,6 +19335,7 @@ function Funds({ currentUser, toast, invalidate }: {
               <option value="processing">处理中</option>
               <option value="completed">已完成</option>
               <option value="failed">失败</option>
+              <option value="cancelled">已作废</option>
             </select>
             <select aria-label="账本类型筛选" className={`${inputCls} w-auto`} value={ledgerType}
               onChange={(e) => setLedgerType(e.target.value)}>
@@ -15856,6 +19588,94 @@ const API_KEY_SCOPE_LABELS: { scope: "tickets:read" | "conversations:read" | "st
   { scope: "conversations:read", label: "会话只读（/open-api/v1/conversations）" },
   { scope: "stats:read", label: "统计只读（/open-api/v1/stats）" },
 ];
+/* 开放 API 调用审计台账（v4.8.8，仅管理员）：外部
+   系统每次调用尝试一行，成功/被拒/未知密钥尝试都
+   可查，密钥泄露或吊销后仍被调用有账可查。台账保
+   留 180 天且上限 20000 条，界面明示窗口；不存密
+   钥明文与下发内容。 */
+function ApiKeyUsageLedger({ apiKeyId, keyName, toast }: {
+  apiKeyId?: number; keyName?: string;
+  toast: (t: string) => void;
+}) {
+  const [outcome, setOutcome] = useState<"all" | "denied" | "success">("all");
+  const [search, setSearch] = useState("");
+  const [applied, setApplied] = useState("");
+  const q = useQuery({
+    queryKey: ["apiKeyUsage", apiKeyId ?? 0, outcome, applied],
+    queryFn: () => api.listApiKeyUsage({
+      ...(apiKeyId ? { apiKeyId } : {}),
+      outcome, search: applied, limit: 50, offset: 0 }),
+  });
+  const items = q.data?.items ?? [];
+  const s = q.data?.summary;
+  return (
+    <div className="space-y-2 rounded-xl bg-[var(--surface2)] px-3.5 py-3">
+      <p className="text-sm font-medium">
+        调用审计台账{keyName ? ` · ${keyName}` : " · 全部密钥（含未知密钥尝试）"}
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        {([["all", "全部"], ["success", "成功下发"], ["denied", "被拒"]] as const)
+          .map(([v, label]) => (
+            <button key={v} type="button"
+              className={outcome === v ? btnCls : ghostCls}
+              aria-pressed={outcome === v}
+              onClick={() => setOutcome(v)}>{label}</button>
+          ))}
+        <input aria-label="搜索开放 API 调用台账"
+          className={`${inputCls} min-w-44 flex-1`} value={search}
+          placeholder="搜密钥名 / 前缀 / 接口 / 来源 IP / 客户端"
+          onChange={(e) => setSearch(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") setApplied(search.trim());
+          }} />
+        <button type="button" className={ghostCls}
+          onClick={() => setApplied(search.trim())}>搜索</button>
+        <button type="button" className={ghostCls}
+          onClick={() => void api.exportApiKeyUsageCsv({
+              ...(apiKeyId ? { apiKeyId } : {}),
+              outcome, search: applied })
+            .then((r) => {
+              downloadTextFile(r.filename, r.csv);
+              toast(`已导出调用台账 ${r.count} 条${r.truncated ? "（记录较多，本次只导出前 5000 条）" : ""}`);
+            })
+            .catch((e) => toast(e instanceof Error && e.message
+              ? e.message : "导出调用台账失败"))}>
+          导出台账 CSV
+        </button>
+      </div>
+      <p role="status" className="text-xs leading-relaxed text-[var(--dim)]">
+        {q.isLoading ? "正在加载调用台账…"
+          : q.isError ? "调用台账加载失败，请重试。"
+          : `保留窗口内共 ${s?.total ?? 0} 次调用尝试（成功 ${s?.success ?? 0}、被拒 ${s?.denied ?? 0}、近 24 小时 ${s?.last24h ?? 0}）${q.data?.truncated ? `，当前只显示最近 ${items.length} 条，可筛选搜索或导出 CSV` : ""}。台账保留 180 天且上限 20000 条，升级前调用无记录；只记接口/结果/下发条数/来源 IP，不存密钥明文与下发内容，落账失败不阻断外部同步。`}
+      </p>
+      {items.length > 0 && (
+        <ul className="max-h-64 space-y-1.5 overflow-y-auto">
+          {items.map((it) => (
+            <li key={it.id}
+              className="rounded-lg bg-[var(--surface)] px-3 py-2 text-xs leading-relaxed">
+              <span className={it.outcome === "success"
+                ? "font-medium text-emerald-700 dark:text-emerald-300"
+                : "font-medium text-red-600"}>
+                {it.outcomeLabel}
+              </span>
+              <span className="text-[var(--dim)]">
+                {" "}· {it.keyName || "未知密钥"}
+                {it.keyPrefix ? `（${it.keyPrefix}…）` : ""}
+                {" "}· {it.endpoint || "—"}
+                {it.scope ? ` · ${it.scope}` : ""}
+                {" "}· HTTP {it.statusCode}
+                {it.itemCount != null ? ` · 下发 ${it.itemCount} 条` : ""}
+                {it.ip ? ` · 来源 ${it.ip}` : ""}
+                {it.userAgent ? ` · ${it.userAgent}` : ""}
+                {" "}· {new Date(it.createdAt).toLocaleString("zh-CN", { hour12: false })}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
 function ApiKeysPanel({ currentUser, toast }: {
   currentUser: CurrentUser; toast: (t: string) => void;
 }) {
@@ -15866,6 +19686,9 @@ function ApiKeysPanel({ currentUser, toast }: {
   const [createdPlain, setCreatedPlain] = useState("");
   const [error, setError] = useState("");
   const [confirmRevoke, setConfirmRevoke] = useState<number | null>(null);
+  /* v4.8.8 调用台账展开：null=收起，0=全部密钥，
+     >0=单把密钥 */
+  const [usageKeyId, setUsageKeyId] = useState<number | null>(null);
   const keysQ = useQuery({
     queryKey: ["apiKeys"], enabled: isAdmin,
     queryFn: () => api.listApiKeys({}),
@@ -15902,7 +19725,7 @@ function ApiKeysPanel({ currentUser, toast }: {
       <p className="text-sm leading-relaxed text-[var(--dim)]">
         给你自己的 CRM / ERP / 报表系统一把只读密钥，定时同步工单、会话与统计，不用再人工导 CSV，也不要把客服账号密码交给外部系统。
         调用时在请求头带 <code className="num">x-api-key: 密钥</code>（或 Authorization: Bearer 密钥），支持 limit / offset 分页、status 筛选与 updatedSince 增量同步；
-        演示数据不下发，不含消息正文与内部备注，写操作一律不开放。密钥明文只在创建时显示一次，库里只存哈希，丢失只能吊销重建。
+        演示数据不下发，不含消息正文与内部备注，写操作一律不开放。密钥明文只在创建时显示一次，库里只存哈希，丢失只能吊销重建。每次调用尝试都记入调用审计台账（成功/被拒/未知密钥尝试，保留 180 天），发现异常来源立即吊销对应密钥。
       </p>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Field label="密钥名称（如：CRM 同步）">
@@ -15972,8 +19795,17 @@ function ApiKeysPanel({ currentUser, toast }: {
               <span className="text-xs text-[var(--dim)]">
                 {k.scopes.join("、")} · 创建人 {k.createdBy || "—"}
                 {k.expiresAt ? ` · 到期 ${fmtTime(k.expiresAt)}` : " · 长期有效"}
-                {k.lastUsedAt ? ` · 最近调用 ${fmtTime(k.lastUsedAt)}` : " · 从未调用"}
+                {k.lastUsedAt ? ` · 最近成功调用 ${fmtTime(k.lastUsedAt)}` : " · 从未成功调用"}
+                {` · 台账调用 ${k.usageTotal} 次`}
+                {k.usageDenied > 0 ? `（被拒 ${k.usageDenied} 次）` : ""}
+                {k.lastUsageAt ? ` · 最近尝试 ${fmtTime(k.lastUsageAt)}` : ""}
               </span>
+              <button className={ghostCls}
+                aria-expanded={usageKeyId === k.id}
+                onClick={() => setUsageKeyId(
+                  usageKeyId === k.id ? null : k.id)}>
+                {usageKeyId === k.id ? "收起调用记录" : "调用记录"}
+              </button>
               <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${k.status === "active" ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300" : "bg-red-500/12 text-red-600"}`}>
                 {k.status === "active" ? "有效" : k.status === "expired" ? "已过期" : "已吊销"}
               </span>
@@ -15995,6 +19827,25 @@ function ApiKeysPanel({ currentUser, toast }: {
             </div>
           ))}
         </div>
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        <button className={ghostCls} aria-expanded={usageKeyId === 0}
+          onClick={() => setUsageKeyId(usageKeyId === 0 ? null : 0)}>
+          {usageKeyId === 0
+            ? "收起全部调用记录"
+            : "查看全部调用记录（含未知密钥尝试）"}
+        </button>
+        <span className="text-xs text-[var(--dim)]">
+          每次调用尝试都落台账：成功下发、范围不足、已吊销/已过期仍被调用、未知密钥尝试均可查，密钥泄露能及时发现并吊销。
+        </span>
+      </div>
+      {usageKeyId !== null && (
+        <ApiKeyUsageLedger
+          apiKeyId={usageKeyId > 0 ? usageKeyId : undefined}
+          keyName={usageKeyId > 0
+            ? keysQ.data?.items.find((k) => k.id === usageKeyId)?.name
+            : undefined}
+          toast={toast} />
       )}
     </div>
   );
@@ -16799,6 +20650,22 @@ function AccountSecurity({ settings, currentUser, toast, invalidate }: {
     },
     onError: fail,
   });
+  /* v4.9.2 我的登录设备：本人会话清单/精准下线/下线
+     其他设备，陌生会话不必改密码全踢。 */
+  const sessionsQ = useQuery({
+    queryKey: ["my-sessions"],
+    queryFn: () => api.listMySessions({}),
+  });
+  const revokeSession = useMutation({
+    mutationFn: (sessionId: string) => api.revokeMySession({ sessionId }),
+    onSuccess: (r) => { toast(r.message); void sessionsQ.refetch(); },
+    onError: (e) => toast(e instanceof Error ? e.message : "下线失败，请重试"),
+  });
+  const revokeOthers = useMutation({
+    mutationFn: () => api.revokeOtherSessions({}),
+    onSuccess: (r) => { toast(r.message); void sessionsQ.refetch(); },
+    onError: (e) => toast(e instanceof Error ? e.message : "下线失败，请重试"),
+  });
   const submitEdit = () => {
     if (op === "twoFactorOff" || op === "twoFactorRegen") {
       if (!tfCode.trim()) { setError("请输入验证器 6 位码或恢复码"); return; }
@@ -16842,6 +20709,52 @@ function AccountSecurity({ settings, currentUser, toast, invalidate }: {
         "修改密码", () => openOp("password"))}
       {row("登录提醒",
         "已开启：账号从新网络地址（IP）登录成功时，你与管理员会收到站内通知（同一地址只提醒一次）；收到非本人登录提醒请立即改密码并开启双重认证。提醒是事后告知、不会拦截本次登录")}
+      <div className="rounded-xl bg-[var(--surface2)] px-3.5 py-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="w-24 shrink-0 text-sm font-medium">登录设备</span>
+          <span className="min-w-0 flex-1 text-sm text-[var(--dim)]">
+            {sessionsQ.isLoading ? "正在加载登录会话…"
+              : sessionsQ.isError ? "登录会话加载失败，请刷新重试"
+              : `共 ${sessionsQ.data?.total ?? 0} 个登录会话；不认识的设备可直接下线，不必改密码`}
+          </span>
+          {(sessionsQ.data?.total ?? 0) > 1 && (
+            <button className={ghostCls} disabled={revokeOthers.isPending}
+              onClick={() => {
+                if (window.confirm("下线其他全部登录会话？只保留当前设备，其他设备需重新登录。")) {
+                  revokeOthers.mutate();
+                }
+              }}>下线其他设备</button>
+          )}
+        </div>
+        {!!sessionsQ.data?.items.length && (
+          <ul aria-label="我的登录会话" className="mt-2.5 space-y-2">
+            {sessionsQ.data.items.map((it) => (
+              <li key={it.id}
+                className="flex flex-wrap items-center gap-2 rounded-lg bg-[var(--surface)] px-3 py-2.5">
+                <span className="min-w-0 flex-1 text-sm">
+                  <span className="font-medium">{it.deviceLabel}</span>
+                  {it.current && (
+                    <span className="ml-2 rounded-full bg-[var(--accent)] px-2 py-0.5 text-xs font-medium text-white">当前设备</span>
+                  )}
+                  <span className="mt-0.5 block truncate text-xs text-[var(--dim)]">
+                    {it.ip ? `IP ${it.ip} · ` : ""}登录 {fmtTime(it.createdAt)} · 最近活跃 {fmtTime(it.lastSeenAt)} · 到期 {fmtTime(it.expiresAt)}
+                  </span>
+                </span>
+                {!it.current && (
+                  <button className={ghostCls}
+                    disabled={revokeSession.isPending}
+                    aria-label={`下线 ${it.deviceLabel} 的登录会话`}
+                    onClick={() => {
+                      if (window.confirm(`下线 ${it.deviceLabel}${it.ip ? `（IP ${it.ip}）` : ""} 的登录会话？该设备需重新登录。`)) {
+                        revokeSession.mutate(it.id);
+                      }
+                    }}>下线</button>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
       <div className="flex flex-wrap items-center gap-2 rounded-xl bg-[var(--surface2)] px-3.5 py-3">
         <span className="w-24 shrink-0 text-sm font-medium">双重认证</span>
         <span className="min-w-0 flex-1 text-sm text-[var(--dim)]">
@@ -17103,8 +21016,17 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
     },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "导出审计日志失败，请重试"),
   });
+  /* v4.9.3 成员邀请链接：清单不下发令牌，刚生成的链接
+     只在本页内存里展示一次供复制转交，刷新即消失。 */
+  const invitesQ = useQuery({
+    queryKey: ["memberInvites"],
+    queryFn: () => api.listMemberInvites({}),
+  });
+  const [inviteDays, setInviteDays] = useState<1 | 3 | 7>(3);
+  const [inviteLink, setInviteLink] = useState("");
   const [modal, setModal] = useState<
-    | { kind: "add" } | { kind: "edit"; item: AccountItem }
+    | { kind: "add" } | { kind: "invite" }
+    | { kind: "edit"; item: AccountItem }
     | { kind: "reset"; item: AccountItem } | { kind: "remove"; item: AccountItem }
     | { kind: "resetTwoFactor"; item: AccountItem } | null
   >(null);
@@ -17117,6 +21039,10 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
   const openModal = (next: typeof modal) => {
     setModal(next); setModalError("");
     if (next?.kind === "add") setForm({ account: "", name: "", role: "agent", password: randomPassword(settings.passwordPolicy), phone: "", email: "" });
+    if (next?.kind === "invite") {
+      setForm({ account: "", name: "", role: "agent", password: "", phone: "", email: "" });
+      setInviteDays(3);
+    }
     if (next?.kind === "edit") setForm({
       account: next.item.username, name: next.item.name, role: next.item.role,
       password: "", phone: next.item.phone, email: next.item.email,
@@ -17132,6 +21058,28 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
     }),
     onSuccess: () => done(`成员 ${form.name.trim()} 已添加，首次登录需修改初始密码`),
     onError: failModal,
+  });
+  const createInvite = useMutation({
+    mutationFn: () => api.createMemberInvite({
+      account: form.account.trim(), name: form.name.trim(),
+      role: form.role, expiresInDays: inviteDays,
+    }),
+    onSuccess: (r) => {
+      setInviteLink(`${window.location.origin}${r.invitePath}`);
+      toast(r.message);
+      closeModal(); invalidate();
+      void invitesQ.refetch();
+    },
+    onError: failModal,
+  });
+  const revokeInvite = useMutation({
+    mutationFn: (id: number) => api.revokeMemberInvite({ id }),
+    onSuccess: (r) => {
+      toast(r.message); invalidate();
+      void invitesQ.refetch();
+    },
+    onError: (e) => toast(e instanceof Error && e.message
+      ? e.message : "撤销邀请失败，请重试"),
   });
   const update = useMutation({
     mutationFn: (item: AccountItem) => api.updateAccount({
@@ -17165,7 +21113,8 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
     onSuccess: (_r, item) => { toast(`已强制下线 ${item.name}，坐席已腾出`); invalidate(); },
     onError: (e) => toast(e instanceof Error && e.message ? e.message : "操作失败，请重试"),
   });
-  const busy = create.isPending || update.isPending || reset.isPending || remove.isPending
+  const busy = create.isPending || createInvite.isPending
+    || update.isPending || reset.isPending || remove.isPending
     || resetTwoFactor.isPending;
   const submitModal = () => {
     setModalError("");
@@ -17180,6 +21129,12 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
         return;
       }
       create.mutate();
+    } else if (modal.kind === "invite") {
+      if (!/^(?:\+86|0086|86)?1[3-9]\d{9}$/.test(foldFullWidth(form.account).replace(/[\s\-().]/g, "")) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(foldFullWidth(form.account).trim())) {
+        setModalError("登录账号请填手机号或邮箱"); return;
+      }
+      if (!form.name.trim()) { setModalError("请填写姓名"); return; }
+      createInvite.mutate();
     } else if (modal.kind === "edit") {
       if (!form.name.trim()) { setModalError("请填写姓名"); return; }
       update.mutate(modal.item);
@@ -17216,7 +21171,7 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-3">
         <p className="min-w-0 flex-1 text-sm leading-relaxed text-[var(--dim)]">
-          管理员可添加成员、切换角色、重置密码、停用或移除成员；普通客服只能接待对话、处理工单、看自己的数据。停用成员立即无法登录，其当前接待会话、待接手转接与未完工单自动释放回公共队列由其他客服接手（坐席/技能组等配置保留，重新启用可继续工作、已释放归属不自动恢复）；停用成员也不能再被指派新会话或工单。已停用的管理员可直接降为普通客服；唯一启用的管理员受保护，不能降级或停用。
+          管理员可添加成员、切换角色、重置密码、停用或移除成员；普通客服只能接待对话、处理工单、看自己的数据。新成员推荐用「邀请成员」生成一次性限时链接，受邀人凭链接自设密码开通，不必代设初始密码经聊天转交（系统不自动发邮件/短信，链接由你转交，勿转发他人）。停用成员立即无法登录，其当前接待会话、待接手转接与未完工单自动释放回公共队列由其他客服接手（坐席/技能组等配置保留，重新启用可继续工作、已释放归属不自动恢复）；停用成员也不能再被指派新会话或工单。已停用的管理员可直接降为普通客服；唯一启用的管理员受保护，不能降级或停用。
           {accountsQ.data && (
             <span className="mt-0.5 block">
               成员 {accountsQ.data.memberCount} 人{debouncedSearch ? `（搜索匹配 ${accountsQ.data.total} 人）` : ""} · 坐席已用 <span className="font-semibold text-[var(--text)] num">
@@ -17229,7 +21184,10 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
             </span>
           )}
         </p>
-        <button className={`${btnCls} shrink-0`} onClick={() => openModal({ kind: "add" })}>添加成员</button>
+        <span className="flex shrink-0 flex-wrap gap-2">
+          <button className={ghostCls} onClick={() => openModal({ kind: "invite" })}>邀请成员</button>
+          <button className={btnCls} onClick={() => openModal({ kind: "add" })}>添加成员</button>
+        </span>
       </div>
       {defaultAdminPending && (
         <p role="alert" className="rounded-xl bg-red-500/10 px-3.5 py-2.5 text-sm font-medium leading-relaxed text-red-700 dark:text-red-300">
@@ -17272,6 +21230,11 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
                         a.presence === "online" ? "bg-green-500/12 text-green-700 dark:text-green-300"
                           : a.presence === "busy" ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
                           : "bg-gray-500/12 text-gray-500")}
+                      {a.leave && badge(
+                        a.leave.status === "active"
+                          ? `请假中至 ${fmtTime(a.leave.endsAt)}${a.leave.delegateName ? ` · 代班 ${a.leave.delegateName}` : ""}`
+                          : `请假 ${fmtTime(a.leave.startsAt)} 起${a.leave.delegateName ? ` · 代班 ${a.leave.delegateName}` : ""}`,
+                        "bg-sky-500/12 text-sky-700 dark:text-sky-300")}
                       {!a.enabled && badge("已停用", "bg-red-500/12 text-red-600")}
                       {a.passwordExpired
                         ? badge("密码已过期未改", "bg-amber-500/15 text-amber-700 dark:text-amber-300")
@@ -17319,6 +21282,64 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
           })}
         </ul>
       )}
+
+      <div>
+        <h3 className="text-sm font-bold">
+          成员邀请链接
+          {invitesQ.data
+            ? `（待接受 ${invitesQ.data.pendingCount} 条）` : ""}
+        </h3>
+        <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+          邀请预设登录账号、姓名与角色，受邀人凭链接自设密码开通、按登录口径占席（满席明示、账号已开通可稍后用自设密码登录）；链接只能用一次、到期自动失效，同账号或同姓名重新邀请会作废旧链接。清单不保存链接明文，丢失请撤销后重新生成。
+        </p>
+        {inviteLink && (
+          <div className="mt-2 flex flex-wrap items-center gap-2 rounded-xl bg-emerald-500/10 px-3.5 py-2.5">
+            <span className="min-w-0 flex-1 break-all text-sm text-emerald-800 dark:text-emerald-200">
+              邀请链接（只显示这一次）：{inviteLink}
+            </span>
+            <button className={`${ghostCls} shrink-0`}
+              onClick={() => void copyText(inviteLink).then((ok) =>
+                toast(ok ? "邀请链接已复制" : "复制失败，请长按手动复制"))}>
+              复制链接
+            </button>
+            <button className={`${ghostCls} shrink-0`}
+              onClick={() => setInviteLink("")}>关闭</button>
+          </div>
+        )}
+        {invitesQ.isLoading ? (
+          <p className="mt-2 text-sm text-[var(--dim)]">正在加载邀请…</p>
+        ) : (invitesQ.data?.items.length ?? 0) === 0 ? (
+          <p className="mt-2 text-sm text-[var(--dim)]">暂无邀请，点「邀请成员」生成链接发给新同事自设密码开通。</p>
+        ) : (
+          <ul className="mt-2 divide-y divide-[var(--border)] rounded-2xl border border-[var(--border)]">
+            {(invitesQ.data?.items ?? []).map((inv) => (
+              <li key={inv.id} className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3.5 py-2.5 text-sm">
+                <span className="font-semibold">{inv.name}</span>
+                {badge(inv.role === "admin" ? "管理员" : "普通客服",
+                  "bg-[var(--surface2)] text-[var(--dim)]")}
+                {badge(inv.status === "pending" ? "待接受"
+                  : inv.status === "accepted" ? "已开通"
+                  : inv.status === "revoked" ? "已撤销" : "已过期",
+                  inv.status === "pending"
+                    ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                    : inv.status === "accepted"
+                      ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                      : "bg-gray-500/12 text-gray-500")}
+                <span className="min-w-0 flex-1 text-[var(--dim)]">
+                  {inv.account} · {inv.createdByName} 邀请 · 到期 {fmtTime(inv.expiresAt)}
+                </span>
+                {inv.status === "pending" && (
+                  <button className={`${ghostCls} shrink-0`}
+                    disabled={revokeInvite.isPending}
+                    onClick={() => revokeInvite.mutate(inv.id)}>
+                    撤销邀请
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
 
       <VerifyServiceConfig settings={settings} toast={toast} invalidate={invalidate} />
 
@@ -17408,11 +21429,12 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
       {modal && (
         <div ref={memberModalRef} tabIndex={-1} className="fixed inset-0 z-[85] flex items-end justify-center bg-black/40 p-4 sm:items-center"
           role="dialog" aria-modal="true"
-          aria-label={modal.kind === "add" ? "添加成员" : modal.kind === "edit" ? "编辑成员" : modal.kind === "reset" ? "重置密码" : modal.kind === "resetTwoFactor" ? "重置双重认证" : "移除成员"}>
+          aria-label={modal.kind === "add" ? "添加成员" : modal.kind === "invite" ? "邀请成员" : modal.kind === "edit" ? "编辑成员" : modal.kind === "reset" ? "重置密码" : modal.kind === "resetTwoFactor" ? "重置双重认证" : "移除成员"}>
           <div className="max-h-[92dvh] w-full max-w-md space-y-4 overflow-y-auto rounded-3xl bg-[var(--surface)] p-6 shadow-2xl">
             <div>
               <h2 className="text-lg font-bold">
                 {modal.kind === "add" ? "添加成员"
+                  : modal.kind === "invite" ? "邀请成员"
                   : modal.kind === "edit" ? `编辑成员 · ${modal.item.name}`
                   : modal.kind === "reset" ? `重置密码 · ${modal.item.name}`
                   : modal.kind === "resetTwoFactor" ? `重置双重认证 · ${modal.item.name}`
@@ -17420,6 +21442,7 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
               </h2>
               <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
                 {modal.kind === "add" && "填登录账号（手机号或邮箱）、姓名、角色和初始密码。成员首次登录会被要求修改初始密码。"}
+                {modal.kind === "invite" && "预设登录账号、姓名与角色生成一次性邀请链接，受邀人凭链接自设密码开通，你不必代设和转交初始密码。系统不自动发邮件/短信，生成后请复制链接转交受邀人。"}
                 {modal.kind === "edit" && "可改姓名、角色与绑定的手机号/邮箱。至少保留一个启用的管理员。"}
                 {modal.kind === "reset" && "重置后该成员会被踢下线，需用新密码重新登录，并会被要求再次修改密码。"}
                 {modal.kind === "resetTwoFactor" && "仅在该成员验证器与恢复码全丢时使用：清除其双重认证绑定与恢复码并踢下线，之后只凭密码即可登录，成员可在账号安全里重新绑定。请先确认是本人请求。"}
@@ -17444,6 +21467,33 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
                   </select>
                 </AuthField>
                 {passwordField(`初始密码（${passwordPolicyHint(settings.passwordPolicy)}）`)}
+              </>
+            )}
+            {modal.kind === "invite" && (
+              <>
+                <AuthField label="登录账号（手机号或邮箱）">
+                  <input {...FIELDS.createMemberInvite.account} aria-label="邀请登录账号" className={authInputCls} placeholder="手机号或邮箱"
+                    value={form.account} onChange={(e) => setForm({ ...form, account: e.target.value })} />
+                </AuthField>
+                <AuthField label="姓名">
+                  <input {...FIELDS.createMemberInvite.name} aria-label="邀请成员姓名" className={authInputCls} placeholder="接待时显示的姓名"
+                    value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+                </AuthField>
+                <AuthField label="角色">
+                  <select aria-label="邀请成员角色" className={authInputCls} value={form.role}
+                    onChange={(e) => setForm({ ...form, role: e.target.value as "admin" | "agent" })}>
+                    <option value="agent">普通客服（接待对话、处理工单、看自己的数据）</option>
+                    <option value="admin">管理员（账号、知识库、设置、数据、工单全管）</option>
+                  </select>
+                </AuthField>
+                <AuthField label="链接有效期">
+                  <select aria-label="邀请链接有效期" className={authInputCls} value={inviteDays}
+                    onChange={(e) => setInviteDays(Number(e.target.value) as 1 | 3 | 7)}>
+                    <option value={1}>1 天</option>
+                    <option value={3}>3 天</option>
+                    <option value={7}>7 天</option>
+                  </select>
+                </AuthField>
               </>
             )}
             {modal.kind === "edit" && (
@@ -17482,6 +21532,7 @@ function AccountManagement({ settings, currentUser, toast, invalidate }: {
                   : btnCls}>
                 {busy ? "处理中…"
                   : modal.kind === "add" ? "添加成员"
+                  : modal.kind === "invite" ? "生成邀请链接"
                   : modal.kind === "edit" ? "保存"
                   : modal.kind === "reset" ? "重置并踢下线"
                   : modal.kind === "resetTwoFactor" ? "确认重置双重认证"
@@ -18962,6 +23013,9 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
   /* v4.4.3 客服登录 IP 白名单文本（一行一条 IP/CIDR） */
   const [ipAllowlistText, setIpAllowlistText] = useState(
     (settings.staffIpAllowlist ?? []).join("\n"));
+  /* v4.7.3 结单小结分类文本（一行一个分类） */
+  const [wrapupText, setWrapupText] = useState(
+    (settings.wrapupCategories ?? []).join("\n"));
   /* v4.4.8 SLA 到期试算（按已保存口径，零副作用） */
   const [slaPreviewPriority, setSlaPreviewPriority] =
     useState<"低" | "普通" | "高" | "紧急">("普通");
@@ -18978,9 +23032,13 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
   quickTextRef.current = quickText;
   const ipAllowlistTextRef = useRef(ipAllowlistText);
   ipAllowlistTextRef.current = ipAllowlistText;
+  const wrapupTextRef = useRef(wrapupText);
+  wrapupTextRef.current = wrapupText;
   const parsedQuick = (text: string) => text.split(/[，,]/).map((s) => s.trim()).filter(Boolean).slice(0, 8);
   const parsedIpAllowlist = (text: string) =>
     text.split(/[\n，,;；]/).map((s) => s.trim()).filter(Boolean).slice(0, 50);
+  const parsedWrapup = (text: string) =>
+    text.split(/[\n，,;；]/).map((s) => s.trim()).filter(Boolean).slice(0, 20);
   // 分组字段快照（JSON 比较判脏）：工具凭据只看「是否填了新值」，hasAuth 不是用户可编辑项
   const groupSnapshot = (s: Settings, group: SettingsGroupKey, quick: string, isForm = false): string => {
     switch (group) {
@@ -18992,11 +23050,19 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         translationWebhookUrl: s.translationWebhookUrl,
         translationWebhookToken: isForm && s.translationWebhookToken ? "•" : "",
         intentAutoTag: s.intentAutoTag,
-        sensitiveMode: s.sensitiveMode,
+        sensitiveMode: s.sensitiveMode, piiMaskEnabled: s.piiMaskEnabled,
         conversationRetentionDays: s.conversationRetentionDays,
         attachmentRetentionDays: s.attachmentRetentionDays,
         idleAutoCloseMinutes: s.idleAutoCloseMinutes,
+        unansweredAlertMinutes: s.unansweredAlertMinutes,
         helpCenterEnabled: s.helpCenterEnabled,
+        privacyConsentEnabled: s.privacyConsentEnabled,
+        privacyConsentVersion: s.privacyConsentVersion,
+        privacyConsentText: s.privacyConsentText,
+        privacyConsentUrl: s.privacyConsentUrl,
+        wrapupCategories: isForm
+          ? parsedWrapup(wrapupTextRef.current)
+          : s.wrapupCategories,
         visitorAnnouncementText: s.visitorAnnouncementText,
         visitorAnnouncementStartsAt: s.visitorAnnouncementStartsAt,
         visitorAnnouncementEndsAt: s.visitorAnnouncementEndsAt,
@@ -19063,10 +23129,18 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         next.translationWebhookToken = "";
         next.aiMode = settings.aiMode; next.intentAutoTag = settings.intentAutoTag;
         next.sensitiveMode = settings.sensitiveMode;
+        next.piiMaskEnabled = settings.piiMaskEnabled;
         next.conversationRetentionDays = settings.conversationRetentionDays;
         next.attachmentRetentionDays = settings.attachmentRetentionDays;
         next.idleAutoCloseMinutes = settings.idleAutoCloseMinutes;
+        next.unansweredAlertMinutes = settings.unansweredAlertMinutes;
         next.helpCenterEnabled = settings.helpCenterEnabled;
+        next.privacyConsentEnabled = settings.privacyConsentEnabled;
+        next.privacyConsentVersion = settings.privacyConsentVersion;
+        next.privacyConsentText = settings.privacyConsentText;
+        next.privacyConsentUrl = settings.privacyConsentUrl;
+        next.wrapupCategories = settings.wrapupCategories;
+        setWrapupText((settings.wrapupCategories ?? []).join("\n"));
         next.visitorAnnouncementText = settings.visitorAnnouncementText;
         next.visitorAnnouncementStartsAt = settings.visitorAnnouncementStartsAt;
         next.visitorAnnouncementEndsAt = settings.visitorAnnouncementEndsAt;
@@ -19230,10 +23304,17 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         payload.translationWebhookToken = form.translationWebhookToken;
         payload.aiMode = form.aiMode; payload.intentAutoTag = form.intentAutoTag;
         payload.sensitiveMode = form.sensitiveMode;
+        payload.piiMaskEnabled = form.piiMaskEnabled;
         payload.conversationRetentionDays = form.conversationRetentionDays;
         payload.attachmentRetentionDays = form.attachmentRetentionDays;
         payload.idleAutoCloseMinutes = form.idleAutoCloseMinutes;
+        payload.unansweredAlertMinutes = form.unansweredAlertMinutes;
         payload.helpCenterEnabled = form.helpCenterEnabled;
+        payload.privacyConsentEnabled = form.privacyConsentEnabled;
+        payload.privacyConsentVersion = form.privacyConsentVersion;
+        payload.privacyConsentText = form.privacyConsentText;
+        payload.privacyConsentUrl = form.privacyConsentUrl;
+        payload.wrapupCategories = parsedWrapup(wrapupText);
         payload.visitorAnnouncementText = form.visitorAnnouncementText;
         payload.visitorAnnouncementStartsAt = form.visitorAnnouncementStartsAt;
         payload.visitorAnnouncementEndsAt = form.visitorAnnouncementEndsAt;
@@ -19352,12 +23433,26 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         || form.idleAutoCloseMinutes < 0 || form.idleAutoCloseMinutes > 10080) {
         toast("闲置自动结束需为 0–10080 的整数分钟（0=关闭）"); return;
       }
+      if (!Number.isInteger(form.unansweredAlertMinutes)
+        || form.unansweredAlertMinutes < 0 || form.unansweredAlertMinutes > 1440) {
+        toast("久未回复提醒需为 0–1440 的整数分钟（0=关闭）"); return;
+      }
       if (!/^#[0-9a-fA-F]{6}$/.test(form.widgetColor.trim())) {
         toast("窗口主题色不合法，请用取色器选择（如 #2563eb）"); return;
       }
       { const quick = parsedQuick(quickText);
         if (new Set(quick.map((q) => q.toLowerCase())).size !== quick.length) {
           toast("快捷按钮有重复，请删除重复项后再保存"); return;
+        } }
+      { const cats = parsedWrapup(wrapupText);
+        if (!cats.length) {
+          toast("结单小结分类至少保留一个（如「其他」），否则已结束会话无从填写小结"); return;
+        }
+        if (cats.some((c) => c.length > 20)) {
+          toast("结单小结分类每项最多 20 字，请缩短后再保存"); return;
+        }
+        if (new Set(cats.map((c) => c.toLowerCase())).size !== cats.length) {
+          toast("结单小结分类有重复，请删除重复项后再保存"); return;
         } }
       if (form.translationWebhookUrl.trim()
         && !form.translationWebhookUrl.trim().startsWith("https://")) {
@@ -19648,8 +23743,58 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         <label className="flex items-start gap-2 text-sm">
           <input type="checkbox" className="mt-0.5" checked={form.helpCenterEnabled} aria-label="访客自助问答"
             onChange={(e) => setForm({ ...form, helpCenterEnabled: e.target.checked })} />
-          <span>访客自助问答（帮助中心，默认关闭）：开启后访客窗头部出现「常见问题」，未登录访客可按分类/关键词搜索知识库自助看答案，没解决再进聊天，能分流简单问题。注意：开启即公开全部启用、未过期且可见范围为「公开」的知识条目问题与答案（停用/过期/演示条目不公开）；底价、审批门槛等内部口径请在知识库把条目设为「仅内部」，访客 AI 与自助问答都不会检索。</span>
+          <span>访客自助问答（帮助中心，默认关闭）：开启后访客窗头部出现「常见问题」，未登录访客可按分类/关键词搜索知识库自助看答案，没解决再进聊天，能分流简单问题。注意：开启即公开全部启用、未过期且可见范围为「公开」的知识条目问题与答案（停用/过期/演示条目不公开）；底价、审批门槛等内部口径请在知识库把条目设为「仅内部」，访客 AI 与自助问答都不会检索；分语言政策请给条目设适用语言，只答该语言访客、通用条目对全部访客可见。</span>
         </label>
+        <div className="space-y-2 rounded-xl bg-[var(--surface2)] px-3 py-2.5">
+          <label className="flex items-start gap-2 text-sm">
+            <input type="checkbox" className="mt-0.5" checked={form.privacyConsentEnabled}
+              aria-label="访客隐私同意"
+              onChange={(e) => setForm({ ...form, privacyConsentEnabled: e.target.checked })} />
+            <span>访客隐私同意（默认关闭）：开启后，访客建会话或接受主动邀请前须先看隐私说明并勾选同意当前版本，未同意不能咨询；同意的版本、说明快照与时刻落同意台账供举证。适合对个人信息告知留痕有要求的企业客户；开启前请按自家隐私政策填版本与说明，说明更新时同步改版本号，旧页面访客会被要求刷新看新版再同意。存量会话不回填同意，无记录即未留痕。</span>
+          </label>
+          <div className="flex flex-wrap gap-3">
+            <div className="w-48">
+              <Field label="隐私说明版本（开启必填）">
+                <input aria-label="隐私说明版本" className={inputCls} maxLength={40}
+                  value={form.privacyConsentVersion} placeholder="如 2026-12-22"
+                  onChange={(e) => setForm({ ...form, privacyConsentVersion: e.target.value })} />
+              </Field>
+            </div>
+            <div className="min-w-64 flex-1">
+              <Field label="隐私政策链接（https，选填）">
+                <input aria-label="隐私政策链接" className={inputCls}
+                  value={form.privacyConsentUrl} placeholder="https://example.com/privacy"
+                  onChange={(e) => setForm({ ...form, privacyConsentUrl: e.target.value })} />
+              </Field>
+            </div>
+          </div>
+          <Field label="隐私说明文本（最多 1000 字，与链接至少填一项）">
+            <textarea aria-label="隐私说明文本" className={`${inputCls} resize-none`} rows={3}
+              maxLength={1000} value={form.privacyConsentText}
+              placeholder="如：我们会收集您的称呼、联系方式与咨询内容，用于客服接待与售后处理；聊天记录保存在本系统服务器，您可要求导出或删除。"
+              onChange={(e) => setForm({ ...form, privacyConsentText: e.target.value })} />
+          </Field>
+          <p role="status" className="text-xs leading-relaxed text-[var(--dim)]">
+            {form.privacyConsentEnabled
+              ? `当前已开启（保存后生效）：访客须同意版本「${form.privacyConsentVersion.trim() || "未填"}」才能咨询，嵌入窗不再自动建会话、先出同意勾选。`
+              : "当前未开启：访客直接建会话，不出同意勾选、不落同意台账（已填版本/说明保留供下次开启）。"}
+          </p>
+          {currentUser.role === "admin" && (
+            <PrivacyConsentLedger toast={toast} />
+          )}
+        </div>
+        <div className="space-y-2 rounded-xl bg-[var(--surface2)] px-3 py-2.5">
+          <p className="text-sm font-medium">会话结单小结分类（已结束会话按咨询类型复盘）</p>
+          <Field label="咨询分类（一行一个，最多 20 个、每项最多 20 字）">
+            <textarea aria-label="结单小结分类" className={`${inputCls} resize-none`} rows={4}
+              value={wrapupText}
+              placeholder={"售前咨询\n订单物流\n退款售后\n其他"}
+              onChange={(e) => setWrapupText(e.target.value)} />
+          </Field>
+          <p className="text-xs leading-relaxed text-[var(--dim)]">
+            会话结束后，接待客服在工作台资料区选咨询分类与处理结果（已解决/部分解决/未解决转工单/客户无响应/无效咨询）保存小结，统计页出分类分布、填写覆盖率与解决率。按自家业务改分类即可；移出清单的分类不能再新选，已填的历史小结保留展示与统计。小结只供内部统计，访客看不到。
+          </p>
+        </div>
         <div className="space-y-2 rounded-xl bg-[var(--surface2)] px-3 py-2.5">
           <p className="text-sm font-medium">访客公告横幅（停业 / 维护 / 活动口径，定时上下线）</p>
           <Field label="公告文案（最多 200 字，清空即下线）">
@@ -19813,6 +23958,27 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
             <option value="mask">打码发送（命中词替换为 *** 后发送，不再弹确认，命中仍记日志）</option>
           </select>
         </Field>
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={form.piiMaskEnabled}
+            aria-label="敏感号码自动打码"
+            onChange={(e) => setForm({ ...form,
+              piiMaskEnabled: e.target.checked })} />
+          敏感号码自动打码（默认开启：访客/客服消息、工单与备注里的身份证号、银行卡号落库前打码只留前四后四，校验不过的订单号等长数字不误伤，手机号/邮箱不打码；知识库等配置文案不打码，对公账号照常展示。关闭后新文本原文落库）
+        </label>
+        <div>
+          <button type="button" className={ghostCls}
+            onClick={() => {
+              if (!window.confirm("将扫描历史消息、工单、备注等记录，把其中的身份证号/银行卡号明文打码。打码不可逆、原文不备份，确认执行吗？")) return;
+              void api.maskHistoricalPii({})
+                .then((r) => toast(`历史补打完成：扫描 ${r.scanned} 行，打码 ${r.maskedRows} 行（身份证号 ${r.idCards} 处、银行卡号 ${r.bankCards} 处）${r.truncated ? "，记录较多本轮未扫完，请再点一次继续" : ""}`))
+                .catch((e) => toast(e instanceof Error && e.message ? e.message : "历史补打失败"));
+            }}>
+            补打历史敏感号码
+          </button>
+          <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+            开关只管新文本；升级前已落库的明文点上方按钮一键补打（按已保存的开关，关闭时拒绝执行）。补打不可逆，只回计数不回号码原文。
+          </p>
+        </div>
         <div className="flex flex-wrap items-end gap-3">
           <div className="w-44">
             <Field label="对话保持期（天）">
@@ -19835,10 +24001,17 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
                 onChange={(e) => setForm({ ...form, idleAutoCloseMinutes: Math.max(0, Math.min(10080, Math.floor(Number(e.target.value) || 0))) })} />
             </Field>
           </div>
+          <div className="w-44">
+            <Field label="久未回复提醒（分钟）">
+              <input aria-label="久未回复提醒分钟数" type="number" min={0} max={1440} className={inputCls}
+                value={form.unansweredAlertMinutes}
+                onChange={(e) => setForm({ ...form, unansweredAlertMinutes: Math.max(0, Math.min(1440, Math.floor(Number(e.target.value) || 0))) })} />
+            </Field>
+          </div>
           <button type="button" className={ghostCls}
             onClick={() => {
               void api.cleanupExpiredData({})
-                .then((r) => toast(`清理完成：附件 ${r.attachmentsRemoved} 个、对话 ${r.conversationsRemoved} 条${r.conversationsSkipped ? `，含转账/通话跳过 ${r.conversationsSkipped} 条` : ""}`))
+                .then((r) => toast(`清理完成：附件 ${r.attachmentsRemoved} 个、对话 ${r.conversationsRemoved} 条${r.conversationsSkipped ? `，跳过 ${r.conversationsSkipped} 条（含转账/通话保账与数据保全）` : ""}${r.legalHoldSkipped ? `，其中数据保全锁定 ${r.legalHoldSkipped} 条未删` : ""}${r.attachmentsLegalHoldSkipped ? `，保全附件 ${r.attachmentsLegalHoldSkipped} 个未清理` : ""}`))
                 .catch((e) => toast(e instanceof Error && e.message ? e.message : "清理失败"));
             }}>
             立即按保留策略清理
@@ -19848,7 +24021,24 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
           0=永久保留（默认）。对话保持期只清理已结束且超期未更新的对话（含聊天转账或通话记录的跳过保账，关联工单保留）；
           附件保留期清理聊天图片与聊天文件（v4.1.8 文件消息同口径），消息留占位，头像与知识库图片不受影响。保存后每小时自动清理，也可点上方按钮立即执行（按已保存的设置）。
           闲置自动结束 0=关闭（默认）：填分钟数后，客服/AI 已回复且超过该时长无新消息的会话自动结束并释放接待容量（访客最后留言未回复、已暂停的会话不自动结束），访客再发消息可重新开启。
+          久未回复提醒 0=关闭（默认）：填分钟数后，等待中/接待中会话访客消息超过该时长无人回复，先站内提醒接待客服（等待中或接待人请假/停用时提醒代班人或管理员），达到 3 倍时长仍未回复再升级提醒管理员；同一轮待回复每阶段只提醒一次，只提醒不自动转接。提醒靠工作台通知/列表轮询生成，没人打开工作台时下次打开补发。
+          数据保全锁定（纠纷举证）：管理员在会话资料区锁定后，该会话不被保留清理/客户擦除/合并删除，消息不能撤回/编辑，关联工单不能删除，正常接待照常；下方台账可查全部保全记录。保全不替代商家自己的法务流程，既有备份不回写、随保留份数轮换过期。
         </p>
+        {currentUser.role === "admin" && (
+          <div className="space-y-2">
+            <p className="text-sm font-semibold">数据保全台账</p>
+            <LegalHoldLedger toast={toast} />
+          </div>
+        )}
+        {currentUser.role === "admin" && (
+          <div className="space-y-2">
+            <p className="text-sm font-semibold">个人数据副本导出台账</p>
+            <p className="text-xs leading-relaxed text-[var(--dim)]">
+              访客要求提供个人数据副本时，可在访客窗点「导出我的数据」自助导出结构化 JSON（本人资料、聊天消息、关联工单、评价、隐私同意记录与预约回访；内部备注、标签、AI 摘要与未送达消息不进副本，附件只记文件名）。每次导出落台账，管理员在此核对已履行；客服与管理员不能代访客导出，其他会话或渠道的数据请核对身份后另行提供。
+            </p>
+            <VisitorDataExportLedger toast={toast} />
+          </div>
+        )}
         <Field label="账号状态（工作台顶部状态条）">
           <select aria-label="账号状态" className={inputCls} value={form.accountStatus}
             onChange={(e) => setForm({ ...form, accountStatus: e.target.value as Settings["accountStatus"] })}>
@@ -20204,15 +24394,36 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
                   onChange={(e) => patch({ capacity: Math.max(1, Math.min(50, Number(e.target.value) || 1)) })} />
               </Field>
             </div>
+            {/* 接待语言（v4.8.2）：自动分配优先派给标注了访客
+                语言的客服；全不勾=未标注，默认只认简体中文 */}
+            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={`${a.name}接待语言`}>
+              <span className="text-xs text-[var(--dim)]">接待语言</span>
+              {AGENT_LANGUAGES.map((l) => {
+                const checked = (a.languages ?? []).includes(l.code);
+                return (
+                  <label key={l.code} className={`flex cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 text-xs ${checked ? "border-[var(--accent)] bg-[var(--accent)]/10 font-medium text-[var(--accent)]" : "border-[var(--border)] text-[var(--dim)]"}`}>
+                    <input type="checkbox" className="sr-only" checked={checked}
+                      aria-label={`${a.name}可接待${l.label}`}
+                      onChange={() => patch({ languages: checked
+                        ? (a.languages ?? []).filter((x) => x !== l.code)
+                        : [...(a.languages ?? []), l.code] })} />
+                    {l.label}
+                  </label>
+                );
+              })}
+              {(a.languages ?? []).length === 0 && (
+                <span className="text-xs text-[var(--dim)]">未标注（默认简体中文）</span>
+              )}
+            </div>
           </div>
           );
         })}
         <button className={ghostCls}
           onClick={() => setForm({ ...form, agents: [...form.agents, {
-            name: "新客服", group: "售前组", online: false, account: "", presence: "offline", enabled: true, capacity: 5,
+            name: "新客服", group: "售前组", online: false, account: "", presence: "offline", enabled: true, capacity: 5, languages: [],
           }] })}>新增坐席</button>
         <p className="text-xs leading-relaxed text-[var(--dim)]">
-          新增账号不受坐席数限制，新坐席默认离线不占坐席；上线时若坐席已满会明确提示。企业版不限坐席（在线人数不设上限，坐席名单最多 500 人），标准版/专业版按授权坐席数（含超席加购）计在线人数。自动分配与即时指派按在线状态、最近操作与当前接待量选人，离线、停用、接满或超过占用超时无操作的坐席不再被分配新对话（待接手转接仍可指定无操作客服，待其回来接手）。坐席改名保存时自动同步账号姓名与会话接待人、工单负责人、技能组成员、宏/触发器指派等全部归属（一次只改一位、不要同时增删其他坐席）；仍有账号或正在接待/负责工单的坐席不能直接移除，请到「成员管理」移除成员（自动清理归属），纯坐席先转交或处理完其归属再移除。
+          新增账号不受坐席数限制，新按登录口径占席（满席明示、账号已开通可稍后用自设密码登录）；上线时若坐席已满会明确提示。企业版不限坐席（在线人数不设上限，坐席名单最多 500 人），标准版/专业版按授权坐席数（含超席加购）计在线人数。自动分配先按技能组、再按访客语言优先派给标注了该语言的客服（未标注默认只认简体中文，无人标注该语言时照常按策略派单不卡队列），并按在线状态、最近操作与当前接待量选人，离线、停用、接满或超过占用超时无操作的坐席不再被分配新对话（待接手转接仍可指定无操作客服，待其回来接手；手动转接不按语言拦截，只在候选里明示标注）。坐席改名保存时自动同步账号姓名与会话接待人、工单负责人、技能组成员、宏/触发器指派等全部归属（一次只改一位、不要同时增删其他坐席）；仍有账号或正在接待/负责工单的坐席不能直接移除，请到「成员管理」移除成员（自动清理归属），纯坐席先转交或处理完其归属再移除。
         </p>
         <OccupancyOverview />
       </section>
