@@ -4020,6 +4020,173 @@ function AgentLeaveCard({ settings, currentUser, toast, invalidate }: {
   );
 }
 
+/* v4.9.7 同事私聊卡（「我的」页）：坐席间点对点
+   内部消息——私下交代不用再靠外部群聊，客户
+   信息不流出系统。只有参与双方可见，管理员也
+   不能偷看他人私聊；打开记录即标已读，敏感词
+   同客服消息口径提醒确认、敏感号码自动打码。 */
+function StaffChatCard({ toast, invalidate }: {
+  currentUser: CurrentUser;
+  toast: (t: string) => void; invalidate: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [peer, setPeer] = useState("");
+  const [draft, setDraft] = useState("");
+  const [hits, setHits] = useState<string[]>([]);
+  const threadsQ = useQuery({
+    queryKey: ["staffThreads"],
+    queryFn: () => api.listStaffThreads({}),
+    refetchInterval: 30000,
+  });
+  const peers = threadsQ.data?.peers ?? [];
+  const totalUnread = threadsQ.data?.totalUnread ?? 0;
+  const peerRow = peers.find((p) => p.name === peer);
+  const messagesQ = useQuery({
+    queryKey: ["staffMessages", peer],
+    queryFn: () => api.listStaffMessages({ peerName: peer }),
+    enabled: open && peer !== "",
+    refetchInterval: 10000,
+  });
+  const items = messagesQ.data?.items ?? [];
+  const send = useMutation({
+    mutationFn: (confirmSensitive: boolean) => api.sendStaffMessage({
+      recipientName: peer, body: draft.trim(), confirmSensitive }),
+    onSuccess: (r) => {
+      if (r.needConfirm) { setHits(r.hits); return; }
+      setHits([]); setDraft("");
+      void messagesQ.refetch(); void threadsQ.refetch();
+      invalidate();
+    },
+    onError: (e) => toast(e instanceof Error && e.message
+      ? e.message : "私聊发送失败，请重试"),
+  });
+  return (
+    <div className="mt-4 overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
+      <button onClick={() => setOpen(!open)} aria-expanded={open}
+        className="flex w-full items-center gap-3 px-4 py-3.5 text-left active:bg-[var(--surface2)]">
+        <span className="relative flex h-9 w-9 items-center justify-center rounded-[10px] bg-sky-500/10 text-sky-600">
+          <Icon name="chat" size={20} />
+          {totalUnread > 0 && (
+            <span aria-hidden className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-bold text-white">
+              {totalUnread}
+            </span>
+          )}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block text-[15px] font-medium">同事私聊</span>
+          <span className="block truncate text-xs text-[var(--dim)]">
+            {totalUnread > 0
+              ? `有 ${totalUnread} 条同事私聊未读`
+              : "与同事点对点私下交代，只有你们两人可见"}
+          </span>
+        </span>
+        <span className="text-[var(--dim)]"><Icon name="chevron" size={18} /></span>
+      </button>
+      {open && (
+        <section aria-label="同事私聊" className="border-t border-[var(--border)] px-4 py-3">
+          <p className="text-xs leading-relaxed text-[var(--dim)]">
+            「这个退款单你跟一下」「我去吃饭帮我看一会儿队列」直接在这里交代，
+            不用再靠外部群聊、客户信息不流出系统。私聊只有参与双方可见，
+            管理员也不能偷看；敏感号码自动打码，打开记录即标已读。
+          </p>
+          {threadsQ.isError ? (
+            <p role="alert" className="mt-2 rounded-lg bg-red-500/10 px-3 py-2 text-sm text-red-700 dark:text-red-300">
+              同事私聊加载失败
+              <button className="ml-2 font-semibold underline" onClick={() => void threadsQ.refetch()}>重试</button>
+            </p>
+          ) : peers.length === 0 ? (
+            <p className="mt-2 text-sm text-[var(--dim)]">
+              暂无其他同事，添加成员后即可在这里私聊交代。
+            </p>
+          ) : (
+            <div className="mt-2 flex flex-wrap gap-1.5" role="list" aria-label="同事名单">
+              {peers.map((p) => (
+                <button key={p.name} onClick={() => { setPeer(p.name); setHits([]); }}
+                  aria-pressed={peer === p.name}
+                  className={`relative rounded-full border px-3 py-1.5 text-sm ${peer === p.name
+                    ? "border-[var(--accent)] bg-[var(--accent)]/10 font-semibold"
+                    : "border-[var(--border)] active:bg-[var(--surface2)]"}`}>
+                  {p.name}
+                  {p.role === "admin" ? "（管理员）" : ""}
+                  {!p.exists ? "（已移除）" : !p.enabled ? "（已停用）" : ""}
+                  {p.unread > 0 && (
+                    <span aria-label={`${p.unread} 条未读`} className="ml-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-bold text-white">
+                      {p.unread}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+          {peer !== "" && (
+            <div className="mt-3">
+              {messagesQ.isError ? (
+                <p role="alert" className="rounded-lg bg-red-500/10 px-3 py-2 text-sm text-red-700 dark:text-red-300">
+                  私聊记录加载失败
+                  <button className="ml-2 font-semibold underline" onClick={() => void messagesQ.refetch()}>重试</button>
+                </p>
+              ) : items.length === 0 ? (
+                <p className="text-sm text-[var(--dim)]">
+                  与 {peer} 还没有私聊记录，在下方输入即可开始交代。
+                </p>
+              ) : (
+                <div className="max-h-80 space-y-2 overflow-y-auto pr-1" aria-label={`与 ${peer} 的私聊记录`}>
+                  {messagesQ.data?.truncated && (
+                    <p className="text-center text-xs text-[var(--dim)]">
+                      只显示最近 100 条（共 {messagesQ.data.total} 条）
+                    </p>
+                  )}
+                  {items.map((m) => (
+                    <div key={m.id} className={`flex ${m.mine ? "justify-end" : "justify-start"}`}>
+                      <div className={`max-w-[82%] rounded-2xl px-3 py-2 text-sm leading-relaxed ${m.mine
+                        ? "bg-[var(--accent)] text-white"
+                        : "bg-[var(--surface2)]"}`}>
+                        <p className="whitespace-pre-wrap break-words">{m.body}</p>
+                        <p className={`mt-0.5 text-[11px] ${m.mine ? "text-white/75" : "text-[var(--dim)]"}`}>
+                          {m.mine ? "我" : m.senderName} · {fmtTime(m.createdAt)}
+                          {m.mine ? (m.readAt ? " · 已读" : " · 未读") : ""}
+                        </p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {peerRow && (!peerRow.exists || !peerRow.enabled) ? (
+                <p className="mt-2 rounded-lg bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-200">
+                  {peer} {peerRow.exists ? "账号已停用" : "已移除"}，不能接收新私聊；以上历史记录保留供你查看。
+                </p>
+              ) : (
+                <div className="mt-2">
+                  {hits.length > 0 && (
+                    <p role="alert" className="mb-2 rounded-lg bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-200">
+                      命中敏感词「{hits.join("、")}」，未发送。改掉后重发，或确认坚持发送。
+                      <button className="ml-2 font-semibold underline"
+                        disabled={send.isPending}
+                        onClick={() => send.mutate(true)}>确认坚持发送</button>
+                    </p>
+                  )}
+                  <div className="flex items-end gap-2">
+                    <textarea aria-label={`给 ${peer} 发私聊`} rows={2} maxLength={2000}
+                      className={`${inputCls} flex-1 resize-none`}
+                      placeholder={`给 ${peer} 交代一句…（只有你们两人可见）`}
+                      value={draft}
+                      onChange={(e) => { setDraft(e.target.value); setHits([]); }} />
+                    <button disabled={!draft.trim() || send.isPending}
+                      onClick={() => send.mutate(false)}
+                      className="rounded-[var(--radius-sm)] bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-white disabled:opacity-40">
+                      发送私聊
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}
+
 /* v4.6.9 交接班记录卡（「我的」页）：下班前把未完
    事项写给下一班，接班人逐条确认已阅留回执、发布
    人看得到谁确认了；编辑标题/正文重置全部确认，
@@ -4300,6 +4467,7 @@ function Mine({ settings, currentUser, go, toast, invalidate, notifications, set
       <AccountStatusCard currentUser={currentUser} toast={toast} invalidate={invalidate} go={go} />
       <AgentLeaveCard settings={settings} currentUser={currentUser} toast={toast} invalidate={invalidate} />
       <ShiftHandoverCard currentUser={currentUser} toast={toast} invalidate={invalidate} />
+      <StaffChatCard currentUser={currentUser} toast={toast} invalidate={invalidate} />
       <div className="mt-4 overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
         <button onClick={() => setShowNotifications(!showNotifications)} aria-expanded={showNotifications}
           className="flex w-full items-center gap-3 px-4 py-3.5 text-left active:bg-[var(--surface2)]">
