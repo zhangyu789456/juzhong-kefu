@@ -6765,6 +6765,10 @@ async function scrubDeletedConversationRefs(
      不留指向不存在会话/消息的缓存。 */
   await db.delete(schema.messageTranslations)
     .where(inArray(schema.messageTranslations.conversationId, convIds));
+  /* v4.9.12：会话被删连带删流程运行审计行，
+     不留指向不存在会话的运行记录。 */
+  await db.delete(schema.aiFlowRuns)
+    .where(inArray(schema.aiFlowRuns.conversationId, convIds));
   /* v4.6.6：会话被删连带删质检申诉（申诉理由含内部
      人事说明，不留指向不存在会话的孤儿行）。 */
   await db.delete(schema.qaAppeals)
@@ -7702,6 +7706,47 @@ function flowReplyText(name: string, steps: AiFlowStep[]): string {
   const lines = steps.map((s, i) =>
     `${i + 1}. ${s.title}${s.title && s.body ? "：" : ""}${s.body}`);
   return `「${name}」可以按下面步骤操作：\n${lines.join("\n")}\n如果哪一步卡住了，告诉我卡在哪一步，或回复「转人工」找客服帮忙。`;
+}
+
+/* v4.9.12 流程步骤反馈识别：访客在流程进行中回复
+   「卡在第X步/第X步不会」记卡点，「第X步完成了/
+   下一步/继续」推进，「完成了/解决了」整流程完成。
+   只认明确说法，信号不足回 null 走正常 AI 接待，
+   不把普通咨询误判成流程反馈。 */
+type FlowFeedback =
+  | { kind: "stuck"; step: number }
+  | { kind: "advanceTo"; step: number }
+  | { kind: "advance" }
+  | { kind: "complete" };
+function flowStepFeedback(raw: string, totalSteps: number): FlowFeedback | null {
+  const text = foldFullWidth(raw).trim();
+  if (!text || text.length > 60) return null;
+  const stepMatch = text.match(/第\s*(\d{1,2})\s*步/);
+  const stepNo = stepMatch ? Number(stepMatch[1]) : 0;
+  const validStep = stepNo >= 1 && stepNo <= totalSteps;
+  if (validStep && /卡|不会|不行|没找到|找不到|失败|报错|错误|没反应|点不了/.test(text)) {
+    return { kind: "stuck", step: stepNo };
+  }
+  if (/卡住|卡在|不会操作|操作不了/.test(text) && !stepMatch) {
+    return { kind: "stuck", step: 0 };
+  }
+  if (validStep && /完成|好了|做完|弄完/.test(text)) {
+    return stepNo >= totalSteps
+      ? { kind: "complete" } : { kind: "advanceTo", step: stepNo + 1 };
+  }
+  if (/^(完成了|已完成|解决了|搞定了|弄好了|处理好了|好了谢谢|谢谢解决了)[。！!~\s]*$/.test(text)
+    || /全部完成|都完成了|已经解决/.test(text)) {
+    return { kind: "complete" };
+  }
+  if (/^(下一步|继续|好了|好的继续|完成这步|这步好了|done|next)[。！!~\s]*$/i.test(text)) {
+    return { kind: "advance" };
+  }
+  return null;
+}
+function flowStepText(name: string, steps: AiFlowStep[], step: number): string {
+  const s = steps[step - 1];
+  if (!s) return "";
+  return `「${name}」第 ${step}/${steps.length} 步：${s.title}${s.title && s.body ? "：" : ""}${s.body}`;
 }
 
 const STARTER_KB: [string, string, string][] = [
@@ -11299,6 +11344,13 @@ function assertCanAccept(s: Settings) {
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
 const CURRENT_VERSION_DATE = "2026-12-22";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "4.9.12", date: "2026-12-23",
+    notes: [
+      "AI 引导流程运行审计与效果统计（流程好不好用不再只看命中数：访客走完没有、卡在哪一步、转人工没有全部有账）：此前引导流程命中只在 hits 累计一个总数，访客按步骤走完、卡在某一步还是中途转人工全部无记录，管理员只能看命中数猜流程效果、不知道该改哪一步。现知识库「AI 引导流程」每条明示运行/完成/卡住/转人工数、完成率与最常卡步，并列最近 20 次运行记录（流程名、会话、触发词、当前步、状态、时刻），无运行记录完成率明示暂无样本不拿 0 冒充。唯一口径：运行落账只经访客发送写锁内流程命中/反馈/转人工三入口（迁移 0114_ai_flow_runs.sql，drizzle/ 与 migrations/ 双份，drizzle/0001–0114），统计只经 getAiFlowStats（仅管理员，登记 runner READ_ONLY）；命中存流程名与步骤快照，流程改名/改步骤/删除后历史仍可读，已删除流程运行只进总计与最近记录。访客在流程进行中回复「卡在第X步」记卡点并重发该步、「下一步/第X步完成了」推进到下步、「完成了/解决了」记完成、转人工/投诉记 transferred、新流程命中旧运行记 superseded；只认明确反馈说法，普通咨询不误判、照常走 AI 接待。完成率认访客明确反馈完成，没反馈不算完成；不存访客原文，会话删除连带删运行行，存量命中不回填。统计口径不新增预聚合，不改 test-v190 对照算法。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。回归 scripts/test-v4912-audit-sales-ui.mjs。管理端登录页未动（h-[330px]+max-w-[420px]）；微信/QQ 登录与在线支付未配置不变。",
+      "管理端登录页尺寸未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
   {
     version: "4.9.11", date: "2026-12-23",
     notes: [
@@ -17058,7 +17110,16 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
   let faqImageUrl = "";
   // AI 引导流程（v2.8.1）：触发关键词命中优先按编号步骤回复，
   // 不进知识库检索、不记未匹配；转人工/投诉/触发器已回复时不抢答
-  let flowHit: { id: number; name: string; steps: AiFlowStep[] } | null = null;
+  let flowHit: { id: number; name: string; steps: AiFlowStep[];
+    keyword: string } | null = null;
+  /* v4.9.12 流程运行审计：本会话进行中的流程运行
+     （started/progressing/stuck 最新一条），访客反馈
+     推进/卡住/完成时更新（stuckStep 保留历史卡点供分布统计）；转人工/新流程命中时结案。 */
+  const activeFlowRun = (await db.select().from(schema.aiFlowRuns)
+    .where(and(eq(schema.aiFlowRuns.conversationId, conv.id),
+      inArray(schema.aiFlowRuns.status,
+        ["started", "progressing", "stuck"])))
+    .orderBy(desc(schema.aiFlowRuns.id)).limit(1))[0] ?? null;
   /* v4.9.10 判定依据审计变量：各分支填充，出口
      统一 recordAiDecision 落账。 */
   let decisionSourceType: AiDecisionInput["sourceType"] = "none";
@@ -17076,10 +17137,59 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
     for (const f of flows) {
       const steps = parseFlowSteps(f.steps);
       if (!steps.length) continue;
-      if (parseFlowKeywords(f.triggerKeywords)
-        .some((k) => lowerBody.includes(foldFullWidth(k).toLowerCase()))) {
-        flowHit = { id: f.id, name: f.name, steps };
+      const matchedKw = parseFlowKeywords(f.triggerKeywords)
+        .find((k) => lowerBody.includes(foldFullWidth(k).toLowerCase()));
+      if (matchedKw) {
+        flowHit = { id: f.id, name: f.name, steps, keyword: matchedKw };
         break;
+      }
+    }
+  }
+  /* v4.9.12 步骤推进：无新流程命中且有进行中运行时，
+     明确反馈（卡在第X步/下一步/完成了）更新运行记录
+     并回当前步，不进知识库检索、不记未匹配；转人工/
+     投诉/触发器已回复时不抢答（转人工在出口结案）。 */
+  let flowProgressed = false;
+  if (!flowHit && activeFlowRun && !wantHuman && !isComplaint
+    && !triggerRun.didAutoReply && args.body.trim()) {
+    const runSteps = parseFlowSteps(activeFlowRun.stepsSnapshot);
+    const fb = runSteps.length
+      ? flowStepFeedback(args.body, runSteps.length) : null;
+    if (fb) {
+      flowProgressed = true;
+      sourceRef = `引导流程：${activeFlowRun.flowName}`;
+      decisionSourceType = "flow";
+      decisionConfidence = "strong";
+      const now = new Date();
+      if (fb.kind === "complete") {
+        reply = `太好了，「${activeFlowRun.flowName}」已全部完成。如果还有其他问题，随时告诉我。`;
+        await db.update(schema.aiFlowRuns).set({
+          status: "completed", currentStep: runSteps.length,
+          updatedAt: now })
+          .where(eq(schema.aiFlowRuns.id, activeFlowRun.id));
+      } else if (fb.kind === "stuck") {
+        const stuckAt = fb.step >= 1 ? fb.step : activeFlowRun.currentStep;
+        reply = `${flowStepText(activeFlowRun.flowName, runSteps, stuckAt)}\n这一步可以再试一次；还是不行的话回复「转人工」，客服会接着帮您。`;
+        await db.update(schema.aiFlowRuns).set({
+          status: "stuck", currentStep: stuckAt,
+          stuckStep: stuckAt, updatedAt: now })
+          .where(eq(schema.aiFlowRuns.id, activeFlowRun.id));
+      } else {
+        const next = fb.kind === "advanceTo"
+          ? fb.step : activeFlowRun.currentStep + 1;
+        if (next > runSteps.length) {
+          reply = `太好了，「${activeFlowRun.flowName}」已全部完成。如果还有其他问题，随时告诉我。`;
+          await db.update(schema.aiFlowRuns).set({
+            status: "completed", currentStep: runSteps.length,
+            updatedAt: now })
+            .where(eq(schema.aiFlowRuns.id, activeFlowRun.id));
+        } else {
+          reply = `${flowStepText(activeFlowRun.flowName, runSteps, next)}\n做完这步回复「下一步」，卡住了告诉我卡在第几步。`;
+          await db.update(schema.aiFlowRuns).set({
+            status: "progressing", currentStep: next,
+            updatedAt: now })
+            .where(eq(schema.aiFlowRuns.id, activeFlowRun.id));
+        }
       }
     }
   }
@@ -17091,6 +17201,26 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
     await db.update(schema.aiFlows)
       .set({ hits: sql`${schema.aiFlows.hits} + 1` })
       .where(eq(schema.aiFlows.id, flowHit.id));
+    /* v4.9.12 运行落账：旧进行中运行被新流程取代，
+       新运行存流程名/步骤快照/命中关键词。落账失败
+       不阻塞访客对话（同判定审计口径）。 */
+    try {
+      if (activeFlowRun) {
+        await db.update(schema.aiFlowRuns).set({
+          status: "superseded", updatedAt: new Date() })
+          .where(eq(schema.aiFlowRuns.id, activeFlowRun.id));
+      }
+      await db.insert(schema.aiFlowRuns).values({
+        flowId: flowHit.id, flowName: flowHit.name,
+        conversationId: conv.id, visitorMessageId: visitorMsgId,
+        matchedKeyword: flowHit.keyword.slice(0, 60),
+        stepsSnapshot: JSON.stringify(flowHit.steps),
+        totalSteps: flowHit.steps.length, currentStep: 1,
+        status: "started",
+      });
+    } catch { /* 运行落账失败不阻塞访客对话 */ }
+  } else if (flowProgressed) {
+    /* 步骤推进已在上方回复并更新运行记录，不进知识库 */
   } else if (kb.length === 0) {
     // 启用的知识库为空：不调用模型、也不调用 HTTP 工具凭空回答，
     // 不给出任何政策/价格/订单信息，固定回复并转人工（摘要由下方 transfer 分支落库）
@@ -17247,6 +17377,15 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
     await recordUnmatchedQuestion(ctx, conv.id, bodyText, unmatchedReason);
   }
   if (transfer) {
+    /* v4.9.12：进行中流程转人工结案，效果统计认
+       transferred，不与完成/卡住混计。 */
+    if (activeFlowRun && !flowHit) {
+      try {
+        await db.update(schema.aiFlowRuns).set({
+          status: "transferred", updatedAt: new Date() })
+          .where(eq(schema.aiFlowRuns.id, activeFlowRun.id));
+      } catch { /* 结案失败不阻塞转人工 */ }
+    }
     const handoff = await buildHandoff(ctx, conv.id, queryText, handoffReason, reply);
     // 触发器已自动回复时不再追加一条 AI 转接回复，避免访客收到两条回复
     if (!triggerRun.didAutoReply) {
@@ -42861,6 +43000,93 @@ export const Actions = {
       await db.delete(schema.aiFlows).where(eq(schema.aiFlows.id, args.id));
       ctx.invalidateQueries();
       return { ok: true };
+    },
+  }),
+
+  getAiFlowStats: defineAction({
+    description: "AI 引导流程效果统计（仅管理员）：每条流程运行数/完成数/卡住数/转人工数/完成率/最常卡步与最近运行记录；无运行记录完成率为空不拿 0 冒充，不含访客原文",
+    request: z.object({ sessionToken: sessionTokenField }),
+    response: z.object({
+      items: z.array(z.object({
+        flowId: z.number(), flowName: z.string(),
+        runs: z.number(), completed: z.number(),
+        stuck: z.number(), transferred: z.number(),
+        inProgress: z.number(),
+        completionRate: z.number().nullable(),
+        topStuckStep: z.number(), lastRunAt: z.string().nullable(),
+      })),
+      totals: z.object({
+        runs: z.number(), completed: z.number(),
+        stuck: z.number(), transferred: z.number(),
+        completionRate: z.number().nullable(),
+      }),
+      recentRuns: z.array(z.object({
+        id: z.number(), flowId: z.number(), flowName: z.string(),
+        conversationId: z.number(), matchedKeyword: z.string(),
+        totalSteps: z.number(), currentStep: z.number(),
+        stuckStep: z.number(),
+        status: z.enum(["started", "progressing", "stuck",
+          "completed", "transferred", "superseded"]),
+        createdAt: z.string(), updatedAt: z.string(),
+      })),
+      note: z.string(),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db<typeof schema>();
+      const runs = await db.select().from(schema.aiFlowRuns)
+        .orderBy(desc(schema.aiFlowRuns.id));
+      const flows = await db.select().from(schema.aiFlows)
+        .orderBy(asc(schema.aiFlows.sortOrder), asc(schema.aiFlows.id));
+      const byFlow = new Map<number, typeof runs>();
+      for (const r of runs) {
+        const list = byFlow.get(r.flowId) ?? [];
+        list.push(r); byFlow.set(r.flowId, list);
+      }
+      const summarize = (list: typeof runs) => {
+        const completed = list.filter((r) => r.status === "completed").length;
+        const stuckSteps = new Map<number, number>();
+        for (const r of list) {
+          if (r.stuckStep > 0) {
+            stuckSteps.set(r.stuckStep,
+              (stuckSteps.get(r.stuckStep) ?? 0) + 1);
+          }
+        }
+        const topStuckStep = [...stuckSteps.entries()]
+          .sort((x, y) => y[1] - x[1] || x[0] - y[0])[0]?.[0] ?? 0;
+        return {
+          runs: list.length, completed,
+          stuck: list.filter((r) => r.status === "stuck").length,
+          transferred: list.filter((r) => r.status === "transferred").length,
+          inProgress: list.filter((r) =>
+            ["started", "progressing"].includes(r.status)).length,
+          completionRate: list.length
+            ? Math.round(completed / list.length * 1000) / 10 : null,
+          topStuckStep,
+          lastRunAt: list[0]?.createdAt.toISOString() ?? null,
+        };
+      };
+      const items = flows.map((f) => ({
+        flowId: f.id, flowName: f.name,
+        ...summarize(byFlow.get(f.id) ?? []),
+      }));
+      const t = summarize(runs);
+      return {
+        items,
+        totals: { runs: t.runs, completed: t.completed,
+          stuck: t.stuck, transferred: t.transferred,
+          completionRate: t.completionRate },
+        recentRuns: runs.slice(0, 20).map((r) => ({
+          id: r.id, flowId: r.flowId, flowName: r.flowName,
+          conversationId: r.conversationId,
+          matchedKeyword: r.matchedKeyword,
+          totalSteps: r.totalSteps, currentStep: r.currentStep,
+          stuckStep: r.stuckStep, status: r.status,
+          createdAt: r.createdAt.toISOString(),
+          updatedAt: r.updatedAt.toISOString(),
+        })),
+        note: "完成率认访客明确反馈完成（回复完成了/走完最后一步），没反馈不算完成；卡住认访客反馈卡在第几步。存量命中（升级前）无运行记录不回填，已删除流程的运行只进总计与最近记录。",
+      };
     },
   }),
 
