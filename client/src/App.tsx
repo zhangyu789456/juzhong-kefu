@@ -12805,6 +12805,16 @@ function KnowledgeLoop({ kbItems, toast, invalidate }: {
    命中关键词时 AI 按编号步骤回复。步骤每行一步，「标题：说明」。 */
 function AiFlows({ toast, invalidate }: { toast: (t: string) => void; invalidate: () => void }) {
   const q = useQuery({ queryKey: ["ai-flows"], queryFn: () => api.listAiFlows({}) });
+  /* v4.9.12 流程效果统计：运行/完成/卡住/转人工/完成率，
+     无运行记录完成率为空不拿 0 冒充。 */
+  const statsQ = useQuery({ queryKey: ["ai-flow-stats"],
+    queryFn: () => api.getAiFlowStats({}) });
+  const flowStats = new Map((statsQ.data?.items ?? [])
+    .map((x) => [x.flowId, x]));
+  const runStatusLabel: Record<string, string> = {
+    started: "已开始", progressing: "推进中", stuck: "卡住",
+    completed: "已完成", transferred: "已转人工",
+    superseded: "已被新流程取代" };
   const [editingId, setEditingId] = useState<number | null>(null);
   const [showForm, setShowForm] = useState(false);
   const [form, setForm] = useState({ name: "", keywords: "", steps: "", enabled: true, sortOrder: 0 });
@@ -12892,7 +12902,7 @@ function AiFlows({ toast, invalidate }: { toast: (t: string) => void; invalidate
         ? <p className="text-sm text-[var(--dim)]">暂无引导流程。新增后，访客问到触发关键词时 AI 会按编号步骤回复。</p>
         : visibleFlows.length === 0
         ? <p className="text-sm text-[var(--dim)]">没有符合搜索的引导流程，换个关键词试试。</p>
-        : visibleFlows.map((f) => (
+        : <>{visibleFlows.map((f) => (
           <article key={f.id} className="rounded-xl border border-[var(--border)] p-3">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="font-medium">{f.name}</h3>
@@ -12900,6 +12910,16 @@ function AiFlows({ toast, invalidate }: { toast: (t: string) => void; invalidate
                 {f.enabled ? "已启用" : "已停用"}
               </span>
               <span className="text-xs text-[var(--dim)] num">命中 {f.hits} 次</span>
+              {(() => { const st = flowStats.get(f.id); return st ? (
+                <span className="text-xs text-[var(--dim)] num">
+                  运行 {st.runs} · 完成 {st.completed} · 卡住 {st.stuck}
+                  {" "}· 转人工 {st.transferred}
+                  {st.completionRate === null
+                    ? " · 完成率暂无样本"
+                    : ` · 完成率 ${st.completionRate}%`}
+                  {st.topStuckStep > 0
+                    ? ` · 最常卡第 ${st.topStuckStep} 步` : ""}
+                </span>) : null; })()}
               <span className="ml-auto flex gap-2">
                 <button className={ghostCls} onClick={() => {
                   setEditingId(f.id);
@@ -12917,6 +12937,23 @@ function AiFlows({ toast, invalidate }: { toast: (t: string) => void; invalidate
             </ol>
           </article>
         ))}
+      {statsQ.data && statsQ.data.totals.runs > 0 && (
+        <div className="rounded-xl border border-[var(--border)] p-3">
+          <h3 className="text-sm font-medium">流程运行记录（最近 {statsQ.data.recentRuns.length} 次）</h3>
+          <p className="mt-0.5 text-xs text-[var(--dim)]">{statsQ.data.note}</p>
+          <ul className="mt-2 space-y-1 text-sm text-[var(--dim)]">
+            {statsQ.data.recentRuns.map((r) => (
+              <li key={r.id} className="num">
+                「{r.flowName}」会话 #{r.conversationId} · 触发词「{r.matchedKeyword}」
+                {" "}· 第 {r.currentStep}/{r.totalSteps} 步
+                {r.status === "stuck" && r.stuckStep > 0 ? ` · 卡在第 ${r.stuckStep} 步` : ""}
+                {" "}· {runStatusLabel[r.status] ?? r.status}
+                {" "}· {new Date(r.updatedAt).toLocaleString()}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}</>}
     </section>
   );
 }
