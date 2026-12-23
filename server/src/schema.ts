@@ -365,6 +365,40 @@ export const aiLearningRuns = sqliteTable("ai_learning_runs", {
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 
+// AI 判定依据审计链（迁移 0112，v4.9.10）：每次
+// AI 接待判定落一行——结果（已答/转人工）、来源
+// （知识库/引导流程/无）、命中知识条目、置信强弱
+// （认检索重叠口径，不编造百分比）、匹配分/问题
+// 重叠/问题词数、工具名与成败、模型状态、转人工
+// 原因。不存访客原文与工具参数/结果，访客不可见；
+// 会话删除连带删行。
+export const aiDecisionLogs = sqliteTable("ai_decision_logs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  conversationId: integer("conversation_id").notNull(),
+  visitorMessageId: integer("visitor_message_id").notNull().default(0),
+  outcome: text("outcome", { enum: ["answered", "transferred"] })
+    .notNull().default("answered"),
+  sourceType: text("source_type",
+    { enum: ["knowledge", "flow", "none"] }).notNull().default("none"),
+  sourceRef: text("source_ref").notNull().default(""),
+  knowledgeId: integer("knowledge_id"),
+  confidence: text("confidence",
+    { enum: ["strong", "weak", "none", ""] }).notNull().default(""),
+  matchScore: integer("match_score").notNull().default(0),
+  questionOverlap: integer("question_overlap").notNull().default(0),
+  queryTokens: integer("query_tokens").notNull().default(0),
+  toolName: text("tool_name").notNull().default(""),
+  toolStatus: text("tool_status",
+    { enum: ["", "success", "failure", "not_used"] })
+    .notNull().default(""),
+  modelStatus: text("model_status",
+    { enum: ["", "model", "local_fallback", "not_called"] })
+    .notNull().default(""),
+  handoffReason: text("handoff_reason").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull().$defaultFn(() => new Date()),
+});
+
 // AI 引导流程（迁移 0033，v2.8.1）：管理员维护名称/触发关键词/编号
 // 步骤；访客消息命中任一关键词（子串、不分大小写）时 AI 按编号步骤
 // 回复并计 hits，优先于知识库检索。steps/trigger_keywords 为 JSON。
