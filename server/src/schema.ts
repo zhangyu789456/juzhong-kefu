@@ -376,10 +376,13 @@ export const aiDecisionLogs = sqliteTable("ai_decision_logs", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   conversationId: integer("conversation_id").notNull(),
   visitorMessageId: integer("visitor_message_id").notNull().default(0),
-  outcome: text("outcome", { enum: ["answered", "transferred"] })
+  outcome: text("outcome", { enum: ["answered", "transferred",
+    "action_pending", "action_confirmed", "action_rejected",
+    "action_executed", "action_failed", "action_readonly"] })
     .notNull().default("answered"),
   sourceType: text("source_type",
-    { enum: ["knowledge", "flow", "none"] }).notNull().default("none"),
+    { enum: ["knowledge", "flow", "none", "action_card"] })
+    .notNull().default("none"),
   sourceRef: text("source_ref").notNull().default(""),
   knowledgeId: integer("knowledge_id"),
   confidence: text("confidence",
@@ -451,6 +454,39 @@ export const aiFlowRuns = sqliteTable("ai_flow_runs", {
     .notNull().default("started"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// AI 办事动作卡（迁移 0115，v4.9.13）：访客办事
+// 意图（建工单/打标签）只生成待客服确认的动作
+// 卡，确认才执行、拒绝不执行，模型绝不自主写
+// 操作；查工单状态只读可直接执行。参数摘要脱
+// 敏，生成/确认/拒绝/执行成败落 ai_decision_logs
+// 审计链；会话删除连带删行，访客不可见。
+export const aiActionCards = sqliteTable("ai_action_cards", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  conversationId: integer("conversation_id").notNull(),
+  visitorMessageId: integer("visitor_message_id").notNull().default(0),
+  actionType: text("action_type",
+    { enum: ["create_ticket", "add_tags", "query_ticket_status"] })
+    .notNull().default("create_ticket"),
+  status: text("status",
+    { enum: ["pending", "executing", "executed", "rejected"] })
+    .notNull().default("pending"),
+  paramsJson: text("params_json").notNull().default("{}"),
+  paramSummary: text("param_summary").notNull().default(""),
+  basis: text("basis").notNull().default(""),
+  riskNote: text("risk_note").notNull().default(""),
+  sourceType: text("source_type", { enum: ["local_rule"] })
+    .notNull().default("local_rule"),
+  sourceLabel: text("source_label").notNull().default(""),
+  decidedBy: text("decided_by").notNull().default(""),
+  decidedAt: integer("decided_at", { mode: "timestamp_ms" }),
+  executedResult: text("executed_result").notNull().default(""),
+  failureReason: text("failure_reason").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull().$defaultFn(() => new Date()),
 });
 
 export const phrases = sqliteTable("phrases", {
