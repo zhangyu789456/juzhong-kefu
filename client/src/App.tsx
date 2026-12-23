@@ -4862,7 +4862,7 @@ function timeDividerLabel(iso: string, locale: Locale): string {
    头像只在换人时出现（访客/AI 用小聚主形象，客服用真实头像照片）；
    跨天或间隔 30 分钟以上插入居中时间分隔；系统消息居中灰色小字；
    图片消息圆角缩略图点开放大；转账/红包卡片按时间并入聊天流。 */
-type TranslateResult = { status: "disabled" | "not_configured" | "ok" | "failed"; translatedText: string; message: string };
+type TranslateResult = { status: "disabled" | "not_configured" | "ok" | "failed"; translatedText: string; message: string; sourceLocale?: string; cached?: boolean };
 function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective = "agent",
   visitorName = "", transfers = [], transferBusy = false, onClaimTransfer, onReturnTransfer,
   isAdmin = false, onConfirmCollection, onPayoutTransfer, demoMode = false,
@@ -4953,7 +4953,7 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
     try {
       const r = await onTranslate(m.id);
       if (r.status === "ok" && r.translatedText) {
-        setTranslations((prev) => ({ ...prev, [m.id]: r.translatedText }));
+        setTranslations((prev) => ({ ...prev, [m.id]: r.cached ? `${r.translatedText}（译文缓存）` : r.translatedText }));
       } else {
         toast?.(r.status === "disabled" ? translateLabels.disabledMsg
           : r.status === "not_configured" ? translateLabels.notConfiguredMsg
