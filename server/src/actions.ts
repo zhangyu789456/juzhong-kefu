@@ -3,7 +3,7 @@ import { lookup } from "node:dns/promises";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { updateContracts } from "./privileged";
 import * as schema from "./schema";
 import {
@@ -6390,7 +6390,8 @@ async function recordAiDecision(
    与档位（工单/标签全档位可用）。 */
 const ACTION_CARD_SOURCE_LABEL = "本地规则识别（非 AI 生成）";
 type ActionCardType = "create_ticket" | "add_tags"
-  | "query_ticket_status" | "record_customer_info";
+  | "query_ticket_status" | "record_customer_info"
+  | "query_order_logistics";
 type ActionIntent = {
   type: ActionCardType;
   params: Record<string, unknown>;
@@ -6798,6 +6799,7 @@ async function recordActionCardAudit(
   outcome: AiDecisionInput["outcome"],
   toolStatus: AiDecisionInput["toolStatus"],
   detail: string,
+  toolNameOverride = "",
 ): Promise<void> {
   await recordAiDecision(ctx, {
     conversationId: card.conversationId,
@@ -6808,7 +6810,8 @@ async function recordActionCardAudit(
       .slice(0, 300),
     knowledgeId: null, confidence: "", matchScore: 0,
     questionOverlap: 0, queryTokens: 0,
-    toolName: card.actionType, toolStatus,
+    toolName: maskSensitiveParams(toolNameOverride
+      || card.actionType).slice(0, 200), toolStatus,
     modelStatus: "not_called", handoffReason: "",
   });
 }
@@ -6862,12 +6865,425 @@ async function recoverStaleActionCards(
   } catch { /* 回收失败不阻塞清单/时间线读取，下次打开再扫 */ }
   return recovered;
 }
+/* v4.9.16 MCP/HTTP 查订单物流只读动作安全版：
+   访客查订单/物流意图由本地规则识别（来源明示
+   「本地规则识别（非 AI 生成）」，未配置大模型不
+   冒充 AI 生成，配置了也不让模型决定查询参数之
+   外的任何写操作，本动作只读）。只经已配置且启
+   用的只读工具查询：HTTP 工具仅 GET 方法、MCP
+   仅查询类工具（名称/说明含写动作的工具绝不调
+   用），复用现有 httpTools/mcpServers 配置与
+   executeHttpTool/mcpCallTool 调用链（含公网 https
+   与 SSRF 校验、超时与响应上限）。未配置/未启用/
+   无可用只读订单工具如实回 not_configured 提示访
+   客与客服，不编造订单/物流结果。订单号/运单号
+   原文只在服务端内存受控传给工具、查询后即弃：
+   卡片 params_json、param_summary、审计、日志与
+   接口下发只落脱敏值（前 2 位 + **** + 后 2 位），
+   secret_params_json 恒为 {} 不存原文。访客只能
+   查本会话里自己提供的单号（visitorSend 认本会话
+   visitorToken），清单/时间线客服登录可见，访客
+   与未登录拒绝；工具侧应再按系统客户变量校验订
+   单归属。同会话同单号 60 秒去重、1 分钟最多 3
+   次真实查询尝试限流；工具超时/失败如实降级回
+   系统消息，不阻塞对话。成败/未配置/缺参/限流/
+   去重全部落 ai_decision_logs 审计链
+   （outcome=action_readonly，toolName 认实际工具）
+   并进判定时间线。 */
+type OrderQueryKind = "order" | "logistics" | "order_logistics";
+type OrderQueryStatus = "success" | "failure" | "not_configured"
+  | "missing_param" | "rate_limited" | "duplicate";
+type OrderLogisticsIntent = {
+  queryKind: OrderQueryKind;
+  orderNo: string; trackingNo: string;
+  maskedOrderNo: string; maskedTrackingNo: string;
+  paramSummary: string; basis: string; riskNote: string;
+};
+function maskOrderValue(raw: string): string {
+  const v = raw.trim();
+  if (!v) return "";
+  if (v.length <= 6) return `${v.slice(0, 1)}***${v.slice(-1)}`;
+  return `${v.slice(0, 2)}****${v.slice(-2)}`;
+}
+function detectOrderLogisticsIntent(
+  body: string, contextText = "",
+): OrderLogisticsIntent | null {
+  const text = foldFullWidth(body).trim();
+  if (!text) return null;
+  const hit = /(查|查询|查看|看看|看一下|帮我查|麻烦查).{0,10}(订单|物流|快递|包裹|运单)/
+    .test(text)
+    || /(订单|物流|快递|包裹|运单).{0,10}(状态|进度|到哪|怎么样|发货了吗|发了吗|签收|信息|详情|哪了)/
+    .test(text)
+    || /我的(订单|快递|包裹|物流)/.test(text)
+    || /(包裹|快递)到哪(了|里)?/.test(text)
+    || /发货了吗|什么时候发货|何时发货/.test(text);
+  if (!hit) return null;
+  const all = `${text}\n${foldFullWidth(contextText)}`;
+  const tracking = all.match(
+    /(?:快递单号|运单号|物流单号|tracking\s*(?:no\.?|number|id)?)\s*[:：#]?\s*([A-Za-z0-9][A-Za-z0-9-]{5,63})/i);
+  let trackingNo = tracking?.[1] ?? "";
+  const detected = detectCustomerFields(all);
+  let orderNo = detected.orderNo ?? "";
+  if (orderNo && orderNo === trackingNo) orderNo = "";
+  /* 无标签长串被 detectCustomerFields 当订单号时，
+     若访客问的是物流且无订单字样，认作运单号。 */
+  const wantsLogistics = /物流|快递|包裹|运单|发货|配送|签收/.test(text);
+  const wantsOrder = /订单/.test(text);
+  if (!trackingNo && orderNo && wantsLogistics && !wantsOrder
+    && !/订单号|订单编号/.test(all)) {
+    trackingNo = orderNo; orderNo = "";
+  }
+  const valid = (v: string) => /^[A-Za-z0-9][A-Za-z0-9_-]{5,63}$/.test(v)
+    && !/^1[3-9]\d{9}$/.test(v);
+  if (!valid(orderNo)) orderNo = "";
+  if (!valid(trackingNo)) trackingNo = "";
+  const queryKind: OrderQueryKind = wantsOrder && wantsLogistics
+    ? "order_logistics" : wantsLogistics ? "logistics" : "order";
+  const maskedOrderNo = maskOrderValue(orderNo);
+  const maskedTrackingNo = maskOrderValue(trackingNo);
+  const bits = [
+    maskedOrderNo ? `订单号 ${maskedOrderNo}` : "",
+    maskedTrackingNo ? `运单号 ${maskedTrackingNo}` : "",
+  ].filter(Boolean).join("、") || "未提供单号";
+  return {
+    queryKind, orderNo, trackingNo,
+    maskedOrderNo, maskedTrackingNo,
+    paramSummary: `只读查询订单/物流（${bits}）`,
+    basis: "访客消息命中本地规则「查订单/物流」",
+    riskNote: "只读查询，不修改订单/物流数据，不取消、不退款、不改地址；只查本会话访客提供的单号，单号原文不落卡片/审计/下发，工具侧应校验订单归属。",
+  };
+}
+const ORDER_TOOL_WRITE_RE =
+  /create|update|delete|cancel|refund|modify|remove|charge|dispatch|创建|取消|退款|修改|删除|新增|支付|扣款/i;
+function orderToolScore(name: string, description: string,
+  paramText: string): number {
+  const kw = /订单|物流|快递|运单|包裹|order|logistics|tracking|express|shipment|delivery/i;
+  return (kw.test(name) ? 4 : 0)
+    + (kw.test(description) ? 2 : 0)
+    + (kw.test(paramText) ? 3 : 0);
+}
+function classifyOrderParam(name: string, description: string):
+  "order" | "tracking" | "generic" | "" {
+  const t = `${name} ${description}`;
+  if (/tracking|logistics|express|shipment|waybill|快递|运单|物流单/i.test(t)) {
+    return "tracking";
+  }
+  if (/order|订单/i.test(t)) return "order";
+  if (/单号|编号|(^|[^a-z])(id|no|code|number)([^a-z]|$)/i.test(t)) {
+    return "generic";
+  }
+  return "";
+}
+function fillOrderArgs(
+  params: { name: string; type: string; description: string }[],
+  intent: OrderLogisticsIntent, required: Set<string>,
+): { args: Record<string, string | number>;
+  filled: boolean; missingRequired: boolean } {
+  const args: Record<string, string | number> = {};
+  let filled = false, missingRequired = false;
+  for (const p of params) {
+    const kind = classifyOrderParam(p.name, p.description);
+    const raw = kind === "tracking" ? intent.trackingNo
+      : kind === "order" ? intent.orderNo
+      : kind === "generic"
+        ? (intent.queryKind === "logistics" && intent.trackingNo
+          ? intent.trackingNo : intent.orderNo || intent.trackingNo)
+        : "";
+    if (raw) {
+      args[p.name] = p.type === "number" || p.type === "integer"
+        ? (/^\d+$/.test(raw) ? Number(raw) : raw) : raw;
+      filled = true;
+    } else if (required.has(p.name)) {
+      missingRequired = true;
+    }
+  }
+  return { args, filled, missingRequired };
+}
+function maskOrderResult(text: string,
+  intent: OrderLogisticsIntent): string {
+  let out = text;
+  for (const raw of [intent.orderNo, intent.trackingNo]) {
+    if (raw) out = out.split(raw).join(maskOrderValue(raw));
+  }
+  return maskSensitiveParams(out).replace(/\s+/g, " ").trim()
+    .slice(0, 500);
+}
+function flattenOrderResult(text: string,
+  intent: OrderLogisticsIntent): string {
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    const bits: string[] = [];
+    const walk = (v: unknown, key: string, depth: number) => {
+      if (bits.length >= 12 || depth > 3) return;
+      if (/address|phone|mobile|tel|email|idcard|身份证|地址|电话|手机|邮箱|姓名|name/i
+        .test(key) && key) return;
+      if (v === null || v === undefined) return;
+      if (typeof v === "object") {
+        if (Array.isArray(v)) {
+          v.slice(0, 5).forEach((x) => walk(x, key, depth + 1));
+        } else {
+          for (const [k, x] of Object.entries(
+            v as Record<string, unknown>).slice(0, 20)) {
+            walk(x, k, depth + 1);
+          }
+        }
+        return;
+      }
+      const val = String(v).trim();
+      if (val) bits.push(key ? `${key}：${val}` : val);
+    };
+    walk(parsed, "", 0);
+    if (bits.length) return maskOrderResult(bits.join("；"), intent);
+  } catch { /* 非 JSON 按文本 */ }
+  return maskOrderResult(text, intent);
+}
+type OrderToolOutcome = {
+  queryStatus: OrderQueryStatus;
+  toolKind: "http" | "mcp" | "none";
+  toolName: string; summary: string; detail: string;
+};
+async function callOrderLogisticsTool(
+  conv: ConvRow, settings: Settings,
+  intent: OrderLogisticsIntent,
+): Promise<OrderToolOutcome> {
+  const customer: CustomerVars = {
+    customer_id: String(conv.id),
+    customer_unique_id: conv.contact || String(conv.id),
+    customer_name: conv.visitorName,
+    customer_tel: /^1\d{10}$/.test(conv.contact) ? conv.contact : "",
+    customer_email: conv.contact.includes("@") ? conv.contact : "",
+  };
+  type Cand = { score: number; kind: "http" | "mcp";
+    toolName: string; missingRequired: boolean;
+    run: () => Promise<{ ok: boolean; text: string; error: string }> };
+  const cands: Cand[] = [];
+  let configured = 0, writeOnly = 0, mcpListError = "";
+  for (const t of settings.httpTools) {
+    if (!t.enabled || !toolUrlAllowed(t.url)) continue;
+    configured++;
+    if (t.method !== "GET"
+      || ORDER_TOOL_WRITE_RE.test(t.name)) { writeOnly++; continue; }
+    const aiParams = t.params.filter((x) => x.source === "ai");
+    const score = orderToolScore(t.name, t.description,
+      aiParams.map((x) => `${x.name} ${x.description}`).join(" "));
+    if (score < 3) continue;
+    const fill = fillOrderArgs(aiParams, intent, new Set());
+    const hasSystem = t.params.some((x) => x.source === "system");
+    if (!fill.filled && !hasSystem) {
+      cands.push({ score, kind: "http", toolName: t.name,
+        missingRequired: true,
+        run: async () => ({ ok: false, text: "", error: "" }) });
+      continue;
+    }
+    cands.push({ score, kind: "http", toolName: t.name,
+      missingRequired: false,
+      run: async () => {
+        const r = await executeHttpTool(t, fill.args, customer);
+        return { ok: r.ok, text: r.body,
+          error: r.error || (r.ok ? "" : `HTTP ${r.status}`) };
+      } });
+  }
+  for (const srv of settings.mcpServers) {
+    if (!srv.enabled || !toolUrlAllowed(srv.url)) continue;
+    configured++;
+    let tools: McpToolInfo[] = [];
+    try { tools = await mcpListToolsCached(srv); }
+    catch (e) {
+      if (!mcpListError) {
+        mcpListError = e instanceof Error ? e.message : "MCP 连接失败";
+      }
+      continue;
+    }
+    for (const tool of tools) {
+      if (ORDER_TOOL_WRITE_RE.test(tool.name)
+        || /ship|发货/.test(tool.name)) continue;
+      const score = orderToolScore(tool.name, tool.description,
+        tool.params.map((x) => `${x.name} ${x.description}`).join(" "));
+      if (score < 3) continue;
+      const fill = fillOrderArgs(tool.params, intent,
+        new Set(tool.required ?? []));
+      cands.push({ score, kind: "mcp",
+        toolName: `${srv.name}/${tool.name}`,
+        missingRequired: fill.missingRequired || !fill.filled,
+        run: async () => {
+          const r = await mcpCallTool(srv, tool.name, fill.args);
+          return { ok: r.ok, text: r.text, error: r.error };
+        } });
+    }
+  }
+  cands.sort((a, b) => b.score - a.score
+    || (a.kind === b.kind ? 0 : a.kind === "mcp" ? -1 : 1));
+  const pick = cands.find((c) => !c.missingRequired);
+  if (!pick) {
+    if (cands.length) {
+      return { queryStatus: "missing_param", toolKind: "none",
+        toolName: "", summary: "",
+        detail: "已配置订单/物流只读工具，但访客未提供可用的订单号/运单号，未调用工具" };
+    }
+    if (mcpListError) {
+      return { queryStatus: "failure", toolKind: "mcp",
+        toolName: "", summary: "",
+        detail: `MCP 工具清单拉取失败：${maskOrderResult(mcpListError, intent).slice(0, 200)}` };
+    }
+    return { queryStatus: "not_configured", toolKind: "none",
+      toolName: "", summary: "",
+      detail: configured === 0
+        ? "未配置/未启用 MCP 或 HTTP 工具，未调用任何工具"
+        : writeOnly > 0 && configured === writeOnly
+          ? "已配置工具均为写方法/写动作，只读查询不调用，请另配 GET HTTP 工具或 MCP 查询工具（名称/说明/参数含订单/物流）"
+          : "已配置工具中无可用的订单/物流只读查询工具（需启用 GET HTTP 工具或 MCP 查询工具，名称/说明/参数含订单/物流），未调用任何工具" };
+  }
+  const r = await pick.run();
+  if (!r.ok) {
+    return { queryStatus: "failure", toolKind: pick.kind,
+      toolName: pick.toolName, summary: "",
+      detail: `工具调用失败（${pick.toolName}：${maskOrderResult(r.error || "未知错误", intent).slice(0, 200)}）` };
+  }
+  const summary = flattenOrderResult(r.text, intent);
+  return { queryStatus: "success", toolKind: pick.kind,
+    toolName: pick.toolName,
+    summary: summary || "工具已返回，但无可展示的订单/物流信息",
+    detail: `只读查询成功（${pick.kind === "mcp" ? "MCP" : "HTTP"} 工具 ${pick.toolName}）` };
+}
+const orderQueryDedup = new Map<string,
+  { at: number; state: "inflight" | "success" }>();
+async function generateOrderLogisticsQuery(
+  ctx: Ctx, conv: ConvRow, visitorMessageId: number,
+  body: string, settings: Settings, contextText = "",
+): Promise<boolean> {
+  const intent = detectOrderLogisticsIntent(body, contextText);
+  if (!intent) return false;
+  const db = ctx.db<typeof schema>();
+  const cardRef = { conversationId: conv.id, visitorMessageId,
+    actionType: "query_order_logistics",
+    paramSummary: intent.paramSummary };
+  const maskedBits = [
+    intent.maskedOrderNo ? `订单号 ${intent.maskedOrderNo}` : "",
+    intent.maskedTrackingNo ? `运单号 ${intent.maskedTrackingNo}` : "",
+  ].filter(Boolean).join("、");
+  /* 去重：同会话同单号 60 秒内不重复调工具。 */
+  const dedupKey = `${conv.id}|${intent.queryKind}|${intent.orderNo}|${intent.trackingNo}`;
+  const last = orderQueryDedup.get(dedupKey);
+  if ((intent.orderNo || intent.trackingNo) && last
+    && Date.now() - last.at < 60_000) {
+    await recordActionCardAudit(ctx, cardRef, "action_readonly",
+      "not_used", "同会话同单号 60 秒内重复查询已去重，未重复调用工具",
+      "query_order_logistics");
+    await addMessage(ctx, conv.id, "system",
+      `您刚查询过同一单号${maskedBits ? `（${maskedBits}）` : ""}，结果见上方；如需再查请稍候。`);
+    return true;
+  }
+  /* 限流：同会话 1 分钟最多 3 次真实查询尝试。 */
+  const since = new Date(Date.now() - 60_000);
+  const recent = await db.select({
+    queryStatus: schema.aiActionCards.queryStatus,
+  }).from(schema.aiActionCards).where(and(
+    eq(schema.aiActionCards.conversationId, conv.id),
+    eq(schema.aiActionCards.actionType, "query_order_logistics"),
+    gte(schema.aiActionCards.createdAt, since)));
+  const attempts = recent.filter((r) => ["success", "failure",
+    "not_configured", "missing_param"].includes(r.queryStatus)).length;
+  if (attempts >= 3) {
+    if (!recent.some((r) => r.queryStatus === "rate_limited")) {
+      await db.insert(schema.aiActionCards).values({
+        conversationId: conv.id, visitorMessageId,
+        actionType: "query_order_logistics", status: "failed",
+        paramsJson: JSON.stringify({ queryKind: intent.queryKind,
+          maskedOrderNo: intent.maskedOrderNo,
+          maskedTrackingNo: intent.maskedTrackingNo }),
+        secretParamsJson: "{}",
+        paramSummary: intent.paramSummary, basis: intent.basis,
+        riskNote: intent.riskNote, sourceType: "local_rule",
+        sourceLabel: ACTION_CARD_SOURCE_LABEL,
+        decidedBy: "系统（只读自动执行）", decidedAt: new Date(),
+        failureReason: "同会话 1 分钟内查询已达 3 次上限，已限流，未调用工具",
+        queryStatus: "rate_limited", toolKind: "none", toolName: "",
+      });
+      await recordActionCardAudit(ctx, cardRef, "action_readonly",
+        "not_used", "同会话查询限流（1 分钟最多 3 次），未调用工具",
+        "query_order_logistics");
+      await addMessage(ctx, conv.id, "system",
+        "订单/物流查询太频繁，请稍候再查；如着急可转人工客服核实。");
+    }
+    return true;
+  }
+  orderQueryDedup.set(dedupKey,
+    { at: Date.now(), state: "inflight" });
+  if (orderQueryDedup.size > 5000) {
+    for (const [k, v] of orderQueryDedup) {
+      if (Date.now() - v.at > 60_000) orderQueryDedup.delete(k);
+    }
+  }
+  const inserted = await db.insert(schema.aiActionCards).values({
+    conversationId: conv.id, visitorMessageId,
+    actionType: "query_order_logistics", status: "executing",
+    paramsJson: JSON.stringify({ queryKind: intent.queryKind,
+      maskedOrderNo: intent.maskedOrderNo,
+      maskedTrackingNo: intent.maskedTrackingNo }),
+    secretParamsJson: "{}",
+    paramSummary: intent.paramSummary, basis: intent.basis,
+    riskNote: intent.riskNote, sourceType: "local_rule",
+    sourceLabel: ACTION_CARD_SOURCE_LABEL,
+  }).returning({ id: schema.aiActionCards.id });
+  const cardId = inserted[0]?.id ?? 0;
+  let outcome: OrderToolOutcome;
+  try {
+    outcome = await Promise.race([
+      callOrderLogisticsTool(conv, settings, intent),
+      new Promise<OrderToolOutcome>((resolve) => {
+        setTimeout(() => resolve({
+          queryStatus: "failure", toolKind: "none", toolName: "",
+          summary: "",
+          detail: "订单/物流查询超过 10 秒超时，已如实降级（只读调用可能仍在后台结束，不修改数据）",
+        }), 10_000);
+      }),
+    ]);
+  } catch (e) {
+    outcome = { queryStatus: "failure", toolKind: "none",
+      toolName: "", summary: "",
+      detail: `订单/物流查询失败：${maskOrderResult(e instanceof Error ? e.message : "未知错误", intent).slice(0, 200)}` };
+  }
+  const success = outcome.queryStatus === "success";
+  /* 仅成功/进行中去重：失败/未配置后访客可重试
+     （同会话限流兜底防滥用）。 */
+  if (success) {
+    orderQueryDedup.set(dedupKey,
+      { at: Date.now(), state: "success" });
+  } else {
+    orderQueryDedup.delete(dedupKey);
+  }
+  await db.update(schema.aiActionCards).set({
+    status: success ? "executed" : "failed",
+    decidedBy: "系统（只读自动执行）", decidedAt: new Date(),
+    executedResult: success ? outcome.summary : "",
+    failureReason: success ? "" : outcome.detail.slice(0, 300),
+    queryStatus: outcome.queryStatus, toolKind: outcome.toolKind,
+    toolName: maskSensitiveParams(outcome.toolName).slice(0, 200),
+    secretParamsJson: "{}", updatedAt: new Date(),
+  }).where(eq(schema.aiActionCards.id, cardId));
+  await recordActionCardAudit(ctx, cardRef, "action_readonly",
+    success ? "success"
+      : outcome.queryStatus === "failure" ? "failure" : "not_used",
+    `${outcome.detail}；queryStatus=${outcome.queryStatus}`,
+    outcome.toolName || "query_order_logistics");
+  await addMessage(ctx, conv.id, "system",
+    success
+      ? `订单/物流查询结果${maskedBits ? `（${maskedBits}）` : ""}：${outcome.summary}（本地规则识别、只读查询）`
+      : outcome.queryStatus === "not_configured"
+        ? `暂未配置订单/物流查询工具，无法在线查询${maskedBits ? `（${maskedBits}）` : ""}；客服会为您核实，请稍候。`
+        : outcome.queryStatus === "missing_param"
+          ? "请提供订单号或快递单号，我再为您查询订单/物流。"
+          : `订单/物流查询暂时失败${maskedBits ? `（${maskedBits}）` : ""}，请稍后再试或转人工客服核实。`);
+  return true;
+}
+
 async function generateActionCards(
   ctx: Ctx, conv: ConvRow, visitorMessageId: number,
-  body: string, settings: Settings,
-): Promise<void> {
+  body: string, settings: Settings, contextText = "",
+): Promise<{ orderQueryHandled: boolean }> {
+  let orderQueryHandled = false;
   try {
-    if (conv.isDemo === 1) return;
+    if (conv.isDemo === 1) return { orderQueryHandled };
     const intents = detectActionIntents(body);
     const wh = workHoursState(settings);
     const offHours = wh.enabled && !wh.inHours
@@ -6939,18 +7355,25 @@ async function generateActionCards(
           "已生成待客服确认动作卡，未确认不执行");
       }
     }
+    /* v4.9.16 查订单/物流只读动作：本地规则识别、
+       只读工具直接查询落审计；已处理时上方 AI 工具
+       规划不再重复调用工具。 */
+    orderQueryHandled = await generateOrderLogisticsQuery(
+      ctx, conv, visitorMessageId, body, settings, contextText);
     /* v4.9.14 记客户信息：与办事意图同入口生成待确认
        卡；非工作时间留言留联系方式同样出卡（客服上班
        确认后才写入），演示会话上方已拦截。 */
     await generateCustomerInfoCard(ctx, conv,
       visitorMessageId, body, settings);
   } catch { /* 动作卡生成失败不阻塞访客对话 */ }
+  return { orderQueryHandled };
 }
 const aiActionCardOut = z.object({
   id: z.number(), conversationId: z.number(),
   visitorMessageId: z.number(),
   actionType: z.enum(["create_ticket", "add_tags",
-    "query_ticket_status", "record_customer_info"]),
+    "query_ticket_status", "record_customer_info",
+    "query_order_logistics"]),
   actionLabel: z.string(),
   /* v4.9.14 记客户信息脱敏字段（其它动作类型为空
      数组）：只下发脱敏值与预计写入位置，真实值
@@ -6962,7 +7385,20 @@ const aiActionCardOut = z.object({
     targetLabel: z.string(),
   })).default([]),
   status: z.enum(["pending", "executing", "executed",
-    "rejected"]),
+    "rejected", "failed"]),
+  /* v4.9.16 查订单/物流只读结局（其它动作类型为空
+     串）：queryStatus/toolKind/toolName 与脱敏单号，
+     订单号/运单号原文永不下发。 */
+  queryStatus: z.enum(["", "success", "failure",
+    "not_configured", "missing_param", "rate_limited",
+    "duplicate"]).default(""),
+  toolKind: z.enum(["", "http", "mcp", "none"]).default(""),
+  toolName: z.string().default(""),
+  queryKind: z.enum(["", "order", "logistics",
+    "order_logistics"]).default(""),
+  maskedOrderNo: z.string().default(""),
+  maskedTrackingNo: z.string().default(""),
+  resultSummary: z.string().default(""),
   paramSummary: z.string(), basis: z.string(),
   riskNote: z.string(), sourceType: z.string(),
   sourceLabel: z.string(), decidedBy: z.string(),
@@ -6980,7 +7416,8 @@ function actionCardToOut(
   const labels = { create_ticket: "建工单",
     add_tags: "打标签",
     query_ticket_status: "查工单状态",
-    record_customer_info: "记客户信息" } as const;
+    record_customer_info: "记客户信息",
+    query_order_logistics: "查订单物流" } as const;
   let customerInfoFields: z.infer<
     typeof aiActionCardOut>["customerInfoFields"] = [];
   if (r.actionType === "record_customer_info") {
@@ -6995,12 +7432,34 @@ function actionCardToOut(
           targetLabel: String(f.targetLabel ?? "客户资料") }));
     } catch { customerInfoFields = []; }
   }
+  let queryKind: z.infer<typeof aiActionCardOut>["queryKind"] = "";
+  let maskedOrderNo = "", maskedTrackingNo = "";
+  if (r.actionType === "query_order_logistics") {
+    try {
+      const parsed = JSON.parse(r.paramsJson || "{}") as {
+        queryKind?: string; maskedOrderNo?: string;
+        maskedTrackingNo?: string };
+      queryKind = parsed.queryKind === "order"
+        || parsed.queryKind === "logistics"
+        || parsed.queryKind === "order_logistics"
+        ? parsed.queryKind : "";
+      maskedOrderNo = maskSensitiveParams(
+        String(parsed.maskedOrderNo ?? "")).slice(0, 40);
+      maskedTrackingNo = maskSensitiveParams(
+        String(parsed.maskedTrackingNo ?? "")).slice(0, 40);
+    } catch { /* 存量损坏参数不挡清单 */ }
+  }
   return {
     id: r.id, conversationId: r.conversationId,
     visitorMessageId: r.visitorMessageId,
     actionType: r.actionType,
     actionLabel: labels[r.actionType], customerInfoFields,
     status: r.status,
+    queryStatus: r.queryStatus, toolKind: r.toolKind,
+    toolName: maskSensitiveParams(r.toolName).slice(0, 200),
+    queryKind, maskedOrderNo, maskedTrackingNo,
+    resultSummary: maskSensitiveParams(r.executedResult)
+      .slice(0, 600),
     paramSummary: r.paramSummary, basis: r.basis,
     riskNote: r.riskNote, sourceType: r.sourceType,
     sourceLabel: r.sourceLabel, decidedBy: r.decidedBy,
@@ -7102,6 +7561,7 @@ async function buildAiDecisionChain(
   const cardStatusLabel: Record<string, string> = {
     pending: "待客服确认", executing: "执行中",
     executed: "已执行", rejected: "已拒绝",
+    failed: "查询未完成（只读）",
   };
   const flowStatusLabel: Record<string, string> = {
     started: "已开始", progressing: "进行中",
@@ -8057,6 +8517,39 @@ async function assertPublicHost(url: URL): Promise<void> {
     throw new Error("该域名解析到内网地址，不允许访问");
   }
 }
+/* v4.9.16 本地假工具联调开关（默认关）：仅当部署
+   环境显式设 JZ_TOOL_LOOPBACK_TEST=1 时，AI HTTP/
+   MCP 工具才允许指向本机回环地址（localhost/
+   127.0.0.0/8/::1，可 http），供本地假工具服务验
+   证成功/失败口径；局域网、云元数据等内网地址仍
+   一律拒绝，生产环境不得开启。未开启时口径不变：
+   只认公网 https。 */
+function toolLoopbackTestEnabled(): boolean {
+  return process.env.JZ_TOOL_LOOPBACK_TEST === "1";
+}
+function isLoopbackHost(host: string): boolean {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, "")
+    .replace(/\.$/, "");
+  return h === "localhost" || h === "::1"
+    || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+}
+function toolUrlAllowed(raw: string): boolean {
+  let url: URL;
+  try { url = new URL(raw); } catch { return false; }
+  if (url.username || url.password) return false;
+  if (toolLoopbackTestEnabled() && isLoopbackHost(url.hostname)
+    && (url.protocol === "http:" || url.protocol === "https:")) {
+    return true;
+  }
+  return url.protocol === "https:"
+    && !isPrivateHostLiteral(url.hostname);
+}
+async function assertToolHostAllowed(url: URL): Promise<void> {
+  if (toolLoopbackTestEnabled() && isLoopbackHost(url.hostname)) {
+    return;
+  }
+  await assertPublicHost(url);
+}
 /* 流式读取响应体并硬上限截断：旧实现 arrayBuffer() 全量读入内存后
    才查大小，恶意/异常上游可用超大响应体打爆内存。超限返回 null
    并取消流。 */
@@ -8348,11 +8841,10 @@ type CustomerVars = { customer_id: string; customer_unique_id: string; customer_
 async function executeHttpTool(t: HttpToolT, args: Record<string, string | number | boolean | string[]>, customer: CustomerVars) {
   let url: URL;
   try { url = new URL(t.url); } catch { return { ok: false, status: 0, body: "", truncated: false, error: "接口地址不合法" }; }
-  if (url.protocol !== "https:" || url.username || url.password
-    || isPrivateHostLiteral(url.hostname)) {
+  if (!toolUrlAllowed(t.url)) {
     return { ok: false, status: 0, body: "", truncated: false, error: "接口必须是公网 https 地址" };
   }
-  try { await assertPublicHost(url); }
+  try { await assertToolHostAllowed(url); }
   catch { return { ok: false, status: 0, body: "", truncated: false, error: "接口必须是公网 https 地址（域名解析到内网或无法解析）" }; }
   const payload: Record<string, unknown> = {};
   for (const p of t.params.slice(0, 10)) {
@@ -8390,11 +8882,10 @@ async function executeHttpTool(t: HttpToolT, args: Record<string, string | numbe
       const loc = res.headers.get("location");
       if (!loc || hop === 3) break;
       const next = new URL(loc, current);
-      if (next.protocol !== "https:" || next.username || next.password
-        || isPrivateHostLiteral(next.hostname)) {
+      if (!toolUrlAllowed(next.toString())) {
         return { ok: false, status: 0, body: "", truncated: false, error: "接口跳转到了非公网 https 地址，已拒绝" };
       }
-      try { await assertPublicHost(next); }
+      try { await assertToolHostAllowed(next); }
       catch { return { ok: false, status: 0, body: "", truncated: false, error: "接口跳转到了内网地址，已拒绝" }; }
       if (next.origin !== current.origin) {
         sendHeaders = { "Content-Type": "application/json" };
@@ -8428,7 +8919,7 @@ async function executeHttpTool(t: HttpToolT, args: Record<string, string | numbe
    不支持本地 stdio MCP（服务端不拉起本地进程）；未配置/未启用/
    连接失败一律如实返回，不假装已接入。 */
 type McpServerT = z.infer<typeof mcpServer>;
-type McpToolInfo = { name: string; description: string; params: { name: string; type: string; description: string }[] };
+type McpToolInfo = { name: string; description: string; required?: string[]; params: { name: string; type: string; description: string }[] };
 const MCP_PROTOCOL_VERSION = "2025-03-26";
 async function mcpRpc(
   srv: McpServerT, method: string, params: Record<string, unknown>,
@@ -8436,11 +8927,10 @@ async function mcpRpc(
 ): Promise<{ result: Record<string, unknown> | null; sessionId: string }> {
   let url: URL;
   try { url = new URL(srv.url); } catch { throw new Error("MCP 地址不合法"); }
-  if (url.protocol !== "https:" || url.username || url.password
-    || isPrivateHostLiteral(url.hostname)) {
+  if (!toolUrlAllowed(srv.url)) {
     throw new Error("MCP 必须是公网 https 地址（远程 HTTP MCP，不支持本地 stdio）");
   }
-  try { await assertPublicHost(url); }
+  try { await assertToolHostAllowed(url); }
   catch { throw new Error("MCP 域名解析到内网或无法解析，已拒绝"); }
   const res = await fetch(url.toString(), {
     method: "POST", redirect: "manual",
@@ -8516,6 +9006,9 @@ function mcpToolInfos(result: Record<string, unknown> | null): McpToolInfo[] {
     return [{
       name: t.name.slice(0, 120),
       description: typeof t.description === "string" ? t.description.slice(0, 300) : "",
+      required: Array.isArray(schema.required)
+        ? schema.required.filter((x): x is string =>
+          typeof x === "string").slice(0, 10) : [],
       params: Object.entries(props).slice(0, 10).map(([name, p]) => ({
         name: name.slice(0, 60),
         type: typeof p?.type === "string" ? p.type : "string",
@@ -12229,6 +12722,13 @@ function assertCanAccept(s: Settings) {
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
 const CURRENT_VERSION_DATE = "2026-12-23";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "4.9.16", date: "2026-12-23",
+    notes: [
+      "MCP/HTTP 查订单物流只读动作安全版（访客查订单/物流只经已配置只读工具真实查询，未配置不编造、单号脱敏、成败落审计）：此前访客问「我的订单到哪了」只能靠大模型工具规划（未配置大模型时根本不调工具、配置了也由模型决定调哪个工具填什么参数），工具成败与参数无统一脱敏口径，订单号可能原样进卡片与审计。现访客查订单/物流意图由本地规则识别（来源明示「本地规则识别（非 AI 生成）」，未配置大模型不冒充 AI 生成，配置了也不让模型决定查询参数之外的任何写操作，本动作只读、已处理的消息模型工具规划不再重复调用），只经已配置且启用的只读工具真实查询：HTTP 工具仅 GET 方法、MCP 仅查询类工具（名称/说明含创建/取消/退款/修改等写动作的工具绝不调用），工具名称/说明/参数须含订单/物流，参数按 order_no/tracking_no 等语义从访客本会话提供的单号填充，复用现有 httpTools/mcpServers 配置与 executeHttpTool/mcpCallTool 调用链（公网 https、SSRF 校验、超时、响应上限不变；本地假工具联调须显式设 JZ_TOOL_LOOPBACK_TEST=1 才允许回环地址，默认关、生产不得开启，局域网与云元数据仍拒绝）。未配置/未启用/无可用只读订单工具如实回 not_configured 并系统消息提示访客与客服，缺单号回 missing_param 请访客补单号，工具失败/超 10 秒回 failure 如实降级不阻塞对话，绝不编造订单/物流结果。唯一口径：识别只经 detectOrderLogisticsIntent、执行只经 generateOrderLogisticsQuery/callOrderLogisticsTool（动作类型 query_order_logistics，迁移 0118_order_logistics_query.sql，drizzle/ 与 migrations/ 双份，drizzle/0001–0118），清单复用 listAiActionCards（客服登录可见、访客与未登录拒绝），只读卡确认/拒绝明确拒绝。订单号/运单号原文只在服务端内存受控传给工具、查询后即弃，secret_params_json 恒为 {} 不存原文；卡片参数摘要、接口下发（maskedOrderNo/maskedTrackingNo 前 2 位 + **** + 后 2 位、queryStatus/toolKind/toolName/queryKind/resultSummary）、审计与日志只落脱敏值，工具结果中的单号原文与手机号/邮箱/长数字串同步脱敏、地址/姓名等敏感键不进结果摘要。权限：访客只能查本会话自己提供的单号（visitorSend 认本会话 visitorToken，跨会话令牌拒绝），工具侧应再按系统客户变量校验订单归属。同会话同单号 60 秒去重、1 分钟最多 3 次真实查询尝试限流（rate_limited）。成功/失败/未配置/缺参/限流/去重全部接入 AI 判定审计链 ai_decision_logs（outcome=action_readonly，toolName 认实际工具、toolStatus 认 success/failure/not_used）与判定时间线 getAiDecisionChain 可查。统计口径不新增，不改 test-v190 对照算法。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。回归 scripts/test-v4916-audit-sales-ui.mjs。管理端登录页未动（h-[330px]+max-w-[420px]）；微信/QQ 登录、在线支付未配置不变，大模型未配置如实标注本地规则。",
+      "管理端登录页尺寸未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
   {
     version: "4.9.15", date: "2026-12-23",
     notes: [
@@ -17898,8 +18398,9 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
   /* v4.9.13 办事动作卡：本地规则识别建工单/打标签/
      查工单意图，写动作只生成待客服确认卡（未确认
      不执行），只读查工单直接执行落审计。 */
-  await generateActionCards(ctx, conv, visitorMsgId,
-    bodyText, whSettings);
+  const actionCardResult = await generateActionCards(ctx, conv,
+    visitorMsgId, bodyText, whSettings,
+    card ? cardContextText(card) : "");
   /* 客户字段自动识别（v2.8.4，v4.9.14 收口）：只自动填
      订单号空字段；手机号/邮箱等联系方式已由上方动作卡
      生成待确认记客户信息卡，未确认不写入客户资料。 */
@@ -18171,12 +18672,19 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
             return `[${i + 1}] 问：${k.question}${al.length ? `（别名问法：${al.join("、")}）` : ""}\n答：${k.answer}`;
           }).join("\n")
         : "（无相关条目）";
-      const enabledTools = s.httpTools.filter((t) => t.enabled && t.url.startsWith("https://"));
+      /* v4.9.16 本条已走查订单/物流只读动作时，模型
+         工具规划不再重复调用任何工具（更不让模型决定
+         查询参数之外的写操作）。 */
+      const enabledTools = actionCardResult.orderQueryHandled
+        ? [] : s.httpTools.filter((t) => t.enabled
+          && toolUrlAllowed(t.url));
       // MCP 远程工具（v2.8.1）：启用的 MCP 服务器拉工具清单
       // （5 分钟缓存）与 HTTP 工具一起供模型规划；拉取失败的
       // 服务器本轮跳过并如实记失败原因，不假装已接入
       const mcpCatalog: { server: McpServerT; tool: McpToolInfo }[] = [];
-      for (const srv of s.mcpServers.filter((x) => x.enabled && x.url.startsWith("https://"))) {
+      for (const srv of actionCardResult.orderQueryHandled
+        ? [] : s.mcpServers.filter((x) => x.enabled
+          && toolUrlAllowed(x.url))) {
         try {
           for (const tool of await mcpListToolsCached(srv)) {
             mcpCatalog.push({ server: srv, tool });
@@ -18917,7 +19425,7 @@ const saveSettingsAction = defineAction({
         throw new Error("图片文字提取 Webhook 请填写公网 https 地址（或留空表示未配置，不提取图片文字）");
       }
       for (const srv of merged.mcpServers) {
-        if (srv.enabled && !srv.url.startsWith("https://")) {
+        if (srv.enabled && !toolUrlAllowed(srv.url)) {
           throw new Error(`MCP 服务器「${srv.name}」已启用，请填写公网 https 地址（仅远程 HTTP MCP，不支持本地 stdio），或先停用再保存`);
         }
       }
@@ -18953,7 +19461,7 @@ const saveSettingsAction = defineAction({
         throw new Error("QQ 回调地址请填写 https 地址");
       }
       for (const tool of merged.httpTools) {
-        if (tool.enabled && !isHttpsWebhookUrl(tool.url)) {
+        if (tool.enabled && !toolUrlAllowed(tool.url)) {
           throw new Error(`AI 工具「${tool.name}」已启用，请填写公网 https 地址，或先停用再保存`);
         }
       }
@@ -35204,7 +35712,7 @@ export const Actions = {
           eq(schema.aiActionCards.status, "pending"))))[0]?.n ?? 0);
       return {
         items: rows.map(actionCardToOut), pendingCount,
-        note: "写动作只生成待确认卡，客服确认才执行、拒绝不执行；记客户信息未确认不写入资料。识别为本地规则（非 AI 生成），参数摘要与客户信息字段已脱敏，真实值不下发。执行超过 10 分钟未完成的卡会在打开清单或决策链时间线时自动回收为待确认，明示回收原因与次数，可重新确认或拒绝。",
+        note: "写动作只生成待确认卡，客服确认才执行、拒绝不执行；记客户信息未确认不写入资料；查订单物流为只读动作直接执行（queryStatus 明示成功/失败/未配置/缺参/限流/去重，单号只下发脱敏值）。识别为本地规则（非 AI 生成），参数摘要与客户信息字段已脱敏，真实值不下发。执行超过 10 分钟未完成的卡会在打开清单或决策链时间线时自动回收为待确认，明示回收原因与次数，可重新确认或拒绝。",
       };
     },
   }),
@@ -35230,6 +35738,10 @@ export const Actions = {
       if (!conv) throw new Error("会话不存在");
       assertConversationNotMerged(conv);
       assertCanEditConversationInternals(authUser, conv);
+      if (card.actionType === "query_order_logistics"
+        || card.actionType === "query_ticket_status") {
+        throw new Error("只读动作卡已直接执行，无需确认");
+      }
       if (card.status !== "pending") {
         throw new Error(
           `该动作卡已处理（${card.status}），不可重复确认或再处理`);
@@ -35362,6 +35874,10 @@ export const Actions = {
         .where(eq(schema.conversations.id, card.conversationId)))[0];
       if (!conv) throw new Error("会话不存在");
       assertCanEditConversationInternals(authUser, conv);
+      if (card.actionType === "query_order_logistics"
+        || card.actionType === "query_ticket_status") {
+        throw new Error("只读动作卡已直接执行，无需拒绝");
+      }
       if (card.status !== "pending") {
         throw new Error(
           `该动作卡已处理（${card.status}），不可重复拒绝或再处理`);
