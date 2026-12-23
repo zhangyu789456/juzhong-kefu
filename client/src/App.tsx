@@ -6847,14 +6847,20 @@ function AiActionCardsView({ conversationId, toast }: {
   if (!items.length) return null;
   const statusLabel = { pending: "待客服确认",
     executing: "执行中", executed: "已执行",
-    rejected: "已拒绝" } as const;
+    rejected: "已拒绝", failed: "查询未完成" } as const;
+  const queryStatusLabel: Record<string, string> = {
+    success: "查询成功", failure: "查询失败",
+    not_configured: "未配置查询工具",
+    missing_param: "缺少单号", rate_limited: "已限流",
+    duplicate: "重复查询已去重",
+  };
   return (
     <section aria-label="待确认动作卡"
       className="shrink-0 border-b border-[var(--border)] bg-[var(--surface2)] px-4 py-2 max-md:px-3.5">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm font-bold">办事动作卡</span>
         <span className="text-xs text-[var(--dim)]">
-          待确认 {q.data?.pendingCount ?? 0} 张 · 写动作确认后才执行，拒绝不执行
+          待确认 {q.data?.pendingCount ?? 0} 张 · 写动作确认后才执行，拒绝不执行；查订单物流只读直接执行
         </span>
       </div>
       <div className="scrollthin mt-2 max-h-64 space-y-2 overflow-y-auto text-sm">
@@ -6876,6 +6882,15 @@ function AiActionCardsView({ conversationId, toast }: {
               </span>
             </div>
             <p className="mt-1 break-words">{c.paramSummary}</p>
+            {c.actionType === "query_order_logistics" && (
+              <p aria-label="查订单物流结局" className="mt-1 text-xs text-[var(--dim)]">
+                {queryStatusLabel[c.queryStatus] ?? c.queryStatus}
+                {c.toolName ? ` · 工具：${c.toolName}（${c.toolKind === "mcp" ? "MCP" : c.toolKind === "http" ? "HTTP" : "无"}）` : " · 未调用工具"}
+                {c.maskedOrderNo ? ` · 订单号 ${c.maskedOrderNo}` : ""}
+                {c.maskedTrackingNo ? ` · 运单号 ${c.maskedTrackingNo}` : ""}
+                （单号脱敏展示，原文不下发）
+              </p>
+            )}
             {c.actionType === "record_customer_info"
               && c.customerInfoFields.length > 0 && (
               <ul aria-label="记客户信息脱敏字段"
@@ -6903,11 +6918,14 @@ function AiActionCardsView({ conversationId, toast }: {
                 {c.decidedBy ? `（${c.decidedBy}）` : ""}
               </p>
             )}
-            {c.failureReason && c.status === "pending" && (
+            {c.failureReason && (c.status === "pending"
+              || c.status === "failed") && (
               <p role="alert" className="mt-0.5 text-xs text-[var(--danger)]">
                 {c.recoveredCount > 0
                   ? `超时回收：${c.failureReason}。`
-                  : `上次执行失败：${c.failureReason}，可处理后重试确认或拒绝。`}
+                  : c.status === "failed"
+                    ? `查询未完成：${c.failureReason}`
+                    : `上次执行失败：${c.failureReason}，可处理后重试确认或拒绝。`}
               </p>
             )}
             {c.recoveredCount > 0 && (
@@ -25366,12 +25384,15 @@ function HttpTools({ form, setForm, toast, header }: { form: Settings; setForm: 
         <span className="text-xs text-[var(--dim)]">13 秒超时 · 3000 字符截断 · 1MB 上限 · 参数 ≤10 · 最多 20 个</span>
         <button className={`${ghostCls} ml-auto`} disabled={form.httpTools.length >= 20}
           onClick={() => setForm({ ...form, httpTools: [...form.httpTools, {
-            id: `tool-${Date.now()}`, name: "查订单", description: "", url: "https://", method: "POST",
+            id: `tool-${Date.now()}`, name: "查订单", description: "", url: "https://", method: "GET",
             authType: "none", authValue: "", hasAuth: false, enabled: true,
             params: [{ name: "order_no", type: "string", source: "ai", systemVar: "", description: "订单号" }],
           }] })}>添加工具</button>
       </div>
-      {form.httpTools.length === 0 && <p className="text-sm text-[var(--dim)]">暂无工具。添加后 AI 可调用你的公网接口查订单、查库存等，规则见开发文档第 5 节。</p>}
+      <p className="text-sm leading-relaxed text-[var(--dim)]">
+        访客查订单/物流（本地规则识别，非 AI 生成）只经只读工具查询：HTTP 工具须启用且方法为 GET、名称/说明/参数含订单/物流（如参数 order_no 订单号、tracking_no 运单号）；写方法工具不会被订单查询调用。未配置时如实提示访客与客服，不编造结果；单号原文只在服务端受控传给工具，卡片与审计只显示脱敏值。
+      </p>
+      {form.httpTools.length === 0 && <p className="text-sm text-[var(--dim)]">暂无工具（未配置状态，访客查订单/物流会如实提示未配置查询工具）。添加后 AI 可调用你的公网接口查订单、查库存等，规则见开发文档第 5 节。</p>}
       {form.httpTools.map((t, i) => (
         <div key={t.id} className="space-y-2 rounded-xl border border-[var(--border)] p-3">
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -25442,7 +25463,7 @@ function HttpTools({ form, setForm, toast, header }: { form: Settings; setForm: 
         </div>
         <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
           填写远程 MCP 服务器的公网 https 地址后，AI 可调用它提供的工具查实时数据（握手后拉工具清单，5 分钟缓存）。
-          未配置/未启用时不会调用、不假装已接入；仅支持远程 Streamable HTTP MCP，不支持本地 stdio 进程。
+          未配置/未启用时不会调用、不假装已接入；仅支持远程 Streamable HTTP MCP，不支持本地 stdio 进程。访客查订单/物流只调用 MCP 查询类工具（名称/说明/参数含订单/物流），写工具绝不调用。
         </p>
         {form.mcpServers.length === 0 && (
           <p className="mt-2 text-sm text-[var(--dim)]">暂未配置 MCP 服务器（未配置状态，AI 只用知识库与上方 HTTP 工具）。</p>
