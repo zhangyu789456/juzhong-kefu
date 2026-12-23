@@ -62,6 +62,24 @@ class TicketFilters {
   /// 只看待认领的工单（负责人为空，待认领工单池）。
   bool onlyUnclaimed;
 
+  /// 只看我关注的工单（v4.7.0 抄送协作者跟进）。
+  bool onlyWatched;
+
+  /// 只看被访客催过且未办结的工单（v4.7.5）。
+  bool onlyUrged;
+
+  /// 只看有待上门预约的工单（v4.7.6）。
+  bool onlyAppointment;
+
+  /// 只看有待审批的工单（v4.7.7）。
+  bool onlyApproval;
+
+  /// 只看被未完成前置工单阻塞的工单（v4.7.9）。
+  bool onlyBlocked;
+
+  /// 只看低分工单（满意度 1–2 分，v4.6.5 差评回访）。
+  bool onlyLowSatisfaction;
+
   TicketFilters({
     this.query = '',
     this.status = '全部',
@@ -70,6 +88,12 @@ class TicketFilters {
     this.showDemo = false,
     this.onlyMine = false,
     this.onlyUnclaimed = false,
+    this.onlyWatched = false,
+    this.onlyUrged = false,
+    this.onlyAppointment = false,
+    this.onlyApproval = false,
+    this.onlyBlocked = false,
+    this.onlyLowSatisfaction = false,
   });
 
   TicketFilters copyWith({
@@ -80,6 +104,12 @@ class TicketFilters {
     bool? showDemo,
     bool? onlyMine,
     bool? onlyUnclaimed,
+    bool? onlyWatched,
+    bool? onlyUrged,
+    bool? onlyAppointment,
+    bool? onlyApproval,
+    bool? onlyBlocked,
+    bool? onlyLowSatisfaction,
   }) {
     return TicketFilters(
       query: query ?? this.query,
@@ -89,6 +119,12 @@ class TicketFilters {
       showDemo: showDemo ?? this.showDemo,
       onlyMine: onlyMine ?? this.onlyMine,
       onlyUnclaimed: onlyUnclaimed ?? this.onlyUnclaimed,
+      onlyWatched: onlyWatched ?? this.onlyWatched,
+      onlyUrged: onlyUrged ?? this.onlyUrged,
+      onlyAppointment: onlyAppointment ?? this.onlyAppointment,
+      onlyApproval: onlyApproval ?? this.onlyApproval,
+      onlyBlocked: onlyBlocked ?? this.onlyBlocked,
+      onlyLowSatisfaction: onlyLowSatisfaction ?? this.onlyLowSatisfaction,
     );
   }
 }
@@ -107,13 +143,28 @@ List<Ticket> filterTickets(
     if (!filters.showDemo && t.isDemo) return false;
     if (filters.onlyMine && t.owner != agentName) return false;
     if (filters.onlyUnclaimed && t.owner.isNotEmpty) return false;
+    if (filters.onlyWatched && !t.watchedByMe) return false;
+    if (filters.onlyUrged &&
+        !(t.urgeCount > 0 && (t.status == '待处理' || t.status == '处理中'))) {
+      return false;
+    }
+    if (filters.onlyAppointment && t.appointmentCount <= 0) return false;
+    if (filters.onlyApproval && t.pendingApproval == null) return false;
+    if (filters.onlyBlocked && !t.isBlocked) return false;
+    if (filters.onlyLowSatisfaction && !t.isLowSatisfaction) return false;
     if (filters.status != '全部' && t.status != filters.status) return false;
     if (filters.priority != '全部' && t.priority != filters.priority) {
       return false;
     }
     if (filters.sla != '全部' && t.sla != filters.sla) return false;
     if (q.isNotEmpty) {
-      final hay = '${t.title} ${t.description} ${t.contact} ${t.owner}';
+      // v4.7.1：搜索认工单自定义字段名与值（同服务端）。
+      final fieldText = t.fieldValues
+          .map((v) => '${v.name} ${v.value}')
+          .join(' ');
+      final hay =
+          '${t.title} ${t.description} ${t.contact} ${t.owner} '
+          '${t.watchers.join(' ')} $fieldText';
       if (!hay.contains(q)) return false;
     }
     return true;
@@ -247,6 +298,8 @@ class TicketsState extends ChangeNotifier {
     String? status,
     int? conversationId,
     bool clearConversationId = false,
+    int? templateId,
+    List<({int fieldId, String value})>? fieldValues,
   }) async {
     final savedId = await api.saveTicket(
       id: id,
@@ -259,6 +312,8 @@ class TicketsState extends ChangeNotifier {
       clearConversationId: clearConversationId,
       // 新建时带上创建人；编辑时服务端以 id 为准，不改负责人。
       agentName: id == null ? agentName : null,
+      templateId: id == null ? templateId : null,
+      fieldValues: fieldValues,
     );
     await refresh();
     return savedId;

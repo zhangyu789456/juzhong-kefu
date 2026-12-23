@@ -30,6 +30,7 @@ import '../api/polling.dart';
 import '../models/models.dart';
 import '../theme/app_theme.dart';
 import 'call/call.dart';
+import 'reports_customers.dart';
 
 String _fmtDateTime(DateTime dt) {
   final l = dt.toLocal();
@@ -113,10 +114,13 @@ String _fmtDelta(num? delta, num? deltaPct, _MetricKind kind) {
 }
 
 class StatsPage extends StatefulWidget {
-  const StatsPage({super.key, required this.api});
+  const StatsPage({super.key, required this.api, this.isAdmin = false});
 
   /// 服务端动作封装（由工作台注入）。
   final JuzhongApi api;
+
+  /// 是否管理员（质检报表入口门控，服务端仍拦截）。
+  final bool isAdmin;
 
   @override
   State<StatsPage> createState() => _StatsPageState();
@@ -132,6 +136,11 @@ class _StatsPageState extends State<StatsPage> {
   /// AI 洞察单独的失败原因（旧服务端无 getAiInsights 时只降级洞察卡片，
   /// 不拖垮整个统计页；v1.5.0 服务端实测）。
   String? _insightsError;
+
+  /// 结单小结统计（getWrapupStats，服务端 v4.7.3）：独立加载，
+  /// 旧服务端无此动作时只降级小结卡，不拖垮统计页。
+  WrapupStats? _wrapup;
+  String? _wrapupError;
   DateTime? _updatedAt;
   late final PollingTimer _polling;
 
@@ -203,6 +212,22 @@ class _StatsPageState extends State<StatsPage> {
       if (!mounted) return;
       setState(() => _insightsError = 'AI 洞察加载失败');
     }
+    // 结单小结分布独立加载（同当前范围；管理员团队、普通客服
+    // 只看自己接待，服务端按作用域返回）。
+    try {
+      final wrapup = await widget.api.getWrapupStats(range: _range);
+      if (!mounted) return;
+      setState(() {
+        _wrapup = wrapup;
+        _wrapupError = null;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() => _wrapupError = e.message);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _wrapupError = '结单小结统计加载失败');
+    }
   }
 
   void _setRange(String range) {
@@ -221,6 +246,38 @@ class _StatsPageState extends State<StatsPage> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           _buildHeader(),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              OutlinedButton.icon(
+                onPressed: () => showPerformanceDialog(context, widget.api),
+                icon: const Icon(Icons.badge_outlined, size: 16),
+                label: const Text('客服绩效报表'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => showGoalsDialog(
+                  context,
+                  widget.api,
+                  isAdmin: widget.isAdmin,
+                ),
+                icon: const Icon(Icons.flag_outlined, size: 16),
+                label: const Text('月度绩效目标'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => showDigestDialog(context, widget.api),
+                icon: const Icon(Icons.newspaper_outlined, size: 16),
+                label: const Text('每日运营简报'),
+              ),
+              if (widget.isAdmin)
+                OutlinedButton.icon(
+                  onPressed: () => showQualityDialog(context, widget.api),
+                  icon: const Icon(Icons.fact_check_outlined, size: 16),
+                  label: const Text('服务评分质检报表'),
+                ),
+            ],
+          ),
           if (_error != null) ...[
             const SizedBox(height: 12),
             Container(
@@ -232,18 +289,22 @@ class _StatsPageState extends State<StatsPage> {
               ),
               child: Row(
                 children: [
-                  const Icon(Icons.error_outline, size: 16, color: AppColors.danger),
+                  const Icon(
+                    Icons.error_outline,
+                    size: 16,
+                    color: AppColors.danger,
+                  ),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
                       _error!,
-                      style: const TextStyle(fontSize: 14, color: AppColors.danger),
+                      style: const TextStyle(
+                        fontSize: 14,
+                        color: AppColors.danger,
+                      ),
                     ),
                   ),
-                  TextButton(
-                    onPressed: _refresh,
-                    child: const Text('重试'),
-                  ),
+                  TextButton(onPressed: _refresh, child: const Text('重试')),
                 ],
               ),
             ),
@@ -255,7 +316,10 @@ class _StatsPageState extends State<StatsPage> {
             const SizedBox(height: 16),
             _buildKeyMetrics(stats),
             const SizedBox(height: 16),
-            const Text('全部指标', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+            const Text(
+              '全部指标',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
             const SizedBox(height: 8),
             _buildMetricGrid(stats),
             const SizedBox(height: 16),
@@ -281,6 +345,8 @@ class _StatsPageState extends State<StatsPage> {
             const SizedBox(height: 16),
             _buildAiInsightsCard(),
             const SizedBox(height: 16),
+            _buildWrapupCard(),
+            const SizedBox(height: 16),
             CallStatsCard(stats: stats),
             const SizedBox(height: 16),
             _buildCaliberCard(),
@@ -293,7 +359,10 @@ class _StatsPageState extends State<StatsPage> {
   Widget _buildHeader() {
     return Row(
       children: [
-        const Text('数据统计', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
+        const Text(
+          '数据统计',
+          style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600),
+        ),
         const SizedBox(width: 12),
         if (_updatedAt != null)
           Flexible(
@@ -307,7 +376,8 @@ class _StatsPageState extends State<StatsPage> {
         SegmentedButton<String>(
           segments: _rangeLabels.entries
               .map(
-                (e) => ButtonSegment<String>(value: e.key, label: Text(e.value)),
+                (e) =>
+                    ButtonSegment<String>(value: e.key, label: Text(e.value)),
               )
               .toList(),
           selected: {_range},
@@ -339,7 +409,10 @@ class _StatsPageState extends State<StatsPage> {
     final cards = <_MetricCardData>[
       _MetricCardData(
         label: '对话总量',
-        value: _fmtValue(comp('total').current ?? stats.total, _MetricKind.count),
+        value: _fmtValue(
+          comp('total').current ?? stats.total,
+          _MetricKind.count,
+        ),
         previous: comp('total').previous,
         delta: comp('total').delta,
         deltaPct: comp('total').deltaPct,
@@ -349,7 +422,8 @@ class _StatsPageState extends State<StatsPage> {
       _MetricCardData(
         label: '首次回复',
         value: _fmtValue(
-          comp('avgFirstResponseSeconds').current ?? stats.avgFirstResponseSeconds,
+          comp('avgFirstResponseSeconds').current ??
+              stats.avgFirstResponseSeconds,
           _MetricKind.seconds,
         ),
         previous: comp('avgFirstResponseSeconds').previous,
@@ -374,7 +448,10 @@ class _StatsPageState extends State<StatsPage> {
       ),
       _MetricCardData(
         label: 'AI 独立解决率',
-        value: _fmtValue(comp('aiResolvedRate').current ?? stats.aiResolvedRate, _MetricKind.percent),
+        value: _fmtValue(
+          comp('aiResolvedRate').current ?? stats.aiResolvedRate,
+          _MetricKind.percent,
+        ),
         previous: comp('aiResolvedRate').previous,
         delta: comp('aiResolvedRate').delta,
         deltaPct: comp('aiResolvedRate').deltaPct,
@@ -385,7 +462,10 @@ class _StatsPageState extends State<StatsPage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text('关键指标', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+        const Text(
+          '关键指标',
+          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+        ),
         const SizedBox(height: 4),
         const Text(
           '一屏看核心：对话总量、首次回复、满意率、AI 独立解决率；涨跌对比上一周期',
@@ -417,7 +497,10 @@ class _StatsPageState extends State<StatsPage> {
     final cards = <_MetricCardData>[
       _MetricCardData(
         label: '今日对话',
-        value: _fmtValue(comp('todayCount').current ?? stats.todayCount, _MetricKind.count),
+        value: _fmtValue(
+          comp('todayCount').current ?? stats.todayCount,
+          _MetricKind.count,
+        ),
         previous: comp('todayCount').previous,
         delta: comp('todayCount').delta,
         deltaPct: comp('todayCount').deltaPct,
@@ -426,7 +509,10 @@ class _StatsPageState extends State<StatsPage> {
       ),
       _MetricCardData(
         label: '对话总数',
-        value: _fmtValue(comp('total').current ?? stats.total, _MetricKind.count),
+        value: _fmtValue(
+          comp('total').current ?? stats.total,
+          _MetricKind.count,
+        ),
         previous: comp('total').previous,
         delta: comp('total').delta,
         deltaPct: comp('total').deltaPct,
@@ -443,7 +529,10 @@ class _StatsPageState extends State<StatsPage> {
       ),
       _MetricCardData(
         label: '待接入',
-        value: _fmtValue(comp('waiting').current ?? stats.waiting, _MetricKind.count),
+        value: _fmtValue(
+          comp('waiting').current ?? stats.waiting,
+          _MetricKind.count,
+        ),
         previous: comp('waiting').previous,
         delta: comp('waiting').delta,
         deltaPct: comp('waiting').deltaPct,
@@ -451,7 +540,10 @@ class _StatsPageState extends State<StatsPage> {
       ),
       _MetricCardData(
         label: '接待中',
-        value: _fmtValue(comp('active').current ?? stats.active, _MetricKind.count),
+        value: _fmtValue(
+          comp('active').current ?? stats.active,
+          _MetricKind.count,
+        ),
         previous: comp('active').previous,
         delta: comp('active').delta,
         deltaPct: comp('active').deltaPct,
@@ -459,7 +551,10 @@ class _StatsPageState extends State<StatsPage> {
       ),
       _MetricCardData(
         label: '已结束',
-        value: _fmtValue(comp('closed').current ?? stats.closed, _MetricKind.count),
+        value: _fmtValue(
+          comp('closed').current ?? stats.closed,
+          _MetricKind.count,
+        ),
         previous: comp('closed').previous,
         delta: comp('closed').delta,
         deltaPct: comp('closed').deltaPct,
@@ -467,7 +562,10 @@ class _StatsPageState extends State<StatsPage> {
       ),
       _MetricCardData(
         label: '消息总数',
-        value: _fmtValue(comp('messageTotal').current ?? stats.messageTotal, _MetricKind.count),
+        value: _fmtValue(
+          comp('messageTotal').current ?? stats.messageTotal,
+          _MetricKind.count,
+        ),
         previous: comp('messageTotal').previous,
         delta: comp('messageTotal').delta,
         deltaPct: comp('messageTotal').deltaPct,
@@ -476,7 +574,8 @@ class _StatsPageState extends State<StatsPage> {
       _MetricCardData(
         label: '平均首次响应',
         value: _fmtValue(
-          comp('avgFirstResponseSeconds').current ?? stats.avgFirstResponseSeconds,
+          comp('avgFirstResponseSeconds').current ??
+              stats.avgFirstResponseSeconds,
           _MetricKind.seconds,
         ),
         previous: comp('avgFirstResponseSeconds').previous,
@@ -487,7 +586,10 @@ class _StatsPageState extends State<StatsPage> {
       ),
       _MetricCardData(
         label: '转人工率',
-        value: _fmtValue(comp('handoffRate').current ?? stats.handoffRate, _MetricKind.percent),
+        value: _fmtValue(
+          comp('handoffRate').current ?? stats.handoffRate,
+          _MetricKind.percent,
+        ),
         previous: comp('handoffRate').previous,
         delta: comp('handoffRate').delta,
         deltaPct: comp('handoffRate').deltaPct,
@@ -496,7 +598,10 @@ class _StatsPageState extends State<StatsPage> {
       ),
       _MetricCardData(
         label: 'AI 独立解决率',
-        value: _fmtValue(comp('aiResolvedRate').current ?? stats.aiResolvedRate, _MetricKind.percent),
+        value: _fmtValue(
+          comp('aiResolvedRate').current ?? stats.aiResolvedRate,
+          _MetricKind.percent,
+        ),
         previous: comp('aiResolvedRate').previous,
         delta: comp('aiResolvedRate').delta,
         deltaPct: comp('aiResolvedRate').deltaPct,
@@ -519,7 +624,10 @@ class _StatsPageState extends State<StatsPage> {
       ),
       _MetricCardData(
         label: '未关闭工单',
-        value: _fmtValue(comp('ticketOpen').current ?? stats.ticketOpen, _MetricKind.count),
+        value: _fmtValue(
+          comp('ticketOpen').current ?? stats.ticketOpen,
+          _MetricKind.count,
+        ),
         previous: comp('ticketOpen').previous,
         delta: comp('ticketOpen').delta,
         deltaPct: comp('ticketOpen').deltaPct,
@@ -554,7 +662,10 @@ class _StatsPageState extends State<StatsPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('对话趋势', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+            const Text(
+              '对话趋势',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
             const SizedBox(height: 4),
             const Text(
               '7/30 天按日分桶，全部范围按跨度日/周/月分桶',
@@ -562,7 +673,10 @@ class _StatsPageState extends State<StatsPage> {
             ),
             const SizedBox(height: 16),
             if (trend.isEmpty)
-              const Text('暂无趋势数据', style: TextStyle(fontSize: 14, color: AppColors.textHint))
+              const Text(
+                '暂无趋势数据',
+                style: TextStyle(fontSize: 14, color: AppColors.textHint),
+              )
             else
               SizedBox(
                 height: 160,
@@ -580,7 +694,10 @@ class _StatsPageState extends State<StatsPage> {
                           children: [
                             Text(
                               p.count.toString(),
-                              style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: AppColors.textSecondary,
+                              ),
                             ),
                             const SizedBox(height: 4),
                             Container(
@@ -596,7 +713,10 @@ class _StatsPageState extends State<StatsPage> {
                               width: 56,
                               child: Text(
                                 p.day,
-                                style: const TextStyle(fontSize: 12, color: AppColors.textHint),
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: AppColors.textHint,
+                                ),
                                 textAlign: TextAlign.center,
                                 overflow: TextOverflow.ellipsis,
                               ),
@@ -621,7 +741,10 @@ class _StatsPageState extends State<StatsPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('渠道 / 来源平台分布', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+            const Text(
+              '渠道 / 来源平台分布',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
             const SizedBox(height: 4),
             const Text(
               '渠道即来源平台（网站 / 公众号 / 小程序 / APP / 对话链接）',
@@ -629,10 +752,17 @@ class _StatsPageState extends State<StatsPage> {
             ),
             const SizedBox(height: 16),
             if (stats.byChannel.isEmpty)
-              const Text('暂无渠道数据', style: TextStyle(fontSize: 14, color: AppColors.textHint))
+              const Text(
+                '暂无渠道数据',
+                style: TextStyle(fontSize: 14, color: AppColors.textHint),
+              )
             else
               for (final item in stats.byChannel)
-                _BarRow(label: item.name, value: item.value, max: _maxValue(stats.byChannel)),
+                _BarRow(
+                  label: item.name,
+                  value: item.value,
+                  max: _maxValue(stats.byChannel),
+                ),
           ],
         ),
       ),
@@ -646,15 +776,28 @@ class _StatsPageState extends State<StatsPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('客服排行', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+            const Text(
+              '客服排行',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
             const SizedBox(height: 4),
-            const Text('按对话量排序', style: TextStyle(fontSize: 12, color: AppColors.textHint)),
+            const Text(
+              '按对话量排序',
+              style: TextStyle(fontSize: 12, color: AppColors.textHint),
+            ),
             const SizedBox(height: 16),
             if (stats.byAgent.isEmpty)
-              const Text('暂无客服数据', style: TextStyle(fontSize: 14, color: AppColors.textHint))
+              const Text(
+                '暂无客服数据',
+                style: TextStyle(fontSize: 14, color: AppColors.textHint),
+              )
             else
               for (final item in stats.byAgent)
-                _BarRow(label: item.name, value: item.value, max: _maxValue(stats.byAgent)),
+                _BarRow(
+                  label: item.name,
+                  value: item.value,
+                  max: _maxValue(stats.byAgent),
+                ),
           ],
         ),
       ),
@@ -668,7 +811,10 @@ class _StatsPageState extends State<StatsPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('SLA 达成率', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+            const Text(
+              'SLA 达成率',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
             const SizedBox(height: 16),
             Text(
               stats.slaResolveRate == null
@@ -677,12 +823,17 @@ class _StatsPageState extends State<StatsPage> {
               style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 8),
-            Text('按期解决 ${stats.slaResolvedCount} 单', style: const TextStyle(fontSize: 14)),
+            Text(
+              '按期解决 ${stats.slaResolvedCount} 单',
+              style: const TextStyle(fontSize: 14),
+            ),
             Text(
               '逾期未关闭 ${stats.slaOverdueOpen} 单',
               style: TextStyle(
                 fontSize: 14,
-                color: stats.slaOverdueOpen > 0 ? AppColors.danger : AppColors.textSecondary,
+                color: stats.slaOverdueOpen > 0
+                    ? AppColors.danger
+                    : AppColors.textSecondary,
               ),
             ),
           ],
@@ -699,7 +850,10 @@ class _StatsPageState extends State<StatsPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('会员统计', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+            const Text(
+              '会员统计',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
             const SizedBox(height: 16),
             Text(
               '${m.totalMembers} 位会员',
@@ -707,7 +861,10 @@ class _StatsPageState extends State<StatsPage> {
             ),
             const SizedBox(height: 8),
             if (m.byLevel.isEmpty)
-              const Text('暂无会员等级分布', style: TextStyle(fontSize: 14, color: AppColors.textHint))
+              const Text(
+                '暂无会员等级分布',
+                style: TextStyle(fontSize: 14, color: AppColors.textHint),
+              )
             else
               for (final lv in m.byLevel)
                 Padding(
@@ -716,12 +873,18 @@ class _StatsPageState extends State<StatsPage> {
                     children: [
                       SizedBox(
                         width: 72,
-                        child: Text(lv.name, style: const TextStyle(fontSize: 14)),
+                        child: Text(
+                          lv.name,
+                          style: const TextStyle(fontSize: 14),
+                        ),
                       ),
                       Expanded(
                         child: Text(
                           '${lv.count} 位',
-                          style: const TextStyle(fontSize: 14, color: AppColors.textSecondary),
+                          style: const TextStyle(
+                            fontSize: 14,
+                            color: AppColors.textSecondary,
+                          ),
                         ),
                       ),
                     ],
@@ -730,7 +893,10 @@ class _StatsPageState extends State<StatsPage> {
             const SizedBox(height: 8),
             Text(
               '会员对话 ${m.memberConvs} 条 · 占比 ${_asPercentPoints(m.memberConvRate).toStringAsFixed(1)}%',
-              style: const TextStyle(fontSize: 14, color: AppColors.textSecondary),
+              style: const TextStyle(
+                fontSize: 14,
+                color: AppColors.textSecondary,
+              ),
             ),
           ],
         ),
@@ -746,7 +912,10 @@ class _StatsPageState extends State<StatsPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('AI 洞察', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+            const Text(
+              'AI 洞察',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
             const SizedBox(height: 16),
             if (ins == null && _insightsError != null)
               Text(
@@ -754,7 +923,10 @@ class _StatsPageState extends State<StatsPage> {
                 style: const TextStyle(fontSize: 14, color: AppColors.textHint),
               )
             else if (ins == null)
-              const Text('加载中…', style: TextStyle(fontSize: 14, color: AppColors.textHint))
+              const Text(
+                '加载中…',
+                style: TextStyle(fontSize: 14, color: AppColors.textHint),
+              )
             else ...[
               Wrap(
                 spacing: 24,
@@ -762,9 +934,13 @@ class _StatsPageState extends State<StatsPage> {
                 children: [
                   _InsightStat(
                     label: 'AI 独立解决',
-                    value: '${_asPercentPoints(ins.aiResolvedRate).toStringAsFixed(1)}%',
+                    value:
+                        '${_asPercentPoints(ins.aiResolvedRate).toStringAsFixed(1)}%',
                   ),
-                  _InsightStat(label: 'AI 解决对话', value: '${ins.aiResolvedCount} 条'),
+                  _InsightStat(
+                    label: 'AI 解决对话',
+                    value: '${ins.aiResolvedCount} 条',
+                  ),
                   _InsightStat(label: '已结束对话', value: '${ins.closedCount} 条'),
                   _InsightStat(
                     label: '质检均分',
@@ -794,10 +970,22 @@ class _StatsPageState extends State<StatsPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text('高频问题', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                        const Text(
+                          '高频问题',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
                         const SizedBox(height: 8),
                         if (ins.topQuestions.isEmpty)
-                          const Text('暂无数据', style: TextStyle(fontSize: 14, color: AppColors.textHint))
+                          const Text(
+                            '暂无数据',
+                            style: TextStyle(
+                              fontSize: 14,
+                              color: AppColors.textHint,
+                            ),
+                          )
                         else
                           for (final q in ins.topQuestions)
                             Padding(
@@ -815,10 +1003,22 @@ class _StatsPageState extends State<StatsPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text('知识缺口', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                        const Text(
+                          '知识缺口',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
                         const SizedBox(height: 8),
                         if (ins.knowledgeGaps.isEmpty)
-                          const Text('暂无数据', style: TextStyle(fontSize: 14, color: AppColors.textHint))
+                          const Text(
+                            '暂无数据',
+                            style: TextStyle(
+                              fontSize: 14,
+                              color: AppColors.textHint,
+                            ),
+                          )
                         else
                           for (final g in ins.knowledgeGaps)
                             Padding(
@@ -840,6 +1040,140 @@ class _StatsPageState extends State<StatsPage> {
     );
   }
 
+  /// 结单小结统计分布卡（v4.7.3）：已结束/已填/未填、填写
+  /// 覆盖率、解决率（无样本明示暂无不写 0）、分类与结果分布条。
+  Widget _buildWrapupCard() {
+    final w = _wrapup;
+    Widget body;
+    if (_wrapupError != null) {
+      body = Text(
+        '结单小结统计不可用：$_wrapupError',
+        style: const TextStyle(fontSize: 14, color: AppColors.textHint),
+      );
+    } else if (w == null) {
+      body = const Text(
+        '正在加载结单小结统计…',
+        style: TextStyle(fontSize: 14, color: AppColors.textHint),
+      );
+    } else if (w.closedTotal == 0) {
+      body = const Text(
+        '本期暂无已结束会话，结单小结分布暂无样本。',
+        style: TextStyle(fontSize: 14, color: AppColors.textHint),
+      );
+    } else {
+      String pct(double? r) =>
+          r == null ? '暂无样本' : '${(r * 100).toStringAsFixed(1)}%';
+      Widget dist(String title, List<NameValue> items) {
+        if (items.isEmpty) {
+          return Text(
+            '$title：暂无已填小结',
+            style: const TextStyle(fontSize: 14, color: AppColors.textHint),
+          );
+        }
+        final maxV = items.map((e) => e.value).reduce((a, b) => a > b ? a : b);
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              title,
+              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 6),
+            for (final e in items)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 110,
+                      child: Text(
+                        e.name,
+                        style: const TextStyle(fontSize: 13),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    Expanded(
+                      child: LinearProgressIndicator(
+                        value: maxV == 0 ? 0 : e.value / maxV,
+                        minHeight: 8,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text('${e.value}', style: const TextStyle(fontSize: 13)),
+                  ],
+                ),
+              ),
+          ],
+        );
+      }
+
+      body = Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 20,
+            runSpacing: 8,
+            children: [
+              Text(
+                '已结束 ${w.closedTotal}',
+                style: const TextStyle(fontSize: 14),
+              ),
+              Text('已填小结 ${w.wrapped}', style: const TextStyle(fontSize: 14)),
+              Text('未填 ${w.unwrapped}', style: const TextStyle(fontSize: 14)),
+              Text(
+                '填写覆盖率 ${pct(w.coverageRate)}',
+                style: const TextStyle(fontSize: 14),
+              ),
+              Text(
+                '解决率 ${pct(w.resolvedRate)}',
+                style: const TextStyle(fontSize: 14),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(child: dist('咨询分类分布', w.byCategory)),
+              const SizedBox(width: 24),
+              Expanded(child: dist('处理结果分布', w.byOutcome)),
+            ],
+          ),
+        ],
+      );
+    }
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Expanded(
+                  child: Text(
+                    '结单小结统计',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                  ),
+                ),
+                if (w != null)
+                  Text(
+                    w.scope == 'team' ? '团队口径' : '只看我接待的',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: AppColors.textHint,
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            body,
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildCaliberCard() {
     return Card(
       child: const Padding(
@@ -847,7 +1181,10 @@ class _StatsPageState extends State<StatsPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('数据口径', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+            Text(
+              '数据口径',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
             SizedBox(height: 8),
             Text(
               '· 按对话创建时间筛选（近 7 天 / 近 30 天 / 全部）；趋势 7/30 天按日、全部范围按跨度日/周/月分桶。\n'
@@ -913,13 +1250,20 @@ class _MetricCard extends StatelessWidget {
                 Expanded(
                   child: Text(
                     data.label,
-                    style: const TextStyle(fontSize: 14, color: AppColors.textSecondary),
+                    style: const TextStyle(
+                      fontSize: 14,
+                      color: AppColors.textSecondary,
+                    ),
                   ),
                 ),
                 if (data.hint != null)
                   Tooltip(
                     message: data.hint!,
-                    child: const Icon(Icons.info_outline, size: 14, color: AppColors.textHint),
+                    child: const Icon(
+                      Icons.info_outline,
+                      size: 14,
+                      color: AppColors.textHint,
+                    ),
                   ),
               ],
             ),
@@ -937,7 +1281,10 @@ class _MetricCard extends StatelessWidget {
             ),
             Text(
               _fmtDelta(data.delta, data.deltaPct, data.kind),
-              style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
+              style: const TextStyle(
+                fontSize: 12,
+                color: AppColors.textSecondary,
+              ),
             ),
           ],
         ),
@@ -1013,7 +1360,10 @@ class _InsightStat extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(label, style: const TextStyle(fontSize: 12, color: AppColors.textHint)),
+        Text(
+          label,
+          style: const TextStyle(fontSize: 12, color: AppColors.textHint),
+        ),
         const SizedBox(height: 2),
         Text(
           value,

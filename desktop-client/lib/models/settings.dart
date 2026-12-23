@@ -22,6 +22,7 @@
 ///   saveSettings 保留旧值。
 library;
 
+import 'channel_admin.dart';
 import 'json_helpers.dart';
 
 /// 接入渠道开关（channels 项）。
@@ -42,6 +43,24 @@ class ChannelSetting {
   Map<String, dynamic> toJson() => {'name': name, 'enabled': enabled};
 }
 
+/// 访客语言枚举与中文名（服务端 v4.8.2 坐席接待语言 /
+/// v4.9.1 知识库适用语言共用同一枚举）。
+const visitorLocaleLabels = <String, String>{
+  'zh-CN': '简体中文',
+  'en': '英语',
+  'zh-TW': '繁体中文',
+  'ja': '日语',
+  'ko': '韩语',
+  'es': '西班牙语',
+  'fr': '法语',
+  'de': '德语',
+};
+
+/// 语言代码中文名；空串（知识条目通用）显示「通用」，
+/// 未知代码原样返回不冒充。
+String visitorLocaleLabel(String locale) =>
+    locale.isEmpty ? '通用' : (visitorLocaleLabels[locale] ?? locale);
+
 /// 坐席（settings.agents 项）。
 class AgentSetting {
   final String name;
@@ -60,6 +79,12 @@ class AgentSetting {
   /// 同时接待上限 1–50，默认 5。
   final int capacity;
 
+  /// 可接待访客语言标注（服务端 v4.8.2，settings.agents[].languages，
+  /// 认访客 8 种语言枚举）。空=未标注，自动分配默认只认简体中文；
+  /// 标注了外语但没标简体中文的坐席不再进简体中文优先池。
+  /// 仅管理员经 saveSettings 修改，普通客服只读供转接判断。
+  final List<String> languages;
+
   const AgentSetting({
     this.name = '',
     this.group = '',
@@ -68,6 +93,7 @@ class AgentSetting {
     this.presence = 'offline',
     this.enabled = true,
     this.capacity = 5,
+    this.languages = const [],
   });
 
   factory AgentSetting.fromJson(Map<String, dynamic> json) {
@@ -79,6 +105,9 @@ class AgentSetting {
       presence: asString(json['presence'], 'offline'),
       enabled: asBool(json['enabled'], true),
       capacity: asInt(json['capacity'], 5),
+      languages: asStringList(
+        json['languages'],
+      ).where(visitorLocaleLabels.containsKey).toList(),
     );
   }
 
@@ -90,6 +119,7 @@ class AgentSetting {
     'presence': presence,
     'enabled': enabled,
     'capacity': capacity,
+    'languages': languages,
   };
 }
 
@@ -383,6 +413,60 @@ class Settings {
   /// 占用超时分钟数，默认 10。
   final int occupancyTimeoutMinutes;
 
+  /// 结单小结咨询分类清单（v4.7.3，管理员在设置维护；旧服务端缺失为空）。
+  final List<String> wrapupCategories;
+
+  /// 敏感号码自动打码（服务端 v4.8.0，settings.piiMaskEnabled，
+  /// 默认开启、仅管理员可关）：身份证号/银行卡号落库前打码
+  /// 只留前四后四；存量明文经 maskHistoricalPii 一键补打。
+  final bool piiMaskEnabled;
+
+  /// 久未回复升级提醒阈值分钟（服务端 v4.8.1，
+  /// settings.unansweredAlertMinutes，0=关闭默认，1–1440，
+  /// 仅管理员可改）：超阈值先提醒接待客服，3 倍升级管理员。
+  final int unansweredAlertMinutes;
+
+  /// 访客隐私同意门（服务端 v4.8.7，默认关闭、存量接入
+  /// 行为不变）：开启须填版本且说明与链接至少一项，链接
+  /// 只认 https（本机 localhost 例外）；关闭保留已填内容。
+  /// 四字段入模型防整包保存被默认关闭覆盖。
+  final bool privacyConsentEnabled;
+  final String privacyConsentVersion;
+  final String privacyConsentText;
+  final String privacyConsentUrl;
+
+  /// 微信客服渠道（服务端 v2.8.2 接口先行）：secret/token/
+  /// EncodingAESKey 只存服务端，回读只给 has 标记；无企业
+  /// 微信资质保持未启用/未配置，不假装接通。入模型防整包
+  /// 保存被默认关闭覆盖。
+  final bool wechatKfEnabled;
+  final String wechatKfCorpId;
+  final bool hasWechatKfSecret;
+  final bool hasWechatKfToken;
+  final bool hasWechatKfEncodingAesKey;
+  final String wechatKfOpenKfid;
+
+  /// APP 离线推送回调（v2.8.9）：不直连 APNs/FCM，回调到
+  /// 管理员自备推送服务；token 只给 has 标记。
+  final bool pushCallbackEnabled;
+  final String pushCallbackUrl;
+  final bool hasPushCallbackToken;
+
+  /// 图片文字提取（v2.8.9）：无内置 OCR，经管理员自备
+  /// Webhook 提取；token 只给 has 标记。
+  final bool ocrEnabled;
+  final String ocrWebhookUrl;
+  final bool hasOcrWebhookToken;
+
+  /// 远程 MCP 服务器（v2.8.1，最多 10 个）：authValue
+  /// 回读只给 hasAuth，保存留空保留服务端原凭据。
+  final List<McpServerConfig> mcpServers;
+
+  /// 数据保留天数（v2.8.8，0=永久保留默认）：超期对话/
+  /// 附件由 cleanupExpiredData 或每小时自动清理。
+  final int conversationRetentionDays;
+  final int attachmentRetentionDays;
+
   const Settings({
     this.brandName = '聚众客服',
     this.welcome = '您好，我是智能客服小助手，有什么可以帮您？',
@@ -436,6 +520,28 @@ class Settings {
     this.hasPayApiKey = false,
     this.sla = const SlaConfig(),
     this.occupancyTimeoutMinutes = 10,
+    this.wrapupCategories = const [],
+    this.piiMaskEnabled = true,
+    this.unansweredAlertMinutes = 0,
+    this.privacyConsentEnabled = false,
+    this.privacyConsentVersion = '',
+    this.privacyConsentText = '',
+    this.privacyConsentUrl = '',
+    this.wechatKfEnabled = false,
+    this.wechatKfCorpId = '',
+    this.hasWechatKfSecret = false,
+    this.hasWechatKfToken = false,
+    this.hasWechatKfEncodingAesKey = false,
+    this.wechatKfOpenKfid = '',
+    this.pushCallbackEnabled = false,
+    this.pushCallbackUrl = '',
+    this.hasPushCallbackToken = false,
+    this.ocrEnabled = false,
+    this.ocrWebhookUrl = '',
+    this.hasOcrWebhookToken = false,
+    this.mcpServers = const [],
+    this.conversationRetentionDays = 0,
+    this.attachmentRetentionDays = 0,
   });
 
   /// 会员等级名（level 0–3 对应 memberLevelNames[level]）。
@@ -522,6 +628,30 @@ class Settings {
           ? SlaConfig.fromJson(Map<String, dynamic>.from(json['sla'] as Map))
           : const SlaConfig(),
       occupancyTimeoutMinutes: asInt(json['occupancyTimeoutMinutes'], 10),
+      wrapupCategories: asStringList(json['wrapupCategories']),
+      piiMaskEnabled: asBool(json['piiMaskEnabled'], true),
+      unansweredAlertMinutes: asInt(json['unansweredAlertMinutes']),
+      privacyConsentEnabled: asBool(json['privacyConsentEnabled']),
+      privacyConsentVersion: asString(json['privacyConsentVersion']),
+      privacyConsentText: asString(json['privacyConsentText']),
+      privacyConsentUrl: asString(json['privacyConsentUrl']),
+      wechatKfEnabled: asBool(json['wechatKfEnabled']),
+      wechatKfCorpId: asString(json['wechatKfCorpId']),
+      hasWechatKfSecret: asBool(json['hasWechatKfSecret']),
+      hasWechatKfToken: asBool(json['hasWechatKfToken']),
+      hasWechatKfEncodingAesKey: asBool(json['hasWechatKfEncodingAesKey']),
+      wechatKfOpenKfid: asString(json['wechatKfOpenKfid']),
+      pushCallbackEnabled: asBool(json['pushCallbackEnabled']),
+      pushCallbackUrl: asString(json['pushCallbackUrl']),
+      hasPushCallbackToken: asBool(json['hasPushCallbackToken']),
+      ocrEnabled: asBool(json['ocrEnabled']),
+      ocrWebhookUrl: asString(json['ocrWebhookUrl']),
+      hasOcrWebhookToken: asBool(json['hasOcrWebhookToken']),
+      mcpServers: asMapList(
+        json['mcpServers'],
+      ).map(McpServerConfig.fromJson).toList(),
+      conversationRetentionDays: asInt(json['conversationRetentionDays']),
+      attachmentRetentionDays: asInt(json['attachmentRetentionDays']),
     );
   }
 
@@ -590,5 +720,32 @@ class Settings {
     'hasPayApiKey': hasPayApiKey,
     'sla': sla.toJson(),
     'occupancyTimeoutMinutes': occupancyTimeoutMinutes,
+    'wrapupCategories': wrapupCategories,
+    'piiMaskEnabled': piiMaskEnabled,
+    'unansweredAlertMinutes': unansweredAlertMinutes,
+    'privacyConsentEnabled': privacyConsentEnabled,
+    'privacyConsentVersion': privacyConsentVersion,
+    'privacyConsentText': privacyConsentText,
+    'privacyConsentUrl': privacyConsentUrl,
+    'wechatKfEnabled': wechatKfEnabled,
+    'wechatKfCorpId': wechatKfCorpId,
+    'wechatKfSecret': '',
+    'hasWechatKfSecret': hasWechatKfSecret,
+    'wechatKfToken': '',
+    'hasWechatKfToken': hasWechatKfToken,
+    'wechatKfEncodingAesKey': '',
+    'hasWechatKfEncodingAesKey': hasWechatKfEncodingAesKey,
+    'wechatKfOpenKfid': wechatKfOpenKfid,
+    'pushCallbackEnabled': pushCallbackEnabled,
+    'pushCallbackUrl': pushCallbackUrl,
+    'pushCallbackToken': '',
+    'hasPushCallbackToken': hasPushCallbackToken,
+    'ocrEnabled': ocrEnabled,
+    'ocrWebhookUrl': ocrWebhookUrl,
+    'ocrWebhookToken': '',
+    'hasOcrWebhookToken': hasOcrWebhookToken,
+    'mcpServers': mcpServers.map((s) => s.toJson()).toList(),
+    'conversationRetentionDays': conversationRetentionDays,
+    'attachmentRetentionDays': attachmentRetentionDays,
   };
 }

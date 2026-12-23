@@ -46,7 +46,10 @@ String formatDate(DateTime? dt) {
 
 /// 校验聊天转账/红包金额（单位元）。
 /// 返回 null 表示通过，否则返回直接展示给用户的错误文案。
-String? validateTransferAmount({required String kind, required double? amount}) {
+String? validateTransferAmount({
+  required String kind,
+  required double? amount,
+}) {
   if (amount == null || amount.isNaN) return '请输入金额';
   if (amount <= 0) return '金额须大于 0';
   // 最多两位小数：乘 100 后须为整数（浮点误差容忍 1e-6）。
@@ -70,6 +73,7 @@ bool isTransferExpired(DateTime? createdAt, {DateTime? now}) {
 
 /// 聊天转账/红包状态文案（API.md §2.6）。
 String transferStatusLabel(String status) => switch (status) {
+  'awaiting_payment' => '待确认收款',
   'pending' => '待领取',
   'claimed' => '已领取待打款',
   'returned' => '已退回',
@@ -80,6 +84,7 @@ String transferStatusLabel(String status) => switch (status) {
 };
 
 StatusKind transferStatusKind(String status) => switch (status) {
+  'awaiting_payment' => StatusKind.pending,
   'pending' => StatusKind.pending,
   'claimed' => StatusKind.inProgress,
   'returned' => StatusKind.draft,
@@ -131,6 +136,7 @@ String afterSaleStatusLabel(String status) => switch (status) {
   'processing' => '打款中',
   'completed' => '已完成',
   'failed' => '打款失败',
+  'cancelled' => '已作废',
   _ => status,
 };
 
@@ -148,6 +154,7 @@ String ledgerStatusLabel(String status) => switch (status) {
   'processing' => '处理中',
   'completed' => '已完成',
   'failed' => '失败',
+  'cancelled' => '已作废',
   _ => status,
 };
 

@@ -42,6 +42,11 @@ const _secretKeys = [
   'qqAppKey',
   'verifySmsToken',
   'verifyEmailToken',
+  'wechatKfSecret',
+  'wechatKfToken',
+  'wechatKfEncodingAesKey',
+  'pushCallbackToken',
+  'ocrWebhookToken',
 ];
 
 Map<String, dynamic> _deepCopy(Map<String, dynamic> map) =>
@@ -213,6 +218,10 @@ class _SettingsPageState extends State<SettingsPage> {
     }
     final seatLimit = asInt(d['seatLimit'], 0);
     if (seatLimit < 1 || seatLimit > 50) return '坐席上限须为 1–50';
+    final unanswered = asInt(d['unansweredAlertMinutes'], 0);
+    if (unanswered < 0 || unanswered > 1440) {
+      return '久未回复提醒须为 0–1440 分钟（0=关闭）';
+    }
     final occupancy = asInt(d['occupancyTimeoutMinutes'], 0);
     if (occupancy < 1 || occupancy > 120) return '会话占用超时须为 1–120 分钟';
     final levels = asStringList(d['memberLevelNames']);
@@ -294,6 +303,7 @@ class _SettingsPageState extends State<SettingsPage> {
       case SettingsGroup.basic:
         return BasicSettingsPanel(
           key: key,
+          auth: widget.auth,
           draft: draft,
           onChanged: _markChanged,
         );

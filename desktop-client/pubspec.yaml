@@ -3,7 +3,7 @@ description: "聚众客服 Flutter 原生桌面客户端（桌面端优先，Lin
 # 内部产品，不发布到 pub.dev。
 publish_to: 'none'
 
-version: 0.7.0+7
+version: 0.24.0+24
 
 environment:
   sdk: ^3.9.2
@@ -48,6 +48,15 @@ dependencies:
   # WebRTC 音视频（通话）：Linux 可构建已验证，见
   # lib/ui/call/WEBRTC-SETUP.md；真机采集未验证，界面须明确标注。
   flutter_webrtc: ^1.7.0
+  # 语音消息录音：record 6.2.1（BSD-3-Clause，Windows 走
+  # Media Foundation、Linux 走 parecord/ffmpeg）。最新版 7.x
+  # 要求 Flutter 3.44/Dart 3.12，本项目 Flutter 3.35.7 只能
+  # 用 6.2.1，故精确锁定，升级 Flutter 后再升。见
+  # VOICE-LIVEKIT-RESEARCH.md。
+  record: 6.2.1
+  # 语音消息内嵌播放：audioplayers 6.7.1（MIT，Windows/Linux
+  # 均有官方实现）。精确锁定与解析实测一致的版本。
+  audioplayers: 6.7.1
 
 dev_dependencies:
   flutter_test:

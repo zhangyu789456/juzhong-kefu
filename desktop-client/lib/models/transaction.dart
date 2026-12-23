@@ -72,9 +72,15 @@ class AfterSale {
   final int amountCents;
   final String reason;
 
-  /// 状态：pending / processing / completed / failed。
+  /// 状态：pending / processing / completed / failed /
+  /// cancelled（v4.9.4 作废释放额度）。
   final String status;
   final String operator;
+
+  /// 作废留痕（v4.9.4）：作废人/原因/时刻，未作废为空。
+  final String cancelledBy;
+  final String cancelReason;
+  final DateTime? cancelledAt;
 
   /// 打款凭证号（凭凭证确认售后完成时填写）。
   final String voucherNo;
@@ -96,6 +102,9 @@ class AfterSale {
     this.voucherNo = '',
     this.providerRef = '',
     this.failureReason = '',
+    this.cancelledBy = '',
+    this.cancelReason = '',
+    this.cancelledAt,
     this.createdAt,
     this.updatedAt,
   });
@@ -114,6 +123,9 @@ class AfterSale {
       voucherNo: asString(json['voucherNo']),
       providerRef: asString(json['providerRef']),
       failureReason: asString(json['failureReason']),
+      cancelledBy: asString(json['cancelledBy']),
+      cancelReason: asString(json['cancelReason']),
+      cancelledAt: asDateTime(json['cancelledAt']),
       createdAt: asDateTime(json['createdAt']),
       updatedAt: asDateTime(json['updatedAt']),
     );
@@ -130,6 +142,9 @@ class AfterSale {
     'voucherNo': voucherNo,
     'providerRef': providerRef,
     'failureReason': failureReason,
+    'cancelledBy': cancelledBy,
+    'cancelReason': cancelReason,
+    'cancelledAt': dateTimeToJson(cancelledAt),
     'createdAt': dateTimeToJson(createdAt),
     'updatedAt': dateTimeToJson(updatedAt),
   };

@@ -340,3 +340,55 @@ class AiInsights {
     );
   }
 }
+
+/// 会话结单小结统计（getWrapupStats，服务端 v4.7.3）。
+///
+/// 同统计页范围（7d/30d/all，按会话创建时间归期）与同作用域
+/// （管理员团队 team、普通客服只看自己接待 mine）。解决率
+/// = 已解决÷已填小结，无样本为 null（不写 0）；填写覆盖率
+/// 无已结束会话时为 null。演示/已合并会话不计。
+class WrapupStats {
+  final String range;
+  final String scope;
+  final int closedTotal;
+  final int wrapped;
+  final int unwrapped;
+  final double? coverageRate;
+  final double? resolvedRate;
+  final List<NameValue> byCategory;
+  final List<NameValue> byOutcome;
+  final List<String> categories;
+  final List<String> outcomes;
+
+  const WrapupStats({
+    this.range = '7d',
+    this.scope = 'mine',
+    this.closedTotal = 0,
+    this.wrapped = 0,
+    this.unwrapped = 0,
+    this.coverageRate,
+    this.resolvedRate,
+    this.byCategory = const [],
+    this.byOutcome = const [],
+    this.categories = const [],
+    this.outcomes = const [],
+  });
+
+  factory WrapupStats.fromJson(Map<String, dynamic> json) {
+    List<NameValue> nv(dynamic v) =>
+        asMapList(v).map((m) => NameValue.fromJson(m)).toList();
+    return WrapupStats(
+      range: asString(json['range'], '7d'),
+      scope: asString(json['scope'], 'mine'),
+      closedTotal: asInt(json['closedTotal']),
+      wrapped: asInt(json['wrapped']),
+      unwrapped: asInt(json['unwrapped']),
+      coverageRate: asNullableDouble(json['coverageRate']),
+      resolvedRate: asNullableDouble(json['resolvedRate']),
+      byCategory: nv(json['byCategory']),
+      byOutcome: nv(json['byOutcome']),
+      categories: asStringList(json['categories']),
+      outcomes: asStringList(json['outcomes']),
+    );
+  }
+}

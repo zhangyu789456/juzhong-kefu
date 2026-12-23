@@ -451,6 +451,60 @@ class _ChatTransferCardState extends State<ChatTransferCard> {
     () => widget.api.returnChatTransfer(transferId: _t.id, role: 'agent'),
   );
 
+  /// 管理员确认已收款（awaiting_payment → 待领取）：填渠道
+  /// 收款交易号防重复确认；未确认收款不可领取/打款。
+  Future<void> _confirmCollection() async {
+    final refController = TextEditingController();
+    final ref = await showDialog<String?>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('确认已收款'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              '确认已收到这笔${_t.isRedpacket ? '红包' : '转账'} '
+              '${formatYuan(_t.amountCents)}，确认后置待领取。'
+              '同一收款交易号只能确认一笔。',
+              style: const TextStyle(fontSize: 14),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: refController,
+              decoration: const InputDecoration(
+                labelText: '渠道收款交易号（必填）',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(null),
+            child: const Text('取消'),
+          ),
+          PrimaryButton(
+            onPressed: () =>
+                Navigator.of(context).pop(refController.text.trim()),
+            child: const Text('确认收款'),
+          ),
+        ],
+      ),
+    );
+    refController.dispose();
+    if (ref == null || !mounted) return;
+    if (ref.isEmpty) {
+      setState(() => _error = '请填写渠道收款交易号');
+      return;
+    }
+    await _run(
+      () => widget.api.confirmChatTransferCollection(
+        transferId: _t.id,
+        collectionRef: ref,
+      ),
+    );
+  }
+
   Future<void> _payout() async {
     final payeeController = TextEditingController();
     final payee = await showDialog<String?>(
@@ -659,6 +713,23 @@ class _ChatTransferCardState extends State<ChatTransferCard> {
           const SizedBox(height: 12),
           Row(
             children: [
+              if (status == 'awaiting_payment' && widget.isAdmin)
+                Expanded(
+                  child: PrimaryButton(
+                    onPressed: _busy ? null : _confirmCollection,
+                    child: const Text('确认收款'),
+                  ),
+                ),
+              if (status == 'awaiting_payment' && !widget.isAdmin)
+                const Expanded(
+                  child: Text(
+                    '待管理员确认收款后可领取',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: AppColors.textHint,
+                    ),
+                  ),
+                ),
               if (status == 'pending' && !_isMine)
                 Expanded(
                   child: PrimaryButton(

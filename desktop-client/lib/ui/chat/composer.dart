@@ -30,13 +30,16 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../api/actions.dart';
 import '../../api/api_client.dart';
 import '../../models/models.dart';
 import '../../state/call_state.dart';
 import '../../state/conversation_state.dart';
 import '../../theme/app_theme.dart';
 import '../call/call.dart';
+import '../export_import.dart';
 import 'chat_format.dart';
+import 'voice_message.dart';
 
 /// 发送键模式的本地存储 key（与设置页同事共用）。
 const String kSendKeyModeKey = 'juzhong-send-key-mode';
@@ -86,6 +89,13 @@ class _ChatComposerState extends State<ChatComposer> {
   bool _polishLoading = false;
   SuggestReplyResult? _suggestions;
 
+  /// 本会话定时消息（仅展示 pending / failed，见 _loadScheduled）。
+  List<Map<String, dynamic>> _scheduled = const [];
+  int? _scheduledForId;
+  bool _scheduledLoading = false;
+  String? _scheduledError;
+  bool _scheduleBusy = false;
+
   /// 发送键模式：enter（Enter 发送）/ ctrlEnter（Ctrl+Enter 发送）。
   String _sendKeyMode = 'enter';
   int? _draftLoadedFor;
@@ -98,6 +108,7 @@ class _ChatComposerState extends State<ChatComposer> {
     _controller.addListener(_onTextChanged);
     _loadSendKeyMode();
     _restoreDraft();
+    _loadScheduled();
   }
 
   @override
@@ -105,6 +116,9 @@ class _ChatComposerState extends State<ChatComposer> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.state.selectedId != widget.state.selectedId) {
       _restoreDraft();
+      _scheduled = const [];
+      _scheduledError = null;
+      _loadScheduled();
     }
   }
 
@@ -255,6 +269,242 @@ class _ChatComposerState extends State<ChatComposer> {
     }
   }
 
+  // ---- 定时发送 ----
+
+  /// 拉本会话定时消息，只留 pending / failed 展示
+  /// （sent/cancelled 不占输入区；失败原因在面板里明示）。
+  Future<void> _loadScheduled() async {
+    final id = widget.state.selectedId;
+    if (id == null) return;
+    _scheduledForId = id;
+    if (mounted) setState(() => _scheduledLoading = true);
+    try {
+      final r = await widget.state.api.listScheduledMessages(
+        conversationId: id,
+      );
+      if (!mounted || _scheduledForId != id) return;
+      final items = r['items'] is List
+          ? (r['items'] as List)
+                .whereType<Map>()
+                .map((e) => Map<String, dynamic>.from(e))
+                .where(
+                  (e) => e['status'] == 'pending' || e['status'] == 'failed',
+                )
+                .toList()
+          : <Map<String, dynamic>>[];
+      setState(() {
+        _scheduled = items;
+        _scheduledError = null;
+      });
+    } on ApiException catch (e) {
+      if (!mounted || _scheduledForId != id) return;
+      setState(() => _scheduledError = e.message);
+    } catch (e) {
+      if (!mounted || _scheduledForId != id) return;
+      setState(() => _scheduledError = '加载定时消息失败：$e');
+    } finally {
+      if (mounted && _scheduledForId == id) {
+        setState(() => _scheduledLoading = false);
+      }
+    }
+  }
+
+  /// 敏感词二次确认（定时/改期共用）；返回是否确认继续。
+  Future<bool> _confirmSensitiveHits(dynamic hits) async {
+    final text = hits is List && hits.isNotEmpty
+        ? hits.map((e) => '$e').join('、')
+        : ('$hits'.isEmpty || hits == null ? '（未返回词表）' : '$hits');
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('检测到敏感词'),
+        content: Text('消息命中敏感词：$text。\n仍要定时发送吗？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('仍要发送'),
+          ),
+        ],
+      ),
+    );
+    return confirmed == true;
+  }
+
+  /// 用当前输入文本预约定时发送：弹窗选预设时刻
+  /// （1 小时后 / 明早 9 点 / 3 天后）。
+  Future<void> _scheduleCurrent() async {
+    final id = widget.state.selectedId;
+    final body = _controller.text.trim();
+    if (id == null) return;
+    if (body.isEmpty) {
+      _snack('请先输入要定时发送的内容');
+      unawaited(_loadScheduled());
+      return;
+    }
+    final picked = await showDialog<_SchedulePick>(
+      context: context,
+      builder: (ctx) =>
+          _ScheduleDialog(title: '定时发送', initialBody: body, editable: false),
+    );
+    if (picked == null || !mounted) return;
+    await _doSchedule(id, picked.body, picked.sendAt);
+  }
+
+  Future<void> _doSchedule(
+    int conversationId,
+    String body,
+    DateTime sendAt, {
+    bool confirmSensitive = false,
+  }) async {
+    if (_scheduleBusy) return;
+    setState(() => _scheduleBusy = true);
+    try {
+      final r = await widget.state.api.scheduleMessage(
+        conversationId: conversationId,
+        body: body,
+        sendAt: sendAt.toUtc().toIso8601String(),
+        confirmSensitive: confirmSensitive,
+      );
+      if (!mounted) return;
+      if (r['needConfirm'] == true) {
+        setState(() => _scheduleBusy = false);
+        if (await _confirmSensitiveHits(r['hits']) && mounted) {
+          await _doSchedule(
+            conversationId,
+            body,
+            sendAt,
+            confirmSensitive: true,
+          );
+        }
+        return;
+      }
+      if (r['ok'] == false) {
+        _snack('定时发送预约失败，请稍后重试');
+        return;
+      }
+      _controller.clear();
+      widget.onClearQuote?.call();
+      _snack('已预约 ${_fmtScheduleTime(sendAt)} 发送');
+      await _loadScheduled();
+    } on ApiException catch (e) {
+      _snack(e.message);
+    } catch (e) {
+      _snack('定时发送预约失败：$e');
+    } finally {
+      if (mounted) setState(() => _scheduleBusy = false);
+    }
+  }
+
+  /// pending 取消定时。
+  Future<void> _cancelScheduled(Map<String, dynamic> item) async {
+    final id = widget.state.selectedId;
+    final scheduledId = item['id'] is num ? (item['id'] as num).toInt() : 0;
+    if (id == null || scheduledId <= 0) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('取消定时发送'),
+        content: Text(
+          '确定取消这条定时消息吗？\n「${'${item['body'] ?? ''}'.replaceAll('\n', ' ')}」',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('保留'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.danger,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('取消定时'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    try {
+      await widget.state.api.cancelScheduledMessage(
+        id: scheduledId,
+        conversationId: id,
+      );
+      if (!mounted) return;
+      _snack('定时消息已取消');
+      await _loadScheduled();
+    } on ApiException catch (e) {
+      _snack(e.message);
+    } catch (e) {
+      _snack('取消定时失败：$e');
+    }
+  }
+
+  /// pending 改期 / failed 改期重约：弹窗改文本 + 预设时刻。
+  Future<void> _editScheduled(Map<String, dynamic> item) async {
+    final id = widget.state.selectedId;
+    final scheduledId = item['id'] is num ? (item['id'] as num).toInt() : 0;
+    if (id == null || scheduledId <= 0) return;
+    final failed = item['status'] == 'failed';
+    final picked = await showDialog<_SchedulePick>(
+      context: context,
+      builder: (ctx) => _ScheduleDialog(
+        title: failed ? '改期重约' : '改期编辑',
+        initialBody: '${item['body'] ?? ''}',
+        editable: true,
+      ),
+    );
+    if (picked == null || !mounted) return;
+    await _doUpdateScheduled(id, scheduledId, picked);
+  }
+
+  Future<void> _doUpdateScheduled(
+    int conversationId,
+    int scheduledId,
+    _SchedulePick picked, {
+    bool confirmSensitive = false,
+  }) async {
+    if (_scheduleBusy) return;
+    setState(() => _scheduleBusy = true);
+    try {
+      final r = await widget.state.api.updateScheduledMessage(
+        id: scheduledId,
+        conversationId: conversationId,
+        body: picked.body,
+        sendAt: picked.sendAt.toUtc().toIso8601String(),
+        confirmSensitive: confirmSensitive,
+      );
+      if (!mounted) return;
+      if (r['needConfirm'] == true) {
+        setState(() => _scheduleBusy = false);
+        if (await _confirmSensitiveHits(r['hits']) && mounted) {
+          await _doUpdateScheduled(
+            conversationId,
+            scheduledId,
+            picked,
+            confirmSensitive: true,
+          );
+        }
+        return;
+      }
+      if (r['ok'] == false) {
+        _snack('改期失败，请稍后重试');
+        return;
+      }
+      _snack('已改期到 ${_fmtScheduleTime(picked.sendAt)} 发送');
+      await _loadScheduled();
+    } on ApiException catch (e) {
+      _snack(e.message);
+    } catch (e) {
+      _snack('改期失败：$e');
+    } finally {
+      if (mounted) setState(() => _scheduleBusy = false);
+    }
+  }
+
   Future<void> _pickPhrase() async {
     final phrases = widget.state.phrases;
     if (phrases.isEmpty) {
@@ -263,7 +513,11 @@ class _ChatComposerState extends State<ChatComposer> {
     }
     final picked = await showDialog<Phrase>(
       context: context,
-      builder: (ctx) => _PhraseDialog(phrases: phrases),
+      builder: (ctx) => _PhraseDialog(
+        phrases: phrases,
+        api: widget.state.api,
+        isAdmin: widget.state.isAdmin,
+      ),
     );
     if (picked != null) {
       _controller.text = picked.body;
@@ -410,25 +664,61 @@ class _ChatComposerState extends State<ChatComposer> {
     }
   }
 
-  /// 文件：服务端只支持图片消息；选到图片按图片发送，
-  /// 非图片文件如实提示暂不支持。
+  /// 文件：图片按图片发送；文档/表格/压缩包走文件消息
+  /// （PDF/TXT/LOG/CSV/DOC/DOCX/XLS/XLSX/PPT/PPTX/ZIP，
+  /// 单个不超过 5MB，服务端校验扩展名与文件头）。
   Future<void> _pickFile() async {
     final result = await FilePicker.platform.pickFiles(withData: true);
     if (result == null || result.files.isEmpty) return;
     final file = result.files.first;
-    final mime = _mimeForExtension(file.extension);
-    if (mime == null) {
-      _snack('服务端暂不支持发送非图片文件，仅支持 JPG / PNG / WebP / GIF');
-      return;
-    }
     final bytes = file.bytes;
     if (bytes == null) {
       _snack('无法读取文件');
       return;
     }
-    final outcome = await widget.state.sendImage(bytes, mime);
+    final mime = _mimeForExtension(file.extension);
+    if (mime != null) {
+      final outcome = await widget.state.sendImage(bytes, mime);
+      if (outcome.kind == SendOutcomeKind.failed) {
+        _snack(outcome.message.isEmpty ? '图片发送失败' : outcome.message);
+      }
+      return;
+    }
+    const fileExts = {
+      'pdf',
+      'txt',
+      'log',
+      'csv',
+      'doc',
+      'docx',
+      'xls',
+      'xlsx',
+      'ppt',
+      'pptx',
+      'zip',
+    };
+    if (!fileExts.contains(file.extension?.toLowerCase())) {
+      _snack('仅支持 PDF/TXT/LOG/CSV/DOC/DOCX/XLS/XLSX/PPT/PPTX/ZIP 文件或图片');
+      return;
+    }
+    final outcome = await widget.state.sendFile(bytes, file.name);
     if (outcome.kind == SendOutcomeKind.failed) {
-      _snack(outcome.message.isEmpty ? '图片发送失败' : outcome.message);
+      _snack(outcome.message.isEmpty ? '文件发送失败' : outcome.message);
+    }
+  }
+
+  /// 语音消息：录音对话框（开始/停止/试听/发送），
+  /// 无麦克风权限或编码不支持时对话框内如实提示。
+  Future<void> _recordVoice() async {
+    final recording = await showVoiceRecordDialog(context);
+    if (recording == null || !mounted) return;
+    final outcome = await widget.state.sendVoice(
+      recording.bytes,
+      recording.mimeType,
+      recording.durationSec,
+    );
+    if (outcome.kind == SendOutcomeKind.failed) {
+      _snack(outcome.message.isEmpty ? '语音发送失败' : outcome.message);
     }
   }
 
@@ -513,6 +803,19 @@ class _ChatComposerState extends State<ChatComposer> {
             ),
           if (quoted != null)
             _QuoteBar(message: quoted, onClear: widget.onClearQuote),
+          // 定时消息待发/失败清单（有条目才显示；失败原因明示，
+          // pending 可取消/改期，failed 可改期重约。清单拉取失败
+          // 且无条目时不常驻报错面板占输入区，点「定时」会重试拉取）。
+          if (_scheduled.isNotEmpty)
+            _ScheduledPanel(
+              items: _scheduled,
+              error: _scheduledError,
+              loading: _scheduledLoading,
+              busy: _scheduleBusy,
+              onRefresh: _loadScheduled,
+              onCancel: _cancelScheduled,
+              onEdit: _editScheduled,
+            ),
           // 第一排：快捷回复 / 粘贴图片 / 引用 / 撤回 / AI 建议 /
           // 润色 / 送达回执开关 / 草稿状态。
           // 窄聊天区时按钮组横向滚动，不溢出。
@@ -546,6 +849,12 @@ class _ChatComposerState extends State<ChatComposer> {
                         label: '撤回',
                         enabled: enabled,
                         onPressed: widget.onRecallLatest,
+                      ),
+                      _ToolButton(
+                        icon: Icons.schedule_outlined,
+                        label: '定时',
+                        enabled: enabled && !_scheduleBusy,
+                        onPressed: _scheduleCurrent,
                       ),
                       _ToolButton(
                         icon: Icons.auto_awesome_outlined,
@@ -621,6 +930,12 @@ class _ChatComposerState extends State<ChatComposer> {
                         enabled: enabled,
                         onPressed: _pickFile,
                       ),
+                      _ToolButton(
+                        icon: Icons.mic_outlined,
+                        label: '语音',
+                        enabled: enabled,
+                        onPressed: _recordVoice,
+                      ),
                       // 通话入口（第二排独立按钮，工作台传入控制器时才显示；
                       // 未选会话或已有通话时置灰）。
                       if (widget.callController != null &&
@@ -639,11 +954,10 @@ class _ChatComposerState extends State<ChatComposer> {
                                   disabledReason: inCall
                                       ? '已有进行中的通话，请先挂断'
                                       : '当前会话不可回复',
-                                  onPressed: () =>
-                                      controller.startOutgoingCall(
-                                        conversationId: state.selectedId!,
-                                        type: 'voice',
-                                      ),
+                                  onPressed: () => controller.startOutgoingCall(
+                                    conversationId: state.selectedId!,
+                                    type: 'voice',
+                                  ),
                                 ),
                                 VideoCallButton(
                                   compact: true,
@@ -651,11 +965,10 @@ class _ChatComposerState extends State<ChatComposer> {
                                   disabledReason: inCall
                                       ? '已有进行中的通话，请先挂断'
                                       : '当前会话不可回复',
-                                  onPressed: () =>
-                                      controller.startOutgoingCall(
-                                        conversationId: state.selectedId!,
-                                        type: 'video',
-                                      ),
+                                  onPressed: () => controller.startOutgoingCall(
+                                    conversationId: state.selectedId!,
+                                    type: 'video',
+                                  ),
                                 ),
                               ],
                             );
@@ -725,6 +1038,314 @@ class _ChatComposerState extends State<ChatComposer> {
               ),
             ],
           ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 定时时刻展示：本地「M月d日 HH:mm」（今天只显示 HH:mm）。
+String _fmtScheduleTime(DateTime dt) {
+  final l = dt.toLocal();
+  final now = DateTime.now();
+  String two(int n) => n.toString().padLeft(2, '0');
+  final hm = '${two(l.hour)}:${two(l.minute)}';
+  if (l.year == now.year && l.month == now.month && l.day == now.day) {
+    return '今天 $hm';
+  }
+  return '${l.month}月${l.day}日 $hm';
+}
+
+/// 定时预设时刻：1 小时后 / 明早 9 点 / 3 天后。
+List<({String label, DateTime at})> _schedulePresets() {
+  final now = DateTime.now();
+  final tomorrow9 = DateTime(now.year, now.month, now.day + 1, 9);
+  return [
+    (label: '1 小时后', at: now.add(const Duration(hours: 1))),
+    (label: '明早 9 点', at: tomorrow9),
+    (label: '3 天后', at: now.add(const Duration(days: 3))),
+  ];
+}
+
+/// 定时弹窗结果（正文 + 发送时刻）。
+class _SchedulePick {
+  const _SchedulePick({required this.body, required this.sendAt});
+
+  final String body;
+  final DateTime sendAt;
+}
+
+/// 定时发送/改期弹窗：正文（预约时只读展示当前输入，
+/// 改期时可编辑）+ 预设时刻单选。
+class _ScheduleDialog extends StatefulWidget {
+  const _ScheduleDialog({
+    required this.title,
+    required this.initialBody,
+    required this.editable,
+  });
+
+  final String title;
+  final String initialBody;
+  final bool editable;
+
+  @override
+  State<_ScheduleDialog> createState() => _ScheduleDialogState();
+}
+
+class _ScheduleDialogState extends State<_ScheduleDialog> {
+  late final TextEditingController _bodyController;
+  late final List<({String label, DateTime at})> _presets;
+  int _presetIndex = 0;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _bodyController = TextEditingController(text: widget.initialBody);
+    _presets = _schedulePresets();
+  }
+
+  @override
+  void dispose() {
+    _bodyController.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final body = _bodyController.text.trim();
+    if (body.isEmpty) {
+      setState(() => _error = '消息内容不能为空');
+      return;
+    }
+    Navigator.of(
+      context,
+    ).pop(_SchedulePick(body: body, sendAt: _presets[_presetIndex].at));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      content: SizedBox(
+        width: 460,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (widget.editable)
+              TextField(
+                controller: _bodyController,
+                maxLines: 4,
+                decoration: const InputDecoration(labelText: '消息内容'),
+              )
+            else
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: AppColors.pageBg,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: AppColors.border),
+                ),
+                child: Text(
+                  widget.initialBody,
+                  style: const TextStyle(fontSize: 14),
+                ),
+              ),
+            const SizedBox(height: 16),
+            const Text(
+              '发送时刻',
+              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (var i = 0; i < _presets.length; i++)
+                  ChoiceChip(
+                    label: Text(
+                      '${_presets[i].label}（${_fmtScheduleTime(_presets[i].at)}）',
+                    ),
+                    selected: _presetIndex == i,
+                    onSelected: (_) => setState(() => _presetIndex = i),
+                  ),
+              ],
+            ),
+            if (_error != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(
+                  _error!,
+                  style: const TextStyle(fontSize: 13, color: AppColors.danger),
+                ),
+              ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        ElevatedButton(onPressed: _submit, child: const Text('确认预约')),
+      ],
+    );
+  }
+}
+
+/// 本会话定时消息面板：pending（待发）/ failed（失败，原因明示）。
+class _ScheduledPanel extends StatelessWidget {
+  const _ScheduledPanel({
+    required this.items,
+    required this.error,
+    required this.loading,
+    required this.busy,
+    required this.onRefresh,
+    required this.onCancel,
+    required this.onEdit,
+  });
+
+  final List<Map<String, dynamic>> items;
+  final String? error;
+  final bool loading;
+  final bool busy;
+  final VoidCallback onRefresh;
+  final void Function(Map<String, dynamic>) onCancel;
+  final void Function(Map<String, dynamic>) onEdit;
+
+  @override
+  Widget build(BuildContext context) {
+    final pendingCount = items.where((e) => e['status'] == 'pending').length;
+    final failedCount = items.where((e) => e['status'] == 'failed').length;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+      decoration: BoxDecoration(
+        color: AppColors.warningBg,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: AppColors.warning),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              const Icon(
+                Icons.schedule_outlined,
+                size: 16,
+                color: AppColors.warningText,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '定时消息：待发 $pendingCount 条'
+                  '${failedCount > 0 ? ' · 失败 $failedCount 条' : ''}',
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.warningText,
+                  ),
+                ),
+              ),
+              IconButton(
+                icon: const Icon(Icons.refresh, size: 16),
+                tooltip: '刷新定时清单',
+                visualDensity: VisualDensity.compact,
+                onPressed: loading ? null : onRefresh,
+              ),
+            ],
+          ),
+          if (error != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                error!,
+                style: const TextStyle(fontSize: 12, color: AppColors.danger),
+              ),
+            ),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 160),
+            child: ListView.builder(
+              shrinkWrap: true,
+              itemCount: items.length,
+              itemBuilder: (context, i) => _buildRow(items[i]),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRow(Map<String, dynamic> item) {
+    final failed = item['status'] == 'failed';
+    final sendAt = DateTime.tryParse('${item['sendAt'] ?? ''}');
+    final editCount = item['editCount'] is num
+        ? (item['editCount'] as num).toInt()
+        : 0;
+    final failReason = '${item['failReason'] ?? ''}';
+    final agentName = '${item['agentName'] ?? ''}';
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          StatusChip(
+            kind: failed ? StatusKind.failed : StatusKind.pending,
+            label: failed ? '发送失败' : '待发',
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '${item['body'] ?? ''}'.replaceAll('\n', ' '),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 13),
+                ),
+                Text(
+                  '${sendAt == null ? '${item['sendAt'] ?? ''}' : _fmtScheduleTime(sendAt)} 发送'
+                  '${agentName.isEmpty ? '' : ' · $agentName 预约'}'
+                  '${editCount > 0 ? ' · 已改期 $editCount 次' : ''}',
+                  style: const TextStyle(
+                    fontSize: 11,
+                    color: AppColors.textHint,
+                  ),
+                ),
+                if (failed)
+                  Text(
+                    '失败原因：${failReason.isEmpty ? '服务端未返回原因' : failReason}',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: AppColors.danger,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          TextButton(
+            onPressed: busy ? null : () => onEdit(item),
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              minimumSize: const Size(0, 28),
+            ),
+            child: Text(
+              failed ? '改期重约' : '改期',
+              style: const TextStyle(fontSize: 12),
+            ),
+          ),
+          if (!failed)
+            TextButton(
+              onPressed: busy ? null : () => onCancel(item),
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                minimumSize: const Size(0, 28),
+                foregroundColor: AppColors.danger,
+              ),
+              child: const Text('取消', style: TextStyle(fontSize: 12)),
+            ),
         ],
       ),
     );
@@ -916,9 +1537,15 @@ class _SuggestionPanel extends StatelessWidget {
 
 /// 快捷回复选择弹窗：团队/个人筛选 + 关键词搜索，点选填入。
 class _PhraseDialog extends StatefulWidget {
-  const _PhraseDialog({required this.phrases});
+  const _PhraseDialog({
+    required this.phrases,
+    required this.api,
+    required this.isAdmin,
+  });
 
   final List<Phrase> phrases;
+  final JuzhongApi api;
+  final bool isAdmin;
 
   @override
   State<_PhraseDialog> createState() => _PhraseDialogState();
@@ -1003,11 +1630,68 @@ class _PhraseDialogState extends State<_PhraseDialog> {
         ),
       ),
       actions: [
+        TextButton.icon(
+          onPressed: _exportCsv,
+          icon: const Icon(Icons.download_outlined, size: 16),
+          label: const Text('导出 CSV'),
+        ),
+        TextButton.icon(
+          onPressed: _importCsv,
+          icon: const Icon(Icons.upload_outlined, size: 16),
+          label: const Text('导入 CSV'),
+        ),
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('取消'),
         ),
       ],
     );
+  }
+
+  /// 导出话术 CSV（按当前筛选范围；个人只导本人）。
+  Future<void> _exportCsv() => runCsvExport(
+    context,
+    () => widget.api.exportPhrases(scope: _scope),
+    fallbackName: 'phrases.csv',
+  );
+
+  /// 导入话术 CSV（范围按当前筛选：全部时导入为个人；
+  /// 团队话术仅管理员，普通客服服务端拒绝原样提示；
+  /// 单批 200 条自动分批顺序提交）。
+  Future<void> _importCsv() async {
+    final picked = await pickCsvText(context);
+    if (picked == null || !mounted) return;
+    final items = parsePhrasesCsv(picked.text);
+    if (items.isEmpty) {
+      exportImportSnack(context, '未解析出话术（需本系统导出的标题,分类,范围,内容格式）');
+      return;
+    }
+    final scope = _scope == 'team' ? 'team' : 'personal';
+    final ok = await confirmImport(
+      context,
+      title: '导入话术 CSV',
+      body:
+          '将把「${picked.name}」解析出的 ${items.length} 条话术导入为'
+          '${scope == 'team' ? '团队话术（仅管理员）' : '个人话术'}，'
+          '与已有相同的话术自动跳过。确认导入？',
+    );
+    if (!ok || !mounted) return;
+    try {
+      var added = 0;
+      var skipped = 0;
+      for (var i = 0; i < items.length; i += 200) {
+        final end = i + 200 > items.length ? items.length : i + 200;
+        final r = await widget.api.importPhrases(
+          scope: scope,
+          items: items.sublist(i, end),
+        );
+        added += r.added;
+        skipped += r.skipped;
+      }
+      if (!mounted) return;
+      exportImportSnack(context, '导入完成：新增 $added，跳过 $skipped（重新打开话术可见）');
+    } catch (e) {
+      if (mounted) exportImportSnack(context, '导入失败：$e');
+    }
   }
 }

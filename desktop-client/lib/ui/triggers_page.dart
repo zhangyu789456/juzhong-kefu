@@ -27,9 +27,7 @@ String _fmtDateTime(DateTime? dt) {
 }
 
 void _snack(BuildContext context, String message) {
-  ScaffoldMessenger.of(
-    context,
-  ).showSnackBar(SnackBar(content: Text(message)));
+  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
 }
 
 Future<bool> _confirm(
@@ -133,11 +131,7 @@ ButtonStyle _primaryButtonStyle() =>
     ElevatedButton.styleFrom(minimumSize: const Size(0, 48));
 
 class TriggersPage extends StatefulWidget {
-  const TriggersPage({
-    super.key,
-    required this.api,
-    required this.isAdmin,
-  });
+  const TriggersPage({super.key, required this.api, required this.isAdmin});
 
   /// 服务端动作封装（由工作台注入）。
   final JuzhongApi api;
@@ -362,154 +356,177 @@ class _TriggerRulesTabState extends State<_TriggerRulesTab> {
           child: _loading && _rules.isEmpty
               ? const Card(child: Center(child: CircularProgressIndicator()))
               : _error != null
-                  ? Card(
-                      child: Center(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(_error!, style: const TextStyle(color: AppColors.danger)),
-                            const SizedBox(height: 8),
-                            OutlinedButton(onPressed: _load, child: const Text('重试')),
-                          ],
+              ? Card(
+                  child: Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          _error!,
+                          style: const TextStyle(color: AppColors.danger),
                         ),
-                      ),
-                    )
-                  : _rules.isEmpty
-                      ? const Card(
-                          child: Center(
-                            child: Text('暂无触发器规则', style: TextStyle(color: AppColors.textHint)),
-                          ),
-                        )
-                      : Card(
-                          child: ListView.separated(
-                            itemCount: _rules.length,
-                            separatorBuilder: (_, _) =>
-                                const Divider(height: 1, indent: 16, endIndent: 16),
-                            itemBuilder: (context, i) {
-                              final rule = _rules[i];
-                              final isFirst = i == 0;
-                              final isLast = i == _rules.length - 1;
-                              return Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 16,
-                                  vertical: 12,
-                                ),
-                                child: Row(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Expanded(
-                                      child: Column(
-                                        crossAxisAlignment: CrossAxisAlignment.start,
-                                        children: [
-                                          Row(
-                                            children: [
-                                              Expanded(
-                                                child: Text(
-                                                  rule.name,
-                                                  style: const TextStyle(
-                                                    fontSize: 14,
-                                                    fontWeight: FontWeight.w500,
-                                                  ),
-                                                ),
-                                              ),
-                                              StatusChip(
-                                                kind: rule.enabled
-                                                    ? StatusKind.success
-                                                    : StatusKind.draft,
-                                                label: rule.enabled ? '启用' : '停用',
-                                              ),
-                                              const SizedBox(width: 6),
-                                              StatusChip(
-                                                kind: StatusKind.inProgress,
-                                                label: rule.matchMode == 'any'
-                                                    ? '任一满足'
-                                                    : '全部满足',
-                                              ),
-                                            ],
+                        const SizedBox(height: 8),
+                        OutlinedButton(
+                          onPressed: _load,
+                          child: const Text('重试'),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              : _rules.isEmpty
+              ? const Card(
+                  child: Center(
+                    child: Text(
+                      '暂无触发器规则',
+                      style: TextStyle(color: AppColors.textHint),
+                    ),
+                  ),
+                )
+              : Card(
+                  child: ListView.separated(
+                    itemCount: _rules.length,
+                    separatorBuilder: (_, _) =>
+                        const Divider(height: 1, indent: 16, endIndent: 16),
+                    itemBuilder: (context, i) {
+                      final rule = _rules[i];
+                      final isFirst = i == 0;
+                      final isLast = i == _rules.length - 1;
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 12,
+                        ),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          rule.name,
+                                          style: const TextStyle(
+                                            fontSize: 14,
+                                            fontWeight: FontWeight.w500,
                                           ),
-                                          const SizedBox(height: 6),
-                                          Wrap(
-                                            spacing: 6,
-                                            children: rule.events
-                                                .map(
-                                                  (e) => StatusChip(
-                                                    kind: StatusKind.draft,
-                                                    label: _triggerEvents[e] ?? e,
-                                                  ),
-                                                )
-                                                .toList(),
+                                        ),
+                                      ),
+                                      StatusChip(
+                                        kind: rule.enabled
+                                            ? StatusKind.success
+                                            : StatusKind.draft,
+                                        label: rule.enabled ? '启用' : '停用',
+                                      ),
+                                      const SizedBox(width: 6),
+                                      StatusChip(
+                                        kind: StatusKind.inProgress,
+                                        label: rule.matchMode == 'any'
+                                            ? '任一满足'
+                                            : '全部满足',
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Wrap(
+                                    spacing: 6,
+                                    children: rule.events
+                                        .map(
+                                          (e) => StatusChip(
+                                            kind: StatusKind.draft,
+                                            label: _triggerEvents[e] ?? e,
                                           ),
-                                          const SizedBox(height: 6),
-                                          for (final c in rule.conditions)
-                                            Text(
-                                              '条件：${_conditionSummary(c)}',
-                                              style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
-                                            ),
-                                          for (final a in rule.actions)
-                                            Text(
-                                              '动作：${_actionSummary(a)}',
-                                              style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
-                                            ),
-                                        ],
+                                        )
+                                        .toList(),
+                                  ),
+                                  const SizedBox(height: 6),
+                                  for (final c in rule.conditions)
+                                    Text(
+                                      '条件：${_conditionSummary(c)}',
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        color: AppColors.textSecondary,
                                       ),
                                     ),
-                                    const SizedBox(width: 12),
-                                    Column(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            IconButton(
-                                              icon: const Icon(Icons.arrow_upward, size: 18),
-                                              onPressed: widget.isAdmin && !isFirst
-                                                  ? () => _move(rule, 'up')
-                                                  : null,
-                                              tooltip: '上移（先执行）',
-                                            ),
-                                            IconButton(
-                                              icon: const Icon(Icons.arrow_downward, size: 18),
-                                              onPressed: widget.isAdmin && !isLast
-                                                  ? () => _move(rule, 'down')
-                                                  : null,
-                                              tooltip: '下移',
-                                            ),
-                                            Switch(
-                                              value: rule.enabled,
-                                              onChanged: widget.isAdmin
-                                                  ? (v) => _toggleEnabled(rule, v)
-                                                  : null,
-                                            ),
-                                          ],
-                                        ),
-                                        Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            TextButton(
-                                              onPressed: widget.isAdmin
-                                                  ? () => _openEditor(rule: rule)
-                                                  : null,
-                                              child: const Text('编辑'),
-                                            ),
-                                            TextButton(
-                                              onPressed: widget.isAdmin
-                                                  ? () => _delete(rule)
-                                                  : null,
-                                              child: const Text(
-                                                '删除',
-                                                style: TextStyle(color: AppColors.danger),
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ],
+                                  for (final a in rule.actions)
+                                    Text(
+                                      '动作：${_actionSummary(a)}',
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        color: AppColors.textSecondary,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    IconButton(
+                                      icon: const Icon(
+                                        Icons.arrow_upward,
+                                        size: 18,
+                                      ),
+                                      onPressed: widget.isAdmin && !isFirst
+                                          ? () => _move(rule, 'up')
+                                          : null,
+                                      tooltip: '上移（先执行）',
+                                    ),
+                                    IconButton(
+                                      icon: const Icon(
+                                        Icons.arrow_downward,
+                                        size: 18,
+                                      ),
+                                      onPressed: widget.isAdmin && !isLast
+                                          ? () => _move(rule, 'down')
+                                          : null,
+                                      tooltip: '下移',
+                                    ),
+                                    Switch(
+                                      value: rule.enabled,
+                                      onChanged: widget.isAdmin
+                                          ? (v) => _toggleEnabled(rule, v)
+                                          : null,
                                     ),
                                   ],
                                 ),
-                              );
-                            },
-                          ),
+                                Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    TextButton(
+                                      onPressed: widget.isAdmin
+                                          ? () => _openEditor(rule: rule)
+                                          : null,
+                                      child: const Text('编辑'),
+                                    ),
+                                    TextButton(
+                                      onPressed: widget.isAdmin
+                                          ? () => _delete(rule)
+                                          : null,
+                                      child: const Text(
+                                        '删除',
+                                        style: TextStyle(
+                                          color: AppColors.danger,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ],
                         ),
+                      );
+                    },
+                  ),
+                ),
         ),
         const SizedBox(height: 16),
         const _MacroInfoCard(),
@@ -530,7 +547,10 @@ class _MacroInfoCard extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('宏（快捷操作）', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+            Text(
+              '宏（快捷操作）',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
             SizedBox(height: 8),
             Text(
               '宏由管理员在「设置」中维护（新建/修改/删除），全员可在会话中执行。执行时一键多步：回复 → 打标签（去重合并） → 指派 → 改状态；宏回复计入 SLA 首次响应。\n'
@@ -573,8 +593,11 @@ class _ConditionDraft {
     };
   }
 
-  List<String> get _list =>
-      text.split(RegExp(r'[,，]')).map((s) => s.trim()).where((s) => s.isNotEmpty).toList();
+  List<String> get _list => text
+      .split(RegExp(r'[,，]'))
+      .map((s) => s.trim())
+      .where((s) => s.isNotEmpty)
+      .toList();
 
   TriggerCondition toModel() => switch (type) {
     'keyword' => TriggerCondition.keyword(_list),
@@ -644,8 +667,11 @@ class _ActionDraft {
     };
   }
 
-  List<String> get _tags =>
-      text.split(RegExp(r'[,，]')).map((s) => s.trim()).where((s) => s.isNotEmpty).toList();
+  List<String> get _tags => text
+      .split(RegExp(r'[,，]'))
+      .map((s) => s.trim())
+      .where((s) => s.isNotEmpty)
+      .toList();
 
   TriggerAction toModel() => switch (type) {
     'auto_reply' => TriggerAction.autoReply(body),
@@ -709,6 +735,9 @@ class _TriggerRuleEditorDialogState extends State<_TriggerRuleEditorDialog> {
   late final List<_ConditionDraft> _conditions;
   late final List<_ActionDraft> _actions;
   bool _saving = false;
+  bool _previewing = false;
+  TriggerPreviewResult? _preview;
+  String _previewSnapshot = '';
 
   @override
   void initState() {
@@ -734,38 +763,70 @@ class _TriggerRuleEditorDialogState extends State<_TriggerRuleEditorDialog> {
     super.dispose();
   }
 
-  Future<void> _save() async {
-    final name = _name.text.trim();
-    if (name.isEmpty) {
-      widget.onError('规则名不能为空');
-      return;
-    }
-    if (_events.isEmpty) {
-      widget.onError('请至少选择一个触发事件');
-      return;
-    }
-    if (_conditions.isEmpty || _conditions.length > 10) {
-      widget.onError('条件须为 1–10 条');
-      return;
-    }
-    if (_actions.isEmpty || _actions.length > 10) {
-      widget.onError('动作须为 1–10 条');
-      return;
-    }
+  String? _validateDraft() {
+    if (_name.text.trim().isEmpty) return '规则名不能为空';
+    if (_events.isEmpty) return '请至少选择一个触发事件';
+    if (_conditions.isEmpty || _conditions.length > 10) return '条件须为 1–10 条';
+    if (_actions.isEmpty || _actions.length > 10) return '动作须为 1–10 条';
     for (final c in _conditions) {
       final err = c.validate();
-      if (err != null) {
-        widget.onError('条件有误：$err');
-        return;
-      }
+      if (err != null) return '条件有误：$err';
     }
     for (final a in _actions) {
       final err = a.validate();
-      if (err != null) {
-        widget.onError('动作有误：$err');
-        return;
-      }
+      if (err != null) return '动作有误：$err';
     }
+    return null;
+  }
+
+  String _draftSnapshot() => [
+    _name.text.trim(),
+    '$_enabled',
+    _matchMode,
+    (_events.toList()..sort()).join(','),
+    _conditions.map((c) => c.toModel().toJson().toString()).join('|'),
+    _actions.map((a) => a.toModel().toJson().toString()).join('|'),
+  ].join('#');
+
+  /// 试运行（仅管理员、专业版）：零副作用，不保存规则。
+  Future<void> _previewRun() async {
+    final err = _validateDraft();
+    if (err != null) {
+      widget.onError(err);
+      return;
+    }
+    setState(() => _previewing = true);
+    try {
+      final r = await widget.api.previewTriggerRule(
+        excludeId: widget.rule?.id,
+        name: _name.text.trim(),
+        events: _events.toList(),
+        conditions: _conditions.map((c) => c.toModel()).toList(),
+        actions: _actions.map((a) => a.toModel()).toList(),
+        enabled: _enabled,
+        matchMode: _matchMode,
+      );
+      if (!mounted) return;
+      setState(() {
+        _preview = r;
+        _previewSnapshot = _draftSnapshot();
+      });
+    } on ApiException catch (e) {
+      if (mounted) widget.onError(e.message);
+    } catch (e) {
+      if (mounted) widget.onError('试运行失败：$e');
+    } finally {
+      if (mounted) setState(() => _previewing = false);
+    }
+  }
+
+  Future<void> _save() async {
+    final err = _validateDraft();
+    if (err != null) {
+      widget.onError(err);
+      return;
+    }
+    final name = _name.text.trim();
     final events = _events.toList();
     final conditions = _conditions.map((c) => c.toModel()).toList();
     final actions = _actions.map((a) => a.toModel()).toList();
@@ -803,6 +864,66 @@ class _TriggerRuleEditorDialogState extends State<_TriggerRuleEditorDialog> {
     } finally {
       if (mounted) setState(() => _saving = false);
     }
+  }
+
+  Widget _previewPanel(TriggerPreviewResult r) {
+    final stale = _previewSnapshot != _draftSnapshot();
+    return Container(
+      margin: const EdgeInsets.only(top: 12),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppColors.pageBg,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '试运行结果：最近 ${r.scanned} 个真实会话（共 ${r.totalConversations} 个，'
+            '只模拟最近 ${r.sampleLimit} 个，演示会话排除）命中 ${r.matched} 个。'
+            '零副作用：不发消息、不打标签、不指派、不建工单、不写日志、不保存规则。',
+            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+          ),
+          if (stale)
+            const Padding(
+              padding: EdgeInsets.only(top: 6),
+              child: Text(
+                '表单已改动，以下结果已过期，请重新试运行。',
+                style: TextStyle(fontSize: 12, color: AppColors.danger),
+              ),
+            ),
+          for (final c in r.conditionStats)
+            Text(
+              '条件「${c.label}」命中 ${c.hit} 个',
+              style: const TextStyle(fontSize: 12),
+            ),
+          if (r.actionSummaries.isNotEmpty)
+            Text(
+              '命中后将执行：${r.actionSummaries.join('；')}',
+              style: const TextStyle(fontSize: 12),
+            ),
+          for (final w in r.warnings)
+            Text(
+              '警告：$w',
+              style: const TextStyle(fontSize: 12, color: AppColors.danger),
+            ),
+          for (final sm in r.samples)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                '样本 #${sm.conversationId} ${sm.visitorName} · ${sm.channel} · ${sm.status}'
+                '${sm.lastVisitorMessage.isEmpty ? '' : ' · 「${sm.lastVisitorMessage}」'}'
+                ' · 命中 ${sm.matchedConditions.join('、')}',
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: AppColors.textSecondary,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
   }
 
   @override
@@ -847,7 +968,10 @@ class _TriggerRuleEditorDialogState extends State<_TriggerRuleEditorDialog> {
                 ],
               ),
               const SizedBox(height: 16),
-              const Text('触发事件（多选，至少 1 个）', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+              const Text(
+                '触发事件（多选，至少 1 个）',
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+              ),
               Wrap(
                 spacing: 8,
                 children: _triggerEvents.entries.map((e) {
@@ -904,6 +1028,7 @@ class _TriggerRuleEditorDialogState extends State<_TriggerRuleEditorDialog> {
                   style: TextStyle(fontSize: 12, color: AppColors.textHint),
                 ),
               ),
+              if (_preview != null) _previewPanel(_preview!),
             ],
           ),
         ),
@@ -913,11 +1038,25 @@ class _TriggerRuleEditorDialogState extends State<_TriggerRuleEditorDialog> {
           onPressed: _saving ? null : () => Navigator.of(context).pop(),
           child: const Text('取消'),
         ),
+        OutlinedButton(
+          onPressed: (_saving || _previewing) ? null : _previewRun,
+          child: _previewing
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Text('试运行（不保存）'),
+        ),
         ElevatedButton(
           style: _primaryButtonStyle(),
           onPressed: _saving ? null : _save,
           child: _saving
-              ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
               : const Text('保存'),
         ),
       ],
@@ -935,7 +1074,10 @@ class _SectionHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     return Row(
       children: [
-        Text(title, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+        Text(
+          title,
+          style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+        ),
         const Spacer(),
         TextButton.icon(
           onPressed: onAdd,
@@ -1002,7 +1144,12 @@ class _ConditionRowState extends State<_ConditionRow> {
                   initialValue: d.type,
                   decoration: const InputDecoration(labelText: '条件类型'),
                   items: _conditionTypes.entries
-                      .map((e) => DropdownMenuItem(value: e.key, child: Text(e.value)))
+                      .map(
+                        (e) => DropdownMenuItem(
+                          value: e.key,
+                          child: Text(e.value),
+                        ),
+                      )
                       .toList(),
                   onChanged: (v) {
                     if (v != null) {
@@ -1076,7 +1223,9 @@ class _ConditionRowState extends State<_ConditionRow> {
                   _ => TextField(
                     controller: _text,
                     decoration: InputDecoration(
-                      labelText: d.type == 'keyword' ? '关键词（多个用逗号分隔）' : '标签（多个用逗号分隔）',
+                      labelText: d.type == 'keyword'
+                          ? '关键词（多个用逗号分隔）'
+                          : '标签（多个用逗号分隔）',
                     ),
                     onChanged: (v) {
                       d.text = v;
@@ -1088,7 +1237,11 @@ class _ConditionRowState extends State<_ConditionRow> {
             ),
           ),
           IconButton(
-            icon: const Icon(Icons.delete_outline, size: 18, color: AppColors.danger),
+            icon: const Icon(
+              Icons.delete_outline,
+              size: 18,
+              color: AppColors.danger,
+            ),
             onPressed: widget.onDelete,
             tooltip: '删除该条件',
           ),
@@ -1166,7 +1319,12 @@ class _ActionRowState extends State<_ActionRow> {
                   initialValue: d.type,
                   decoration: const InputDecoration(labelText: '动作类型'),
                   items: _actionTypes.entries
-                      .map((e) => DropdownMenuItem(value: e.key, child: Text(e.value)))
+                      .map(
+                        (e) => DropdownMenuItem(
+                          value: e.key,
+                          child: Text(e.value),
+                        ),
+                      )
                       .toList(),
                   onChanged: (v) {
                     if (v != null) {
@@ -1189,9 +1347,7 @@ class _ActionRowState extends State<_ActionRow> {
                   ),
                   'add_tags' => TextField(
                     controller: _text,
-                    decoration: const InputDecoration(
-                      labelText: '标签（多个用逗号分隔）',
-                    ),
+                    decoration: const InputDecoration(labelText: '标签（多个用逗号分隔）'),
                     onChanged: (v) {
                       d.text = v;
                       widget.onChanged();
@@ -1231,9 +1387,16 @@ class _ActionRowState extends State<_ActionRow> {
                             child: DropdownButtonFormField<String>(
                               key: ValueKey(d.priority),
                               initialValue: d.priority,
-                              decoration: const InputDecoration(labelText: '优先级'),
+                              decoration: const InputDecoration(
+                                labelText: '优先级',
+                              ),
                               items: _priorities
-                                  .map((p) => DropdownMenuItem(value: p, child: Text(p)))
+                                  .map(
+                                    (p) => DropdownMenuItem(
+                                      value: p,
+                                      child: Text(p),
+                                    ),
+                                  )
                                   .toList(),
                               onChanged: (v) {
                                 if (v != null) {
@@ -1248,7 +1411,9 @@ class _ActionRowState extends State<_ActionRow> {
                             flex: 2,
                             child: TextField(
                               controller: _description,
-                              decoration: const InputDecoration(labelText: '工单描述（可选）'),
+                              decoration: const InputDecoration(
+                                labelText: '工单描述（可选）',
+                              ),
                               maxLength: 1000,
                               onChanged: (v) {
                                 d.description = v;
@@ -1290,7 +1455,11 @@ class _ActionRowState extends State<_ActionRow> {
             ),
           ),
           IconButton(
-            icon: const Icon(Icons.delete_outline, size: 18, color: AppColors.danger),
+            icon: const Icon(
+              Icons.delete_outline,
+              size: 18,
+              color: AppColors.danger,
+            ),
             onPressed: widget.onDelete,
             tooltip: '删除该动作',
           ),
@@ -1370,10 +1539,7 @@ class _TriggerLogsTabState extends State<_TriggerLogsTab> {
   Future<void> _clearLogs() async {
     final ruleName = _ruleId == null
         ? null
-        : _rules
-            .where((r) => r.id == _ruleId)
-            .map((r) => r.name)
-            .firstOrNull;
+        : _rules.where((r) => r.id == _ruleId).map((r) => r.name).firstOrNull;
     final ok = await _confirm(
       context,
       title: '清空执行日志',
@@ -1427,7 +1593,8 @@ class _TriggerLogsTabState extends State<_TriggerLogsTab> {
                 items: [
                   const DropdownMenuItem<int>(value: null, child: Text('全部规则')),
                   ..._rules.map(
-                    (r) => DropdownMenuItem<int>(value: r.id, child: Text(r.name)),
+                    (r) =>
+                        DropdownMenuItem<int>(value: r.id, child: Text(r.name)),
                   ),
                 ],
                 onChanged: (v) => setState(() => _ruleId = v),
@@ -1451,14 +1618,12 @@ class _TriggerLogsTabState extends State<_TriggerLogsTab> {
                     .map(
                       (s) => DropdownMenuItem(
                         value: s,
-                        child: Text(
-                          switch (s) {
-                            '全部' => '全部',
-                            'success' => '成功',
-                            'partial' => '部分成功',
-                            _ => '失败',
-                          },
-                        ),
+                        child: Text(switch (s) {
+                          '全部' => '全部',
+                          'success' => '成功',
+                          'partial' => '部分成功',
+                          _ => '失败',
+                        }),
                       ),
                     )
                     .toList(),
@@ -1503,77 +1668,96 @@ class _TriggerLogsTabState extends State<_TriggerLogsTab> {
           child: _loading && _logs.isEmpty
               ? const Card(child: Center(child: CircularProgressIndicator()))
               : _error != null
-                  ? Card(
-                      child: Center(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
+              ? Card(
+                  child: Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          _error!,
+                          style: const TextStyle(color: AppColors.danger),
+                        ),
+                        const SizedBox(height: 8),
+                        OutlinedButton(
+                          onPressed: _load,
+                          child: const Text('重试'),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              : _logs.isEmpty
+              ? const Card(
+                  child: Center(
+                    child: Text(
+                      '暂无执行日志',
+                      style: TextStyle(color: AppColors.textHint),
+                    ),
+                  ),
+                )
+              : Card(
+                  child: ListView.separated(
+                    itemCount: _logs.length,
+                    separatorBuilder: (_, _) =>
+                        const Divider(height: 1, indent: 16, endIndent: 16),
+                    itemBuilder: (context, i) {
+                      final log = _logs[i];
+                      return ListTile(
+                        title: Row(
                           children: [
-                            Text(_error!, style: const TextStyle(color: AppColors.danger)),
-                            const SizedBox(height: 8),
-                            OutlinedButton(onPressed: _load, child: const Text('重试')),
+                            Expanded(
+                              child: Text(
+                                '${log.ruleName.isEmpty ? '规则 #${log.ruleId}' : log.ruleName}'
+                                ' · ${log.eventLabel.isEmpty ? log.event : log.eventLabel}',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                            StatusChip(
+                              kind: _logStatusKind(log.status),
+                              label: _logStatusLabel(log.status),
+                            ),
                           ],
                         ),
-                      ),
-                    )
-                  : _logs.isEmpty
-                      ? const Card(
-                          child: Center(
-                            child: Text('暂无执行日志', style: TextStyle(color: AppColors.textHint)),
-                          ),
-                        )
-                      : Card(
-                          child: ListView.separated(
-                            itemCount: _logs.length,
-                            separatorBuilder: (_, _) =>
-                                const Divider(height: 1, indent: 16, endIndent: 16),
-                            itemBuilder: (context, i) {
-                              final log = _logs[i];
-                              return ListTile(
-                                title: Row(
-                                  children: [
-                                    Expanded(
-                                      child: Text(
-                                        '${log.ruleName.isEmpty ? '规则 #${log.ruleId}' : log.ruleName}'
-                                        ' · ${log.eventLabel.isEmpty ? log.event : log.eventLabel}',
-                                        style: const TextStyle(fontWeight: FontWeight.w500),
-                                      ),
-                                    ),
-                                    StatusChip(
-                                      kind: _logStatusKind(log.status),
-                                      label: _logStatusLabel(log.status),
-                                    ),
-                                  ],
+                        subtitle: Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '会话 #${log.conversationId}'
+                                '${log.matchedConditions.isEmpty ? '' : ' · 命中条件：${log.matchedConditions}'}',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: AppColors.textSecondary,
                                 ),
-                                subtitle: Padding(
-                                  padding: const EdgeInsets.only(top: 4),
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        '会话 #${log.conversationId}'
-                                        '${log.matchedConditions.isEmpty ? '' : ' · 命中条件：${log.matchedConditions}'}',
-                                        style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
-                                      ),
-                                      for (final a in log.actions)
-                                        Text(
-                                          '${_actionTypes[a.type] ?? a.type}：${a.ok ? '成功' : '失败'}'
-                                          '${a.detail.isEmpty ? '' : '（${a.detail}）'}',
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            color: a.ok ? AppColors.textSecondary : AppColors.danger,
-                                          ),
-                                        ),
-                                    ],
+                              ),
+                              for (final a in log.actions)
+                                Text(
+                                  '${_actionTypes[a.type] ?? a.type}：${a.ok ? '成功' : '失败'}'
+                                  '${a.detail.isEmpty ? '' : '（${a.detail}）'}',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: a.ok
+                                        ? AppColors.textSecondary
+                                        : AppColors.danger,
                                   ),
                                 ),
-                                trailing: Text(
-                                  _fmtDateTime(log.createdAt),
-                                  style: const TextStyle(fontSize: 12, color: AppColors.textHint),
-                                ),
-                              );
-                            },
+                            ],
                           ),
                         ),
+                        trailing: Text(
+                          _fmtDateTime(log.createdAt),
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: AppColors.textHint,
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
         ),
       ],
     );

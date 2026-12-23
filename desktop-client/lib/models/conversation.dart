@@ -2,9 +2,11 @@
 /// 在 getConversation 的 latestTransfer 上附加 customerTags）。
 library;
 
+import 'compliance.dart';
 import 'json_helpers.dart';
 import 'message.dart';
 import 'transfer.dart';
+import 'workbench_advanced.dart';
 
 /// 占用快照（occupancyOut）。
 class Occupancy {
@@ -142,6 +144,83 @@ class Conversation {
   /// 渠道/演示开关筛选一律本地做（API.md 缺口 G1）。
   final String searchText;
 
+  /// 置顶消息（服务端 v4.8.6，详情下发；列表行恒为空数组，
+  /// 只带 [pinnedMessageCount] 防逐行查询）。元素含 messageId /
+  /// sender（visitor/ai/agent/system）/ agentName / kind / body /
+  /// pinnedBy / pinnedAt / createdAt；正文认消息当前内容（编辑后
+  /// 同步新文、撤回连带取消置顶），访客模式 pinnedBy 清空。
+  /// 老服务端不下发时为空列表。只经 setMessagePinned 增删，
+  /// 单会话上限 5 条。
+  final List<Map<String, dynamic>> pinnedMessages;
+
+  /// 置顶消息条数（列表行与详情同下发）；老服务端缺失时按
+  /// [pinnedMessages] 长度兜底（列表行无明细时为 0）。
+  final int pinnedMessageCount;
+
+  /// 结单小结咨询分类（服务端 v4.7.3，客服模式下发、访客模式
+  /// 清空）：认设置「结单小结分类」清单原文，空串=未填。
+  /// 只经 setConversationWrapup 写入。
+  final String wrapupCategory;
+
+  /// 结单小结处理结果（固定枚举：已解决/部分解决/未解决转工单/
+  /// 客户无响应/无效咨询），空串=未填。
+  final String wrapupOutcome;
+
+  /// 结单小结填写人姓名，空串=未填。
+  final String wrapupBy;
+
+  /// 结单小结填写时刻（ISO 8601 字符串），null=未填。
+  final String? wrapupAt;
+
+  /// 访客语言（建会话时归一化落库，8 种枚举；老服务端缺失
+  /// 按简体中文兜底展示，不冒充已标注）。
+  final String locale;
+
+  /// 久未回复提醒阶段（服务端 v4.8.1）：0 未提醒 /
+  /// 1 已提醒接待客服 / 2 已升级管理员；访客模式恒 0。
+  final int unansweredAlertStage;
+
+  /// 最近隐私同意（服务端 v4.8.7，列表行与详情同下发；
+  /// null=未留痕，不冒充已同意）。
+  final ConversationPrivacyConsent? privacyConsent;
+
+  /// 数据保全锁定（服务端 v4.8.9；null=未保全。普通客服
+  /// 只见保全时刻，原因/保全人服务端清空）。
+  final ConversationLegalHold? legalHold;
+
+  /// 个人数据副本导出状态（服务端 v4.9.0；null=从未导出，
+  /// 访客本人导出，客服不能代导）。
+  final ConversationDataExport? dataExport;
+
+  /// 待回复（服务端 v2.7.13）：最后一封非系统消息是访客发
+  /// 的且会话在等待中/接待中；保存视图 awaitingOnly 同口径。
+  final bool awaitingReply;
+
+  /// 本轮等待秒数（服务端现算；等待最久排序同口径）。
+  final int waitingSeconds;
+
+  /// 本人是否已关注（服务端 v4.2.0，个人跟进标记）。
+  final bool followingByMe;
+
+  /// 服务端星标（全会话共用；与本地星标并存，保存视图
+  /// starredOnly 认服务端口径）。
+  final bool serverStarred;
+
+  /// 交接摘要五字段（服务端 v2.8.1；null=无交接摘要，
+  /// 不能凭空编辑创建）。
+  final HandoffSummary? handoffSummary;
+
+  /// 交接摘要来源（ai/manual/local 等服务端原文）。
+  final String handoffSummarySource;
+
+  /// 交接摘要确认人与时刻（未确认为空/null）。
+  final String handoffSummaryConfirmedBy;
+  final DateTime? handoffSummaryConfirmedAt;
+
+  /// 已合并去向（服务端 v4.3.2；非空=本会话已并入保留
+  /// 会话，只作审计痕迹，不进列表）。
+  final int? mergedIntoId;
+
   final DateTime? createdAt;
   final DateTime? updatedAt;
 
@@ -173,6 +252,26 @@ class Conversation {
     this.lastMessage = '',
     this.lastMessageSourceRef = '',
     this.searchText = '',
+    this.pinnedMessages = const [],
+    this.pinnedMessageCount = 0,
+    this.wrapupCategory = '',
+    this.wrapupOutcome = '',
+    this.wrapupBy = '',
+    this.wrapupAt,
+    this.locale = 'zh-CN',
+    this.unansweredAlertStage = 0,
+    this.privacyConsent,
+    this.legalHold,
+    this.dataExport,
+    this.awaitingReply = false,
+    this.waitingSeconds = 0,
+    this.followingByMe = false,
+    this.serverStarred = false,
+    this.handoffSummary,
+    this.handoffSummarySource = '',
+    this.handoffSummaryConfirmedBy = '',
+    this.handoffSummaryConfirmedAt,
+    this.mergedIntoId,
     this.createdAt,
     this.updatedAt,
   });
@@ -219,11 +318,35 @@ class Conversation {
     lastMessage: lastMessage,
     lastMessageSourceRef: lastMessageSourceRef,
     searchText: value,
+    pinnedMessages: pinnedMessages,
+    pinnedMessageCount: pinnedMessageCount,
+    wrapupCategory: wrapupCategory,
+    wrapupOutcome: wrapupOutcome,
+    wrapupBy: wrapupBy,
+    wrapupAt: wrapupAt,
+    locale: locale,
+    unansweredAlertStage: unansweredAlertStage,
+    privacyConsent: privacyConsent,
+    legalHold: legalHold,
+    dataExport: dataExport,
+    awaitingReply: awaitingReply,
+    waitingSeconds: waitingSeconds,
+    followingByMe: followingByMe,
+    serverStarred: serverStarred,
+    handoffSummary: handoffSummary,
+    handoffSummarySource: handoffSummarySource,
+    handoffSummaryConfirmedBy: handoffSummaryConfirmedBy,
+    handoffSummaryConfirmedAt: handoffSummaryConfirmedAt,
+    mergedIntoId: mergedIntoId,
     createdAt: createdAt,
     updatedAt: updatedAt,
   );
 
   factory Conversation.fromJson(Map<String, dynamic> json) {
+    // 置顶明细与计数：老服务端两者都不下发，给空列表/0；
+    // 只下发明细未下发计数时按明细长度兜底。
+    final pinned = asMapList(json['pinnedMessages']);
+    final wrapupAtRaw = asNullableString(json['wrapupAt']);
     return Conversation(
       id: asInt(json['id']),
       visitorName: asString(json['visitorName']),
@@ -256,6 +379,36 @@ class Conversation {
       lastMessage: asString(json['lastMessage']),
       lastMessageSourceRef: asString(json['lastMessageSourceRef']),
       searchText: asString(json['searchText']),
+      pinnedMessages: pinned,
+      pinnedMessageCount: json['pinnedMessageCount'] == null
+          ? pinned.length
+          : asInt(json['pinnedMessageCount']),
+      wrapupCategory: asString(json['wrapupCategory']),
+      wrapupOutcome: asString(json['wrapupOutcome']),
+      wrapupBy: asString(json['wrapupBy']),
+      wrapupAt: (wrapupAtRaw == null || wrapupAtRaw.isEmpty)
+          ? null
+          : wrapupAtRaw,
+      locale: asString(json['locale'], 'zh-CN'),
+      unansweredAlertStage: asInt(json['unansweredAlertStage']),
+      privacyConsent: ConversationPrivacyConsent.fromJson(
+        json['privacyConsent'],
+      ),
+      legalHold: ConversationLegalHold.fromJson(json['legalHold']),
+      dataExport: ConversationDataExport.fromJson(json['dataExport']),
+      awaitingReply: asBool(json['awaitingReply']),
+      waitingSeconds: asInt(json['waitingSeconds']),
+      followingByMe: asBool(json['followingByMe']),
+      serverStarred: asBool(json['starred']),
+      handoffSummary: json['handoffSummary'] is Map
+          ? HandoffSummary.fromJson(
+              Map<String, dynamic>.from(json['handoffSummary'] as Map),
+            )
+          : null,
+      handoffSummarySource: asString(json['handoffSummarySource']),
+      handoffSummaryConfirmedBy: asString(json['handoffSummaryConfirmedBy']),
+      handoffSummaryConfirmedAt: asDateTime(json['handoffSummaryConfirmedAt']),
+      mergedIntoId: asNullableInt(json['mergedIntoId']),
       createdAt: asDateTime(json['createdAt']),
       updatedAt: asDateTime(json['updatedAt']),
     );
@@ -289,6 +442,26 @@ class Conversation {
     'lastMessage': lastMessage,
     'lastMessageSourceRef': lastMessageSourceRef,
     'searchText': searchText,
+    'pinnedMessages': pinnedMessages,
+    'pinnedMessageCount': pinnedMessageCount,
+    'wrapupCategory': wrapupCategory,
+    'wrapupOutcome': wrapupOutcome,
+    'wrapupBy': wrapupBy,
+    'wrapupAt': wrapupAt,
+    'locale': locale,
+    'unansweredAlertStage': unansweredAlertStage,
+    'privacyConsent': privacyConsent?.toJson(),
+    'legalHold': legalHold?.toJson(),
+    'dataExport': dataExport?.toJson(),
+    'awaitingReply': awaitingReply,
+    'waitingSeconds': waitingSeconds,
+    'followingByMe': followingByMe,
+    'starred': serverStarred,
+    'handoffSummary': handoffSummary?.toJson(),
+    'handoffSummarySource': handoffSummarySource,
+    'handoffSummaryConfirmedBy': handoffSummaryConfirmedBy,
+    'handoffSummaryConfirmedAt': dateTimeToJson(handoffSummaryConfirmedAt),
+    'mergedIntoId': mergedIntoId,
     'createdAt': dateTimeToJson(createdAt),
     'updatedAt': dateTimeToJson(updatedAt),
   };

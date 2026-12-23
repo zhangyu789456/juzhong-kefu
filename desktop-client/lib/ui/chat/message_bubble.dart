@@ -8,11 +8,14 @@
 library;
 
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
+import '../../models/automation_knowledge.dart';
 import '../../models/message.dart';
 import '../../state/conversation_state.dart';
 import '../../theme/app_theme.dart';
 import 'chat_format.dart';
+import 'voice_message.dart';
 
 /// 头像圆圈：有头像地址时加载网络图，失败回退首字；
 /// [isMascot] 时用小聚主形象。
@@ -86,8 +89,10 @@ class AvatarCircle extends StatelessWidget {
 
 /// 单条消息（含时间分隔由调用方在列表里插入 [TimeSeparator]）。
 ///
-/// 桌面端悬停消息时显示轻操作：引用（全部消息）、撤回（仅己方消息；
-/// 服务端无删除消息接口，撤回已发送消息会如实提示，见调用方处理）。
+/// 桌面端悬停消息时显示轻操作：引用（全部消息）、置顶/取消置顶
+/// （调用方按消息类型决定是否给入口，系统/未送达消息不给）、
+/// 撤回（仅己方消息；服务端无删除消息接口，撤回已发送消息会
+/// 如实提示，见调用方处理）。
 class MessageBubble extends StatefulWidget {
   const MessageBubble({
     super.key,
@@ -98,10 +103,16 @@ class MessageBubble extends StatefulWidget {
     this.isMascotAvatar = false,
     this.triggerRuleName,
     this.displayImageUrl,
+    this.displayFileUrl,
     this.showReceipt = true,
     this.onRetry,
     this.onQuote,
     this.onRecall,
+    this.isPinned = false,
+    this.onTogglePin,
+    this.onTranslate,
+    this.onLinkPreview,
+    this.onExtractImageText,
   });
 
   /// 服务端消息。
@@ -121,6 +132,7 @@ class MessageBubble extends StatefulWidget {
   /// 解析后的完整图片地址（相对 /blobs/ 地址已拼 baseUrl；
   /// sticker 消息不用该字段）。
   final String? displayImageUrl;
+  final String? displayFileUrl;
 
   /// 是否在己方气泡下显示送达回执（已送达；服务端无访客已读
   /// 回执接口，显示的是送达状态，见 conversation_state.dart）。
@@ -135,12 +147,40 @@ class MessageBubble extends StatefulWidget {
   /// 撤回这条消息（仅己方）。
   final VoidCallback? onRecall;
 
+  /// 这条消息是否已置顶（悬停菜单文案随之切换）。
+  final bool isPinned;
+
+  /// 置顶/取消置顶这条消息；为 null 时不显示入口
+  /// （系统消息走居中胶囊分支、本就不显示悬停菜单；
+  /// 未送达消息由调用方传 null）。
+  final VoidCallback? onTogglePin;
+
+  /// 翻译这条文本消息；为 null 时不显示入口
+  /// （非文本/未送达/系统消息服务端拒绝翻译）。
+  final VoidCallback? onTranslate;
+
+  /// 链接预览加载（服务端 getLinkPreview）；为 null 不显示预览卡。
+  final Future<LinkPreview> Function(String url)? onLinkPreview;
+
+  /// 重新提取访客图片文字（服务端 extractImageText）；为 null
+  /// 不显示入口（只给访客真实图片，表情/客服图片服务端拒绝）。
+  final VoidCallback? onExtractImageText;
+
   @override
   State<MessageBubble> createState() => _MessageBubbleState();
 }
 
 class _MessageBubbleState extends State<MessageBubble> {
   bool _hovered = false;
+
+  /// 链接预览缓存（同链接只请求一次，滚动重建不重复抓）。
+  static final Map<String, Future<LinkPreview>> _previewCache = {};
+
+  Future<LinkPreview>? _previewFuture(String url) {
+    final loader = widget.onLinkPreview;
+    if (loader == null) return null;
+    return _previewCache.putIfAbsent(url, () => loader(url));
+  }
 
   Message get message => widget.message;
   bool get isMine => widget.isMine;
@@ -224,8 +264,14 @@ class _MessageBubbleState extends State<MessageBubble> {
       ),
     );
 
-    // 悬停轻操作（桌面端）：引用 / 撤回。
-    if (widget.onQuote == null && widget.onRecall == null) return content;
+    // 悬停轻操作（桌面端）：引用 / 置顶 / 撤回。
+    if (widget.onQuote == null &&
+        widget.onRecall == null &&
+        widget.onTogglePin == null &&
+        widget.onTranslate == null &&
+        widget.onExtractImageText == null) {
+      return content;
+    }
     return MouseRegion(
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
@@ -251,6 +297,26 @@ class _MessageBubbleState extends State<MessageBubble> {
                       label: '引用',
                       onTap: widget.onQuote,
                     ),
+                    if (widget.onTogglePin != null)
+                      _HoverAction(
+                        icon: widget.isPinned
+                            ? Icons.push_pin
+                            : Icons.push_pin_outlined,
+                        label: widget.isPinned ? '取消置顶' : '置顶',
+                        onTap: widget.onTogglePin,
+                      ),
+                    if (widget.onTranslate != null)
+                      _HoverAction(
+                        icon: Icons.translate,
+                        label: '翻译',
+                        onTap: widget.onTranslate,
+                      ),
+                    if (widget.onExtractImageText != null)
+                      _HoverAction(
+                        icon: Icons.document_scanner_outlined,
+                        label: '提取文字',
+                        onTap: widget.onExtractImageText,
+                      ),
                     if (isMine)
                       _HoverAction(
                         icon: Icons.undo,
@@ -320,22 +386,232 @@ class _MessageBubbleState extends State<MessageBubble> {
       }
       final url = widget.displayImageUrl ?? message.imageUrl;
       if (url.isEmpty) return const Text('[图片]');
-      return ClipRRect(
-        borderRadius: BorderRadius.circular(8),
-        child: Image.network(
-          url,
-          width: 200,
-          fit: BoxFit.cover,
-          errorBuilder: (_, _, _) => const Text(
-            '[图片加载失败]',
-            style: TextStyle(fontSize: 14, color: AppColors.textHint),
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: Image.network(
+              url,
+              width: 200,
+              fit: BoxFit.cover,
+              errorBuilder: (_, _, _) => const Text(
+                '[图片加载失败]',
+                style: TextStyle(fontSize: 14, color: AppColors.textHint),
+              ),
+            ),
           ),
-        ),
+          // 图片文字提取结果（服务端下发 ocrText/ocrStatus）：
+          // 未配置/未启用如实标注，不编造文字。
+          if (message.ocrText.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            SelectableText(
+              '图片文字：${message.ocrText}',
+              style: const TextStyle(
+                fontSize: 12,
+                color: AppColors.textSecondary,
+              ),
+            ),
+          ] else if (message.ocrStatus == 'disabled' ||
+              message.ocrStatus == 'not_configured' ||
+              message.ocrStatus == 'failed' ||
+              message.ocrStatus == 'pending') ...[
+            const SizedBox(height: 6),
+            Text(
+              switch (message.ocrStatus) {
+                'disabled' => '图片文字提取未启用',
+                'not_configured' => '图片文字提取未配置 OCR Webhook',
+                'failed' => '图片文字提取失败，可悬停重新提取',
+                _ => '图片文字提取中…',
+              },
+              style: const TextStyle(fontSize: 12, color: AppColors.textHint),
+            ),
+          ],
+        ],
       );
     }
-    return SelectableText(
-      message.body,
-      style: const TextStyle(fontSize: 14, color: AppColors.textPrimary),
+    if (message.isFile || message.isVoice) {
+      final isVoice = message.isVoice;
+      final title = isVoice
+          ? '语音消息 ${message.voiceDurationSec} 秒'
+          : (message.fileName.isNotEmpty ? message.fileName : message.body);
+      final sizeKb = (message.fileSize / 1024).toStringAsFixed(1);
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            isVoice ? Icons.mic_outlined : Icons.attach_file_outlined,
+            size: 20,
+            color: AppColors.primary,
+          ),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  title,
+                  style: const TextStyle(
+                    fontSize: 14,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+                Text(
+                  message.fileUrl.isEmpty
+                      ? '文件已清理或不可下载'
+                      : '$sizeKb KB · 点击${isVoice ? '播放（内嵌）' : '下载'}',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: AppColors.textHint,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (message.fileUrl.isNotEmpty && isVoice)
+            VoicePlayButton(
+              playKey: 'voice-${message.id}',
+              url: widget.displayFileUrl ?? message.fileUrl,
+              onFallback: () async {
+                final uri = Uri.tryParse(
+                  widget.displayFileUrl ?? message.fileUrl,
+                );
+                if (uri != null) {
+                  await launchUrl(uri, mode: LaunchMode.externalApplication);
+                }
+              },
+            )
+          else if (message.fileUrl.isNotEmpty)
+            IconButton(
+              tooltip: '下载文件',
+              icon: const Icon(Icons.download_outlined, size: 20),
+              onPressed: () async {
+                final uri = Uri.tryParse(
+                  widget.displayFileUrl ?? message.fileUrl,
+                );
+                if (uri != null) {
+                  await launchUrl(uri, mode: LaunchMode.externalApplication);
+                }
+              },
+            ),
+        ],
+      );
+    }
+    final url = firstUrlInText(message.body);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SelectableText(
+          message.body,
+          style: const TextStyle(fontSize: 14, color: AppColors.textPrimary),
+        ),
+        if (url != null && widget.onLinkPreview != null)
+          _LinkPreviewCard(url: url, future: _previewFuture(url)),
+      ],
+    );
+  }
+}
+
+/// 链接预览卡：服务端只抓公网链接；抓不到（ok=false/失败）
+/// 不显示卡片，只保留原链接文本，不编造标题。
+class _LinkPreviewCard extends StatelessWidget {
+  const _LinkPreviewCard({required this.url, required this.future});
+  final String url;
+  final Future<LinkPreview>? future;
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<LinkPreview>(
+      future: future,
+      builder: (context, snap) {
+        final d = snap.data;
+        if (d == null || !d.ok || (d.title.isEmpty && d.description.isEmpty)) {
+          return const SizedBox.shrink();
+        }
+        return Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: InkWell(
+            onTap: () async {
+              final uri = Uri.tryParse(url);
+              if (uri != null) {
+                await launchUrl(uri, mode: LaunchMode.externalApplication);
+              }
+            },
+            borderRadius: BorderRadius.circular(8),
+            child: Container(
+              constraints: const BoxConstraints(maxWidth: 420),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: AppColors.cardBg,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: AppColors.border),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          d.title.isEmpty ? d.host : d.title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: AppColors.textPrimary,
+                          ),
+                        ),
+                        if (d.description.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 2),
+                            child: Text(
+                              d.description,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: AppColors.textSecondary,
+                              ),
+                            ),
+                          ),
+                        Padding(
+                          padding: const EdgeInsets.only(top: 2),
+                          child: Text(
+                            d.host,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: AppColors.textHint,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (d.image.isNotEmpty) ...[
+                    const SizedBox(width: 10),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(6),
+                      child: Image.network(
+                        d.image,
+                        width: 64,
+                        height: 64,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }
@@ -577,10 +853,7 @@ class PendingMessageBubble extends StatelessWidget {
                             children: [
                               Image.asset(
                                 stickerAsset(
-                                  pending.imageUrl.replaceFirst(
-                                    'sticker:',
-                                    '',
-                                  ),
+                                  pending.imageUrl.replaceFirst('sticker:', ''),
                                 ),
                                 width: 36,
                                 height: 36,

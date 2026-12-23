@@ -188,3 +188,41 @@ class AccountEvent {
     'createdAt': dateTimeToJson(createdAt),
   };
 }
+
+/// 我的登录会话（v4.9.2 登录设备管理）：只列本人未过期
+/// 会话，管理员与同事也看不到他人登录设备。id 只下发令牌
+/// 哈希前缀、不能当令牌用；设备名由 User-Agent 推导、
+/// IP 经代理/NAT 时可能是出口地址，只能作辨认线索。
+class MySession {
+  /// 会话标识（哈希前缀，下线时回传）。
+  final String id;
+  final bool current;
+  final String ip;
+  final String userAgent;
+  final String deviceLabel;
+  final DateTime? createdAt;
+  final DateTime? lastSeenAt;
+  final DateTime? expiresAt;
+
+  const MySession({
+    required this.id,
+    this.current = false,
+    this.ip = '',
+    this.userAgent = '',
+    this.deviceLabel = '',
+    this.createdAt,
+    this.lastSeenAt,
+    this.expiresAt,
+  });
+
+  factory MySession.fromJson(Map<String, dynamic> json) => MySession(
+    id: asString(json['id']),
+    current: asBool(json['current']),
+    ip: asString(json['ip']),
+    userAgent: asString(json['userAgent']),
+    deviceLabel: asString(json['deviceLabel']),
+    createdAt: asDateTime(json['createdAt']),
+    lastSeenAt: asDateTime(json['lastSeenAt']),
+    expiresAt: asDateTime(json['expiresAt']),
+  );
+}

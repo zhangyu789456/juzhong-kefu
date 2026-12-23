@@ -9,7 +9,9 @@ library;
 import 'package:flutter/material.dart';
 
 import '../../models/json_helpers.dart';
+import '../../models/settings.dart' show visitorLocaleLabels;
 import '../../state/auth_state.dart';
+import 'group_channel_admin.dart';
 import 'settings_widgets.dart';
 
 /// 接入渠道固定 5 个（API.md §2.11 channelEnum）。
@@ -50,7 +52,9 @@ class _ChannelsSettingsPanelState extends State<ChannelsSettingsPanel> {
   void initState() {
     super.initState();
     final d = widget.draft;
-    _channelIdController = TextEditingController(text: asString(d['channelId']));
+    _channelIdController = TextEditingController(
+      text: asString(d['channelId']),
+    );
     _licenceCodeController = TextEditingController();
     _occupancyController = TextEditingController(
       text: asInt(d['occupancyTimeoutMinutes'], 10).toString(),
@@ -58,12 +62,11 @@ class _ChannelsSettingsPanelState extends State<ChannelsSettingsPanel> {
     final levels = asStringList(d['memberLevelNames']);
     final padded = List<String>.generate(
       4,
-      (i) => i < levels.length
-          ? levels[i]
-          : const ['普通', '银卡', '金卡', '钻石卡'][i],
+      (i) => i < levels.length ? levels[i] : const ['普通', '银卡', '金卡', '钻石卡'][i],
     );
-    _levelControllers =
-        padded.map((s) => TextEditingController(text: s)).toList();
+    _levelControllers = padded
+        .map((s) => TextEditingController(text: s))
+        .toList();
   }
 
   @override
@@ -99,17 +102,32 @@ class _ChannelsSettingsPanelState extends State<ChannelsSettingsPanel> {
     map[name] = enabled;
     _set(
       'channels',
-      _channelNames
-          .map((n) => {'name': n, 'enabled': map[n]})
-          .toList(),
+      _channelNames.map((n) => {'name': n, 'enabled': map[n]}).toList(),
     );
   }
 
   void _syncLevels() {
-    _set(
-      'memberLevelNames',
-      _levelControllers.map((c) => c.text).toList(),
-    );
+    _set('memberLevelNames', _levelControllers.map((c) => c.text).toList());
+  }
+
+  /// 坐席接待语言标注（v4.8.2）：改 draft['agents'] 里对应
+  /// 坐席的 languages，随本组保存整包提交；显式清空回未标注
+  /// （自动分配默认只认简体中文）。
+  void _toggleAgentLanguage(int index, String locale, bool selected) {
+    final agents = asMapList(
+      widget.draft['agents'],
+    ).map((m) => Map<String, dynamic>.from(m)).toList();
+    if (index < 0 || index >= agents.length) return;
+    final langs = asStringList(agents[index]['languages']).toSet();
+    if (selected) {
+      langs.add(locale);
+    } else {
+      langs.remove(locale);
+    }
+    agents[index]['languages'] = visitorLocaleLabels.keys
+        .where(langs.contains)
+        .toList();
+    _set('agents', agents);
   }
 
   Map<String, dynamic> _licence() {
@@ -136,7 +154,10 @@ class _ChannelsSettingsPanelState extends State<ChannelsSettingsPanel> {
       setState(() => _licenceMessage = '请先粘贴授权码');
       return;
     }
-    setState(() { _activating = true; _licenceMessage = ''; });
+    setState(() {
+      _activating = true;
+      _licenceMessage = '';
+    });
     try {
       final r = await widget.auth.api.activateLicence(code: code);
       if (!mounted) return;
@@ -231,8 +252,10 @@ class _ChannelsSettingsPanelState extends State<ChannelsSettingsPanel> {
               ),
             ),
             const SizedBox(height: 12),
-            Text(_licenceStatusText(),
-                style: Theme.of(context).textTheme.bodySmall),
+            Text(
+              _licenceStatusText(),
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
             const SizedBox(height: 8),
             TextFormField(
               controller: _licenceCodeController,
@@ -253,8 +276,10 @@ class _ChannelsSettingsPanelState extends State<ChannelsSettingsPanel> {
             ),
             if (_licenceMessage.isNotEmpty) ...[
               const SizedBox(height: 8),
-              Text(_licenceMessage,
-                  style: Theme.of(context).textTheme.bodySmall),
+              Text(
+                _licenceMessage,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
             ],
             const SizedBox(height: 12),
             TextFormField(
@@ -281,14 +306,51 @@ class _ChannelsSettingsPanelState extends State<ChannelsSettingsPanel> {
               ),
               items: _accountStatusLabels.entries
                   .map(
-                    (e) =>
-                        DropdownMenuItem(value: e.key, child: Text(e.value)),
+                    (e) => DropdownMenuItem(value: e.key, child: Text(e.value)),
                   )
                   .toList(),
               onChanged: (v) {
                 if (v != null) _set('accountStatus', v);
               },
             ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        SettingsSectionCard(
+          title: '坐席接待语言',
+          subtitle:
+              '标注每位坐席可接待的访客语言，自动分配优先派给'
+              '标注了访客语言的在线客服；未标注默认只认简体中文，'
+              '标注了外语但没标简体中文的坐席不再进简体中文优先池。'
+              '语言标注是管理员声明，系统不测评真实语言能力。',
+          children: [
+            if (asMapList(d['agents']).isEmpty)
+              const SettingsHint('暂无坐席名单，先在团队成员里添加成员。')
+            else
+              for (var i = 0; i < asMapList(d['agents']).length; i++) ...[
+                Text(
+                  asString(asMapList(d['agents'])[i]['name'], '坐席 ${i + 1}'),
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final entry in visitorLocaleLabels.entries)
+                      FilterChip(
+                        label: Text(entry.value),
+                        selected: asStringList(
+                          asMapList(d['agents'])[i]['languages'],
+                        ).contains(entry.key),
+                        onSelected: (v) => setState(
+                          () => _toggleAgentLanguage(i, entry.key, v),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+              ],
           ],
         ),
         const SizedBox(height: 16),
@@ -306,6 +368,11 @@ class _ChannelsSettingsPanelState extends State<ChannelsSettingsPanel> {
                 ),
               ),
           ],
+        ),
+        ChannelAdminSections(
+          auth: widget.auth,
+          draft: widget.draft,
+          onChanged: widget.onChanged,
         ),
       ],
     );

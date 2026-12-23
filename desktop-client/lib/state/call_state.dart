@@ -137,7 +137,6 @@ class CallController extends ChangeNotifier {
   Timer? _ringTimer;
   Timer? _scanTimer;
   int _afterId = 0;
-  List<int> _watchedConversationIds = const [];
   bool _busy = false;
 
   WebRtcEngine get engine => _engine;
@@ -223,12 +222,12 @@ class CallController extends ChangeNotifier {
 
   // ==================== 被叫 / 来电扫描 ====================
 
-  /// 设置要扫描来电的会话 id 列表（工作台传入最近会话），并启动
-  /// 2 秒扫描。只在 phase==idle 时扫描；已有通话时不弹新来电。
+  /// 启动全局来电扫描（listRingingCalls，2 秒一次）：不受会话
+  /// 列表窗口/筛选影响，参数保留兼容旧调用方。只在
+  /// phase==idle 时扫描；已有通话时不弹新来电。
   void startIncomingScan(List<int> conversationIds) {
-    _watchedConversationIds = List.of(conversationIds);
+    // conversationIds 保留兼容旧调用方，全局扫描不再逐会话查。
     _scanTimer?.cancel();
-    if (conversationIds.isEmpty) return;
     _scanTimer = Timer.periodic(scanInterval, (_) {
       unawaited(scanOnce());
     });
@@ -239,36 +238,32 @@ class CallController extends ChangeNotifier {
     _scanTimer = null;
   }
 
-  /// 扫描一次：逐个会话调 listCallHistory，找 status=ringing 且
-  /// callerRole 与己方不同（即访客来电）的通话，命中即进 incoming。
-  /// 供定时器与测试调用。
+  /// 扫描一次：调 listRingingCalls 取全局响铃中的访客来电，
+  /// 命中最早一通即进 incoming。供定时器与测试调用。
   Future<void> scanOnce() async {
     if (phase != CallPhase.idle || _busy) return;
     _busy = true;
     try {
-      for (final conversationId in _watchedConversationIds) {
-        if (phase != CallPhase.idle) break;
-        List<CallSession> history;
-        try {
-          history = await api.listCallHistory(conversationId: conversationId);
-        } on ApiException {
-          continue;
-        }
-        for (final call in history) {
-          if (call.isRinging && call.callerRole != 'agent') {
-            currentCall = call;
-            phase = CallPhase.incoming;
-            ringElapsed = Duration.zero;
-            elapsed = Duration.zero;
-            error = null;
-            missedHint = null;
-            endSummary = null;
-            _startRingTimer();
-            _startElapsedTimer();
-            onIncomingCall?.call(call);
-            notifyListeners();
-            return;
-          }
+      List<CallSession> ringing;
+      try {
+        ringing = await api.listRingingCalls();
+      } on ApiException {
+        return;
+      }
+      for (final call in ringing) {
+        if (call.isRinging && call.callerRole != 'agent') {
+          currentCall = call;
+          phase = CallPhase.incoming;
+          ringElapsed = Duration.zero;
+          elapsed = Duration.zero;
+          error = null;
+          missedHint = null;
+          endSummary = null;
+          _startRingTimer();
+          _startElapsedTimer();
+          onIncomingCall?.call(call);
+          notifyListeners();
+          return;
         }
       }
     } finally {
@@ -329,7 +324,8 @@ class CallController extends ChangeNotifier {
   Future<void> endCurrentCall() async {
     final call = currentCall;
     if (call == null || !isInCall) return;
-    final wasRinging = phase == CallPhase.dialing || phase == CallPhase.incoming;
+    final wasRinging =
+        phase == CallPhase.dialing || phase == CallPhase.incoming;
     try {
       final ended = await api.endCall(sessionId: call.id);
       if (wasRinging) {

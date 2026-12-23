@@ -31,6 +31,7 @@ import '../models/transaction.dart';
 import '../theme/app_theme.dart';
 import 'call/primary_button.dart';
 import 'call/transfer_helpers.dart';
+import 'funds_summary_tab.dart';
 
 /// 交易资金页。
 class FundsPage extends StatefulWidget {
@@ -38,6 +39,7 @@ class FundsPage extends StatefulWidget {
     super.key,
     required this.api,
     required this.isAdmin,
+    this.myAgentName = '',
     this.onOpenSettings,
   });
 
@@ -45,6 +47,9 @@ class FundsPage extends StatefulWidget {
 
   /// 是否为管理员（决定打款/凭证/导出/新增订单入口是否可用）。
   final bool isAdmin;
+
+  /// 本人客服名（售后作废权限：普通客服只能作废自己申请的单）。
+  final String myAgentName;
 
   /// “前往设置页配置支付渠道”跳转回调（设置页由设置同事负责；
   /// 为 null 时按钮置灰并提示）。
@@ -86,7 +91,7 @@ class _FundsPageState extends State<FundsPage>
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 4, vsync: this);
+    _tabController = TabController(length: 5, vsync: this);
     _tabController.addListener(_onTabChanged);
     _timer = PollingTimer(onTick: _loadCurrentTab);
     _timer.startTenSeconds();
@@ -120,6 +125,8 @@ class _FundsPageState extends State<FundsPage>
       case 2:
         await _loadLedger();
       case 3:
+        break; // 汇总与对账页签自加载，不轮询
+      case 4:
         await _loadPayConfig();
     }
   }
@@ -359,8 +366,7 @@ class _FundsPageState extends State<FundsPage>
                     DropdownMenuItem(value: 'refund', child: Text('退款')),
                     DropdownMenuItem(value: 'deduction', child: Text('扣款')),
                   ],
-                  onChanged: (v) =>
-                      setDialogState(() => type = v ?? 'refund'),
+                  onChanged: (v) => setDialogState(() => type = v ?? 'refund'),
                 ),
                 TextField(
                   controller: amount,
@@ -439,7 +445,10 @@ class _FundsPageState extends State<FundsPage>
 
   /// 提交售后单；>1000 元且服务端返回 needConfirm 时弹二次确认，
   /// 确认后带 confirmed=true 再调一次。
-  Future<void> _submitAfterSale(_AfterSaleDraft draft, {required bool confirmed}) async {
+  Future<void> _submitAfterSale(
+    _AfterSaleDraft draft, {
+    required bool confirmed,
+  }) async {
     setState(() => _loading = true);
     try {
       final result = await widget.api.createAfterSale(
@@ -614,6 +623,73 @@ class _FundsPageState extends State<FundsPage>
     }
   }
 
+  /// 作废待处理售后单释放额度（v4.9.4）：原因必填，
+  /// 管理员任意单、普通客服只能作废自己申请的单；
+  /// 作废只释放本系统额度、不产生渠道资金动作。
+  Future<void> _cancelAfterSale(AfterSale sale) async {
+    final reasonController = TextEditingController();
+    final reason = await showDialog<String?>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('作废售后单'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '${sale.type == 'refund' ? '退款' : '扣款'} '
+              '${formatYuan(sale.amountCents)} · 售后单 #${sale.id}。'
+              '作废后额度释放，可按正确金额重新建单；'
+              '已在渠道后台手动打款的单不要作废，应凭凭证确认。',
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: reasonController,
+              maxLength: 300,
+              decoration: const InputDecoration(
+                labelText: '作废原因 *',
+                hintText: '如金额填错、客户撤回申请',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(null),
+            child: const Text('取消'),
+          ),
+          PrimaryButton(
+            onPressed: () {
+              final v = reasonController.text.trim();
+              if (v.isEmpty) {
+                Navigator.of(context).pop(null);
+                _snack('作废原因必填', isError: true);
+                return;
+              }
+              Navigator.of(context).pop(v);
+            },
+            child: const Text('确认作废'),
+          ),
+        ],
+      ),
+    );
+    reasonController.dispose();
+    if (reason == null || reason.isEmpty || !mounted) return;
+    setState(() => _loading = true);
+    try {
+      final result = await widget.api.cancelAfterSale(
+        afterSaleId: sale.id,
+        reason: reason,
+      );
+      _snack(result.message.isNotEmpty ? result.message : '售后单已作废，额度已释放');
+      await _loadAfterSales();
+    } on ApiException catch (e) {
+      _snack(e.message, isError: true);
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
   // ==================== 账本导出 ====================
 
   Future<void> _exportLedger() async {
@@ -668,6 +744,7 @@ class _FundsPageState extends State<FundsPage>
             Tab(text: '交易记录'),
             Tab(text: '售后单'),
             Tab(text: '资金账本'),
+            Tab(text: '汇总与对账'),
             Tab(text: '支付配置'),
           ],
         ),
@@ -678,6 +755,7 @@ class _FundsPageState extends State<FundsPage>
           _buildTransactionsTab(),
           _buildAfterSalesTab(),
           _buildLedgerTab(),
+          FundsSummaryTab(api: widget.api, isAdmin: widget.isAdmin),
           _buildPayConfigTab(),
         ],
       ),
@@ -779,10 +857,7 @@ class _FundsPageState extends State<FundsPage>
                 ? const Center(
                     child: Text(
                       '暂无交易记录',
-                      style: TextStyle(
-                        fontSize: 14,
-                        color: AppColors.textHint,
-                      ),
+                      style: TextStyle(fontSize: 14, color: AppColors.textHint),
                     ),
                   )
                 : ListView.builder(
@@ -828,15 +903,10 @@ class _FundsPageState extends State<FundsPage>
                   items: const [
                     DropdownMenuItem(value: null, child: Text('全部')),
                     DropdownMenuItem(value: 'pending', child: Text('待处理')),
-                    DropdownMenuItem(
-                      value: 'processing',
-                      child: Text('打款中'),
-                    ),
-                    DropdownMenuItem(
-                      value: 'completed',
-                      child: Text('已完成'),
-                    ),
+                    DropdownMenuItem(value: 'processing', child: Text('打款中')),
+                    DropdownMenuItem(value: 'completed', child: Text('已完成')),
                     DropdownMenuItem(value: 'failed', child: Text('打款失败')),
+                    DropdownMenuItem(value: 'cancelled', child: Text('已作废')),
                   ],
                   onChanged: (v) {
                     setState(() => _asStatus = v);
@@ -884,10 +954,7 @@ class _FundsPageState extends State<FundsPage>
                 ? const Center(
                     child: Text(
                       '暂无售后单',
-                      style: TextStyle(
-                        fontSize: 14,
-                        color: AppColors.textHint,
-                      ),
+                      style: TextStyle(fontSize: 14, color: AppColors.textHint),
                     ),
                   )
                 : ListView.builder(
@@ -903,6 +970,13 @@ class _FundsPageState extends State<FundsPage>
                           widget.isAdmin &&
                           (sale.status == 'pending' ||
                               sale.status == 'processing');
+                      // 作废（v4.9.4）：仅待处理；管理员任意单，
+                      // 普通客服只能作废自己申请的单。
+                      final canCancel =
+                          sale.status == 'pending' &&
+                          (widget.isAdmin ||
+                              (widget.myAgentName.isNotEmpty &&
+                                  sale.operator == widget.myAgentName));
                       return Card(
                         child: Padding(
                           padding: const EdgeInsets.all(16),
@@ -958,6 +1032,20 @@ class _FundsPageState extends State<FundsPage>
                                     color: AppColors.textHint,
                                   ),
                                 ),
+                              if (sale.status == 'cancelled')
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 4),
+                                  child: Text(
+                                    '已作废：${sale.cancelledBy.isEmpty ? '—' : sale.cancelledBy}'
+                                    ' · ${sale.cancelReason}'
+                                    '${sale.cancelledAt == null ? '' : ' · ${formatDateTime(sale.cancelledAt)}'}'
+                                    '（额度已释放）',
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      color: AppColors.textHint,
+                                    ),
+                                  ),
+                                ),
                               if (sale.failureReason.isNotEmpty)
                                 Padding(
                                   padding: const EdgeInsets.only(top: 4),
@@ -988,6 +1076,25 @@ class _FundsPageState extends State<FundsPage>
                                       child: const Text('凭凭证确认'),
                                     ),
                                   ],
+                                  if (canCancel) ...[
+                                    const SizedBox(width: 8),
+                                    OutlinedButton(
+                                      onPressed: _loading
+                                          ? null
+                                          : () => _cancelAfterSale(sale),
+                                      child: const Text('作废此单'),
+                                    ),
+                                  ],
+                                  if (!widget.isAdmin &&
+                                      sale.status == 'pending' &&
+                                      !canCancel)
+                                    const Text(
+                                      '他人申请的售后单请联系管理员作废',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: AppColors.textHint,
+                                      ),
+                                    ),
                                   if (!widget.isAdmin)
                                     const Text(
                                       '打款与凭证确认仅管理员可用',
@@ -1025,15 +1132,10 @@ class _FundsPageState extends State<FundsPage>
                   items: const [
                     DropdownMenuItem(value: null, child: Text('全部')),
                     DropdownMenuItem(value: 'pending', child: Text('待处理')),
-                    DropdownMenuItem(
-                      value: 'processing',
-                      child: Text('处理中'),
-                    ),
-                    DropdownMenuItem(
-                      value: 'completed',
-                      child: Text('已完成'),
-                    ),
+                    DropdownMenuItem(value: 'processing', child: Text('处理中')),
+                    DropdownMenuItem(value: 'completed', child: Text('已完成')),
                     DropdownMenuItem(value: 'failed', child: Text('失败')),
+                    DropdownMenuItem(value: 'cancelled', child: Text('已作废')),
                   ],
                   onChanged: (v) {
                     setState(() => _ledgerStatus = v);
@@ -1108,10 +1210,7 @@ class _FundsPageState extends State<FundsPage>
                 ? const Center(
                     child: Text(
                       '暂无账本记录',
-                      style: TextStyle(
-                        fontSize: 14,
-                        color: AppColors.textHint,
-                      ),
+                      style: TextStyle(fontSize: 14, color: AppColors.textHint),
                     ),
                   )
                 : ListView.builder(
@@ -1170,10 +1269,7 @@ class _FundsPageState extends State<FundsPage>
               child: config == null
                   ? const Text(
                       '支付配置加载中…',
-                      style: TextStyle(
-                        fontSize: 14,
-                        color: AppColors.textHint,
-                      ),
+                      style: TextStyle(fontSize: 14, color: AppColors.textHint),
                     )
                   : Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1202,9 +1298,7 @@ class _FundsPageState extends State<FundsPage>
                         ),
                         _PayConfigRow(
                           label: '密钥',
-                          value: config.hasApiKey
-                              ? '已配置（不显示）'
-                              : '未配置',
+                          value: config.hasApiKey ? '已配置（不显示）' : '未配置',
                         ),
                         const SizedBox(height: 12),
                         const Text(
@@ -1269,9 +1363,7 @@ class _PayConfigRow extends StatelessWidget {
               style: const TextStyle(fontSize: 14, color: AppColors.textHint),
             ),
           ),
-          Expanded(
-            child: Text(value, style: const TextStyle(fontSize: 14)),
-          ),
+          Expanded(child: Text(value, style: const TextStyle(fontSize: 14))),
         ],
       ),
     );

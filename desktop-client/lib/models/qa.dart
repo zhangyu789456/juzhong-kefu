@@ -2,6 +2,7 @@
 library;
 
 import 'json_helpers.dart';
+import 'management.dart';
 
 /// AI 质检记录（getAiQuality 返回的 quality 对象；listQaQueue 的
 /// 队列项与之同构，另含会话展示字段）。
@@ -50,6 +51,9 @@ class QaSample {
   final String tags;
   final String convStatus;
 
+  /// 质检申诉（v4.6.6，listQaQueue 行下发；无申诉为 null）。
+  final QaAppeal? appeal;
+
   const QaSample({
     required this.id,
     required this.conversationId,
@@ -72,6 +76,7 @@ class QaSample {
     this.routingGroup = '',
     this.tags = '',
     this.convStatus = '',
+    this.appeal,
   });
 
   /// 最终结论分（复核分优先，否则 AI 原分）。
@@ -110,6 +115,9 @@ class QaSample {
       routingGroup: asString(json['routingGroup']),
       tags: asString(json['tags']),
       convStatus: asString(json['convStatus']),
+      appeal: json['appeal'] is Map
+          ? QaAppeal.fromJson(Map<String, dynamic>.from(json['appeal'] as Map))
+          : null,
     );
   }
 
@@ -200,12 +208,16 @@ class QaQueueResult {
   final int pending;
   final int reviewed;
   final int total;
+
+  /// 待裁定申诉精确计数（v4.6.6）。
+  final int appealsPending;
   final List<QaSample> items;
 
   const QaQueueResult({
     this.pending = 0,
     this.reviewed = 0,
     this.total = 0,
+    this.appealsPending = 0,
     this.items = const [],
   });
 
@@ -215,6 +227,7 @@ class QaQueueResult {
       pending: asInt(counts['pending']),
       reviewed: asInt(counts['reviewed']),
       total: asInt(counts['total']),
+      appealsPending: asInt(counts['appealsPending']),
       items: asMapList(json['items']).map((m) => QaSample.fromJson(m)).toList(),
     );
   }

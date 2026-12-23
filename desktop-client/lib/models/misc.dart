@@ -21,12 +21,19 @@ class LoginResult {
   /// 坐席满时普通客服 ok:false + seatFull:true，管理员仍可登录。
   final bool seatFull;
 
+  /// 账号开启双重认证时第一步返回 true，须凭 twoFactorChallenge
+  /// + 验证器 6 位码/恢复码调 verifyTwoFactorLogin 完成登录。
+  final bool needsTwoFactor;
+  final String twoFactorChallenge;
+
   const LoginResult({
     this.ok = false,
     this.sessionToken = '',
     this.user,
     this.message = '',
     this.seatFull = false,
+    this.needsTwoFactor = false,
+    this.twoFactorChallenge = '',
   });
 
   factory LoginResult.fromJson(Map<String, dynamic> json) {
@@ -41,6 +48,8 @@ class LoginResult {
       user: user,
       message: asString(json['message']),
       seatFull: asBool(json['seatFull']),
+      needsTwoFactor: asBool(json['needsTwoFactor']),
+      twoFactorChallenge: asString(json['twoFactorChallenge']),
     );
   }
 }
@@ -714,10 +723,12 @@ class QualityReportSection {
 class QualityReport {
   final QualityReportSection overall;
   final List<QualityReportSection> byAgent;
+  final List<QualityReportSection> byGroup;
 
   const QualityReport({
     this.overall = const QualityReportSection(),
     this.byAgent = const [],
+    this.byGroup = const [],
   });
 
   factory QualityReport.fromJson(Map<String, dynamic> json) {
@@ -726,6 +737,9 @@ class QualityReport {
       overall: QualityReportSection.fromJson(overall),
       byAgent: asMapList(
         json['byAgent'],
+      ).map((m) => QualityReportSection.fromJson(m)).toList(),
+      byGroup: asMapList(
+        json['byGroup'],
       ).map((m) => QualityReportSection.fromJson(m)).toList(),
     );
   }
@@ -738,13 +752,27 @@ class CsvExportResult {
   final String filename;
   final int count;
 
-  const CsvExportResult({this.csv = '', this.filename = '', this.count = 0});
+  /// 服务端上限截断标记（导出组各接口回 truncated）。
+  final bool truncated;
+
+  /// 知识库导出带图条数（图片不进 CSV，须另行迁移）。
+  final int imageCount;
+
+  const CsvExportResult({
+    this.csv = '',
+    this.filename = '',
+    this.count = 0,
+    this.truncated = false,
+    this.imageCount = 0,
+  });
 
   factory CsvExportResult.fromJson(Map<String, dynamic> json) {
     return CsvExportResult(
       csv: asString(json['csv']),
       filename: asString(json['filename']),
       count: asInt(json['count']),
+      truncated: asBool(json['truncated']),
+      imageCount: asInt(json['imageCount']),
     );
   }
 }
@@ -1338,4 +1366,103 @@ class ExecuteAfterSalePayoutResult {
       message: asString(json['message']),
     );
   }
+}
+
+/// 开始绑定双重认证（beginTwoFactorSetup 返回）。
+/// secret/otpauthUrl 只回本人一次，不落盘不记日志。
+class TwoFactorSetupResult {
+  final bool ok;
+  final String secret;
+  final String otpauthUrl;
+  final String expiresAt;
+  final String message;
+  const TwoFactorSetupResult({
+    this.ok = false,
+    this.secret = '',
+    this.otpauthUrl = '',
+    this.expiresAt = '',
+    this.message = '',
+  });
+  factory TwoFactorSetupResult.fromJson(Map<String, dynamic> json) =>
+      TwoFactorSetupResult(
+        ok: asBool(json['ok']),
+        secret: asString(json['secret']),
+        otpauthUrl: asString(json['otpauthUrl']),
+        expiresAt: asString(json['expiresAt']),
+        message: asString(json['message']),
+      );
+}
+
+/// 确认开启/重生恢复码结果。recoveryCodes 明文只显示一次。
+class TwoFactorRecoveryResult {
+  final bool ok;
+  final bool twoFactorEnabled;
+  final List<String> recoveryCodes;
+  final String message;
+  const TwoFactorRecoveryResult({
+    this.ok = false,
+    this.twoFactorEnabled = false,
+    this.recoveryCodes = const [],
+    this.message = '',
+  });
+  factory TwoFactorRecoveryResult.fromJson(Map<String, dynamic> json) =>
+      TwoFactorRecoveryResult(
+        ok: asBool(json['ok']),
+        twoFactorEnabled: asBool(json['twoFactorEnabled']),
+        recoveryCodes: [
+          for (final c in (json['recoveryCodes'] as List? ?? const []))
+            c.toString(),
+        ],
+        message: asString(json['message']),
+      );
+}
+
+/// 文件消息发送结果（sendFileMessage 返回）。
+class SendFileResult {
+  final bool ok;
+  final int messageId;
+  final String fileName;
+  final int fileSize;
+  final String fileUrl;
+  const SendFileResult({
+    this.ok = false,
+    this.messageId = 0,
+    this.fileName = '',
+    this.fileSize = 0,
+    this.fileUrl = '',
+  });
+  factory SendFileResult.fromJson(Map<String, dynamic> json) => SendFileResult(
+    ok: asBool(json['ok']),
+    messageId: asInt(json['messageId']),
+    fileName: asString(json['fileName']),
+    fileSize: asInt(json['fileSize']),
+    fileUrl: asString(json['fileUrl']),
+  );
+}
+
+/// sendVoiceMessage 结果（语音消息，含时长）。
+class SendVoiceResult {
+  final bool ok;
+  final int messageId;
+  final String fileName;
+  final int fileSize;
+  final String fileUrl;
+  final int voiceDurationSec;
+  const SendVoiceResult({
+    this.ok = false,
+    this.messageId = 0,
+    this.fileName = '',
+    this.fileSize = 0,
+    this.fileUrl = '',
+    this.voiceDurationSec = 0,
+  });
+  factory SendVoiceResult.fromJson(Map<String, dynamic> json) =>
+      SendVoiceResult(
+        ok: asBool(json['ok']),
+        messageId: asInt(json['messageId']),
+        fileName: asString(json['fileName']),
+        fileSize: asInt(json['fileSize']),
+        fileUrl: asString(json['fileUrl']),
+        voiceDurationSec: asInt(json['voiceDurationSec']),
+      );
 }

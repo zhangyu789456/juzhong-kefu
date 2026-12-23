@@ -124,7 +124,9 @@ class _MembersSettingsPanelState extends State<MembersSettingsPanel> {
 
   Future<void> _showMemberDialog({AccountMember? member}) async {
     final isNew = member == null;
-    final accountController = TextEditingController(text: member?.username ?? '');
+    final accountController = TextEditingController(
+      text: member?.username ?? '',
+    );
     final nameController = TextEditingController(text: member?.name ?? '');
     final phoneController = TextEditingController(text: member?.phone ?? '');
     final emailController = TextEditingController(text: member?.email ?? '');
@@ -171,8 +173,7 @@ class _MembersSettingsPanelState extends State<MembersSettingsPanel> {
                       DropdownMenuItem(value: 'agent', child: Text('普通客服')),
                       DropdownMenuItem(value: 'admin', child: Text('管理员')),
                     ],
-                    onChanged: (v) =>
-                        setDialogState(() => role = v ?? 'agent'),
+                    onChanged: (v) => setDialogState(() => role = v ?? 'agent'),
                   ),
                   const SizedBox(height: 12),
                   TextFormField(
@@ -195,7 +196,8 @@ class _MembersSettingsPanelState extends State<MembersSettingsPanel> {
                               labelText: '初始密码（至少 6 位）',
                             ),
                             validator: (v) {
-                              if (v == null || v.length < 6) return '初始密码至少 6 位';
+                              if (v == null || v.length < 6)
+                                return '初始密码至少 6 位';
                               return null;
                             },
                           ),
@@ -222,9 +224,7 @@ class _MembersSettingsPanelState extends State<MembersSettingsPanel> {
                         ),
                       ],
                     ),
-                    const SettingsHint(
-                      '请把初始密码交给该成员；首次登录须强制修改。',
-                    ),
+                    const SettingsHint('请把初始密码交给该成员；首次登录须强制修改。'),
                   ],
                   if (dialogError != null) ...[
                     const SizedBox(height: 12),
@@ -326,7 +326,10 @@ class _MembersSettingsPanelState extends State<MembersSettingsPanel> {
                 const Text(
                   '重置后该成员全部会话失效、须用新密码重新登录，'
                   '且首次登录须强制修改密码。',
-                  style: TextStyle(fontSize: 14, color: AppColors.textSecondary),
+                  style: TextStyle(
+                    fontSize: 14,
+                    color: AppColors.textSecondary,
+                  ),
                 ),
                 const SizedBox(height: 12),
                 Row(
@@ -346,8 +349,8 @@ class _MembersSettingsPanelState extends State<MembersSettingsPanel> {
                     const SizedBox(width: 8),
                     OutlinedButton(
                       onPressed: () => setDialogState(
-                        () => passwordController.text =
-                            generateRandomPassword(),
+                        () =>
+                            passwordController.text = generateRandomPassword(),
                       ),
                       child: const Text('随机生成'),
                     ),
@@ -358,9 +361,9 @@ class _MembersSettingsPanelState extends State<MembersSettingsPanel> {
                         Clipboard.setData(
                           ClipboardData(text: passwordController.text),
                         );
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('新密码已复制')),
-                        );
+                        ScaffoldMessenger.of(
+                          context,
+                        ).showSnackBar(const SnackBar(content: Text('新密码已复制')));
                       },
                     ),
                   ],
@@ -458,10 +461,7 @@ class _MembersSettingsPanelState extends State<MembersSettingsPanel> {
     if (confirmed != true) return;
     await _runMemberAction(
       enabling ? '成员已启用' : '成员已停用',
-      () => widget.auth.api.setAccountEnabled(
-        id: member.id,
-        enabled: enabling,
-      ),
+      () => widget.auth.api.setAccountEnabled(id: member.id, enabled: enabling),
     );
   }
 
@@ -493,6 +493,24 @@ class _MembersSettingsPanelState extends State<MembersSettingsPanel> {
     await _runMemberAction(
       '已强制下线',
       () => widget.auth.api.forceOfflineAccount(id: member.id),
+    );
+  }
+
+  Future<void> _resetTwoFactor(AccountMember member) async {
+    final confirmed = await showConfirmDialog(
+      context,
+      title: '重置双重认证',
+      content:
+          '确定重置 ${member.name}（${member.username}）的双重认证吗？'
+          '其验证器绑定与恢复码将被清除并强制下线，重新登录后可自行重新绑定。'
+          '不能重置自己。',
+      confirmLabel: '重置',
+      danger: true,
+    );
+    if (confirmed != true) return;
+    await _runMemberAction(
+      '双重认证已重置，该成员已被强制下线',
+      () => widget.auth.api.resetAccountTwoFactor(id: member.id),
     );
   }
 
@@ -533,9 +551,7 @@ class _MembersSettingsPanelState extends State<MembersSettingsPanel> {
                   const SizedBox(height: 12),
                   TextFormField(
                     controller: descController,
-                    decoration: const InputDecoration(
-                      labelText: '描述（可选）',
-                    ),
+                    decoration: const InputDecoration(labelText: '描述（可选）'),
                   ),
                   const SizedBox(height: 12),
                   TextFormField(
@@ -641,8 +657,9 @@ class _MembersSettingsPanelState extends State<MembersSettingsPanel> {
   }
 
   Future<void> _addGroupMember(SkillGroup group) async {
-    final candidates =
-        _agentNames.where((n) => !group.members.contains(n)).toList();
+    final candidates = _agentNames
+        .where((n) => !group.members.contains(n))
+        .toList();
     if (candidates.isEmpty) {
       showSettingsSnackBar(context, '没有可加入该组的客服（均已在组内）');
       return;
@@ -708,10 +725,8 @@ class _MembersSettingsPanelState extends State<MembersSettingsPanel> {
   Future<void> _removeGroupMember(SkillGroup group, String name) async {
     await _runMemberAction(
       '已移出技能组',
-      () => widget.auth.api.removeGroupMember(
-        groupId: group.id,
-        agentName: name,
-      ),
+      () =>
+          widget.auth.api.removeGroupMember(groupId: group.id, agentName: name),
     );
   }
 
@@ -727,10 +742,7 @@ class _MembersSettingsPanelState extends State<MembersSettingsPanel> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text(
-              _loadError!,
-              style: const TextStyle(color: AppColors.danger),
-            ),
+            Text(_loadError!, style: const TextStyle(color: AppColors.danger)),
             const SizedBox(height: 12),
             OutlinedButton(onPressed: _reload, child: const Text('重试')),
           ],
@@ -738,8 +750,8 @@ class _MembersSettingsPanelState extends State<MembersSettingsPanel> {
       );
     }
     final accounts = _accounts!;
-    final seatFull = accounts.seatLimit > 0 &&
-        accounts.onlineSeats >= accounts.seatLimit;
+    final seatFull =
+        accounts.seatLimit > 0 && accounts.onlineSeats >= accounts.seatLimit;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -754,22 +766,22 @@ class _MembersSettingsPanelState extends State<MembersSettingsPanel> {
           ),
           children: [
             if (seatFull)
-              const _WarningStrip(
-                text: '坐席已满，新成员登录将被拒绝；管理员可强制下线腾出位置。',
-              ),
+              const _WarningStrip(text: '坐席已满，新成员登录将被拒绝；管理员可强制下线腾出位置。'),
             if (accounts.items.isEmpty)
               const SettingsHint('暂无成员。')
             else
-              for (final m in accounts.items) _MemberRow(
-                member: m,
-                busy: _busy,
-                isSelf: widget.auth.currentAccount?.id == m.id,
-                onEdit: () => _showMemberDialog(member: m),
-                onResetPassword: () => _resetPassword(m),
-                onToggleEnabled: () => _toggleEnabled(m),
-                onForceOffline: () => _forceOffline(m),
-                onDelete: () => _deleteMember(m),
-              ),
+              for (final m in accounts.items)
+                _MemberRow(
+                  member: m,
+                  busy: _busy,
+                  isSelf: widget.auth.currentAccount?.id == m.id,
+                  onEdit: () => _showMemberDialog(member: m),
+                  onResetPassword: () => _resetPassword(m),
+                  onToggleEnabled: () => _toggleEnabled(m),
+                  onForceOffline: () => _forceOffline(m),
+                  onResetTwoFactor: () => _resetTwoFactor(m),
+                  onDelete: () => _deleteMember(m),
+                ),
           ],
         ),
         const SizedBox(height: 16),
@@ -787,14 +799,15 @@ class _MembersSettingsPanelState extends State<MembersSettingsPanel> {
             else if (_groups.isEmpty)
               const SettingsHint('暂无技能组。')
             else
-              for (final g in _groups) _SkillGroupCard(
-                group: g,
-                busy: _busy,
-                onEdit: () => _showGroupDialog(group: g),
-                onDelete: () => _deleteGroup(g),
-                onAddMember: () => _addGroupMember(g),
-                onRemoveMember: (name) => _removeGroupMember(g, name),
-              ),
+              for (final g in _groups)
+                _SkillGroupCard(
+                  group: g,
+                  busy: _busy,
+                  onEdit: () => _showGroupDialog(group: g),
+                  onDelete: () => _deleteGroup(g),
+                  onAddMember: () => _addGroupMember(g),
+                  onRemoveMember: (name) => _removeGroupMember(g, name),
+                ),
           ],
         ),
         const SizedBox(height: 16),
@@ -871,6 +884,7 @@ class _MemberRow extends StatelessWidget {
     required this.onResetPassword,
     required this.onToggleEnabled,
     required this.onForceOffline,
+    required this.onResetTwoFactor,
     required this.onDelete,
   });
 
@@ -881,6 +895,7 @@ class _MemberRow extends StatelessWidget {
   final VoidCallback onResetPassword;
   final VoidCallback onToggleEnabled;
   final VoidCallback onForceOffline;
+  final VoidCallback onResetTwoFactor;
   final VoidCallback onDelete;
 
   @override
@@ -935,10 +950,7 @@ class _MemberRow extends StatelessWidget {
                     ),
                     if (isSelf) ...[
                       const SizedBox(width: 8),
-                      const StatusChip(
-                        kind: StatusKind.success,
-                        label: '本人',
-                      ),
+                      const StatusChip(kind: StatusKind.success, label: '本人'),
                     ],
                     if (member.locked) ...[
                       const SizedBox(width: 8),
@@ -978,6 +990,8 @@ class _MemberRow extends StatelessWidget {
                   onToggleEnabled();
                 case 'offline':
                   onForceOffline();
+                case 'reset2fa':
+                  onResetTwoFactor();
                 case 'delete':
                   onDelete();
               }
@@ -990,6 +1004,7 @@ class _MemberRow extends StatelessWidget {
                 child: Text(member.enabled ? '停用' : '启用'),
               ),
               const PopupMenuItem(value: 'offline', child: Text('强制下线')),
+              const PopupMenuItem(value: 'reset2fa', child: Text('重置双重认证')),
               const PopupMenuItem(value: 'delete', child: Text('移除')),
             ],
           ),
@@ -1037,7 +1052,10 @@ class _SkillGroupCard extends StatelessWidget {
                   ),
                 ),
               ),
-              TextButton(onPressed: busy ? null : onEdit, child: const Text('编辑')),
+              TextButton(
+                onPressed: busy ? null : onEdit,
+                child: const Text('编辑'),
+              ),
               TextButton(
                 onPressed: busy ? null : onDelete,
                 child: const Text(

@@ -26,6 +26,9 @@ import '../api/actions.dart';
 import '../api/api_client.dart';
 import '../models/models.dart';
 import '../theme/app_theme.dart';
+import 'admin_ops_tabs.dart';
+import 'ai_flows_tab.dart';
+import 'export_import.dart';
 
 String _fmtDateTime(DateTime? dt) {
   if (dt == null) return '—';
@@ -107,7 +110,7 @@ class _KnowledgePageState extends State<KnowledgePage>
   @override
   void initState() {
     super.initState();
-    _tabs = TabController(length: 3, vsync: this);
+    _tabs = TabController(length: 7, vsync: this);
   }
 
   @override
@@ -177,8 +180,12 @@ class _KnowledgePageState extends State<KnowledgePage>
             indicatorColor: AppColors.primary,
             tabs: const [
               Tab(text: '知识条目'),
+              Tab(text: '未匹配问题'),
+              Tab(text: 'FAQ 候选'),
+              Tab(text: '已删除条目'),
               Tab(text: '导入'),
               Tab(text: '导入记录'),
+              Tab(text: 'AI 引导流程'),
             ],
           ),
           const SizedBox(height: 16),
@@ -190,8 +197,12 @@ class _KnowledgePageState extends State<KnowledgePage>
                   api: widget.api,
                   focusKnowledgeId: widget.focusKnowledgeId,
                 ),
+                UnmatchedQuestionsTab(api: widget.api),
+                FaqCandidatesTab(api: widget.api),
+                DeletedKnowledgeTab(api: widget.api),
                 _KnowledgeImportTab(api: widget.api),
                 _KnowledgeImportRecordsTab(api: widget.api),
+                AiFlowsTab(api: widget.api),
               ],
             ),
           ),
@@ -220,6 +231,10 @@ class _KnowledgeListTabState extends State<_KnowledgeListTab> {
   String _query = '';
   String _category = '全部';
   String _enabledFilter = '全部';
+
+  /// 适用语言筛选（v4.9.1）：all 全部 / any 通用 / 语言代码，
+  /// 服务端筛选（listKnowledge locale 参数）。
+  String _localeFilter = 'all';
   final _searchController = TextEditingController();
 
   /// 全文检索定位条目的锚点（加载完成后滚动到可见）。
@@ -242,6 +257,7 @@ class _KnowledgeListTabState extends State<_KnowledgeListTab> {
         _searchController.clear();
         _category = '全部';
         _enabledFilter = '全部';
+        _localeFilter = 'all';
       });
       _scrollToFocus();
     }
@@ -269,7 +285,7 @@ class _KnowledgeListTabState extends State<_KnowledgeListTab> {
   Future<void> _load() async {
     setState(() => _loading = true);
     try {
-      final items = await widget.api.listKnowledge();
+      final items = await widget.api.listKnowledge(locale: _localeFilter);
       if (!mounted) return;
       setState(() {
         _items = items;
@@ -279,6 +295,7 @@ class _KnowledgeListTabState extends State<_KnowledgeListTab> {
           _query = '';
           _category = '全部';
           _enabledFilter = '全部';
+          _localeFilter = 'all';
         }
       });
       if (widget.focusKnowledgeId != null) _scrollToFocus();
@@ -326,6 +343,7 @@ class _KnowledgeListTabState extends State<_KnowledgeListTab> {
         answer: k.answer,
         category: k.category,
         enabled: enabled,
+        locale: k.locale,
       );
       _load();
     } on ApiException catch (e) {
@@ -351,6 +369,72 @@ class _KnowledgeListTabState extends State<_KnowledgeListTab> {
     } on ApiException catch (e) {
       if (!mounted) return;
       _snack(context, e.message);
+    }
+  }
+
+  /// 导出知识库 CSV（仅管理员；图片不进 CSV 明示带图条数）。
+  Future<void> _exportCsv() async {
+    try {
+      final r = await widget.api.exportKnowledgeCsv();
+      if (!mounted) return;
+      await saveCsvExport(
+        context,
+        r,
+        fallbackName: 'knowledge.csv',
+        extraNote: r.imageCount > 0
+            ? '；其中 ${r.imageCount} 条带图片，图片不进 CSV 须另行迁移'
+            : '',
+      );
+    } catch (e) {
+      if (mounted) _snack(context, '导出失败：$e');
+    }
+  }
+
+  /// 导入知识库 CSV（仅管理员；重复默认跳过，可选覆盖；
+  /// 记导入记录可在「导入记录」整批撤销）。
+  Future<void> _importCsv() async {
+    final picked = await pickCsvText(context);
+    if (picked == null || !mounted) return;
+    final mode = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('导入知识库 CSV'),
+        content: Text(
+          '将导入「${picked.name}」。同一问法已存在时如何处理？'
+          '导入会记入导入记录，可在「导入记录」整批撤销。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消'),
+          ),
+          OutlinedButton(
+            onPressed: () => Navigator.of(ctx).pop('overwrite'),
+            child: const Text('覆盖已有'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop('skip'),
+            child: const Text('跳过重复'),
+          ),
+        ],
+      ),
+    );
+    if (mode == null || !mounted) return;
+    try {
+      final r = await widget.api.importKnowledgeCsv(
+        csv: picked.text,
+        fileName: picked.name,
+        mode: mode,
+      );
+      if (!mounted) return;
+      _snack(
+        context,
+        '导入完成：共 ${r.total} 条，新增 ${r.imported}，覆盖 '
+        '${r.overwritten}，跳过 ${r.skipped}，无效 ${r.invalid}',
+      );
+      await _load();
+    } catch (e) {
+      if (mounted) _snack(context, '导入失败：$e');
     }
   }
 
@@ -419,16 +503,45 @@ class _KnowledgeListTabState extends State<_KnowledgeListTab> {
                 },
               ),
             ),
+            SizedBox(
+              width: 150,
+              child: DropdownButtonFormField<String>(
+                key: ValueKey(_localeFilter),
+                initialValue: _localeFilter,
+                decoration: const InputDecoration(labelText: '适用语言'),
+                items: [
+                  const DropdownMenuItem(value: 'all', child: Text('全部语言')),
+                  const DropdownMenuItem(value: 'any', child: Text('通用')),
+                  for (final e in visitorLocaleLabels.entries)
+                    DropdownMenuItem(value: e.key, child: Text(e.value)),
+                ],
+                onChanged: (v) {
+                  if (v != null) {
+                    setState(() => _localeFilter = v);
+                    _load();
+                  }
+                },
+              ),
+            ),
             Text(
               '共 ${filtered.length} / ${_items.length} 条（AI 只引用已启用的条目）',
               style: const TextStyle(fontSize: 12, color: AppColors.textHint),
+            ),
+            OutlinedButton.icon(
+              onPressed: _exportCsv,
+              icon: const Icon(Icons.download_outlined, size: 16),
+              label: const Text('导出 CSV'),
+            ),
+            OutlinedButton.icon(
+              onPressed: _importCsv,
+              icon: const Icon(Icons.upload_outlined, size: 16),
+              label: const Text('导入 CSV'),
             ),
             OutlinedButton.icon(
               onPressed: _load,
               icon: const Icon(Icons.refresh, size: 16),
               label: const Text('刷新'),
             ),
-            const SizedBox(width: 8),
             ElevatedButton.icon(
               style: _primaryButtonStyle(),
               onPressed: () => _openEditor(),
@@ -479,6 +592,19 @@ class _KnowledgeListTabState extends State<_KnowledgeListTab> {
                       final focused = k.id == widget.focusKnowledgeId;
                       return ListTile(
                         key: focused ? _focusKey : null,
+                        leading: k.imagePreviewUrl.isEmpty
+                            ? null
+                            : ClipRRect(
+                                borderRadius: BorderRadius.circular(6),
+                                child: Image.network(
+                                  k.imagePreviewUrl,
+                                  width: 48,
+                                  height: 48,
+                                  fit: BoxFit.cover,
+                                  errorBuilder: (_, _, _) =>
+                                      const Icon(Icons.broken_image_outlined),
+                                ),
+                              ),
                         tileColor: focused ? AppColors.primaryLightBg : null,
                         title: Row(
                           children: [
@@ -515,7 +641,11 @@ class _KnowledgeListTabState extends State<_KnowledgeListTab> {
                               const SizedBox(height: 4),
                               Text(
                                 '分类 ${k.category} · 命中 ${k.hits} 次'
-                                '${k.isDemo ? ' · 演示' : ''}',
+                                ' · 适用语言 ${visitorLocaleLabel(k.locale)}'
+                                '${k.visibility == 'internal' ? ' · 仅内部' : ''}'
+                                '${k.expired ? ' · 已过期' : ''}'
+                                '${k.isDemo ? ' · 演示' : ''}'
+                                '${k.imageUrl.isNotEmpty ? ' · 带图片' : ''}',
                                 style: const TextStyle(
                                   fontSize: 12,
                                   color: AppColors.textHint,
@@ -530,6 +660,16 @@ class _KnowledgeListTabState extends State<_KnowledgeListTab> {
                             Switch(
                               value: k.enabled,
                               onChanged: (v) => _toggleEnabled(k, v),
+                            ),
+                            TextButton(
+                              onPressed: () => showKnowledgeVersionsDialog(
+                                context,
+                                api: widget.api,
+                                knowledgeId: k.id,
+                                question: k.question,
+                                onRestored: _load,
+                              ),
+                              child: const Text('版本'),
                             ),
                             TextButton(
                               onPressed: () => _openEditor(item: k),
@@ -576,7 +716,11 @@ class _KnowledgeEditorDialogState extends State<_KnowledgeEditorDialog> {
   late final TextEditingController _answer;
   late final TextEditingController _category;
   late bool _enabled;
+  late String _locale;
+  late String _imageUrl;
+  late String _imagePreviewUrl;
   bool _saving = false;
+  bool _uploading = false;
 
   @override
   void initState() {
@@ -585,6 +729,9 @@ class _KnowledgeEditorDialogState extends State<_KnowledgeEditorDialog> {
     _answer = TextEditingController(text: widget.item?.answer ?? '');
     _category = TextEditingController(text: widget.item?.category ?? '通用');
     _enabled = widget.item?.enabled ?? true;
+    _locale = widget.item?.locale ?? '';
+    _imageUrl = widget.item?.imageUrl ?? '';
+    _imagePreviewUrl = widget.item?.imagePreviewUrl ?? '';
   }
 
   @override
@@ -610,6 +757,8 @@ class _KnowledgeEditorDialogState extends State<_KnowledgeEditorDialog> {
         answer: answer,
         category: _category.text.trim().isEmpty ? null : _category.text.trim(),
         enabled: _enabled,
+        locale: _locale,
+        imageUrl: _imageUrl,
       );
       if (!mounted) return;
       Navigator.of(context).pop();
@@ -622,6 +771,45 @@ class _KnowledgeEditorDialogState extends State<_KnowledgeEditorDialog> {
       widget.onError('保存失败：$e');
     } finally {
       if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _pickImage() async {
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: const ['jpg', 'jpeg', 'png', 'webp', 'gif'],
+      withData: true,
+    );
+    final file = result?.files.firstOrNull;
+    if (file == null || file.bytes == null) return;
+    if (file.size > 5 * 1024 * 1024) {
+      widget.onError('图片不能超过 5MB，请换一张较小的图片');
+      return;
+    }
+    final ext = (file.extension ?? '').toLowerCase();
+    final mime = switch (ext) {
+      'png' => 'image/png',
+      'webp' => 'image/webp',
+      'gif' => 'image/gif',
+      _ => 'image/jpeg',
+    };
+    setState(() => _uploading = true);
+    try {
+      final r = await widget.api.uploadKnowledgeImage(
+        dataBase64: base64Encode(file.bytes!),
+        mimeType: mime,
+      );
+      if (!mounted) return;
+      setState(() {
+        _imageUrl = r.imageUrl;
+        _imagePreviewUrl = r.imagePreviewUrl;
+      });
+    } on ApiException catch (e) {
+      if (mounted) widget.onError(e.message);
+    } catch (e) {
+      if (mounted) widget.onError('图片上传失败：$e');
+    } finally {
+      if (mounted) setState(() => _uploading = false);
     }
   }
 
@@ -652,6 +840,79 @@ class _KnowledgeEditorDialogState extends State<_KnowledgeEditorDialog> {
                 controller: _category,
                 decoration: const InputDecoration(labelText: '分类'),
                 maxLength: 40,
+              ),
+              const SizedBox(height: 8),
+              DropdownButtonFormField<String>(
+                initialValue: _locale,
+                decoration: const InputDecoration(
+                  labelText: '适用语言',
+                  helperText: '通用对全部访客可见；分语言条目只对该语言访客可见',
+                ),
+                items: [
+                  const DropdownMenuItem(value: '', child: Text('通用（不限语言）')),
+                  for (final e in visitorLocaleLabels.entries)
+                    DropdownMenuItem(value: e.key, child: Text(e.value)),
+                ],
+                onChanged: (v) {
+                  if (v != null) setState(() => _locale = v);
+                },
+              ),
+              const SizedBox(height: 8),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  if (_imagePreviewUrl.isNotEmpty)
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(6),
+                      child: Image.network(
+                        _imagePreviewUrl,
+                        width: 72,
+                        height: 72,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, _, _) =>
+                            const Icon(Icons.broken_image_outlined),
+                      ),
+                    )
+                  else
+                    const Icon(
+                      Icons.image_outlined,
+                      size: 36,
+                      color: AppColors.textHint,
+                    ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      _imageUrl.isEmpty
+                          ? '无图片附件。上传 JPG/PNG/WebP/GIF ≤5MB，AI 命中本条目作答时会主动发出这张图。'
+                          : '已挂图片附件，保存后生效；移除后保存即摘除。',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: AppColors.textSecondary,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: _uploading ? null : _pickImage,
+                    child: Text(
+                      _uploading
+                          ? '上传中…'
+                          : (_imageUrl.isEmpty ? '上传图片' : '换一张'),
+                    ),
+                  ),
+                  if (_imageUrl.isNotEmpty)
+                    TextButton(
+                      onPressed: _uploading
+                          ? null
+                          : () => setState(() {
+                              _imageUrl = '';
+                              _imagePreviewUrl = '';
+                            }),
+                      child: const Text(
+                        '移除',
+                        style: TextStyle(color: AppColors.danger),
+                      ),
+                    ),
+                ],
               ),
               const SizedBox(height: 8),
               Row(
@@ -1477,6 +1738,31 @@ class _KnowledgeImportRecordsTabState
     }
   }
 
+  /// 整批撤销一次导入（仅管理员；被人工改过/已删除的
+  /// 条目保留现状并计数）。
+  Future<void> _undo(KnowledgeImportRecord r) async {
+    final ok = await confirmImport(
+      context,
+      title: '整批撤销导入',
+      body:
+          '将撤销「${r.fileName}」这一批：删除本批新增条目、还原被'
+          '覆盖条目；导入后被人工改过或已删除的条目保留现状。确认撤销？',
+    );
+    if (!ok || !mounted) return;
+    try {
+      final res = await widget.api.undoKnowledgeImport(importId: r.id);
+      if (!mounted) return;
+      _snack(
+        context,
+        '已撤销：删除 ${res.removed}，还原 ${res.restored}，'
+        '保留已改 ${res.keptEdited}，已不存在 ${res.alreadyGone}',
+      );
+      await _load();
+    } catch (e) {
+      if (mounted) _snack(context, '撤销失败：$e');
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Column(
@@ -1548,12 +1834,48 @@ class _KnowledgeImportRecordsTabState
                             color: AppColors.textSecondary,
                           ),
                         ),
-                        trailing: Text(
-                          _fmtDateTime(r.createdAt),
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: AppColors.textHint,
-                          ),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              _fmtDateTime(r.createdAt),
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: AppColors.textHint,
+                              ),
+                            ),
+                            if (r.undoneAt != null)
+                              Padding(
+                                padding: const EdgeInsets.only(left: 8),
+                                child: Text(
+                                  '已撤销（删 ${r.undoRemoved} · 还原 '
+                                  '${r.undoRestored} · 保留 ${r.undoKept}）',
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    color: AppColors.textHint,
+                                  ),
+                                ),
+                              )
+                            else if (r.canUndo)
+                              Padding(
+                                padding: const EdgeInsets.only(left: 8),
+                                child: OutlinedButton(
+                                  onPressed: () => _undo(r),
+                                  child: const Text('整批撤销'),
+                                ),
+                              )
+                            else if (r.legacyNoSnapshot)
+                              const Padding(
+                                padding: EdgeInsets.only(left: 8),
+                                child: Text(
+                                  '旧版无快照不可撤销',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: AppColors.textHint,
+                                  ),
+                                ),
+                              ),
+                          ],
                         ),
                       );
                     },

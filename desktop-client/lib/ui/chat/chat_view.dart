@@ -12,11 +12,19 @@ import '../../models/models.dart';
 import '../../state/call_state.dart';
 import '../../state/conversation_state.dart';
 import '../../theme/app_theme.dart';
+import '../export_import.dart';
 import 'chat_format.dart';
 import 'composer.dart';
 import 'message_bubble.dart';
 import 'ticket_dialog.dart';
 import 'transfer_dialog.dart';
+import '../workbench_advanced.dart';
+
+/// 置顶消息 id 集合（pinnedMessages 每项的 messageId）。
+Set<int> _pinnedIds(Conversation conv) => {
+  for (final p in conv.pinnedMessages)
+    if (p['messageId'] is num) (p['messageId'] as num).toInt(),
+};
 
 class ChatView extends StatefulWidget {
   const ChatView({
@@ -154,12 +162,13 @@ class _ChatViewState extends State<ChatView> {
     setState(() => _quotedMessage = latest);
   }
 
-  /// 撤回：服务端无删除消息接口（API.md 缺口 G7），已发送的消息
-  /// 无法撤回，如实提示；仅本地待发送消息可撤回（见 _recallPending）。
-  void _recallLatest() {
+  /// 撤回最新一条已发送客服消息（服务端 recallMessage，
+  /// 5 分钟内、原发送者/接待人/管理员；超窗或保全会话
+  /// 服务端拒绝原样提示）。本地待发送见 _recallPending。
+  Future<void> _recallLatest() async {
     Message? latest;
     for (final m in _state.visibleMessages.reversed) {
-      if (m.sender == 'agent') {
+      if (m.sender == 'agent' && m.id > 0) {
         latest = m;
         break;
       }
@@ -168,16 +177,90 @@ class _ChatViewState extends State<ChatView> {
       _snack('暂无可撤回的已发送消息');
       return;
     }
-    _snack(
-      '服务端暂不支持撤回已发送的消息（无删除消息接口）；'
-      '仅发送失败的本地消息可撤回',
-    );
+    await _recallMessage(latest);
+  }
+
+  Future<void> _recallMessage(Message m) async {
+    final conv = _state.selectedConversation;
+    if (conv == null) return;
+    try {
+      await _state.api.recallMessage(conversationId: conv.id, messageId: m.id);
+      await _state.refreshDetail(silent: true, forceFull: true);
+      _snack('已撤回');
+    } on ApiException catch (e) {
+      _snack(e.message);
+    } catch (e) {
+      _snack('撤回失败：$e');
+    }
+  }
+
+  /// 重新提取访客图片文字（服务端 extractImageText）：OCR
+  /// 未启用/未配置如实提示不编造；成功后刷新详情展示文字。
+  Future<void> _extractImageText(Message m) async {
+    final conv = _state.selectedConversation;
+    if (conv == null) return;
+    try {
+      final r = await _state.api.extractImageText(
+        conversationId: conv.id,
+        messageId: m.id,
+      );
+      await _state.refreshDetail(silent: true, forceFull: true);
+      _snack(
+        r.ocrText.isNotEmpty && r.status == 'done'
+            ? '图片文字已提取'
+            : r.message,
+      );
+    } on ApiException catch (e) {
+      _snack(e.message);
+    } catch (e) {
+      _snack('提取失败：$e');
+    }
   }
 
   /// 撤回一条本地待发送消息（尚未落库）。
   void _recallPending(PendingMessage p) {
     if (_state.removePending(p.localId)) {
       _snack('已撤回本地待发送消息');
+    }
+  }
+
+  /// 置顶/取消置顶一条消息，成功后全量刷新会话详情
+  /// （置顶清单挂在 conversation.pinnedMessages 上，
+  /// 增量刷新不保证带回，故 forceFull）。
+  Future<void> _togglePin(Message m, bool pinned) async {
+    final conv = _state.selectedConversation;
+    if (conv == null) return;
+    try {
+      await _state.api.setMessagePinned(
+        conversationId: conv.id,
+        messageId: m.id,
+        pinned: !pinned,
+      );
+      await _state.refreshDetail(silent: true, forceFull: true);
+      _snack(pinned ? '已取消置顶' : '已置顶到聊天顶部');
+    } on ApiException catch (e) {
+      _snack(e.message);
+    } catch (e) {
+      _snack('置顶操作失败：$e');
+    }
+  }
+
+  /// 从置顶条取消置顶（只有 messageId，没有完整 Message）。
+  Future<void> _unpinById(int messageId) async {
+    final conv = _state.selectedConversation;
+    if (conv == null) return;
+    try {
+      await _state.api.setMessagePinned(
+        conversationId: conv.id,
+        messageId: messageId,
+        pinned: false,
+      );
+      await _state.refreshDetail(silent: true, forceFull: true);
+      _snack('已取消置顶');
+    } on ApiException catch (e) {
+      _snack(e.message);
+    } catch (e) {
+      _snack('取消置顶失败：$e');
     }
   }
 
@@ -292,6 +375,10 @@ class _ChatViewState extends State<ChatView> {
             ),
             if (_state.isOccupiedByOther)
               _OccupancyBar(state: _state, onTakeover: _takeover),
+            // 置顶消息条：固定在聊天顶部，正文截断一行，
+            // 每条可直接取消置顶。
+            if (conv.pinnedMessages.isNotEmpty)
+              _PinnedBar(conv: conv, onUnpin: _unpinById),
             // AI 转人工摘要卡片：固定在聊天区顶部，不随消息流滚动。
             if (conv.aiSummary.isNotEmpty)
               _AiSummaryCard(
@@ -306,8 +393,10 @@ class _ChatViewState extends State<ChatView> {
                 state: _state,
                 scrollController: _scrollController,
                 onQuote: (m) => setState(() => _quotedMessage = m),
-                onRecall: (_) => _recallLatest(),
+                onRecall: _recallMessage,
                 onRecallPending: _recallPending,
+                onTogglePin: _togglePin,
+                onExtractImageText: _extractImageText,
                 onRetryServer: (m) async {
                   final outcome = await _state.retryServerMessage(m);
                   if (outcome.kind == SendOutcomeKind.failed) {
@@ -493,7 +582,10 @@ class _Header extends StatelessWidget {
                   ),
                 ),
               if (!closed)
-                if (wide) ..._wideActions(snoozed) else _narrowMenu(snoozed),
+                if (wide)
+                  ..._wideActions(context, snoozed)
+                else
+                  _narrowMenu(context, snoozed),
               const SizedBox(width: 8),
               IconButton(
                 icon: Icon(
@@ -515,7 +607,7 @@ class _Header extends StatelessWidget {
   }
 
   /// 宽屏操作按钮组：转接 / 暂停 / 建工单 / 宏 / 更多。
-  List<Widget> _wideActions(bool snoozed) {
+  List<Widget> _wideActions(BuildContext context, bool snoozed) {
     return [
       OutlinedButton.icon(
         onPressed: onTransfer,
@@ -545,7 +637,7 @@ class _Header extends StatelessWidget {
       const SizedBox(width: 8),
       PopupMenuButton<String>(
         tooltip: '更多',
-        onSelected: _onMoreSelected,
+        onSelected: (v) => _onMoreSelected(context, v),
         itemBuilder: (ctx) => _moreItems(),
         child: const _HeaderButton(icon: Icons.more_horiz, label: '更多'),
       ),
@@ -553,7 +645,7 @@ class _Header extends StatelessWidget {
   }
 
   /// 窄屏操作菜单：全部操作收进一个菜单。
-  Widget _narrowMenu(bool snoozed) {
+  Widget _narrowMenu(BuildContext context, bool snoozed) {
     return PopupMenuButton<String>(
       tooltip: '会话操作',
       onSelected: (value) {
@@ -565,8 +657,12 @@ class _Header extends StatelessWidget {
           final id = int.tryParse(value.substring('macro:'.length));
           final macro = state.macros.where((m) => m.id == id).firstOrNull;
           if (macro != null) onMacro(macro);
-        } else if (value.startsWith('priority:') || value == 'end') {
-          _onMoreSelected(value);
+        } else if (value.startsWith('priority:') ||
+            value == 'end' ||
+            value == 'transcript' ||
+            value == 'handoff' ||
+            value == 'merge') {
+          _onMoreSelected(context, value);
         } else {
           _onSnoozeSelected(value);
         }
@@ -629,15 +725,70 @@ class _Header extends StatelessWidget {
           child: Text(p == conv.priority ? '$p（当前）' : p),
         ),
       const PopupMenuDivider(),
+      if (conv.handoffSummary != null || conv.handoffReason.isNotEmpty)
+        const PopupMenuItem<String>(value: 'handoff', child: Text('编辑交接摘要')),
+      if (!conv.isDemo)
+        const PopupMenuItem<String>(value: 'merge', child: Text('合并重复会话')),
+      const PopupMenuItem<String>(value: 'transcript', child: Text('导出聊天记录')),
       const PopupMenuItem<String>(value: 'end', child: Text('结束会话')),
     ];
   }
 
-  void _onMoreSelected(String value) {
+  void _onMoreSelected(BuildContext context, String value) {
     if (value.startsWith('priority:')) {
       onPriority(value.substring('priority:'.length));
+    } else if (value == 'transcript') {
+      _exportTranscript(context);
+    } else if (value == 'handoff') {
+      _editHandoff(context);
+    } else if (value == 'merge') {
+      _mergeConversation(context);
     } else if (value == 'end') {
       onEnd();
+    }
+  }
+
+  /// 导出单会话完整聊天记录 txt（客服版含联系方式等，
+  /// 内部备注不含；演示会话服务端拒绝原样提示）。
+  Future<void> _exportTranscript(BuildContext context) async {
+    try {
+      final r = await state.api.exportConversationTranscript(id: conv.id);
+      if (!context.mounted) return;
+      await saveTextExport(
+        context,
+        text: r.text,
+        filename: r.filename,
+        count: r.count,
+        total: r.total,
+        truncated: r.truncated,
+      );
+    } on ApiException catch (e) {
+      if (context.mounted) exportImportSnack(context, e.message);
+    } catch (e) {
+      if (context.mounted) exportImportSnack(context, '导出失败：$e');
+    }
+  }
+
+  /// 编辑并确认交接摘要（权限服务端校验，拒绝原样提示）。
+  Future<void> _editHandoff(BuildContext context) async {
+    final ok = await showHandoffSummaryDialog(
+      context,
+      state: state,
+      conversation: conv,
+    );
+    if (ok) await state.refreshDetail();
+  }
+
+  /// 合并重复会话到保留会话（不可撤销，弹窗二次确认）。
+  Future<void> _mergeConversation(BuildContext context) async {
+    final ok = await showMergeConversationDialog(
+      context,
+      state: state,
+      source: conv,
+    );
+    if (ok) {
+      await state.refreshList();
+      await state.refreshDetail();
     }
   }
 }
@@ -720,6 +871,8 @@ class _MessageList extends StatelessWidget {
     required this.onQuote,
     required this.onRecall,
     required this.onRecallPending,
+    required this.onTogglePin,
+    required this.onExtractImageText,
   });
 
   final ConversationState state;
@@ -729,6 +882,12 @@ class _MessageList extends StatelessWidget {
   final void Function(Message) onQuote;
   final void Function(Message) onRecall;
   final void Function(PendingMessage) onRecallPending;
+
+  /// 置顶/取消置顶（第二参为当前是否已置顶）。
+  final void Function(Message, bool) onTogglePin;
+
+  /// 重新提取访客图片文字。
+  final void Function(Message) onExtractImageText;
 
   @override
   Widget build(BuildContext context) {
@@ -756,7 +915,7 @@ class _MessageList extends StatelessWidget {
         chronological.add(TimeSeparator(time: t));
       }
       if (t != null) prev = t;
-      chronological.add(_bubbleFor(m));
+      chronological.add(_bubbleFor(m, context));
     }
     for (final p in pending) {
       chronological.add(
@@ -774,7 +933,9 @@ class _MessageList extends StatelessWidget {
       color: AppColors.pageBg,
       child: Column(
         children: [
-          if (conv.handoffQuestion.isNotEmpty || conv.handoffReason.isNotEmpty)
+          if (conv.handoffQuestion.isNotEmpty ||
+              conv.handoffReason.isNotEmpty ||
+              conv.handoffSummary != null)
             _HandoffCard(conv: conv),
           if (detail?.latestTransfer?.isPending == true)
             _TransferCard(
@@ -814,7 +975,7 @@ class _MessageList extends StatelessWidget {
     );
   }
 
-  Widget _bubbleFor(Message m) {
+  Widget _bubbleFor(Message m, BuildContext context) {
     final isMine = m.sender == 'agent';
     final isAi = m.sender == 'ai';
     final isVisitor = m.sender == 'visitor';
@@ -838,10 +999,136 @@ class _MessageList extends StatelessWidget {
       isMascotAvatar: isAi || isVisitor,
       triggerRuleName: state.triggerRuleNameFor(m),
       displayImageUrl: state.resolveImageUrl(m.imageUrl),
+      displayFileUrl: state.resolveImageUrl(m.fileUrl),
       showReceipt: state.showReceipts,
       onRetry: m.isFailed ? () => onRetryServer(m) : null,
       onQuote: () => onQuote(m),
       onRecall: isMine ? () => onRecall(m) : null,
+      // 系统消息走居中胶囊、不进气泡悬停菜单；未送达（failed）
+      // 消息不给置顶入口。现有 Message 模型无“已撤回”字段，
+      // 以 sender/deliveryStatus 判断（见汇报说明）。
+      isPinned: _pinnedIds(conv).contains(m.id),
+      onTogglePin: (m.sender == 'system' || m.isFailed)
+          ? null
+          : () => onTogglePin(m, _pinnedIds(conv).contains(m.id)),
+      // 翻译只给文本消息（未送达/系统消息服务端拒绝，不给入口）。
+      onLinkPreview: (m.kind == 'text' && m.sender != 'system' && !m.isFailed)
+          ? (url) => state.api.getLinkPreview(url: url)
+          : null,
+      onTranslate:
+          (m.kind == 'text' &&
+              m.sender != 'system' &&
+              !m.isFailed &&
+              m.body.trim().isNotEmpty)
+          ? () => showTranslateDialog(
+              context,
+              api: state.api,
+              conversationId: conv.id,
+              message: m,
+            )
+          : null,
+      // 提取文字只给访客真实图片（表情/客服图片服务端拒绝）。
+      onExtractImageText:
+          (m.kind == 'image' && isVisitor && !m.isSticker && !m.isFailed)
+          ? () => onExtractImageText(m)
+          : null,
+    );
+  }
+}
+
+/// 置顶消息条：固定在聊天区顶部（头部下方），逐条展示正文
+/// （截断一行）与置顶人，每条带「取消置顶」按钮；
+/// 条数多时限高滚动，不挤占消息流。
+class _PinnedBar extends StatelessWidget {
+  const _PinnedBar({required this.conv, required this.onUnpin});
+
+  final Conversation conv;
+  final void Function(int messageId) onUnpin;
+
+  @override
+  Widget build(BuildContext context) {
+    final pinned = conv.pinnedMessages;
+    return Container(
+      decoration: const BoxDecoration(
+        color: AppColors.primaryLightBg,
+        border: Border(bottom: BorderSide(color: AppColors.border)),
+      ),
+      padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.push_pin, size: 14, color: AppColors.primary),
+              const SizedBox(width: 6),
+              Text(
+                '置顶消息（${conv.pinnedMessageCount > 0 ? conv.pinnedMessageCount : pinned.length}）',
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.primary,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 108),
+            child: ListView.builder(
+              shrinkWrap: true,
+              itemCount: pinned.length,
+              itemBuilder: (context, i) {
+                final p = pinned[i];
+                final messageId = p['messageId'] is num
+                    ? (p['messageId'] as num).toInt()
+                    : 0;
+                final body = '${p['body'] ?? ''}'.replaceAll('\n', ' ');
+                final who = '${p['agentName'] ?? ''}'.isNotEmpty
+                    ? '${p['agentName']}'
+                    : '${p['sender'] ?? ''}';
+                final pinnedBy = '${p['pinnedBy'] ?? ''}';
+                return Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        body.isEmpty ? '（无正文）' : body,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          color: AppColors.textPrimary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      [
+                        if (who.isNotEmpty) who,
+                        if (pinnedBy.isNotEmpty) '$pinnedBy 置顶',
+                      ].join(' · '),
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: AppColors.textHint,
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: messageId > 0
+                          ? () => onUnpin(messageId)
+                          : null,
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        minimumSize: const Size(0, 28),
+                      ),
+                      child: const Text('取消置顶', style: TextStyle(fontSize: 12)),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -1005,6 +1292,28 @@ class _HandoffCard extends StatelessWidget {
             _HandoffRow(label: 'AI 答案', value: conv.handoffAiAnswer),
           if (conv.handoffReason.isNotEmpty)
             _HandoffRow(label: '转接原因', value: conv.handoffReason),
+          if (conv.handoffSummary != null) ...[
+            if (conv.handoffSummary!.demand.isNotEmpty)
+              _HandoffRow(label: '客户诉求', value: conv.handoffSummary!.demand),
+            if (conv.handoffSummary!.attempted.isNotEmpty)
+              _HandoffRow(label: '已尝试', value: conv.handoffSummary!.attempted),
+            if (conv.handoffSummary!.emotionIntent.isNotEmpty)
+              _HandoffRow(
+                label: '情绪意图',
+                value: conv.handoffSummary!.emotionIntent,
+              ),
+            if (conv.handoffSummary!.keyInfo.isNotEmpty)
+              _HandoffRow(label: '关键信息', value: conv.handoffSummary!.keyInfo),
+            if (conv.handoffSummary!.todo.isNotEmpty)
+              _HandoffRow(label: '待办', value: conv.handoffSummary!.todo),
+            if (conv.handoffSummaryConfirmedBy.isNotEmpty)
+              _HandoffRow(
+                label: '确认',
+                value:
+                    '${conv.handoffSummaryConfirmedBy}'
+                    '${conv.handoffSummarySource.isNotEmpty ? '（${conv.handoffSummarySource}）' : ''}',
+              ),
+          ],
           if (conv.routingGroup.isNotEmpty)
             _HandoffRow(label: '技能组', value: conv.routingGroup),
           if (conv.handoffAt != null)
@@ -1042,7 +1351,8 @@ class _HandoffRow extends StatelessWidget {
   }
 }
 
-/// 待接手交接卡片：转接人 / 目标 / 原因 / 摘要 / 待办 + 接手/拒绝。
+/// 待接手交接卡片：转接人 / 目标 / 原因 / 摘要 / 待办 + 接手/拒绝；
+/// 发起人本人或管理员另有「撤回转接」（v4.9.5）。
 class _TransferCard extends StatelessWidget {
   const _TransferCard({
     required this.transfer,
@@ -1088,6 +1398,55 @@ class _TransferCard extends StatelessWidget {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(const SnackBar(content: Text('已拒绝转接，会话回落原客服')));
+      }
+    } on ApiException catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(e.message)));
+      }
+    }
+  }
+
+  /// 撤回转接（v4.9.5）：仅发起人本人或管理员；原因选填。
+  Future<void> _cancel(BuildContext context) async {
+    final controller = TextEditingController();
+    final reason = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('撤回转接'),
+        content: TextField(
+          controller: controller,
+          maxLength: 200,
+          decoration: const InputDecoration(
+            labelText: '撤回原因（可选）',
+            hintText: '转错人、对方请假或长期不接手时撤回；会话回落你继续处理或等待队列',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(ctx).pop(controller.text.trim()),
+            child: const Text('确认撤回'),
+          ),
+        ],
+      ),
+    );
+    if (reason == null || !context.mounted) return;
+    try {
+      final fallback = await state.cancelTransfer(transfer.id, reason);
+      if (context.mounted) {
+        final text = switch (fallback) {
+          'agent' => '转接已撤回，会话回落发起人继续处理',
+          'kept' => '转接已撤回，会话已由他人接待',
+          _ => '转接已撤回，会话回等待队列',
+        };
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(text)));
       }
     } on ApiException catch (e) {
       if (context.mounted) {
@@ -1151,6 +1510,15 @@ class _TransferCard extends StatelessWidget {
           Row(
             mainAxisAlignment: MainAxisAlignment.end,
             children: [
+              if (state.isAdmin ||
+                  (transfer.fromAgent.isNotEmpty &&
+                      transfer.fromAgent == state.myAgentName)) ...[
+                OutlinedButton(
+                  onPressed: () => _cancel(context),
+                  child: const Text('撤回转接'),
+                ),
+                const SizedBox(width: 8),
+              ],
               OutlinedButton(
                 onPressed: () => _reject(context),
                 child: const Text('拒绝'),

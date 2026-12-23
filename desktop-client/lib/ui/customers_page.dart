@@ -10,6 +10,8 @@ library;
 import 'package:flutter/material.dart';
 
 import '../api/actions.dart';
+import 'export_import.dart';
+import 'reports_customers.dart';
 import '../theme/app_theme.dart';
 
 List<Map<String, dynamic>> _maps(dynamic v) => v is List
@@ -33,11 +35,13 @@ class CustomersPage extends StatefulWidget {
     super.key,
     required this.api,
     required this.isAdmin,
+    this.agentName = '',
     this.onOpenConversation,
   });
 
   final JuzhongApi api;
   final bool isAdmin;
+  final String agentName;
   final ValueChanged<int>? onOpenConversation;
 
   @override
@@ -53,6 +57,7 @@ class _CustomersPageState extends State<CustomersPage> {
   List<Map<String, dynamic>> _items = [];
   int _total = 0;
   int _filterFieldId = 0;
+  int _organizationId = 0;
   final _filterValue = TextEditingController();
   String? _selectedKey;
   Map<String, dynamic>? _profile;
@@ -82,6 +87,7 @@ class _CustomersPageState extends State<CustomersPage> {
         search: _search.text.trim(),
         fieldId: _pro ? _filterFieldId : 0,
         fieldValue: _filterValue.text.trim(),
+        organizationId: _organizationId,
         limit: 200,
       );
       if (!mounted) return;
@@ -121,6 +127,45 @@ class _CustomersPageState extends State<CustomersPage> {
     }
   }
 
+  /// 导出客户 CSV（仅管理员，按当前搜索/字段筛选同口径）。
+  Future<void> _exportCsv() => runCsvExport(
+    context,
+    () => widget.api.exportCustomersCsv(
+      search: _search.text.trim(),
+      fieldId: _pro ? _filterFieldId : 0,
+      fieldValue: _filterValue.text.trim(),
+      organizationId: _organizationId,
+    ),
+    fallbackName: 'customers.csv',
+  );
+
+  /// 导入客户 CSV 更新已有档案（仅管理员；不建假客户）。
+  Future<void> _importCsv() async {
+    final picked = await pickCsvText(context);
+    if (picked == null || !mounted) return;
+    final ok = await confirmImport(
+      context,
+      title: '导入客户 CSV',
+      body:
+          '将导入「${picked.name}」更新已有客户档案：只更新会员等级、'
+          '标签（追加合并）、自定义字段值与客户组织归属；没有对话的'
+          '客户不会新建，重名无法定位的行计无效。确认导入？',
+    );
+    if (!ok || !mounted) return;
+    try {
+      final r = await widget.api.importCustomersCsv(csv: picked.text);
+      if (!mounted) return;
+      _toast(
+        '导入完成：共 ${r.total} 位，更新 ${r.updated}，未变化 '
+        '${r.unchanged}，未找到 ${r.notFound}，无效 ${r.invalid}'
+        '${r.fieldValuesSkipped > 0 ? '，字段值跳过 ${r.fieldValuesSkipped}（标准版）' : ''}',
+      );
+      await _load();
+    } catch (e) {
+      _toast('导入失败：$e');
+    }
+  }
+
   void _toast(String msg) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
@@ -150,11 +195,14 @@ class _CustomersPageState extends State<CustomersPage> {
                       ),
                     ),
                     const SizedBox(width: 12),
-                    Text(
-                      '共 $_total 位客户（按会员标识/联系方式/访客名聚合，同名访客会合并）',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: AppColors.textHint,
+                    Flexible(
+                      child: Text(
+                        '共 $_total 位客户（同名访客会合并）',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AppColors.textHint,
+                        ),
+                        overflow: TextOverflow.ellipsis,
                       ),
                     ),
                     const Spacer(),
@@ -167,6 +215,54 @@ class _CustomersPageState extends State<CustomersPage> {
                           label: Text(_pro ? '字段定义' : '字段定义（专业版）'),
                         ),
                       ),
+                    if (widget.isAdmin) ...[
+                      const SizedBox(width: 8),
+                      OutlinedButton.icon(
+                        onPressed: _exportCsv,
+                        icon: const Icon(Icons.download_outlined, size: 16),
+                        label: const Text('导出 CSV'),
+                      ),
+                      const SizedBox(width: 8),
+                      OutlinedButton.icon(
+                        onPressed: _importCsv,
+                        icon: const Icon(Icons.upload_outlined, size: 16),
+                        label: const Text('导入 CSV'),
+                      ),
+                    ],
+                    const SizedBox(width: 8),
+                    OutlinedButton.icon(
+                      onPressed: _openOrganizations,
+                      icon: const Icon(Icons.business_outlined, size: 16),
+                      label: Text(
+                        _organizationId == 0
+                            ? '客户组织'
+                            : _organizationId == -1
+                            ? '客户组织（未归属）'
+                            : '客户组织（已筛选）',
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    OutlinedButton.icon(
+                      onPressed: () => showCallbackRequestsDialog(
+                        context,
+                        widget.api,
+                        isAdmin: widget.isAdmin,
+                        agentName: widget.agentName,
+                        onOpenConversation: widget.onOpenConversation,
+                      ),
+                      icon: const Icon(Icons.phone_callback_outlined, size: 16),
+                      label: const Text('预约回访'),
+                    ),
+                    const SizedBox(width: 8),
+                    OutlinedButton.icon(
+                      onPressed: () => showRemindersDialog(
+                        context,
+                        widget.api,
+                        onOpenConversation: widget.onOpenConversation,
+                      ),
+                      icon: const Icon(Icons.alarm_outlined, size: 16),
+                      label: const Text('跟进提醒'),
+                    ),
                     const SizedBox(width: 8),
                     IconButton(
                       tooltip: '刷新',
@@ -285,6 +381,7 @@ class _CustomersPageState extends State<CustomersPage> {
                               ? const Center(child: CircularProgressIndicator())
                               : _CustomerDetail(
                                   api: widget.api,
+                                  isAdmin: widget.isAdmin,
                                   pro: _pro,
                                   defs: _defs,
                                   profile: _profile,
@@ -294,6 +391,13 @@ class _CustomersPageState extends State<CustomersPage> {
                                     if (_selectedKey != null) {
                                       _openProfile(_selectedKey!);
                                     }
+                                  },
+                                  onErased: () {
+                                    setState(() {
+                                      _selectedKey = null;
+                                      _profile = null;
+                                    });
+                                    _load();
                                   },
                                   onClose: () => setState(() {
                                     _selectedKey = null;
@@ -366,6 +470,10 @@ class _CustomersPageState extends State<CustomersPage> {
                           if (_i(c['memberLevel']) > 0) ...[
                             const SizedBox(width: 6),
                             _chip('会员 Lv${_i(c['memberLevel'])}'),
+                          ],
+                          if (c['organization'] is Map) ...[
+                            const SizedBox(width: 6),
+                            _chip(_s((c['organization'] as Map)['name'])),
                           ],
                           for (final t in tags) ...[
                             const SizedBox(width: 6),
@@ -445,6 +553,17 @@ class _CustomersPageState extends State<CustomersPage> {
     ),
   );
 
+  Future<void> _openOrganizations() async {
+    final selected = await showOrganizationsDialog(
+      context,
+      widget.api,
+      isAdmin: widget.isAdmin,
+    );
+    if (selected == null || !mounted) return;
+    setState(() => _organizationId = selected);
+    await _load();
+  }
+
   Future<void> _manageDefs() async {
     await showDialog<void>(
       context: context,
@@ -459,20 +578,24 @@ class _CustomersPageState extends State<CustomersPage> {
 class _CustomerDetail extends StatefulWidget {
   const _CustomerDetail({
     required this.api,
+    required this.isAdmin,
     required this.pro,
     required this.defs,
     required this.profile,
     required this.onSaved,
     required this.onClose,
+    this.onErased,
     this.onOpenConversation,
   });
 
   final JuzhongApi api;
+  final bool isAdmin;
   final bool pro;
   final List<Map<String, dynamic>> defs;
   final Map<String, dynamic>? profile;
   final VoidCallback onSaved;
   final VoidCallback onClose;
+  final VoidCallback? onErased;
   final ValueChanged<int>? onOpenConversation;
 
   @override
@@ -602,6 +725,42 @@ class _CustomerDetailState extends State<_CustomerDetail> {
               Row(
                 children: [
                   const Text(
+                    '客户组织',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                  ),
+                  const Spacer(),
+                  if (widget.isAdmin)
+                    TextButton(
+                      onPressed: _assignOrganization,
+                      child: const Text('归入/解除组织'),
+                    ),
+                ],
+              ),
+              Text(
+                c['organization'] is Map
+                    ? '所属组织：${_s((c['organization'] as Map)['name'])}'
+                    : '未归属任何组织${widget.isAdmin ? '' : '（归属仅管理员维护）'}',
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: AppColors.textSecondary,
+                ),
+              ),
+              if (widget.isAdmin) ...[
+                const SizedBox(height: 12),
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppColors.danger,
+                    side: const BorderSide(color: AppColors.danger),
+                  ),
+                  onPressed: _erase,
+                  icon: const Icon(Icons.delete_forever_outlined, size: 16),
+                  label: const Text('擦除客户数据（不可撤销）'),
+                ),
+              ],
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  const Text(
                     '自定义字段',
                     style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
                   ),
@@ -697,6 +856,73 @@ class _CustomerDetailState extends State<_CustomerDetail> {
         ),
       ],
     );
+  }
+
+  Future<void> _assignOrganization() async {
+    try {
+      final result = await widget.api.listCustomerOrganizations();
+      if (!mounted) return;
+      final current = _customer['organization'] is Map
+          ? _i((_customer['organization'] as Map)['id'])
+          : 0;
+      final selected = await showDialog<int>(
+        context: context,
+        builder: (ctx) => SimpleDialog(
+          title: const Text('归入客户组织'),
+          children: [
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(ctx, 0),
+              child: Text('解除归属（未归属）${current == 0 ? ' · 当前' : ''}'),
+            ),
+            for (final org in result.items)
+              SimpleDialogOption(
+                onPressed: () => Navigator.pop(ctx, org.id),
+                child: Text(
+                  '${org.name}（联系人 ${org.memberCount}）'
+                  '${current == org.id ? ' · 当前' : ''}',
+                ),
+              ),
+            if (result.items.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 24, vertical: 8),
+                child: Text('暂无组织，先在客户页「客户组织」新建'),
+              ),
+          ],
+        ),
+      );
+      if (selected == null || !mounted) return;
+      final r = await widget.api.assignCustomerOrganization(
+        customerKey: _s(_customer['customerKey']),
+        organizationId: selected,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            r.changed
+                ? (r.organizationName == null
+                      ? '已解除组织归属'
+                      : '已归入组织「${r.organizationName}」')
+                : '组织归属未变化',
+          ),
+        ),
+      );
+      widget.onSaved();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('组织归属失败：$e')));
+    }
+  }
+
+  Future<void> _erase() async {
+    final erased = await showEraseCustomerDialog(
+      context,
+      widget.api,
+      customerKey: _s(_customer['customerKey']),
+    );
+    if (erased && mounted) widget.onErased?.call();
   }
 
   Widget _fieldRow(Map<String, dynamic> d) {

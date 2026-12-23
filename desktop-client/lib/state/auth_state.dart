@@ -50,7 +50,7 @@ class _SessionTokenBridge implements TokenStorage {
 class AuthState extends ChangeNotifier {
   AuthState._(this.api, this.session);
 
-  /// 类型化 API（143 个动作）。
+  /// 类型化 API（170 个动作）。
   final JuzhongApi api;
 
   /// 会话管理（同时是 ApiClient 的 TokenStorage）。
@@ -125,6 +125,20 @@ class AuthState extends ChangeNotifier {
       account: account,
       password: password,
       remember: remember,
+    );
+    await _finishLogin(result, remember);
+    return result;
+  }
+
+  /// 登录二步验证第二步：挑战令牌 + 验证器码/恢复码。
+  Future<LoginResult> verifyTwoFactorLogin({
+    required String challengeToken,
+    required String code,
+    required bool remember,
+  }) async {
+    final result = await api.verifyTwoFactorLogin(
+      challengeToken: challengeToken,
+      code: code,
     );
     await _finishLogin(result, remember);
     return result;

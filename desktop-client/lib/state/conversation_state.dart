@@ -74,12 +74,21 @@ List<Conversation> filterConversationList(
   Set<int> starredIds = const {},
   bool onlyStarred = false,
   bool onlyAlerts = false,
+  bool awaitingOnly = false,
+  bool followedOnly = false,
+  bool sortWaitingLongest = false,
 }) {
   final kw = keyword.trim().toLowerCase();
-  return all.where((c) {
+  final filtered = all.where((c) {
     if (!showDemo && c.isDemo) return false;
-    if (onlyStarred && !starredIds.contains(c.id)) return false;
+    // 星标认服务端星标与本地星标并集（保存视图 starredOnly
+    // 是服务端口径，本地星标是本机标记，两者都算星标）。
+    if (onlyStarred && !c.serverStarred && !starredIds.contains(c.id)) {
+      return false;
+    }
     if (onlyAlerts && !isAlertConversation(c)) return false;
+    if (awaitingOnly && !c.awaitingReply) return false;
+    if (followedOnly && !c.followingByMe) return false;
     if (channel.isNotEmpty && c.channel != channel) return false;
     if (kw.isEmpty) return true;
     final haystack =
@@ -87,6 +96,10 @@ List<Conversation> filterConversationList(
             .toLowerCase();
     return haystack.contains(kw);
   }).toList();
+  if (sortWaitingLongest) {
+    filtered.sort((a, b) => b.waitingSeconds.compareTo(a.waitingSeconds));
+  }
+  return filtered;
 }
 
 /// 告警会话（本地派生规则，RESEARCH.md §八建议 2 的“告警”分组条件；
@@ -248,6 +261,12 @@ class ConversationState extends ChangeNotifier {
   bool onlyStarred = false;
   bool onlyAlerts = false;
 
+  /// 保存筛选视图同口径条件（服务端 v4.4.2）：待回复 /
+  /// 我关注 / 等待最久排序，本地按服务端下发字段筛选排序。
+  bool awaitingOnly = false;
+  bool followedOnly = false;
+  bool sortWaitingLongest = false;
+
   /// 本地星标的会话 id（服务端无星标字段；存 SharedPreferences，
   /// key 见 [_kStarredKey]，换设备不共享）。
   Set<int> starredIds = {};
@@ -309,6 +328,9 @@ class ConversationState extends ChangeNotifier {
     starredIds: starredIds,
     onlyStarred: onlyStarred,
     onlyAlerts: onlyAlerts,
+    awaitingOnly: awaitingOnly,
+    followedOnly: followedOnly,
+    sortWaitingLongest: sortWaitingLongest,
   );
 
   /// 是否星标。
@@ -360,6 +382,44 @@ class ConversationState extends ChangeNotifier {
     if (onlyAlerts == value) return;
     onlyAlerts = value;
     _notify();
+  }
+
+  void setAwaitingOnly(bool value) {
+    if (awaitingOnly == value) return;
+    awaitingOnly = value;
+    _notify();
+  }
+
+  void setFollowedOnly(bool value) {
+    if (followedOnly == value) return;
+    followedOnly = value;
+    _notify();
+  }
+
+  void setSortWaitingLongest(bool value) {
+    if (sortWaitingLongest == value) return;
+    sortWaitingLongest = value;
+    _notify();
+  }
+
+  /// 应用保存筛选视图（服务端 v4.4.2）：整组填回分桶/渠道/
+  /// 关键词/标签/待回复/星标/我关注/排序；mine/followedOnly
+  /// 按应用者本人算（服务端下发字段同口径），不缓存会话
+  /// 不绕权限。渠道 all 填回全部渠道。
+  Future<void> applySavedView(SavedView view) async {
+    bucket = ConversationBucket.values.firstWhere(
+      (b) => b.apiValue == view.bucket,
+      orElse: () => ConversationBucket.all,
+    );
+    channelFilter = view.channel == 'all' ? '' : view.channel;
+    keyword = view.search;
+    tagFilter = view.tag;
+    awaitingOnly = view.awaitingOnly;
+    onlyStarred = view.starredOnly;
+    followedOnly = view.followedOnly;
+    sortWaitingLongest = view.sort == 'waiting_longest';
+    _notify();
+    await refreshList();
   }
 
   // ---------- 草稿自动保存 ----------
@@ -1273,6 +1333,82 @@ class ConversationState extends ChangeNotifier {
     }
   }
 
+  /// 发送语音消息（录音插件录制，容器/时长服务端校验）。
+  Future<SendOutcome> sendVoice(
+    List<int> bytes,
+    String mimeType,
+    int durationSec,
+  ) async {
+    final id = selectedId;
+    if (id == null) {
+      return const SendOutcome(kind: SendOutcomeKind.failed, message: '未选择会话');
+    }
+    if (bytes.isEmpty) {
+      return const SendOutcome(
+        kind: SendOutcomeKind.failed,
+        message: '语音为空，请重新录制',
+      );
+    }
+    if (bytes.length > 5 * 1024 * 1024) {
+      return const SendOutcome(
+        kind: SendOutcomeKind.failed,
+        message: '语音超过 5MB，请缩短录制时长后重发',
+      );
+    }
+    markActivityThrottled();
+    try {
+      await _guard(
+        () => _api.sendVoiceMessage(
+          conversationId: id,
+          mimeType: mimeType,
+          durationSec: durationSec,
+          dataBase64: _base64Encode(bytes),
+        ),
+      );
+      await refreshDetail(silent: true);
+      await refreshList(silent: true);
+      return const SendOutcome(kind: SendOutcomeKind.sent);
+    } on ApiException catch (e) {
+      return SendOutcome(kind: SendOutcomeKind.failed, message: e.message);
+    }
+  }
+
+  /// 发送文件消息（PDF/文档/表格/压缩包等，单个不超过 5MB，
+  /// 扩展名与文件头魔数服务端校验）。
+  Future<SendOutcome> sendFile(List<int> bytes, String fileName) async {
+    final id = selectedId;
+    if (id == null) {
+      return const SendOutcome(kind: SendOutcomeKind.failed, message: '未选择会话');
+    }
+    if (bytes.length > 5 * 1024 * 1024) {
+      return const SendOutcome(
+        kind: SendOutcomeKind.failed,
+        message: '文件超过 5MB，请换一个较小的文件',
+      );
+    }
+    if (bytes.isEmpty) {
+      return const SendOutcome(
+        kind: SendOutcomeKind.failed,
+        message: '文件为空，请重新选择文件',
+      );
+    }
+    markActivityThrottled();
+    try {
+      await _guard(
+        () => _api.sendFileMessage(
+          conversationId: id,
+          fileName: fileName,
+          dataBase64: _base64Encode(bytes),
+        ),
+      );
+      await refreshDetail(silent: true);
+      await refreshList(silent: true);
+      return const SendOutcome(kind: SendOutcomeKind.sent);
+    } on ApiException catch (e) {
+      return SendOutcome(kind: SendOutcomeKind.failed, message: e.message);
+    }
+  }
+
   // ---------- 会话操作 ----------
 
   /// 接入/认领（intent=accept，抢接保护：已被他人接入时服务端拒绝）。
@@ -1365,6 +1501,17 @@ class ConversationState extends ChangeNotifier {
     await _guard(() => _api.rejectTransfer(recordId: recordId, reason: reason));
     await refreshDetail(silent: true);
     await refreshList(silent: true);
+  }
+
+  /// 撤回待接手转接（v4.9.5，仅发起人/管理员，服务端
+  /// 校验）。返回会话去向 fallback（agent/waiting/kept）。
+  Future<String> cancelTransfer(int recordId, String reason) async {
+    final r = await _guard(
+      () => _api.cancelTransfer(recordId: recordId, reason: reason),
+    );
+    await refreshDetail(silent: true);
+    await refreshList(silent: true);
+    return r.fallback;
   }
 
   /// 执行宏（一键多步：回复 → 标签 → 指派 → 改状态）。

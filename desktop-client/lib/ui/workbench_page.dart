@@ -42,15 +42,20 @@ import 'call/webrtc_engine_impl.dart';
 import 'chat/chat_format.dart';
 import 'chat/chat_view.dart';
 import 'chat/customer_panel.dart';
+import 'collab_page.dart';
+import 'system_notices.dart';
 import 'customers_page.dart';
+import 'export_import.dart';
 import 'funds_page.dart';
 import 'knowledge_page.dart';
+import 'management_page.dart';
 import 'search/global_search_panel.dart';
 import 'settings/settings_page.dart';
 import 'settings/settings_widgets.dart';
 import 'stats_page.dart';
 import 'tickets_page.dart';
 import 'visitors_page.dart';
+import 'workbench_advanced.dart';
 
 class WorkbenchPage extends StatefulWidget {
   const WorkbenchPage({
@@ -166,7 +171,7 @@ class _WorkbenchPageState extends State<WorkbenchPage> with WindowListener {
     final index = widget.navRequest?.value;
     if (index == null) return;
     widget.navRequest?.value = null;
-    if (index < 0 || index > 6) return;
+    if (index < 0 || index > 8) return;
     setState(() {
       _navIndex = index;
       if (index != 6) _settingsInitialGroup = null;
@@ -449,6 +454,17 @@ class _WorkbenchPageState extends State<WorkbenchPage> with WindowListener {
         ),
         actions: [
           TextButton(
+            onPressed: () {
+              Navigator.of(ctx).pop();
+              showSystemNoticesDialog(
+                context,
+                api: _api,
+                isAdmin: _auth.isAdmin,
+              );
+            },
+            child: const Text('系统通知与回执'),
+          ),
+          TextButton(
             onPressed: () => Navigator.of(ctx).pop(),
             child: const Text('关闭'),
           ),
@@ -574,7 +590,8 @@ class _WorkbenchPageState extends State<WorkbenchPage> with WindowListener {
   }
 
   /// 按左侧导航切页：0 会话 / 1 实时访客 / 2 工单 / 3 知识库 /
-  /// 4 统计 / 5 资金 / 6 设置（后几者为同事的页面，本页只注入
+  /// 4 统计 / 5 资金 / 6 设置 / 7 客户 / 8 协作 / 9 管理（后几者为同事的
+  /// 页面，本页只注入
   /// JuzhongApi 与当前客服信息；设置页用 main 下发的共享 AuthState）。
   Widget _buildPage(ConversationState state) {
     switch (_navIndex) {
@@ -598,21 +615,31 @@ class _WorkbenchPageState extends State<WorkbenchPage> with WindowListener {
           focusKnowledgeId: _focusKnowledgeId,
         );
       case 4:
-        return StatsPage(api: _api);
+        return StatsPage(api: _api, isAdmin: state.isAdmin);
       case 5:
         return FundsPage(
           api: _api,
           isAdmin: state.isAdmin,
+          myAgentName: _agentName,
           onOpenSettings: () => setState(() => _navIndex = 6),
         );
       case 7:
         return CustomersPage(
           api: _api,
           isAdmin: state.isAdmin,
+          agentName: _agentName,
           onOpenConversation: (id) {
             setState(() => _navIndex = 0);
             state.selectConversation(id);
           },
+        );
+      case 8:
+        return CollabPage(api: _api, agentName: _agentName);
+      case 9:
+        return ManagementPage(
+          api: _api,
+          isAdmin: state.isAdmin,
+          agentName: _agentName,
         );
       case 6:
         return SettingsPage(
@@ -885,6 +912,18 @@ class _NavRail extends StatelessWidget {
             label: '客户',
             selected: navIndex == 7,
             onTap: () => onNav(7),
+          ),
+          _NavItem(
+            icon: Icons.groups_outlined,
+            label: '协作',
+            selected: navIndex == 8,
+            onTap: () => onNav(8),
+          ),
+          _NavItem(
+            icon: Icons.admin_panel_settings_outlined,
+            label: '管理',
+            selected: navIndex == 9,
+            onTap: () => onNav(9),
           ),
           _NavItem(
             icon: Icons.settings_outlined,
@@ -1475,6 +1514,49 @@ class _ConversationListColumnState extends State<_ConversationListColumn> {
                   onSelected: state.setOnlyAlerts,
                   visualDensity: VisualDensity.compact,
                 ),
+                FilterChip(
+                  label: const Text('待回复'),
+                  selected: state.awaitingOnly,
+                  onSelected: state.setAwaitingOnly,
+                  visualDensity: VisualDensity.compact,
+                ),
+                FilterChip(
+                  label: const Text('我关注'),
+                  selected: state.followedOnly,
+                  onSelected: state.setFollowedOnly,
+                  visualDensity: VisualDensity.compact,
+                ),
+                FilterChip(
+                  label: const Text('等待最久'),
+                  selected: state.sortWaitingLongest,
+                  onSelected: state.setSortWaitingLongest,
+                  visualDensity: VisualDensity.compact,
+                ),
+                ActionChip(
+                  avatar: const Icon(Icons.bookmark_outline, size: 14),
+                  label: const Text('保存视图'),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => showSavedViewsDialog(
+                    context,
+                    state: state,
+                    onApplied: (view) {
+                      searchController.text = view.search;
+                    },
+                  ),
+                ),
+                if (state.isAdmin)
+                  ActionChip(
+                    avatar: const Icon(Icons.download_outlined, size: 14),
+                    label: const Text('导出对话 CSV'),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => runCsvExport(
+                      context,
+                      () => state.api.exportConversationsCsv(
+                        keyword: searchController.text.trim(),
+                      ),
+                      fallbackName: 'conversations.csv',
+                    ),
+                  ),
               ],
             ),
           ),
@@ -1497,6 +1579,16 @@ class _ConversationListColumnState extends State<_ConversationListColumn> {
                       const DropdownMenuItem(value: '', child: Text('全部渠道')),
                       for (final c in ConversationState.channels)
                         DropdownMenuItem(value: c, child: Text(c)),
+                      // 保存视图渠道（微信）不在本地渠道清单时补一项，
+                      // 避免下拉值无对应项报错。
+                      if (state.channelFilter.isNotEmpty &&
+                          !ConversationState.channels.contains(
+                            state.channelFilter,
+                          ))
+                        DropdownMenuItem(
+                          value: state.channelFilter,
+                          child: Text(state.channelFilter),
+                        ),
                     ],
                     onChanged: (v) => state.setChannelFilter(v ?? ''),
                   ),
@@ -1515,6 +1607,12 @@ class _ConversationListColumnState extends State<_ConversationListColumn> {
                       const DropdownMenuItem(value: '', child: Text('全部标签')),
                       for (final t in tags)
                         DropdownMenuItem(value: t, child: Text(t)),
+                      if (state.tagFilter.isNotEmpty &&
+                          !tags.contains(state.tagFilter))
+                        DropdownMenuItem(
+                          value: state.tagFilter,
+                          child: Text(state.tagFilter),
+                        ),
                     ],
                     onChanged: (v) {
                       if (v != null) state.setTagFilter(v);
@@ -1847,6 +1945,40 @@ class _ConversationRow extends StatelessWidget {
                       if (alert) ...[
                         const SizedBox(width: 6),
                         const StatusChip(kind: StatusKind.failed, label: '告警'),
+                      ],
+                      // 久未回复提醒阶段（v4.8.1）：1 已提醒接待
+                      // 客服，2 已升级管理员。
+                      if (conv.unansweredAlertStage > 0) ...[
+                        const SizedBox(width: 6),
+                        StatusChip(
+                          kind: conv.unansweredAlertStage >= 2
+                              ? StatusKind.failed
+                              : StatusKind.pending,
+                          label: conv.unansweredAlertStage >= 2
+                              ? '久未回复已升级管理员'
+                              : '久未回复已提醒',
+                        ),
+                      ],
+                      // 数据保全锁定（v4.8.9）：普通客服只见
+                      // 标记与时刻，原因只对管理员下发。
+                      if (conv.legalHold != null) ...[
+                        const SizedBox(width: 6),
+                        const StatusChip(
+                          kind: StatusKind.pending,
+                          label: '已保全',
+                        ),
+                      ],
+                      // 访客语言（v4.8.2 分配参考）：非简体中文
+                      // 才标，避免列表噪音。
+                      if (conv.locale.isNotEmpty && conv.locale != 'zh-CN') ...[
+                        const SizedBox(width: 6),
+                        Text(
+                          visitorLocaleLabel(conv.locale),
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: AppColors.textHint,
+                          ),
+                        ),
                       ],
                       if (occupiedByOther) ...[
                         const SizedBox(width: 6),

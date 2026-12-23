@@ -15,6 +15,22 @@ class Knowledge {
   final int hits;
   final bool isDemo;
 
+  /// 适用语言（服务端 v4.9.1）：空=通用/不限语言，非空认
+  /// 访客 8 种语言；分语言条目只对该语言访客可见。
+  final String locale;
+
+  /// 可见范围（v4.6.1）：public 公开 / internal 仅内部。
+  final String visibility;
+
+  /// 有效期（v4.2.4），null=长期；expired=已到期不再检索。
+  final DateTime? expiresAt;
+  final bool expired;
+
+  /// FAQ 图片附件（v2.8.1）：imageUrl 无签名存储路径，
+  /// imagePreviewUrl 现签预览地址（无附件为空）。
+  final String imageUrl;
+  final String imagePreviewUrl;
+
   const Knowledge({
     required this.id,
     this.question = '',
@@ -23,6 +39,12 @@ class Knowledge {
     this.enabled = true,
     this.hits = 0,
     this.isDemo = false,
+    this.locale = '',
+    this.visibility = 'public',
+    this.expiresAt,
+    this.expired = false,
+    this.imageUrl = '',
+    this.imagePreviewUrl = '',
   });
 
   factory Knowledge.fromJson(Map<String, dynamic> json) {
@@ -34,6 +56,12 @@ class Knowledge {
       enabled: asBool(json['enabled'], true),
       hits: asInt(json['hits']),
       isDemo: asBool(json['isDemo']),
+      locale: asString(json['locale']),
+      visibility: asString(json['visibility'], 'public'),
+      expiresAt: asDateTime(json['expiresAt']),
+      expired: asBool(json['expired']),
+      imageUrl: asString(json['imageUrl']),
+      imagePreviewUrl: asString(json['imagePreviewUrl']),
     );
   }
 
@@ -45,6 +73,12 @@ class Knowledge {
     'enabled': enabled,
     'hits': hits,
     'isDemo': isDemo,
+    'locale': locale,
+    'visibility': visibility,
+    'expiresAt': dateTimeToJson(expiresAt),
+    'expired': expired,
+    'imageUrl': imageUrl,
+    'imagePreviewUrl': imagePreviewUrl,
   };
 }
 
@@ -255,6 +289,17 @@ class KnowledgeImportRecord {
   final String operator;
   final DateTime? createdAt;
 
+  /// 是否可整批撤销（undoKnowledgeImport，仅管理员）。
+  final bool canUndo;
+
+  /// 旧版导入无快照，不可整批撤销。
+  final bool legacyNoSnapshot;
+  final DateTime? undoneAt;
+  final String undoneBy;
+  final int undoRemoved;
+  final int undoRestored;
+  final int undoKept;
+
   const KnowledgeImportRecord({
     required this.id,
     this.fileName = '',
@@ -264,6 +309,13 @@ class KnowledgeImportRecord {
     this.overwritten = 0,
     this.operator = '',
     this.createdAt,
+    this.canUndo = false,
+    this.legacyNoSnapshot = false,
+    this.undoneAt,
+    this.undoneBy = '',
+    this.undoRemoved = 0,
+    this.undoRestored = 0,
+    this.undoKept = 0,
   });
 
   factory KnowledgeImportRecord.fromJson(Map<String, dynamic> json) {
@@ -276,6 +328,13 @@ class KnowledgeImportRecord {
       overwritten: asInt(json['overwritten']),
       operator: asString(json['operator']),
       createdAt: asDateTime(json['createdAt']),
+      canUndo: asBool(json['canUndo']),
+      legacyNoSnapshot: asBool(json['legacyNoSnapshot']),
+      undoneAt: asDateTime(json['undoneAt']),
+      undoneBy: asString(json['undoneBy']),
+      undoRemoved: asInt(json['undoRemoved']),
+      undoRestored: asInt(json['undoRestored']),
+      undoKept: asInt(json['undoKept']),
     );
   }
 
@@ -288,5 +347,12 @@ class KnowledgeImportRecord {
     'overwritten': overwritten,
     'operator': operator,
     'createdAt': dateTimeToJson(createdAt),
+    'canUndo': canUndo,
+    'legacyNoSnapshot': legacyNoSnapshot,
+    'undoneAt': dateTimeToJson(undoneAt),
+    'undoneBy': undoneBy,
+    'undoRemoved': undoRemoved,
+    'undoRestored': undoRestored,
+    'undoKept': undoKept,
   };
 }

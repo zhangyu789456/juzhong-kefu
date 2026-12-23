@@ -232,6 +232,7 @@ class _CustomerPanelState extends State<CustomerPanel> {
                   setState(() => _editingSummary = false);
                 },
                 onSaveSummary: _saveSummary,
+                onSnack: _snack,
               ),
             },
           ),
@@ -254,6 +255,7 @@ class _ProfileTab extends StatelessWidget {
     required this.onStartEditSummary,
     required this.onCancelEditSummary,
     required this.onSaveSummary,
+    required this.onSnack,
   });
 
   final ConversationState state;
@@ -266,6 +268,78 @@ class _ProfileTab extends StatelessWidget {
   final VoidCallback onStartEditSummary;
   final VoidCallback onCancelEditSummary;
   final VoidCallback onSaveSummary;
+  final void Function(String) onSnack;
+
+  Future<void> _legalHoldAction(BuildContext context) async {
+    final held = conv.legalHold != null;
+    final controller = TextEditingController(
+      text: held ? '' : (conv.legalHold?.reason ?? ''),
+    );
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(held ? '解除数据保全锁定' : '数据保全锁定'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              held
+                  ? '解除后保留清理/客户擦除/合并/撤回编辑/删工单恢复'
+                        '正常口径，历史记录保留在台账。'
+                  : '锁定后保留清理、客户擦除、会话合并、消息撤回/编辑、'
+                        '关联工单删除全部拦截，正常接待照常。普通客服只见'
+                        '已保全标记，不见原因。',
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: controller,
+              maxLength: 300,
+              decoration: InputDecoration(
+                labelText: held ? '解除说明（选填，敏感号码自动打码）' : '保全原因（必填，敏感号码自动打码）',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(held ? '确认解除' : '确认锁定'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      if (held) {
+        await state.api.releaseLegalHold(
+          conversationId: conv.id,
+          releaseReason: controller.text.trim(),
+        );
+        onSnack('已解除数据保全');
+      } else {
+        if (controller.text.trim().isEmpty) {
+          onSnack('请填写保全原因');
+          return;
+        }
+        await state.api.setLegalHold(
+          conversationId: conv.id,
+          reason: controller.text.trim(),
+        );
+        onSnack('已设置数据保全锁定');
+      }
+      await state.refreshDetail(silent: true, forceFull: true);
+      await state.refreshList(silent: true);
+    } on ApiException catch (e) {
+      onSnack(e.message);
+    } catch (e) {
+      onSnack('操作失败：$e');
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -321,6 +395,38 @@ class _ProfileTab extends StatelessWidget {
         ),
         if (conv.satisfaction != null)
           _InfoRow(label: '满意度', value: '${conv.satisfaction} / 5'),
+        // 合规下发字段（v4.8.7/v4.8.9/v4.9.0）：只展示，
+        // 访客侧写入口（勾选同意/本人导出）不封装。
+        _InfoRow(
+          label: '隐私同意',
+          value: conv.privacyConsent == null
+              ? '未留痕'
+              : '版本 ${conv.privacyConsent!.version}'
+                    '（${conv.privacyConsent!.sourceLabel}）',
+        ),
+        _InfoRow(
+          label: '数据副本',
+          value: conv.dataExport == null
+              ? '访客未导出'
+              : '已导出 ${conv.dataExport!.count} 次',
+        ),
+        _InfoRow(
+          label: '数据保全',
+          value: conv.legalHold == null
+              ? '未锁定'
+              : '已保全${conv.legalHold!.reason.isEmpty ? '' : '：${conv.legalHold!.reason}'}',
+        ),
+        if (state.isAdmin && !conv.isDemo) ...[
+          const SizedBox(height: 4),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton.icon(
+              onPressed: () => _legalHoldAction(context),
+              icon: const Icon(Icons.lock_outline, size: 16),
+              label: Text(conv.legalHold == null ? '数据保全锁定' : '解除保全'),
+            ),
+          ),
+        ],
         const SizedBox(height: 8),
         Row(
           children: [
@@ -460,12 +566,269 @@ class _ProfileTab extends StatelessWidget {
               style: const TextStyle(fontSize: 11, color: AppColors.textHint),
             ),
           ),
+        // 结单小结：仅已结束会话显示（分类/结果/填写人）。
+        if (conv.status == 'closed') ...[
+          const SizedBox(height: 16),
+          _WrapupCard(
+            key: ValueKey('wrapup-${conv.id}'),
+            state: state,
+            conv: conv,
+          ),
+        ],
         const SizedBox(height: 16),
         const _SectionTitle(title: 'AI 质检'),
         const SizedBox(height: 6),
         _QualityCard(quality: state.quality),
         const SizedBox(height: 16),
         CallHistorySection(api: state.api, conversationId: conv.id),
+      ],
+    );
+  }
+}
+
+/// 结单小结卡（已结束会话）：分类下拉（getSettings 的
+/// wrapupCategories，取不到用默认清单并明示）+ 结果下拉，
+/// 保存/清空调 setConversationWrapup，展示现有
+/// 分类/结果/填写人。
+class _WrapupCard extends StatefulWidget {
+  const _WrapupCard({super.key, required this.state, required this.conv});
+
+  final ConversationState state;
+  final Conversation conv;
+
+  @override
+  State<_WrapupCard> createState() => _WrapupCardState();
+}
+
+class _WrapupCardState extends State<_WrapupCard> {
+  static const _defaultCategories = [
+    '售前咨询',
+    '订单物流',
+    '退款售后',
+    '账号问题',
+    '产品故障',
+    '投诉建议',
+    '其他',
+  ];
+  static const _outcomes = ['已解决', '部分解决', '未解决转工单', '客户无响应', '无效咨询'];
+
+  List<String> _categories = _defaultCategories;
+
+  /// true 表示分类清单取不到、正在用默认清单（界面明示）。
+  bool _usingDefaultCategories = false;
+  bool _categoriesLoading = true;
+  late String _category;
+  late String _outcome;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _category = widget.conv.wrapupCategory;
+    _outcome = widget.conv.wrapupOutcome;
+    _loadCategories();
+  }
+
+  @override
+  void didUpdateWidget(covariant _WrapupCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 服务端回读到新小结（自己保存后刷新/他人填写）时同步下拉。
+    if (widget.conv.wrapupCategory != oldWidget.conv.wrapupCategory) {
+      _category = widget.conv.wrapupCategory;
+    }
+    if (widget.conv.wrapupOutcome != oldWidget.conv.wrapupOutcome) {
+      _outcome = widget.conv.wrapupOutcome;
+    }
+  }
+
+  Future<void> _loadCategories() async {
+    try {
+      final settings = await widget.state.api.getSettings();
+      if (!mounted) return;
+      final list = settings.wrapupCategories
+          .where((e) => e.trim().isNotEmpty)
+          .toList();
+      setState(() {
+        _categoriesLoading = false;
+        if (list.isEmpty) {
+          _categories = _defaultCategories;
+          _usingDefaultCategories = true;
+        } else {
+          _categories = list;
+          _usingDefaultCategories = false;
+        }
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _categoriesLoading = false;
+        _categories = _defaultCategories;
+        _usingDefaultCategories = true;
+      });
+    }
+  }
+
+  void _snack(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _save({required bool clear}) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final r = await widget.state.api.setConversationWrapup(
+        conversationId: widget.conv.id,
+        category: clear ? '' : _category,
+        outcome: clear ? '' : _outcome,
+      );
+      if (!mounted) return;
+      if (r['ok'] == false) {
+        _snack(clear ? '清空小结失败，请稍后重试' : '保存小结失败，请稍后重试');
+        return;
+      }
+      if (clear) {
+        setState(() {
+          _category = '';
+          _outcome = '';
+        });
+        _snack('结单小结已清空');
+      } else {
+        _snack(r['unchanged'] == true ? '小结无变化' : '结单小结已保存');
+      }
+      // 小结挂在 conversation 上，全量刷新详情带回最新值。
+      await widget.state.refreshDetail(silent: true, forceFull: true);
+    } on ApiException catch (e) {
+      _snack(e.message);
+    } catch (e) {
+      _snack('保存小结失败：$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final conv = widget.conv;
+    // 现有分类不在清单里时补进选项，避免下拉值无对应项报错。
+    final categoryItems = <String>[
+      '',
+      ..._categories,
+      if (_category.isNotEmpty && !_categories.contains(_category)) _category,
+    ];
+    final outcomeItems = <String>[
+      '',
+      ..._outcomes,
+      if (_outcome.isNotEmpty && !_outcomes.contains(_outcome)) _outcome,
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const _SectionTitle(title: '结单小结'),
+        const SizedBox(height: 6),
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: AppColors.pageBg,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: AppColors.border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (conv.wrapupCategory.isNotEmpty ||
+                  conv.wrapupOutcome.isNotEmpty ||
+                  conv.wrapupBy.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Text(
+                    '现有小结：'
+                    '${conv.wrapupCategory.isEmpty ? '未分类' : conv.wrapupCategory}'
+                    ' · ${conv.wrapupOutcome.isEmpty ? '未填结果' : conv.wrapupOutcome}'
+                    '${conv.wrapupBy.isEmpty ? '' : ' · ${conv.wrapupBy} 填写'}',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: AppColors.textSecondary,
+                    ),
+                  ),
+                )
+              else
+                const Padding(
+                  padding: EdgeInsets.only(bottom: 8),
+                  child: Text(
+                    '尚未填写结单小结',
+                    style: TextStyle(fontSize: 12, color: AppColors.textHint),
+                  ),
+                ),
+              const Text(
+                '分类',
+                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+              ),
+              DropdownButton<String>(
+                value: _category,
+                isExpanded: true,
+                underline: const SizedBox.shrink(),
+                items: [
+                  for (final c in categoryItems)
+                    DropdownMenuItem(
+                      value: c,
+                      child: Text(c.isEmpty ? '未选择' : c),
+                    ),
+                ],
+                onChanged: _busy
+                    ? null
+                    : (v) => setState(() => _category = v ?? ''),
+              ),
+              if (_categoriesLoading)
+                const Text(
+                  '分类清单加载中…',
+                  style: TextStyle(fontSize: 11, color: AppColors.textHint),
+                )
+              else if (_usingDefaultCategories)
+                const Text(
+                  '分类清单取不到，已用默认分类',
+                  style: TextStyle(fontSize: 11, color: AppColors.warningText),
+                ),
+              const SizedBox(height: 8),
+              const Text(
+                '结果',
+                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+              ),
+              DropdownButton<String>(
+                value: _outcome,
+                isExpanded: true,
+                underline: const SizedBox.shrink(),
+                items: [
+                  for (final o in outcomeItems)
+                    DropdownMenuItem(
+                      value: o,
+                      child: Text(o.isEmpty ? '未选择' : o),
+                    ),
+                ],
+                onChanged: _busy
+                    ? null
+                    : (v) => setState(() => _outcome = v ?? ''),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  TextButton(
+                    onPressed: _busy ? null : () => _save(clear: true),
+                    child: const Text('清空'),
+                  ),
+                  const SizedBox(width: 8),
+                  ElevatedButton(
+                    onPressed: _busy ? null : () => _save(clear: false),
+                    child: Text(_busy ? '保存中…' : '保存小结'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
       ],
     );
   }

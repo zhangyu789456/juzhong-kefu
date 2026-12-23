@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=聚众客服
+GenericName=Customer Service Workbench
+Comment=聚众客服桌面客户端（原生 Flutter 桌面版）
+Exec=/opt/juzhong-kefu/juzhong_kefu
+Icon=juzhong-kefu
+Terminal=false
+Categories=Network;Chat;Office;
+StartupWMClass=juzhong_kefu

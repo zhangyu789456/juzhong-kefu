@@ -420,7 +420,10 @@ class _LoginPageState extends State<LoginPage> {
         password: password,
         remember: _rememberMe,
       );
-      if (!result.ok) {
+      if (result.needsTwoFactor) {
+        final verified = await _showTwoFactorDialog(result.twoFactorChallenge);
+        if (verified == null) return;
+      } else if (!result.ok) {
         // 服务端业务失败（输错 5 次锁定 15 分钟、坐席满等）原样显示。
         _showError(result.message.isNotEmpty ? result.message : '登录失败，请重试');
         return;
@@ -434,6 +437,130 @@ class _LoginPageState extends State<LoginPage> {
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  // ==================== 二步验证登录 ====================
+
+  /// 登录第二步弹窗：输入验证器 6 位码或一次性恢复码。
+  /// 输错且挑战仍有效时留在弹窗内重试（服务端回原挑战令牌）；
+  /// 挑战过期/次数用尽显示服务端原话并关闭。取消返回 null。
+  Future<LoginResult?> _showTwoFactorDialog(String challenge) {
+    final codeController = TextEditingController();
+    String? dialogError;
+    bool submitting = false;
+    String currentChallenge = challenge;
+    return showDialog<LoginResult>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('二步验证'),
+          content: SizedBox(
+            width: 360,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  '该账号已开启双重认证，请输入身份验证器 App 显示的 6 位验证码；验证器不在身边时可输入一次性恢复码。',
+                  style: TextStyle(
+                    fontSize: 14,
+                    color: AppColors.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                TextField(
+                  controller: codeController,
+                  autofocus: true,
+                  decoration: const InputDecoration(
+                    labelText: '验证码 / 恢复码',
+                    prefixIcon: Icon(Icons.shield_outlined),
+                  ),
+                  onSubmitted: (_) {},
+                ),
+                if (dialogError != null) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    dialogError!,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      color: AppColors.danger,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: submitting
+                  ? null
+                  : () => Navigator.of(dialogContext).pop(),
+              child: const Text('取消'),
+            ),
+            SizedBox(
+              height: 48,
+              child: ElevatedButton(
+                onPressed: submitting
+                    ? null
+                    : () async {
+                        final code = codeController.text.trim();
+                        if (code.isEmpty) {
+                          setDialogState(() => dialogError = '请输入验证码');
+                          return;
+                        }
+                        setDialogState(() => submitting = true);
+                        try {
+                          final result = await _auth.verifyTwoFactorLogin(
+                            challengeToken: currentChallenge,
+                            code: code,
+                            remember: _rememberMe,
+                          );
+                          if (result.ok) {
+                            if (dialogContext.mounted) {
+                              Navigator.of(dialogContext).pop(result);
+                            }
+                            return;
+                          }
+                          if (result.needsTwoFactor &&
+                              result.twoFactorChallenge.isNotEmpty) {
+                            currentChallenge = result.twoFactorChallenge;
+                            setDialogState(() {
+                              dialogError = result.message.isNotEmpty
+                                  ? result.message
+                                  : '验证码不正确，请重新输入';
+                              submitting = false;
+                            });
+                            return;
+                          }
+                          if (dialogContext.mounted) {
+                            Navigator.of(dialogContext).pop();
+                          }
+                          _showError(
+                            result.message.isNotEmpty
+                                ? result.message
+                                : '二步验证失败，请重新登录',
+                          );
+                        } on ApiException catch (e) {
+                          setDialogState(() {
+                            dialogError = e.message;
+                            submitting = false;
+                          });
+                        }
+                      },
+                child: submitting
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Text('验证并登录'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   // ==================== 验证码 ====================
@@ -501,7 +628,10 @@ class _LoginPageState extends State<LoginPage> {
         code: code,
         remember: _rememberMe,
       );
-      if (!result.ok) {
+      if (result.needsTwoFactor) {
+        final verified = await _showTwoFactorDialog(result.twoFactorChallenge);
+        if (verified == null) return;
+      } else if (!result.ok) {
         _showError(result.message.isNotEmpty ? result.message : '登录失败，请重试');
         return;
       }
@@ -1063,34 +1193,53 @@ class _LoginPageState extends State<LoginPage> {
       const SizedBox(height: 8),
       Row(
         children: [
-          SizedBox(
-            width: 24,
-            height: 24,
-            child: Checkbox(
-              value: _rememberMe,
-              onChanged: (v) => setState(() => _rememberMe = v ?? false),
+          // 窄窗/放大字号时两个勾选组自动换行，避免溢出（审计回归）。
+          Expanded(
+            child: Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 14,
+              runSpacing: 4,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      width: 24,
+                      height: 24,
+                      child: Checkbox(
+                        value: _rememberMe,
+                        onChanged: (v) =>
+                            setState(() => _rememberMe = v ?? false),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    const Tooltip(
+                      message: '勾选后登录有效期 30 天，不勾选为 1 天；不保存密码',
+                      child: Text('记住登录', style: TextStyle(fontSize: 13)),
+                    ),
+                  ],
+                ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      width: 24,
+                      height: 24,
+                      child: Checkbox(
+                        value: _autoLogin,
+                        onChanged: (v) {
+                          setState(() => _autoLogin = v ?? false);
+                          LocalPreferences.saveAutoLogin(_autoLogin);
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    const Text('自动登录', style: TextStyle(fontSize: 13)),
+                  ],
+                ),
+              ],
             ),
           ),
-          const SizedBox(width: 4),
-          const Tooltip(
-            message: '勾选后登录有效期 30 天，不勾选为 1 天；不保存密码',
-            child: Text('记住登录', style: TextStyle(fontSize: 13)),
-          ),
-          const SizedBox(width: 14),
-          SizedBox(
-            width: 24,
-            height: 24,
-            child: Checkbox(
-              value: _autoLogin,
-              onChanged: (v) {
-                setState(() => _autoLogin = v ?? false);
-                LocalPreferences.saveAutoLogin(_autoLogin);
-              },
-            ),
-          ),
-          const SizedBox(width: 4),
-          const Text('自动登录', style: TextStyle(fontSize: 13)),
-          const Spacer(),
           TextButton(
             onPressed: () => _setMode(_LoginMode.forgot),
             child: const Text('忘记密码？', style: TextStyle(fontSize: 13)),
