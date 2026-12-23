@@ -857,6 +857,8 @@ const AUDIT_LABELS: Record<string, string> = {
   saveEventWebhook: "保存事件通知通道", // v4.5.8 只记通道编号，不记地址/密钥/名称
   deleteEventWebhook: "删除事件通知通道", // v4.5.8 只记通道编号与投递记录计数
   testEventWebhook: "测试事件通知", // v4.5.8 只记通道编号与投递结果
+  retryEventWebhookDelivery: "重试事件通知投递", // v4.9.8 只记投递编号与结果，不记标题正文/地址
+  discardEventWebhookRetry: "放弃事件通知重试", // v4.9.8 只记投递编号
   saveInboundEmailConfig: "保存邮件转工单配置", // v4.6.0 只记结果，不记入站密钥
   setTicketWaitingCustomer: "工单等待客户标记", // v4.6.3 只记工单编号
   addTicketTimeLog: "登记工单工时", // v4.6.4 只记工单编号，不记工作说明

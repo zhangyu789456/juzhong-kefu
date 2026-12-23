@@ -1471,6 +1471,15 @@ export const eventWebhooks = sqliteTable("event_webhooks", {
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
+/* v4.9.8：投递失败重试——失败行保留标题/正文/
+   关联编号供退避重试与管理员手动重发（正文同既有
+   口径不带联系方式/消息正文，只带编号与摘要）；
+   成功即清标题/正文不留副本，测试消息失败不存
+   正文（管理员重新发送测试即可）。attempts 认
+   本轮尝试次数，next_retry_at 为下次自动重试
+   时刻（空=不再自动重试：已成功/已放弃/次数
+   用尽/测试失败），retry_claimed_at 为重试认领
+   租约防并发双发。 */
 export const eventWebhookDeliveries = sqliteTable("event_webhook_deliveries", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   webhookId: integer("webhook_id").notNull(),
@@ -1478,6 +1487,14 @@ export const eventWebhookDeliveries = sqliteTable("event_webhook_deliveries", {
   ok: integer("ok").notNull().default(0),
   httpStatus: integer("http_status").notNull().default(0),
   message: text("message").notNull().default(""),
+  title: text("title").notNull().default(""),
+  body: text("body").notNull().default(""),
+  refType: text("ref_type").notNull().default(""),
+  refId: integer("ref_id").notNull().default(0),
+  attempts: integer("attempts").notNull().default(1),
+  nextRetryAt: integer("next_retry_at", { mode: "timestamp_ms" }),
+  retryClaimedAt: integer("retry_claimed_at", { mode: "timestamp_ms" }),
+  lastAttemptAt: integer("last_attempt_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 
