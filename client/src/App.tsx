@@ -12407,6 +12407,30 @@ function KnowledgeLoop({ kbItems, toast, invalidate }: {
     onSuccess: (r) => { toast(r.message); invalidate(); },
     onError: errToast("审核失败"),
   });
+  /* v4.9.9 AI 知识自学：每日自动提炼配置/运行记录/
+     待审核数；未配置大模型时明示本地规则非 AI 生成。 */
+  const learnQ = useQuery({
+    queryKey: ["ai-learning-status"],
+    queryFn: () => api.getAiLearningStatus({}),
+  });
+  const [learnForm, setLearnForm] = useState<{
+    enabled: boolean; runTime: string; days: string;
+  } | null>(null);
+  useEffect(() => {
+    if (learnQ.data && learnForm === null) {
+      setLearnForm({
+        enabled: learnQ.data.config.enabled,
+        runTime: learnQ.data.config.runTime,
+        days: String(learnQ.data.config.days),
+      });
+    }
+  }, [learnQ.data, learnForm]);
+  const saveLearn = useMutation({
+    mutationFn: (v: { enabled: boolean; runTime: string; days: number }) =>
+      api.saveAiLearningConfig(v),
+    onSuccess: (r) => { toast(r.message); invalidate(); },
+    onError: errToast("保存自学配置失败"),
+  });
   const reasonLabel = { no_match: "未命中", low_confidence: "低置信", kb_empty: "知识库为空", ai_unhelpful: "AI 没解决" } as const;
   const tabBtn = (active: boolean) =>
     `rounded-full px-3 py-1.5 text-sm ${active
@@ -12427,6 +12451,72 @@ function KnowledgeLoop({ kbItems, toast, invalidate }: {
         </button>
       </div>
       {notice && <p className="text-sm text-[var(--dim)]">{notice}</p>}
+      <div className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="font-medium">AI 知识自学</h3>
+          <span className="text-xs text-[var(--dim)]">
+            每日自动从真实对话提炼待审核候选，审核通过才入知识库，绝不自动发布
+          </span>
+          {learnQ.data && (
+            <span className="ml-auto text-xs text-[var(--dim)] num">
+              待审核候选 {learnQ.data.pendingCandidates} 条 · 未匹配待处理 {learnQ.data.unmatchedPending} 条
+            </span>
+          )}
+        </div>
+        {learnQ.isLoading
+          ? <p className="text-sm text-[var(--dim)]">加载中…</p>
+          : learnQ.isError || !learnQ.data || !learnForm
+          ? <p role="alert" className="text-sm text-red-700 dark:text-red-300">AI 知识自学状态加载失败，请刷新重试。</p>
+          : (
+            <>
+              <p className="text-sm text-[var(--dim)]">{learnQ.data.sourceNote}</p>
+              <div className="flex flex-wrap items-end gap-3">
+                <label className="flex items-center gap-2 text-sm">
+                  <input type="checkbox" checked={learnForm.enabled}
+                    aria-label="开启每日自动提炼"
+                    onChange={(e) => setLearnForm({ ...learnForm, enabled: e.target.checked })} />
+                  开启每日自动提炼
+                </label>
+                <label className="text-sm text-[var(--dim)]">
+                  每日时刻
+                  <input type="time" aria-label="每日提炼时刻" className={`${inputCls} mt-1 w-auto`}
+                    value={learnForm.runTime}
+                    onChange={(e) => setLearnForm({ ...learnForm, runTime: e.target.value })} />
+                </label>
+                <label className="text-sm text-[var(--dim)]">
+                  回看天数（1–30）
+                  <input type="number" min={1} max={30} aria-label="回看天数"
+                    className={`${inputCls} mt-1 w-24`} value={learnForm.days}
+                    onChange={(e) => setLearnForm({ ...learnForm, days: e.target.value })} />
+                </label>
+                <button className={btnCls} disabled={saveLearn.isPending}
+                  onClick={() => saveLearn.mutate({
+                    enabled: learnForm.enabled,
+                    runTime: learnForm.runTime,
+                    days: Math.min(30, Math.max(1, Number(learnForm.days) || 7)),
+                  })}>
+                  {saveLearn.isPending ? "保存中…" : "保存自学配置"}
+                </button>
+              </div>
+              <p className="text-xs leading-relaxed text-[var(--dim)]">
+                到点后由工作台通知轮询触发（没人打开工作台时下次打开补跑当日一次、不补历史）；含手机号、邮箱、长数字串的问答对自动跳过不进候选；跑完站内通知全部管理员。默认关闭，关闭时仍可手动提炼。
+              </p>
+              {learnQ.data.runs.length > 0 && (
+                <ul className="space-y-1 text-xs text-[var(--dim)]">
+                  {learnQ.data.runs.map((r) => (
+                    <li key={r.id} className="num">
+                      {r.runDate} {r.trigger === "auto" ? "自动" : "手动"}提炼
+                      （{r.sourceType === "model" ? "大模型" : "本地规则"}）：
+                      扫描 {r.scannedConversations} 个对话、{r.scannedPairs} 组问答，
+                      新建 {r.created}、更新 {r.updated}、跳过 {r.skipped}、
+                      敏感跳过 {r.skippedSensitive} 组
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </>
+          )}
+      </div>
       <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="知识闭环页签">
         <button role="tab" aria-selected={tab === "unmatched"} className={tabBtn(tab === "unmatched")}
           onClick={() => setTab("unmatched")}>
