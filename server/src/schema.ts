@@ -378,7 +378,8 @@ export const aiDecisionLogs = sqliteTable("ai_decision_logs", {
   visitorMessageId: integer("visitor_message_id").notNull().default(0),
   outcome: text("outcome", { enum: ["answered", "transferred",
     "action_pending", "action_confirmed", "action_rejected",
-    "action_executed", "action_failed", "action_readonly"] })
+    "action_executed", "action_failed", "action_readonly",
+    "action_recovered"] })
     .notNull().default("answered"),
   sourceType: text("source_type",
     { enum: ["knowledge", "flow", "none", "action_card"] })
@@ -495,6 +496,12 @@ export const aiActionCards = sqliteTable("ai_action_cards", {
   decidedAt: integer("decided_at", { mode: "timestamp_ms" }),
   executedResult: text("executed_result").notNull().default(""),
   failureReason: text("failure_reason").notNull().default(""),
+  // v4.9.15 超时回收：executing 超 10 分钟未完成
+  // 懒扫描回收 pending，计数与最近回收时刻留痕，
+  // 回收原因写 failure_reason 明示可重试。
+  recoveredCount: integer("recovered_count").notNull().default(0),
+  lastRecoveredAt: integer("last_recovered_at",
+    { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull().$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })

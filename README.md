@@ -1,6 +1,6 @@
 # 聚众客服
 
-当前版本：**v4.9.14**
+当前版本：**v4.9.15**
 
 100% 独立开发的在线客服系统：访客聊天窗、客服工作台、AI 知识库回复与转人工、知识库、工单、数据统计，JS SDK 为 `window.juzhong` / `window.juzhongLink`。
 
@@ -34,12 +34,16 @@
 
 - 前端：React + TypeScript + Tailwind CSS，Bun 打包到 `public/`（构建产物，不入库）
 - 服务端：Bun + Drizzle + SQLite，动作层在 `server/src/actions.ts`，独立运行器 `server/src/runner.ts` 构建为根目录 `server.bundle.mjs`（构建产物，不入库）
-- 数据库迁移：`drizzle/0001–0116`，构建时复制到 `migrations/`，服务启动时自动执行（幂等，已执行的跳过）
+- 数据库迁移：`drizzle/0001–0117`，构建时复制到 `migrations/`，服务启动时自动执行（幂等，已执行的跳过）
 - 运行时数据：`data/`（`juzhong.db` + 上传文件 `blobs/`），已被 `.gitignore` 挡住，`git pull` 不会碰它
 - 配置：根目录 `.env`（模板 `.env.example`，含密钥不入库）
 - 一行嵌入 SDK：客户网站贴 `<script src="https://客服域名/embed.js" data-channel-id="渠道ID"></script>` 即出现悬浮客服按钮（圆形/胶囊/图标+文字、左右下、主题色、未读角标、移动端全屏），点击展开 iframe 悬浮对话框；样式在后台「设置 → 网站嵌入」选择预览并复制代码，`data-*` 可逐站覆盖，`window.juzhong` 命令契约不变
 - 本地 SDK 替代层：`server/src/sdk.ts` / `client/src/sdk-client.ts`（动作声明、特权契约、前端 RPC），全部原创实现，无外部平台依赖
 - 官方网站：`website/index.html`（单文件静态站，图片资源已内联，无需构建；含产品、解决方案、案例、价格、下载、帮助栏目）
+
+## v4.9.15 发布说明（审计/UI/售卖：AI 决策链时间线与动作卡超时回收）
+
+- AI 决策链时间线与动作卡超时回收（判定、动作卡、引导流程、自学候选串成一条时间线，执行卡死不再永久卡住）：此前 AI 判定依据、办事动作卡、引导流程运行、自学/FAQ 候选各查各的，客服接手要拼凑 AI 先查了什么、提议了什么、流程走到哪步；动作卡确认后若服务重启或执行中断，卡片会永久停在 executing，既不能再确认也不能拒绝。现工作台「AI 判定依据」升级为决策链时间线（全档位可用）：本会话判定记录、动作卡、流程运行与关联本会话的自学/FAQ 候选按时间升序合并展示，每条明示类型、标题、详情、来源标注、置信强弱、原因、状态与时刻，最近 100 条截断明示；动作卡 executing 超过 10 分钟未完成时，在打开动作卡清单或决策链时间线时自动回收为待确认，明示回收原因与次数，客服可重新确认或拒绝。唯一口径：时间线只经 getAiDecisionChain（客服登录可见、访客与未登录拒绝、会话不存在拒绝，登记 runner READ_ONLY，懒回收条件认领防并发同 listMyReminders 口径）、回收只经 recoverStaleActionCards（迁移 0117_action_card_recovery.sql，drizzle/ 与 migrations/ 双份，drizzle/0001–0117），listAiActionCards 与 getAiDecisionChain 两入口触发懒扫描，条件更新认原 executing 状态与原更新时刻防并发双回收，回收落 ai_decision_logs 审计链（新 outcome=action_recovered，sourceType=action_card），卡片 recovered_count/last_recovered_at 经 aiActionCardOut 下发，记客户信息卡回收保留受控真实值供重试、确认执行或拒绝后照常清除。来源关联如实：判定/动作卡/流程运行认 conversation_id，FAQ 候选认 source_conversation_ids 含本会话才列入，自学运行记录 ai_learning_runs 无会话关联字段不列入本会话时间线并在接口 note 明示；全部字段认真实落账，置信只分强/弱/无认检索重叠口径不编造百分比，未配置大模型时明示本地规则/本地知识匹配（非 AI 生成）不冒充 AI 推理，敏感内容脱敏后下发。统计口径不新增，不改 test-v190 对照算法。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。回归 scripts/test-v4915-audit-sales-ui.mjs。管理端登录页未动（h-[330px]+max-w-[420px]）；微信/QQ 登录、在线支付未配置不变，大模型未配置时如实标注本地规则。
 
 ## v4.9.14 发布说明（审计/UI/售卖：记客户信息动作卡安全版）
 
