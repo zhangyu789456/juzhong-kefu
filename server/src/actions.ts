@@ -5253,6 +5253,9 @@ const customerErasureOut = z.object({
   organizationMemberships: z.number().default(0),
   /* v4.6.0：邮件入站记录（含发件邮箱/主题）一并擦除 */
   inboundEmails: z.number().default(0),
+  /* v4.9.8：事件通知投递记录（失败行保留标题正文
+     含访客名摘要）按关联会话/工单一并擦除 */
+  eventWebhookDeliveries: z.number().default(0),
   blockers: z.array(z.string()),
   financeRetained: z.number(), blocklistRetained: z.number(),
 });
@@ -5261,6 +5264,7 @@ type CustomerErasurePlan = {
   callIds: number[]; visitorRowIds: number[]; visitorIds: string[];
   inviteIds: number[]; unmatchedIds: number[]; faqIds: number[];
   recurringIds: number[]; inboundEmailIds: number[];
+  eventWebhookDeliveryIds: number[];
   blobUrls: string[]; assignees: string[]; levelNames: string[];
   counts: z.infer<typeof customerErasureOut>;
 };
@@ -5414,6 +5418,24 @@ async function collectCustomerErasure(
           : []),
       ))
     : [];
+  /* v4.9.8：事件通知投递行按关联会话/工单匹配
+     随擦除删除（失败行正文含访客名摘要，待重试
+     条擦除后不再推送） */
+  const eventWebhookDeliveryRows = (convIds.length || ticketRows.length)
+    ? await db.select({ id: schema.eventWebhookDeliveries.id })
+      .from(schema.eventWebhookDeliveries)
+      .where(or(
+        ...(convIds.length
+          ? [and(eq(schema.eventWebhookDeliveries.refType, "conversation"),
+              inArray(schema.eventWebhookDeliveries.refId, convIds))]
+          : []),
+        ...(ticketRows.length
+          ? [and(eq(schema.eventWebhookDeliveries.refType, "ticket"),
+              inArray(schema.eventWebhookDeliveries.refId,
+                ticketRows.map((r) => r.id)))]
+          : []),
+      ))
+    : [];
   const fieldRows = await db.select({ id: schema.customerFieldValues.id })
     .from(schema.customerFieldValues)
     .where(sql`${canonicalCustomerKeySql(
@@ -5486,6 +5508,7 @@ async function collectCustomerErasure(
     faqIds: faqRows.map((r) => r.id),
     recurringIds: recurringRows.map((r) => r.id),
     inboundEmailIds: inboundEmailRows.map((r) => r.id),
+    eventWebhookDeliveryIds: eventWebhookDeliveryRows.map((r) => r.id),
     blobUrls: [...new Set([
       ...msgs.map((m) => m.imageUrl)
         .filter((u) => u.startsWith("/blobs/chat-images/")),
@@ -5520,7 +5543,8 @@ async function collectCustomerErasure(
       legalHolds: legalHoldRows.length,
       visitorDataExports: visitorDataExportRows.length,
       organizationMemberships: orgMemberRows.length,
-      inboundEmails: inboundEmailRows.length, blockers,
+      inboundEmails: inboundEmailRows.length,
+      eventWebhookDeliveries: eventWebhookDeliveryRows.length, blockers,
       financeRetained: transferRows.length - openTransfers,
       blocklistRetained: blockRows.length,
     },
@@ -11186,6 +11210,13 @@ function assertCanAccept(s: Settings) {
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
 const CURRENT_VERSION_DATE = "2026-12-22";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "4.9.8", date: "2026-12-22",
+    notes: [
+      "事件通知投递失败重试（群机器人瞬时故障不再漏推，修好地址后旧失败条可重发）：此前事件通知单次尝试、无重试队列（v4.5.8 明示）——实测本地 v4.9.7 通道指向不可达地址时新访客事件投递失败只落一行事件与失败原因，投递记录无尝试次数/下次重试、调 retryEventWebhookDelivery 回 400 未知接口，标题正文根本没存，机器人限流/群解散/网络抖动那一下的新访客、新工单、预约回访、低分评价推送直接丢失，管理员修好机器人地址也无从重发那一条、只能等下一个事件。现设置「事件通知」投递记录明示尝试次数、待自动重试/次数用尽状态与下次重试时刻，汇总待重试与用尽条数（全档位可用，事件通知同档位）：真实事件失败保留标题正文自动退避重试 1/5/15/60 分钟、最多 5 次尝试，管理员可立即重试（不等退避，次数用尽后手动重试开启新一轮）或放弃重试清正文留痕。唯一口径：投递只经 deliverEventWebhook、重发只经 retryEventWebhookDeliveryRow（迁移 0110_event_webhook_retry.sql，drizzle/ 与 migrations/ 双份，drizzle/0001–0110），自动扫描只经 scanEventWebhookRetries（通知轮询与通道清单读取懒扫描、节流+认领租约防并发双发，单轮最多 5 条）；重试认当前通道配置（修好地址按新地址重发）、标题带【重试】明示迟到，成功即清标题正文不留副本，测试消息失败不存正文不自动重试（重新发送测试），已送达/已放弃/存量无正文手动重试明确拒绝。守卫与生命周期：自动重试只认启用通道（停用期间到期保留、启用后补发，手动重试为管理员显式动作停用也可），关联会话/工单已删除停止重试并清正文，客户数据擦除按关联会话/工单连带删投递行（预览计数 eventWebhookDeliveries），待重试条不被每通道 100 条清理挤掉，删除通道连带删投递既有口径不变，成员改名/移除无连带（投递不存客服姓名），演示数据不推不变；手动重试/放弃仅管理员进操作审计只记投递编号不记标题正文与地址，不进设置迁移包/开放 API/CSV，AI 不代发不读取。诚实边界：重试是至少一次送达——对方已收到但响应超时时重试会重复一条（标题【重试】明示）；没人打开工作台轮询时不重试、下次打开补发，退避基数可经 EVENT_WEBHOOK_RETRY_BASE_MS 调整；真实钉钉/企业微信/飞书机器人成功送达与浏览器实点未实测（本地以不可达地址实测失败保留、自动退避与手动重试/放弃全链路），微信/QQ 登录与在线支付未配置不变。统计口径不新增，不改 test-v190 对照算法。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。回归 scripts/test-v498-audit-sales-ui.mjs。管理端登录页未动（h-[330px]+max-w-[420px]）；微信/QQ 登录与在线支付未配置不变。",
+      "管理端登录页尺寸未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
   {
     version: "4.9.7", date: "2026-12-22",
     notes: [
@@ -19257,9 +19288,49 @@ headers: {
 body: genericBody,
 };
 }
-async function deliverEventWebhook(
-ctx: Ctx, row: EventWebhookRow, event: string,
-title: string, body: string, refType = "", refId = 0,
+/* v4.9.8 投递失败重试唯一口径：真实事件投递失败
+保留标题/正文/关联编号，退避 1/5/15/60 分钟自动
+重试、最多 5 次尝试（基数可经环境变量
+EVENT_WEBHOOK_RETRY_BASE_MS 调整，默认 60000）；
+管理员可手动立即重试（次数用尽后手动重试开启
+新一轮）或放弃重试。成功即清标题/正文不留副本，
+测试消息失败不存正文不自动重试（重新发送测试
+即可）。重试认当前通道配置（修好机器人地址后
+旧失败条按新地址重发），标题带【重试】明示
+迟到与可能的重复（对方已收到但响应超时时重试
+会重复一条，至少一次送达口径）。自动重试只认
+启用通道，停用期间到期条保留待启用后补发；
+手动重试是管理员显式动作、停用通道也可。关联
+会话/工单已删除（擦除/删单）则停止重试并清
+正文，不把已删客户的提醒再推到群里。 */
+const EVENT_WEBHOOK_MAX_ATTEMPTS = 5;
+type EventWebhookDeliveryRow =
+typeof schema.eventWebhookDeliveries.$inferSelect;
+function eventWebhookRetryBaseMs(): number {
+const n = Number(process.env.EVENT_WEBHOOK_RETRY_BASE_MS);
+return Number.isFinite(n) && n >= 100 && n <= 3600000
+? Math.floor(n): 60000;
+}
+function eventWebhookNextRetryAt(
+attempts: number, now: Date): Date | null {
+const mult = [1, 5, 15, 60][attempts - 1];
+return mult
+? new Date(now.getTime() + mult * eventWebhookRetryBaseMs())
+: null;
+}
+function eventWebhookDeliveryStatus(
+d: EventWebhookDeliveryRow,
+): "delivered" | "pending_retry" | "exhausted" | "failed" {
+if (d.ok === 1) return "delivered";
+if (d.nextRetryAt) return "pending_retry";
+if (d.body && d.attempts >= EVENT_WEBHOOK_MAX_ATTEMPTS) {
+return "exhausted";
+}
+return "failed";
+}
+async function postEventWebhookOnce(
+row: EventWebhookRow, event: string, title: string,
+body: string, refType: string, refId: number,
 ): Promise<{ ok: boolean; status: number; message: string}> {
 const req = buildEventWebhookRequest(row, event, title, body, refType, refId);
 const r = req.url
@@ -19282,26 +19353,173 @@ message = `机器人返回错误码 ${code}`
 }
 } catch { /* 非 JSON 响应按 HTTP 状态判定 */}
 }
+return { ok, status: r.status, message};
+}
+async function recordEventWebhookChannelResult(
+ctx: Ctx, webhookId: number, ok: boolean,
+status: number, message: string, now: Date): Promise<void> {
+const db = ctx.db<typeof schema>();
+await db.update(schema.eventWebhooks).set({
+lastOk: ok? 1: 0, lastHttpStatus: status,
+lastMessage: message.slice(0, 200), lastSentAt: now,
+updatedAt: now,
+}).where(eq(schema.eventWebhooks.id, webhookId));
+/* 投递记录每通道只留最近 100 条已完结记录，防
+长期运行膨胀；待重试条不被清理挤掉。 */
+rawDb(ctx).run(sql`DELETE FROM event_webhook_deliveries
+WHERE webhook_id = ${webhookId} AND next_retry_at IS NULL
+AND id NOT IN (
+SELECT id FROM event_webhook_deliveries
+WHERE webhook_id = ${webhookId} AND next_retry_at IS NULL
+ORDER BY id DESC LIMIT 100)`);
+}
+async function deliverEventWebhook(
+ctx: Ctx, row: EventWebhookRow, event: string,
+title: string, body: string, refType = "", refId = 0,
+): Promise<{ ok: boolean; status: number; message: string;
+deliveryId: number}> {
+const r = await postEventWebhookOnce(
+row, event, title, body, refType, refId);
+let deliveryId = 0;
 try {
 const db = ctx.db<typeof schema>();
 const now = new Date();
-await db.insert(schema.eventWebhookDeliveries).values({
-webhookId: row.id, event, ok: ok? 1: 0,
-httpStatus: r.status, message: message.slice(0, 200),
-createdAt: now,
-});
-await db.update(schema.eventWebhooks).set({
-lastOk: ok? 1: 0, lastHttpStatus: r.status,
-lastMessage: message.slice(0, 200), lastSentAt: now,
-updatedAt: now,
-}).where(eq(schema.eventWebhooks.id, row.id));
-/* 投递记录每通道只留最近 100 条，防长期运行膨胀 */
-rawDb(ctx).run(sql`DELETE FROM event_webhook_deliveries
-WHERE webhook_id = ${row.id} AND id NOT IN (
-SELECT id FROM event_webhook_deliveries
-WHERE webhook_id = ${row.id} ORDER BY id DESC LIMIT 100)`);
-} catch { /* 记录失败不影响业务与投递结论 */}
-return { ok, status: r.status, message};
+const keepPayload = !r.ok && event!== "test";
+const inserted = await db.insert(schema.eventWebhookDeliveries).values({
+webhookId: row.id, event, ok: r.ok? 1: 0,
+httpStatus: r.status, message: r.message.slice(0, 200),
+title: keepPayload? title: "", body: keepPayload? body: "",
+refType, refId, attempts: 1,
+nextRetryAt: keepPayload
+? eventWebhookNextRetryAt(1, now): null,
+lastAttemptAt: now, createdAt: now,
+}).returning({ id: schema.eventWebhookDeliveries.id });
+deliveryId = inserted[0]?.id ?? 0;
+await recordEventWebhookChannelResult(
+ctx, row.id, r.ok, r.status, r.message, now);
+} catch { /* 记录失败不影响业务与投递结论 */ }
+return { ok: r.ok, status: r.status, message: r.message, deliveryId};
+}
+/* 重试认领租约：条件更新认未认领或认领已超
+10 分钟（进程中途退出租约过期后可再认领），
+自动扫描与手动重试并发时只有一方真发。 */
+async function claimEventWebhookRetry(
+ctx: Ctx, id: number): Promise<boolean> {
+const db = ctx.db<typeof schema>();
+const now = new Date();
+const stale = new Date(now.getTime() - 10 * 60000);
+const claimed = await db.update(schema.eventWebhookDeliveries)
+.set({ retryClaimedAt: now })
+.where(and(
+eq(schema.eventWebhookDeliveries.id, id),
+eq(schema.eventWebhookDeliveries.ok, 0),
+ne(schema.eventWebhookDeliveries.body, ""),
+or(isNull(schema.eventWebhookDeliveries.retryClaimedAt),
+lt(schema.eventWebhookDeliveries.retryClaimedAt, stale)),
+)).returning({ id: schema.eventWebhookDeliveries.id });
+return claimed.length > 0;
+}
+async function dropEventWebhookRetry(
+ctx: Ctx, id: number, reason: string): Promise<void> {
+const db = ctx.db<typeof schema>();
+await db.update(schema.eventWebhookDeliveries).set({
+title: "", body: "", nextRetryAt: null,
+retryClaimedAt: null, message: reason.slice(0, 200),
+}).where(eq(schema.eventWebhookDeliveries.id, id));
+}
+async function eventWebhookRefGone(
+ctx: Ctx, d: EventWebhookDeliveryRow): Promise<boolean> {
+const db = ctx.db<typeof schema>();
+if (d.refType === "conversation" && d.refId > 0) {
+const rows = await db.select({ id: schema.conversations.id })
+.from(schema.conversations)
+.where(eq(schema.conversations.id, d.refId));
+return rows.length === 0;
+}
+if (d.refType === "ticket" && d.refId > 0) {
+const rows = await db.select({ id: schema.tickets.id })
+.from(schema.tickets).where(eq(schema.tickets.id, d.refId));
+return rows.length === 0;
+}
+return false;
+}
+/* 已认领的失败条重发一处：自动扫描与手动重试
+共用，禁止两入口各写一份漂移。 */
+async function retryEventWebhookDeliveryRow(
+ctx: Ctx, d: EventWebhookDeliveryRow, manual: boolean,
+): Promise<{ ok: boolean; status: number; message: string;
+attempts: number; exhausted: boolean; dropped: boolean}> {
+const db = ctx.db<typeof schema>();
+const channel = (await db.select().from(schema.eventWebhooks)
+.where(eq(schema.eventWebhooks.id, d.webhookId)))[0];
+if (!channel) {
+await dropEventWebhookRetry(ctx, d.id,
+"事件通知通道已删除，已停止重试");
+return { ok: false, status: 0, attempts: d.attempts,
+exhausted: false, dropped: true,
+message: "事件通知通道已删除，已停止重试" };
+}
+if (await eventWebhookRefGone(ctx, d)) {
+const reason = "关联会话/工单已删除，已停止重试";
+await dropEventWebhookRetry(ctx, d.id, reason);
+return { ok: false, status: 0, attempts: d.attempts,
+exhausted: false, dropped: true, message: reason };
+}
+const attempts = manual
+&& d.attempts >= EVENT_WEBHOOK_MAX_ATTEMPTS
+? 1: d.attempts + 1;
+const r = await postEventWebhookOnce(channel, d.event,
+`【重试】${d.title}`, d.body, d.refType, d.refId);
+const now = new Date();
+const nextRetryAt = r.ok
+? null: eventWebhookNextRetryAt(attempts, now);
+try {
+await db.update(schema.eventWebhookDeliveries).set({
+ok: r.ok? 1: 0, httpStatus: r.status,
+message: r.message.slice(0, 200), attempts,
+nextRetryAt, retryClaimedAt: null, lastAttemptAt: now,
+...(r.ok? { title: "", body: "" }: {}),
+}).where(eq(schema.eventWebhookDeliveries.id, d.id));
+await recordEventWebhookChannelResult(
+ctx, channel.id, r.ok, r.status, r.message, now);
+} catch { /* 记录失败不影响投递结论，租约过期后可再认领 */ }
+return { ok: r.ok, status: r.status, message: r.message,
+attempts, dropped: false,
+exhausted: !r.ok && !nextRetryAt };
+}
+/* 到期重试懒扫描：通知轮询与通道清单读取时
+顺带触发（节流+条件认领，无定时任务依赖，
+免费托管休眠醒来下一次轮询补发）；只认启用
+通道，单轮最多 5 条并行，扫描失败不阻断读取。 */
+async function scanEventWebhookRetries(ctx: Ctx): Promise<void> {
+return throttledLazyScan("eventWebhookRetries",
+() => scanEventWebhookRetriesInner(ctx), undefined);
+}
+async function scanEventWebhookRetriesInner(ctx: Ctx): Promise<void> {
+try {
+const db = ctx.db<typeof schema>();
+const now = new Date();
+const due = await db.select().from(schema.eventWebhookDeliveries)
+.where(and(
+eq(schema.eventWebhookDeliveries.ok, 0),
+ne(schema.eventWebhookDeliveries.body, ""),
+lte(schema.eventWebhookDeliveries.nextRetryAt, now),
+)).orderBy(asc(schema.eventWebhookDeliveries.nextRetryAt),
+asc(schema.eventWebhookDeliveries.id)).limit(20);
+const jobs: Promise<unknown>[] = [];
+for (const d of due) {
+if (jobs.length >= 5) break;
+const channel = (await db.select({
+enabled: schema.eventWebhooks.enabled,
+}).from(schema.eventWebhooks)
+.where(eq(schema.eventWebhooks.id, d.webhookId)))[0];
+if (!channel || channel.enabled!== 1) continue;
+if (!await claimEventWebhookRetry(ctx, d.id)) continue;
+jobs.push(retryEventWebhookDeliveryRow(ctx, d, false)
+.catch(() => undefined));
+}
+await Promise.all(jobs);
+} catch { /* 扫描失败不阻断通知/清单读取 */ }
 }
 /* 事件发生处只调这一处：查启用且订阅了该事件的
 通道逐个投递，异步执行、失败静默（业务已落库，
@@ -28266,6 +28484,10 @@ export const Actions = {
           tx.run(sql`DELETE FROM inbound_emails
             WHERE id IN (${idList(plan.inboundEmailIds)})`);
         }
+        if (plan.eventWebhookDeliveryIds.length) {
+          tx.run(sql`DELETE FROM event_webhook_deliveries
+            WHERE id IN (${idList(plan.eventWebhookDeliveryIds)})`);
+        }
         tx.run(sql`DELETE FROM customer_field_values WHERE
           ${canonicalCustomerKeySql(sql`customer_key`)} = ${plan.key}`);
         tx.run(sql`DELETE FROM customer_organization_members WHERE
@@ -31298,6 +31520,9 @@ export const Actions = {
       /* v4.8.1：通知轮询同轮懒扫描久未回复升级提醒
          （条件认领防重复，提醒本轮即出现在列表里）。 */
       await scanUnansweredAlerts(ctx);
+      /* v4.9.8：通知轮询顺带触发事件通知到期重试
+         懒扫描（异步不阻断通知读取，条件认领防双发）。 */
+      void scanEventWebhookRetries(ctx);
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.agentNotifications)
         .where(and(eq(schema.agentNotifications.agentName, authUser.agentName),
@@ -45371,29 +45596,53 @@ async handler(ctx, args) {
 }),
 
 listEventWebhooks: defineAction({
-description: "管理员查看团队事件通知通道清单（v4.5.8，钉钉/企业微信/飞书群机器人与通用 Webhook；地址只回脱敏主机名、签名密钥永不回读，含最近投递结果与最近 20 条投递记录）",
+description: "管理员查看团队事件通知通道清单（v4.5.8，钉钉/企业微信/飞书群机器人与通用 Webhook；地址只回脱敏主机名、签名密钥永不回读，含最近投递结果与最近 20 条投递记录；v4.9.8 投递记录带尝试次数/重试状态/下次重试时刻与待重试、次数用尽汇总，读取时顺带懒扫描到期重试）",
 request: z.object({ sessionToken: sessionTokenField }),
 response: z.object({
   items: z.array(eventWebhookOut), total: z.number(), limit: z.number(),
+  retryPending: z.number(), retryExhausted: z.number(),
   deliveries: z.array(z.object({
     id: z.number(), webhookId: z.number(), event: z.string(),
     ok: z.boolean(), httpStatus: z.number(), message: z.string(),
+    attempts: z.number(),
+    status: z.enum(["delivered", "pending_retry", "exhausted", "failed"]),
+    nextRetryAt: z.string().nullable(),
+    lastAttemptAt: z.string().nullable(),
+    refType: z.string(), refId: z.number(),
     createdAt: z.string(),
   })),
 }),
 async handler(ctx, args) {
   await requireAuth(ctx, args.sessionToken, { admin: true });
+  /* v4.9.8：管理员打开通道清单顺带触发到期重试
+     懒扫描（节流+条件认领，异步不阻断清单）。 */
+  void scanEventWebhookRetries(ctx);
   const db = ctx.db<typeof schema>();
   const rows = await db.select().from(schema.eventWebhooks)
     .orderBy(desc(schema.eventWebhooks.id)).limit(50);
   const deliveries = await db.select().from(schema.eventWebhookDeliveries)
     .orderBy(desc(schema.eventWebhookDeliveries.id)).limit(20);
+  const retryCounts = rawDb(ctx).all(sql`
+    SELECT
+      SUM(CASE WHEN ok = 0 AND next_retry_at IS NOT NULL
+        THEN 1 ELSE 0 END) AS pending,
+      SUM(CASE WHEN ok = 0 AND next_retry_at IS NULL
+        AND body <> '' AND attempts >= ${EVENT_WEBHOOK_MAX_ATTEMPTS}
+        THEN 1 ELSE 0 END) AS exhausted
+    FROM event_webhook_deliveries`)[0] as
+    { pending: number | null; exhausted: number | null } | undefined;
   return {
     items: rows.map(eventWebhookToOut),
     total: rows.length, limit: 20,
+    retryPending: Number(retryCounts?.pending ?? 0),
+    retryExhausted: Number(retryCounts?.exhausted ?? 0),
     deliveries: deliveries.map((d) => ({
       id: d.id, webhookId: d.webhookId, event: d.event,
       ok: d.ok === 1, httpStatus: d.httpStatus, message: d.message,
+      attempts: d.attempts, status: eventWebhookDeliveryStatus(d),
+      nextRetryAt: d.nextRetryAt?.toISOString() ?? null,
+      lastAttemptAt: d.lastAttemptAt?.toISOString() ?? null,
+      refType: d.refType, refId: d.refId,
       createdAt: d.createdAt.toISOString(),
     })),
   };
@@ -45510,6 +45759,85 @@ async handler(ctx, args) {
     message: r.ok ? "测试消息已送达，请到群里确认" : r.message,
     item: eventWebhookToOut(fresh),
   };
+},
+}),
+
+retryEventWebhookDelivery: defineAction({
+description: "管理员手动立即重试一条失败的事件通知投递（v4.9.8）：认当前通道配置重发原标题正文（标题带【重试】），待重试条立即发不等退避、次数用尽条开启新一轮；已送达/测试失败/已放弃/存量无正文明确拒绝，关联会话工单已删除停止重试并清正文；仅管理员，访客无入口",
+request: z.object({
+  sessionToken: sessionTokenField,
+  id: z.number().int().positive(),
+}),
+response: z.object({
+  ok: z.boolean(), httpStatus: z.number(), message: z.string(),
+  attempts: z.number(), exhausted: z.boolean(), dropped: z.boolean(),
+  nextRetryAt: z.string().nullable(),
+}),
+async handler(ctx, args) {
+  await requireAuth(ctx, args.sessionToken, { admin: true });
+  const db = ctx.db<typeof schema>();
+  const row = (await db.select().from(schema.eventWebhookDeliveries)
+    .where(eq(schema.eventWebhookDeliveries.id, args.id)))[0];
+  if (!row) throw new Error("投递记录不存在或已被清理，请刷新后重试");
+  if (row.ok === 1) throw new Error("这条事件通知已送达，无需重试");
+  if (!row.body) {
+    throw new Error(row.event === "test"
+      ? "测试消息失败不保留正文，请修好通道后重新发送测试"
+      : "这条投递没有可重发的内容（已放弃重试或升级前存量记录），请等下一个事件或发送测试验证通道");
+  }
+  if (!await claimEventWebhookRetry(ctx, row.id)) {
+    throw new Error("这条投递正在重试中，请稍后刷新查看结果");
+  }
+  const r = await retryEventWebhookDeliveryRow(ctx, row, true);
+  const fresh = (await db.select().from(schema.eventWebhookDeliveries)
+    .where(eq(schema.eventWebhookDeliveries.id, row.id)))[0];
+  ctx.invalidateQueries();
+  return {
+    ok: r.ok, httpStatus: r.status,
+    message: r.ok ? "重试已送达，请到群里确认"
+      : r.dropped ? r.message
+      : r.exhausted
+        ? `重试仍未送达（${r.message}），自动重试次数已用尽，可修好通道后手动重试开启新一轮`
+        : `重试仍未送达（${r.message}），将按退避继续自动重试`,
+    attempts: r.attempts, exhausted: r.exhausted,
+    dropped: r.dropped,
+    nextRetryAt: fresh?.nextRetryAt?.toISOString() ?? null,
+  };
+},
+}),
+
+discardEventWebhookRetry: defineAction({
+description: "管理员放弃一条失败事件通知的重试（v4.9.8）：清保留的标题正文并停止自动重试，投递记录保留失败原因留痕；已送达/无可放弃内容明确拒绝，正在重试中请稍后再放弃；仅管理员，访客无入口",
+request: z.object({
+  sessionToken: sessionTokenField,
+  id: z.number().int().positive(),
+}),
+response: z.object({ ok: z.boolean() }),
+async handler(ctx, args) {
+  await requireAuth(ctx, args.sessionToken, { admin: true });
+  const db = ctx.db<typeof schema>();
+  const row = (await db.select().from(schema.eventWebhookDeliveries)
+    .where(eq(schema.eventWebhookDeliveries.id, args.id)))[0];
+  if (!row) throw new Error("投递记录不存在或已被清理，请刷新后重试");
+  if (row.ok === 1) throw new Error("这条事件通知已送达，无需放弃重试");
+  if (!row.body) throw new Error("这条投递已没有待重试内容，无需放弃");
+  if (row.retryClaimedAt
+    && row.retryClaimedAt.getTime() > Date.now() - 10 * 60000) {
+    throw new Error("这条投递正在重试中，请稍后刷新再放弃");
+  }
+  const dropped = await db.update(schema.eventWebhookDeliveries).set({
+    title: "", body: "", nextRetryAt: null, retryClaimedAt: null,
+    message: `${row.message}（管理员已放弃重试）`.slice(0, 200),
+  }).where(and(
+    eq(schema.eventWebhookDeliveries.id, row.id),
+    eq(schema.eventWebhookDeliveries.ok, 0),
+    ne(schema.eventWebhookDeliveries.body, ""),
+  )).returning({ id: schema.eventWebhookDeliveries.id });
+  if (!dropped.length) {
+    throw new Error("这条投递状态已变化，请刷新后重试");
+  }
+  ctx.invalidateQueries();
+  return { ok: true };
 },
 }),
 
