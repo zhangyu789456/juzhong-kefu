@@ -6795,11 +6795,14 @@ function AiDecisionLogsView({ conversationId }: {
   );
 }
 
-/* v4.9.13 AI 办事动作卡安全版：访客办事意图
-   （建工单/打标签）只生成待客服确认卡，客服
-   一键确认才执行、拒绝不执行；查工单只读直接
-   执行。卡片明示参数摘要（脱敏）/依据/风险
-   提示/来源标注（本地规则识别，非 AI 生成）。 */
+/* v4.9.13 AI 办事动作卡安全版 + v4.9.14 记客户
+   信息：访客办事意图（建工单/打标签）与自报联系
+   方式/称呼/偏好只生成待客服确认卡，客服一键
+   确认才执行/写入客户资料、拒绝不执行不写入；
+   查工单只读直接执行。卡片明示参数摘要（脱敏）/
+   记客户信息脱敏字段与预计写入位置/依据/风险
+   提示/来源标注（本地规则识别，非 AI 生成）；
+   真实值不下发到前端。 */
 function AiActionCardsView({ conversationId, toast }: {
   conversationId: number; toast: (t: string) => void;
 }) {
@@ -6861,6 +6864,24 @@ function AiActionCardsView({ conversationId, toast }: {
               </span>
             </div>
             <p className="mt-1 break-words">{c.paramSummary}</p>
+            {c.actionType === "record_customer_info"
+              && c.customerInfoFields.length > 0 && (
+              <ul aria-label="记客户信息脱敏字段"
+                className="mt-1.5 space-y-1 text-xs">
+                {c.customerInfoFields.map((f) => (
+                  <li key={f.field}
+                    className="flex flex-wrap items-center gap-2">
+                    <span className="rounded-full bg-[var(--surface2)] px-2 py-0.5 font-medium">
+                      {f.label}
+                    </span>
+                    <span className="num">{f.maskedValue}</span>
+                    <span className="text-[var(--dim)]">
+                      预计写入：{f.targetLabel}（脱敏展示，真实值不下发）
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
             <p className="mt-0.5 text-xs text-[var(--dim)]">
               依据：{c.basis}。风险提示：{c.riskNote}
             </p>
@@ -6885,7 +6906,9 @@ function AiActionCardsView({ conversationId, toast }: {
                 <button type="button" className={btnCls}
                   disabled={confirm.isPending || reject.isPending}
                   onClick={() => confirm.mutate(c.id)}>
-                  {confirm.isPending ? "执行中…" : "确认执行"}
+                  {confirm.isPending ? "执行中…"
+                    : c.actionType === "record_customer_info"
+                      ? "确认记入资料" : "确认执行"}
                 </button>
               </div>
             )}
