@@ -5632,10 +5632,14 @@ async function fieldValuesByCustomer(ctx: Ctx, keys: string[]) {
 }
 
 
-/* ---- 客户字段自动识别与重点字段（v2.8.4，原创规则）----
-   访客消息里识别手机号/邮箱/订单号，按字段名归类填入对应客户字段：
+/* ---- 客户字段自动识别与重点字段（v2.8.4，原创规则；
+   v4.9.14 收口）----
+   访客消息里识别订单号，按字段名归类填入对应客户字段：
    只填空字段、不覆盖人工填写，updatedBy 记「自动识别」可追溯；
    客户字段为专业版功能，标准版不自动填（存量值仍只读展示）。
+   手机号/邮箱等联系方式自 v4.9.14 起不再自动直写客户
+   资料，改走 record_customer_info 待客服确认动作卡
+   （确认才写入、拒绝不写），杜绝未经人工核对就落资料。
    规则口径：手机号=大陆 11 位（1[3-9] 开头，可带 +86 与 3-4-4 分隔）；
    邮箱=常见地址格式并小写归一；订单号优先「订单号/单号/order」标签后
    的字母数字串，无标签时只认字母+数字混合的长串（纯数字长串多为
@@ -5677,7 +5681,11 @@ async function applyDetectedCustomerFields(
   if (conv.isDemo === 1) return;
   if (!s.licence.proFeatures) return; // 标准版不自动填，口径同人工填写
   const detected = detectCustomerFields(body);
-  const kinds = Object.keys(detected) as DetectedKind[];
+  /* v4.9.14：只自动填订单号；手机号/邮箱只生成待确认
+     记客户信息动作卡（generateCustomerInfoCard），绝不
+     在未确认时写入客户资料。 */
+  const kinds: DetectedKind[] = detected.orderNo
+    ? ["orderNo"] : [];
   if (!kinds.length) return;
   const defs = (await listFieldDefs(ctx)).filter((d) => d.enabled === 1 && d.type !== "select");
   const targets = kinds
@@ -6381,7 +6389,7 @@ async function recordAiDecision(
    与档位（工单/标签全档位可用）。 */
 const ACTION_CARD_SOURCE_LABEL = "本地规则识别（非 AI 生成）";
 type ActionCardType = "create_ticket" | "add_tags"
-  | "query_ticket_status";
+  | "query_ticket_status" | "record_customer_info";
 type ActionIntent = {
   type: ActionCardType;
   params: Record<string, unknown>;
@@ -6450,6 +6458,338 @@ function detectActionIntents(body: string): ActionIntent[] {
   }
   return out.slice(0, 3);
 }
+/* v4.9.14 记客户信息动作卡安全版：访客自报联系
+   方式/称呼/偏好等信息由本地规则识别，只生成待
+   客服确认的 record_customer_info 动作卡，确认才
+   写入客户资料、拒绝不写，绝不自动写入（手机号/
+   邮箱原 v2.8.4 自动识别直写已收口至此）。敏感
+   字段脱敏展示：卡片参数摘要、接口下发字段与
+   ai_decision_logs 审计链只落脱敏值（如手机号
+   138****1234、邮箱 a***@example.com、微信号与
+   称呼部分打码），不落原文；确认执行所需的真实
+   值只存服务端受控列 secret_params_json，任何
+   接口不下发、不进日志/审计，执行或拒绝后清除，
+   执行失败回待确认时保留供重试。写入复用现有
+   校验：称呼 1–40 字（同 visitorStart）、联系方式
+   ≤80 字且格式校验、备注总长 ≤1000 字（同
+   updateConversation）、客户自定义字段经
+   normalizeFieldValue + writeCustomerFieldValue
+   且仅专业版写入自定义字段（标准版落基础资料，
+   不绕过档位）。识别走本地规则不调用大模型，
+   来源明示「本地规则识别（非 AI 生成）」。 */
+type CustomerInfoFieldKind = "phone" | "email" | "wechat"
+  | "name" | "preference";
+type CustomerInfoField = {
+  field: CustomerInfoFieldKind; label: string;
+  value: string; maskedValue: string;
+};
+const CUSTOMER_INFO_LABELS: Record<CustomerInfoFieldKind, string> = {
+  phone: "手机号", email: "邮箱", wechat: "微信号",
+  name: "称呼", preference: "偏好/备注",
+};
+function maskCustomerInfoValue(
+  field: CustomerInfoFieldKind, value: string,
+): string {
+  const v = value.trim();
+  if (field === "phone" && /^1[3-9]\d{9}$/.test(v)) {
+    return `${v.slice(0, 3)}****${v.slice(-4)}`;
+  }
+  if (field === "email") {
+    const at = v.indexOf("@");
+    if (at > 0) return `${v.slice(0, 1)}***${v.slice(at)}`;
+  }
+  if (field === "wechat" && v.length >= 3) {
+    return `${v.slice(0, 1)}***${v.slice(-1)}`;
+  }
+  if (field === "name" && v.length >= 1) {
+    return `${v.slice(0, 1)}**`;
+  }
+  if (field === "preference") {
+    return maskSensitiveParams(v).slice(0, 80);
+  }
+  return maskSensitiveParams(v).slice(0, 40);
+}
+function detectCustomerInfoFields(body: string): CustomerInfoField[] {
+  const text = foldFullWidth(body).trim();
+  if (!text) return [];
+  const out: CustomerInfoField[] = [];
+  const push = (field: CustomerInfoFieldKind, raw: string) => {
+    const value = raw.trim();
+    if (!value || out.some((f) => f.field === field)) return;
+    out.push({ field, label: CUSTOMER_INFO_LABELS[field],
+      value, maskedValue: maskCustomerInfoValue(field, value) });
+  };
+  const detected = detectCustomerFields(text);
+  if (detected.phone) push("phone", detected.phone);
+  if (detected.email) push("email", detected.email);
+  const wechat = text.match(
+    /(?:微信号|微信|wechat|vx|wx)\s*(?:是|为|:|：)?\s*([A-Za-z0-9][A-Za-z0-9_-]{5,19})/i);
+  if (wechat?.[1] && wechat[1] !== detected.phone) {
+    push("wechat", wechat[1]);
+  }
+  const name = text.match(
+    /(?:我叫|我的名字是|我的姓名是|称呼我|叫我)\s*[:：]?\s*([^\s,，。;；、!！?？]{1,20})/);
+  if (name?.[1]) {
+    const cleaned = name[1]
+      .replace(/(想咨询|想问|咨询一下|了解一下).*$/, "").trim();
+    if (cleaned && !/^(客服|人工|经理|老板|微信|电话|手机|什么|谁|你|他|她)/.test(cleaned)) {
+      push("name", cleaned.slice(0, 40));
+    }
+  }
+  const pref = text.match(
+    /(?:我的偏好是|我偏好|我喜欢|请备注|备注一下|麻烦备注|记一下|请记住|以后请)\s*[:：]?\s*([^\n。;；]{1,80})/)
+    ?? text.match(/(?:偏好|备注)\s*[:：]\s*([^\n。;；]{1,80})/);
+  if (pref?.[1]) {
+    const cleaned = pref[1].trim().replace(/[,，、]+$/, "");
+    if (cleaned.length >= 2) push("preference", cleaned.slice(0, 200));
+  }
+  return out;
+}
+type CustomerInfoTarget = {
+  def: CustomerFieldDefRow | null;
+  via: "field" | "contact" | "note" | "name";
+  targetLabel: string;
+};
+function customerInfoDefFor(
+  defs: CustomerFieldDefRow[], field: CustomerInfoFieldKind,
+): CustomerFieldDefRow | null {
+  return defs.find((d) => d.enabled === 1 && d.type === "text" && (
+    field === "phone" ? classifyFieldDef(d.name) === "phone"
+    : field === "email" ? classifyFieldDef(d.name) === "email"
+    : field === "wechat" ? /微信|wechat/i.test(d.name)
+    : field === "name" ? /姓名|称呼|名字/.test(d.name)
+    : /偏好|备注|喜好/.test(d.name))) ?? null;
+}
+async function planCustomerInfoTargets(
+  ctx: Ctx, settings: Settings, fields: CustomerInfoField[],
+): Promise<Map<CustomerInfoFieldKind, CustomerInfoTarget>> {
+  const defs = settings.licence.proFeatures
+    ? await listFieldDefs(ctx) : [];
+  const plan = new Map<CustomerInfoFieldKind, CustomerInfoTarget>();
+  let contactTaken = false;
+  for (const f of fields) {
+    const def = customerInfoDefFor(defs, f.field);
+    if (def) {
+      plan.set(f.field, { def, via: "field",
+        targetLabel: `客户字段「${def.name}」` });
+    } else if (f.field === "name") {
+      plan.set(f.field, { def: null, via: "name",
+        targetLabel: "访客称呼" });
+    } else if (f.field === "preference" || contactTaken) {
+      plan.set(f.field, { def: null, via: "note",
+        targetLabel: "客户备注（追加）" });
+    } else {
+      contactTaken = true;
+      plan.set(f.field, { def: null, via: "contact",
+        targetLabel: "联系方式" });
+    }
+  }
+  return plan;
+}
+async function generateCustomerInfoCard(
+  ctx: Ctx, conv: ConvRow, visitorMessageId: number,
+  body: string, settings: Settings,
+): Promise<void> {
+  if (conv.isDemo === 1) return;
+  let fields = detectCustomerInfoFields(body);
+  if (!fields.length) return;
+  /* 已记入资料的同值不重复出卡（联系方式/称呼/备注
+     已有同值、或专业版自定义字段已有同值）。 */
+  const plan = await planCustomerInfoTargets(ctx, settings, fields);
+  const existingValues = (await fieldValuesByCustomer(
+    ctx, [customerKeyOf(conv)])).get(customerKeyOf(conv)) ?? {};
+  fields = fields.filter((f) => {
+    const target = plan.get(f.field);
+    if (target?.def
+      && existingValues[String(target.def.id)] === f.value) {
+      return false;
+    }
+    if ((f.field === "phone" || f.field === "email"
+        || f.field === "wechat")
+      && conv.contact
+      && normalizeContactKey(conv.contact)
+        === normalizeContactKey(f.value)) return false;
+    if (f.field === "name"
+      && identityKey(conv.visitorName) === identityKey(f.value)) {
+      return false;
+    }
+    if (conv.note && conv.note.includes(f.value)) return false;
+    return true;
+  });
+  if (!fields.length) return;
+  const db = ctx.db<typeof schema>();
+  /* 同会话同类待确认卡去重：认受控真实值集合完全
+     相同才算重复（脱敏摘要相同但真实值不同仍出
+     新卡，客服分别核对）。 */
+  const secretKey = fields
+    .map((f) => `${f.field}=${f.value}`).sort().join("|");
+  const pending = await db.select({
+    secretParamsJson: schema.aiActionCards.secretParamsJson,
+  }).from(schema.aiActionCards).where(and(
+    eq(schema.aiActionCards.conversationId, conv.id),
+    eq(schema.aiActionCards.actionType, "record_customer_info"),
+    eq(schema.aiActionCards.status, "pending")));
+  for (const row of pending) {
+    try {
+      const parsed = JSON.parse(row.secretParamsJson || "{}") as {
+        fields?: { field: string; value: string }[] };
+      const key = (parsed.fields ?? [])
+        .map((f) => `${f.field}=${f.value}`).sort().join("|");
+      if (key && key === secretKey) return;
+    } catch { /* 受控值损坏的存量卡不挡新卡 */ }
+  }
+  const maskedFields = fields.map((f) => ({
+    field: f.field, label: f.label,
+    maskedValue: f.maskedValue,
+    targetLabel: plan.get(f.field)?.targetLabel ?? "客户资料",
+  }));
+  const paramSummary = `记入客户资料：${maskedFields
+    .map((f) => `${f.label} ${f.maskedValue}`).join("、")}`;
+  await db.insert(schema.aiActionCards).values({
+    conversationId: conv.id, visitorMessageId,
+    actionType: "record_customer_info", status: "pending",
+    paramsJson: JSON.stringify({ fields: maskedFields }),
+    secretParamsJson: JSON.stringify({
+      fields: fields.map((f) => ({ field: f.field, value: f.value })),
+    }),
+    paramSummary,
+    basis: `访客消息命中本地规则「记客户信息」（${fields
+      .map((f) => f.label).join("、")}）`,
+    riskNote: "将把访客自报信息写入客户资料（联系方式/称呼可能覆盖现有值，偏好追加到备注）；未确认不写入。卡片与审计只显示脱敏值，真实值仅存服务端受控字段、执行或拒绝后清除；确认前请核对是否为访客本人信息。",
+    sourceType: "local_rule",
+    sourceLabel: ACTION_CARD_SOURCE_LABEL,
+  });
+  await recordActionCardAudit(ctx,
+    { conversationId: conv.id, visitorMessageId,
+      actionType: "record_customer_info", paramSummary },
+    "action_pending", "not_used",
+    "已生成待客服确认记客户信息卡，未确认不写入客户资料");
+}
+function validateCustomerInfoField(f: CustomerInfoField): void {
+  const v = f.value.trim();
+  if (f.field === "phone" && !/^1[3-9]\d{9}$/.test(v)) {
+    throw new Error("手机号格式不正确，请手工核对后填写客户资料");
+  }
+  if (f.field === "email"
+    && !/^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(v)) {
+    throw new Error("邮箱格式不正确，请手工核对后填写客户资料");
+  }
+  if (f.field === "wechat"
+    && !/^[A-Za-z][A-Za-z0-9_-]{5,19}$/.test(v)
+    && !/^1[3-9]\d{9}$/.test(v)) {
+    throw new Error("微信号格式不正确，请手工核对后填写客户资料");
+  }
+  if (f.field === "name" && (v.length < 1 || v.length > 40)) {
+    throw new Error("称呼长度须在 1–40 字，请手工核对后填写客户资料");
+  }
+  if (f.field === "preference" && (v.length < 2 || v.length > 200)) {
+    throw new Error("偏好/备注长度须在 2–200 字，请手工核对后填写客户资料");
+  }
+  if (v.length > 500) {
+    throw new Error(`${f.label}过长，请手工核对后填写客户资料`);
+  }
+}
+async function executeRecordCustomerInfo(
+  ctx: Ctx, conv: ConvRow,
+  card: typeof schema.aiActionCards.$inferSelect,
+  authUser: AccountRow,
+): Promise<string> {
+  let secretFields: { field: string; value: string }[] = [];
+  try {
+    const parsed = JSON.parse(card.secretParamsJson || "{}") as {
+      fields?: { field: string; value: string }[] };
+    secretFields = Array.isArray(parsed.fields) ? parsed.fields : [];
+  } catch { secretFields = []; }
+  const fields: CustomerInfoField[] = secretFields
+    .filter((f): f is { field: CustomerInfoFieldKind; value: string } =>
+      f.field in CUSTOMER_INFO_LABELS
+      && typeof f.value === "string" && Boolean(f.value.trim()))
+    .map((f) => ({ field: f.field,
+      label: CUSTOMER_INFO_LABELS[f.field],
+      value: f.value.trim(),
+      maskedValue: maskCustomerInfoValue(f.field, f.value.trim()) }));
+  if (!fields.length) {
+    throw new Error("动作卡真实值已清除或为空，请让访客重新提供信息后再确认");
+  }
+  /* 先全部校验再写入，避免半写入（同 setCustomerFieldValues）。 */
+  for (const f of fields) validateCustomerInfoField(f);
+  const settings = await loadSettings(ctx);
+  const plan = await planCustomerInfoTargets(ctx, settings, fields);
+  let nextName = conv.visitorName;
+  let nextContact = conv.contact;
+  const noteLines: string[] = [];
+  const fieldWrites: { def: CustomerFieldDefRow;
+    field: CustomerInfoField; value: string }[] = [];
+  for (const f of fields) {
+    const target = plan.get(f.field) as CustomerInfoTarget;
+    if (target.def) {
+      fieldWrites.push({ def: target.def, field: f,
+        value: normalizeFieldValue(target.def, f.value) });
+    } else if (target.via === "name") {
+      if (conv.identityVerified === 1
+        && identityKey(conv.visitorName) !== identityKey(f.value)) {
+        throw new Error("该会话身份已签名验证，称呼不能由自报信息覆盖，请手工核对");
+      }
+      nextName = f.value;
+    } else if (target.via === "contact") {
+      if (f.value.length > 80) {
+        throw new Error("联系方式超过 80 字，请手工核对后填写客户资料");
+      }
+      nextContact = f.value;
+    } else {
+      noteLines.push(f.field === "preference"
+        ? `偏好/备注：${f.value}` : `${f.label}：${f.value}`);
+    }
+  }
+  let nextNote = conv.note;
+  for (const line of noteLines) {
+    if (nextNote.includes(line)) continue;
+    nextNote = nextNote ? `${nextNote}\n${line}` : line;
+  }
+  if (nextNote.length > 1000) {
+    throw new Error("客户备注总长将超过 1000 字，请先清理旧备注再确认");
+  }
+  const finalKey = customerKeyOf({ memberId: conv.memberId,
+    contact: nextContact, visitorName: nextName });
+  /* 自定义字段写入认最终客户标识，避免联系方式/称呼
+     同卡变更后字段值挂在旧标识下查不到；偏好字段
+     追加合并、不覆盖已有偏好。 */
+  const existingByKey = await fieldValuesByCustomer(
+    ctx, [customerKeyOf(conv), finalKey]);
+  const existingValues = {
+    ...(existingByKey.get(customerKeyOf(conv)) ?? {}),
+    ...(existingByKey.get(finalKey) ?? {}),
+  };
+  for (const w of fieldWrites) {
+    let value = w.value;
+    if (w.field.field === "preference") {
+      const prev = existingValues[String(w.def.id)] ?? "";
+      if (prev && !prev.includes(value)) {
+        value = normalizeFieldValue(w.def, `${prev}；${value}`);
+      }
+    }
+    await writeCustomerFieldValue(ctx, finalKey, w.def, value,
+      authUser.agentName);
+  }
+  if (nextName !== conv.visitorName
+    || nextContact !== conv.contact || nextNote !== conv.note) {
+    const db = ctx.db<typeof schema>();
+    const changed = await db.update(schema.conversations).set({
+      visitorName: nextName, contact: nextContact,
+      note: nextNote, updatedAt: new Date(),
+    }).where(and(eq(schema.conversations.id, conv.id),
+      eq(schema.conversations.visitorName, conv.visitorName),
+      eq(schema.conversations.contact, conv.contact),
+      eq(schema.conversations.note, conv.note)))
+      .returning({ id: schema.conversations.id });
+    if (!changed.length) {
+      throw new Error("客户资料刚被他人修改，请刷新后重试");
+    }
+  }
+  return `已记入客户资料：${fields.map((f) =>
+    `${f.label} ${f.maskedValue}（${plan.get(f.field)?.targetLabel}）`)
+    .join("、")}`;
+}
 async function recordActionCardAudit(
   ctx: Ctx,
   card: { conversationId: number; visitorMessageId: number;
@@ -6478,7 +6818,6 @@ async function generateActionCards(
   try {
     if (conv.isDemo === 1) return;
     const intents = detectActionIntents(body);
-    if (!intents.length) return;
     const wh = workHoursState(settings);
     const offHours = wh.enabled && !wh.inHours
       && conv.status !== "active";
@@ -6549,14 +6888,28 @@ async function generateActionCards(
           "已生成待客服确认动作卡，未确认不执行");
       }
     }
+    /* v4.9.14 记客户信息：与办事意图同入口生成待确认
+       卡；非工作时间留言留联系方式同样出卡（客服上班
+       确认后才写入），演示会话上方已拦截。 */
+    await generateCustomerInfoCard(ctx, conv,
+      visitorMessageId, body, settings);
   } catch { /* 动作卡生成失败不阻塞访客对话 */ }
 }
 const aiActionCardOut = z.object({
   id: z.number(), conversationId: z.number(),
   visitorMessageId: z.number(),
   actionType: z.enum(["create_ticket", "add_tags",
-    "query_ticket_status"]),
+    "query_ticket_status", "record_customer_info"]),
   actionLabel: z.string(),
+  /* v4.9.14 记客户信息脱敏字段（其它动作类型为空
+     数组）：只下发脱敏值与预计写入位置，真实值
+     只存服务端受控列、永不下发。 */
+  customerInfoFields: z.array(z.object({
+    field: z.enum(["phone", "email", "wechat", "name",
+      "preference"]),
+    label: z.string(), maskedValue: z.string(),
+    targetLabel: z.string(),
+  })).default([]),
   status: z.enum(["pending", "executing", "executed",
     "rejected"]),
   paramSummary: z.string(), basis: z.string(),
@@ -6571,12 +6924,28 @@ function actionCardToOut(
 ): z.infer<typeof aiActionCardOut> {
   const labels = { create_ticket: "建工单",
     add_tags: "打标签",
-    query_ticket_status: "查工单状态" } as const;
+    query_ticket_status: "查工单状态",
+    record_customer_info: "记客户信息" } as const;
+  let customerInfoFields: z.infer<
+    typeof aiActionCardOut>["customerInfoFields"] = [];
+  if (r.actionType === "record_customer_info") {
+    try {
+      const parsed = JSON.parse(r.paramsJson || "{}") as {
+        fields?: typeof customerInfoFields };
+      customerInfoFields = (Array.isArray(parsed.fields)
+        ? parsed.fields : []).filter((f) =>
+        f && typeof f.maskedValue === "string")
+        .map((f) => ({ field: f.field, label: String(f.label ?? ""),
+          maskedValue: maskSensitiveParams(f.maskedValue),
+          targetLabel: String(f.targetLabel ?? "客户资料") }));
+    } catch { customerInfoFields = []; }
+  }
   return {
     id: r.id, conversationId: r.conversationId,
     visitorMessageId: r.visitorMessageId,
     actionType: r.actionType,
-    actionLabel: labels[r.actionType], status: r.status,
+    actionLabel: labels[r.actionType], customerInfoFields,
+    status: r.status,
     paramSummary: r.paramSummary, basis: r.basis,
     riskNote: r.riskNote, sourceType: r.sourceType,
     sourceLabel: r.sourceLabel, decidedBy: r.decidedBy,
@@ -7566,7 +7935,14 @@ async function finishOcr(
   const conv = (await db.select().from(schema.conversations)
     .where(eq(schema.conversations.id, conversationId)))[0];
   if (conv) {
-    await applyDetectedCustomerFields(ctx, conv, result.text, await loadSettings(ctx));
+    const ocrSettings = await loadSettings(ctx);
+    await applyDetectedCustomerFields(ctx, conv, result.text, ocrSettings);
+    /* v4.9.14：图片 OCR 识别出的联系方式/称呼/偏好
+       同样只生成待确认记客户信息卡，不自动写入。 */
+    try {
+      await generateCustomerInfoCard(ctx, conv, messageId,
+        result.text, ocrSettings);
+    } catch { /* 出卡失败不回滚 OCR 落库 */ }
   }
   ctx.invalidateQueries();
   return current;
@@ -11571,8 +11947,15 @@ function assertCanAccept(s: Settings) {
 }
 /* 系统内置版本清单（自有文案）：当前版本、更新时间与历史更新记录。
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
-const CURRENT_VERSION_DATE = "2026-12-22";
+const CURRENT_VERSION_DATE = "2026-12-23";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "4.9.14", date: "2026-12-23",
+    notes: [
+      "记客户信息动作卡安全版（访客自报信息先出待确认卡、客服拍板才记入资料，绝不自动写入）：此前访客在对话里留手机号/邮箱，专业版客户字段自动识别会未经人工核对直接填入资料，称呼/微信号/偏好则要客服手工抄到资料区，抄错、记到他人名下都无从追溯。现访客自报手机号、邮箱、微信号、称呼/姓名、偏好/备注等信息由本地规则识别，只生成「待客服确认的记客户信息动作卡」（record_customer_info，脱敏字段、预计写入位置、依据、风险提示、来源标注），工作台会话区明示，客服确认才写入客户资料、拒绝不写入；手机号/邮箱原自动识别直写已收口至此（订单号只填空字段的自动识别保留）。唯一口径：识别只经 detectCustomerInfoFields、生成只经 generateCustomerInfoCard（访客消息与图片 OCR 文本同口径，迁移 0116_record_customer_info_card.sql，drizzle/ 与 migrations/ 双份，drizzle/0001–0116），清单/确认/拒绝复用 listAiActionCards/confirmAiActionCard/rejectAiActionCard；确认/拒绝仅管理员/接待客服/无接待人公共池，访客与未登录拒绝，已处理不可再处理、并发双确认条件认领防双执行，执行失败卡片回待确认并明示原因可重试或拒绝。敏感字段脱敏：卡片参数摘要、接口下发字段（customerInfoFields 只含脱敏值）与 AI 判定审计链不落手机号/邮箱等原文（手机号如 138****1234）；真实值只存服务端受控列 secret_params_json，任何接口不下发、不进日志/审计，确认时服务端内部用真实值写入，执行或拒绝后清除，执行失败回待确认时保留供重试，会话删除/客户擦除连带删卡。写入复用现有校验不绕过：称呼 1–40 字、联系方式 ≤80 字且格式校验、备注总长 ≤1000 字、客户自定义字段经 normalizeFieldValue/writeCustomerFieldValue 且仅专业版写入自定义字段（标准版落联系方式/称呼/备注等基础资料）；身份已签名验证的称呼不被自报覆盖。同会话同值待确认卡去重、已记入资料的同值不重复出卡、演示会话不生成、非工作时间留言留联系方式照常出卡待上班确认；生成/确认/拒绝/执行成败接入已有 AI 判定审计链 ai_decision_logs（outcome 复用 action_pending/action_confirmed/action_rejected/action_executed/action_failed，sourceType=action_card，toolName=record_customer_info）。识别走本地规则不调用大模型，来源明示「本地规则识别（非 AI 生成）」；未配置大模型不冒充 AI 生成，配置了也不让模型决定写入。统计口径不新增，不改 test-v190 对照算法。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。回归 scripts/test-v4914-audit-sales-ui.mjs。管理端登录页未动（h-[330px]+max-w-[420px]）；微信/QQ 登录与在线支付未配置不变。",
+      "管理端登录页尺寸未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
   {
     version: "4.9.13", date: "2026-12-23",
     notes: [
@@ -17230,8 +17613,9 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
      不执行），只读查工单直接执行落审计。 */
   await generateActionCards(ctx, conv, visitorMsgId,
     bodyText, whSettings);
-  /* 客户字段自动识别（v2.8.4）：与意图打标同位置，所有状态分支
-     之前统一执行；只填空字段、不覆盖人工值，标准版不填。 */
+  /* 客户字段自动识别（v2.8.4，v4.9.14 收口）：只自动填
+     订单号空字段；手机号/邮箱等联系方式已由上方动作卡
+     生成待确认记客户信息卡，未确认不写入客户资料。 */
   await applyDetectedCustomerFields(ctx, conv, queryText, whSettings);
   const wh = workHoursState(whSettings);
   if (wh.enabled && !wh.inHours && conv.status !== "active") {
@@ -34466,7 +34850,7 @@ export const Actions = {
 
 
   listAiActionCards: defineAction({
-    description: "列本会话 AI 办事动作卡（默认只列待客服确认，status=all 含已执行/已拒绝/只读已执行；客服登录可见，访客与未登录拒绝；参数摘要已脱敏）",
+    description: "列本会话 AI 办事动作卡（默认只列待客服确认，status=all 含已执行/已拒绝/只读已执行；客服登录可见，访客与未登录拒绝；参数摘要与记客户信息字段已脱敏，真实值只存服务端受控列不下发）",
     request: z.object({
       sessionToken: sessionTokenField,
       conversationId: z.number().int().positive(),
@@ -34499,13 +34883,13 @@ export const Actions = {
           eq(schema.aiActionCards.status, "pending"))))[0]?.n ?? 0);
       return {
         items: rows.map(actionCardToOut), pendingCount,
-        note: "写动作只生成待确认卡，客服确认才执行、拒绝不执行；识别为本地规则（非 AI 生成），参数摘要已脱敏。",
+        note: "写动作只生成待确认卡，客服确认才执行、拒绝不执行；记客户信息未确认不写入资料。识别为本地规则（非 AI 生成），参数摘要与客户信息字段已脱敏，真实值不下发。",
       };
     },
   }),
 
   confirmAiActionCard: defineAction({
-    description: "客服确认执行办事动作卡（建工单/打标签复用现有校验；仅管理员/接待客服/无接待人公共池可确认，访客与未登录拒绝；已处理不可再处理，执行失败卡片回待确认并落审计）",
+    description: "客服确认执行办事动作卡（建工单/打标签/记客户信息复用现有校验，记客户信息确认才写入客户资料且执行后清除卡上真实值；仅管理员/接待客服/无接待人公共池可确认，访客与未登录拒绝；已处理不可再处理，执行失败卡片回待确认并落审计）",
     request: z.object({
       sessionToken: sessionTokenField,
       id: z.number().int().positive(),
@@ -34599,13 +34983,19 @@ export const Actions = {
             throw new Error("会话标签刚被他人修改，请刷新后重试");
           }
           result = `已追加标签：${tags.join("、")}`;
+        } else if (card.actionType === "record_customer_info") {
+          result = await executeRecordCustomerInfo(
+            ctx, conv, card, authUser);
         } else {
           throw new Error("只读动作卡已直接执行，无需确认");
         }
         await db.update(schema.aiActionCards).set({
           status: "executed", decidedBy: authUser.agentName,
           decidedAt: new Date(), executedResult: result,
-          failureReason: "", updatedAt: new Date(),
+          failureReason: "",
+          /* v4.9.14 执行后清除受控真实值，卡上只留
+             脱敏摘要与脱敏执行结果。 */
+          secretParamsJson: "{}", updatedAt: new Date(),
         }).where(eq(schema.aiActionCards.id, card.id));
         await recordActionCardAudit(ctx, card,
           "action_executed", "success",
@@ -34632,7 +35022,7 @@ export const Actions = {
   }),
 
   rejectAiActionCard: defineAction({
-    description: "客服拒绝办事动作卡（拒绝后不执行；仅管理员/接待客服/无接待人公共池可拒绝，访客与未登录拒绝；已处理不可再处理）",
+    description: "客服拒绝办事动作卡（拒绝后不执行，记客户信息拒绝不写入资料且清除卡上真实值；仅管理员/接待客服/无接待人公共池可拒绝，访客与未登录拒绝；已处理不可再处理）",
     request: z.object({
       sessionToken: sessionTokenField,
       id: z.number().int().positive(),
@@ -34658,7 +35048,9 @@ export const Actions = {
       const changed = await db.update(schema.aiActionCards)
         .set({ status: "rejected",
           decidedBy: authUser.agentName,
-          decidedAt: new Date(), updatedAt: new Date() })
+          decidedAt: new Date(),
+          /* v4.9.14 拒绝后清除受控真实值，不写入资料。 */
+          secretParamsJson: "{}", updatedAt: new Date() })
         .where(and(eq(schema.aiActionCards.id, card.id),
           eq(schema.aiActionCards.status, "pending")))
         .returning({ id: schema.aiActionCards.id });
