@@ -6693,46 +6693,61 @@ function handoffSourceLabel(source: string): string {
     : source === "local_rule" ? "本地规则提炼（非 AI 生成）"
     : source === "manual" ? "人工编辑" : "";
 }
-/* v4.9.10 AI 判定依据审计链：本会话每次 AI 判定
-   的结果/引用来源/置信强弱/工具成败/模型状态/
-   转人工原因，默认折叠不占接待空间；置信认检索
-   重叠口径不编造百分比，未配置大模型如实标注。 */
-function AiDecisionLogsView({ conversationId }: {
+/* v4.9.10 AI 判定依据审计链 + v4.9.15 决策链
+   时间线：判定记录、动作卡、引导流程运行与
+   关联本会话的自学/FAQ 候选按时间升序合并，
+   默认折叠不占接待空间；置信认检索重叠口径
+   不编造百分比，未配置大模型明示本地规则/
+   本地匹配（非 AI 生成），超时回收明示。 */
+function AiDecisionChainView({ conversationId }: {
   conversationId: number;
 }) {
   const [open, setOpen] = useState(false);
   const q = useQuery({
-    queryKey: ["ai-decision-logs", conversationId],
-    queryFn: () => api.listAiDecisionLogs({ conversationId }),
+    queryKey: ["ai-decision-chain", conversationId],
+    queryFn: () => api.getAiDecisionChain({ conversationId }),
     enabled: open,
   });
-  const confLabel = { strong: "依据强", weak: "依据弱",
-    none: "无依据", "": "" } as const;
-  const modelLabel = { model: "大模型作答",
-    local_fallback: "本地知识匹配（大模型未配置或调用失败）",
-    not_called: "未调用大模型", "": "" } as const;
-  const toolLabel = { success: "工具调用成功",
-    failure: "工具调用失败", not_used: "未用工具", "": "" } as const;
+  const kindLabel = { decision: "判定", action_card: "动作卡",
+    flow_run: "引导流程", learning_candidate: "自学候选",
+    recovery: "超时回收" } as const;
+  const confLabel: Record<string, string> = {
+    strong: "依据强", weak: "依据弱", none: "无依据", "": "" };
+  const statusLabel: Record<string, string> = {
+    answered: "AI 已答", transferred: "转人工",
+    action_pending: "动作卡待确认",
+    action_confirmed: "动作卡已确认",
+    action_rejected: "动作卡已拒绝",
+    action_executed: "动作卡已执行",
+    action_failed: "动作卡执行失败",
+    action_readonly: "只读动作已执行",
+    action_recovered: "动作卡超时回收",
+    pending: "待确认/待审核", executing: "执行中",
+    executed: "已执行", rejected: "已拒绝/已驳回",
+    started: "已开始", progressing: "进行中",
+    stuck: "卡住", completed: "已完成",
+    superseded: "已被新流程替代", approved: "已通过",
+  };
   return (
     <section aria-label="AI 判定依据"
       className="shrink-0 border-b border-[var(--border)] bg-[var(--surface2)] px-4 py-2 max-md:px-3.5">
       <button type="button" aria-expanded={open}
         onClick={() => setOpen(!open)}
         className="flex w-full min-w-0 items-center gap-2 text-left">
-        <span className="text-sm font-bold">AI 判定依据</span>
+        <span className="text-sm font-bold">AI 判定依据 · 决策链时间线</span>
         <span className="min-w-0 flex-1 truncate text-xs text-[var(--dim)]">
-          查了哪条知识、为什么转人工、工具调没调
+          判定、动作卡、流程、自学候选一条时间线
         </span>
         <span className="shrink-0 text-[13px] font-medium text-[var(--accent)]">
           {open ? "收起 ⌃" : "展开 ⌄"}
         </span>
       </button>
       {open && (
-        <div className="scrollthin mt-2 max-h-56 space-y-2 overflow-y-auto text-sm">
-          {q.isLoading && <p className="text-[var(--dim)]">加载判定记录…</p>}
+        <div className="scrollthin mt-2 max-h-72 overflow-y-auto text-sm">
+          {q.isLoading && <p className="text-[var(--dim)]">加载决策链…</p>}
           {q.isError && (
             <p role="alert" className="text-[var(--danger)]">
-              判定记录加载失败，请重试。
+              决策链加载失败，请重试。
             </p>
           )}
           {q.data && q.data.items.length === 0 && (
@@ -6740,52 +6755,49 @@ function AiDecisionLogsView({ conversationId }: {
               本会话暂无 AI 判定记录（升级前会话或未走 AI 接待）。
             </p>
           )}
-          {q.data?.items.map((d) => (
-            <div key={d.id}
-              className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${d.outcome === "transferred" ? "bg-amber-500/15 text-amber-700 dark:text-amber-300" : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"}`}>
-                  {{ answered: "AI 已答", transferred: "转人工",
-                    action_pending: "动作卡待确认",
-                    action_confirmed: "动作卡已确认",
-                    action_rejected: "动作卡已拒绝",
-                    action_executed: "动作卡已执行",
-                    action_failed: "动作卡执行失败",
-                    action_readonly: "只读动作已执行",
-                  }[d.outcome]}
-                </span>
-                {d.confidence && (
-                  <span className="text-xs text-[var(--dim)]">
-                    {confLabel[d.confidence]}
-                    {d.queryTokens > 0
-                      ? `（问题重叠 ${d.questionOverlap}/${d.queryTokens}，匹配分 ${d.matchScore}）`
-                      : ""}
-                  </span>
-                )}
-                <span className="ml-auto text-xs text-[var(--dim)] num">
-                  {new Date(d.createdAt).toLocaleString("zh-CN", { hour12: false })}
-                </span>
-              </div>
-              <p className="mt-1 break-words">
-                {d.sourceRef ? `依据：${d.sourceRef}` : "依据：无命中来源"}
-                {d.knowledgeId ? `（知识条目 #${d.knowledgeId}）` : ""}
-              </p>
-              <p className="mt-0.5 text-xs text-[var(--dim)]">
-                {[modelLabel[d.modelStatus],
-                  d.toolName
-                    ? `${toolLabel[d.toolStatus]}：${d.toolName}`
-                    : toolLabel[d.toolStatus],
-                  d.handoffReason
-                    ? `转人工原因：${d.handoffReason}` : "",
-                ].filter(Boolean).join(" · ")}
-              </p>
-            </div>
-          ))}
+          <ol aria-label="AI 决策链时间线"
+            className="relative ml-2 space-y-2 border-l border-[var(--border)] pl-4">
+            {q.data?.items.map((d) => (
+              <li key={d.key} className="relative">
+                <span aria-hidden="true"
+                  className={`absolute -left-[21px] top-2 h-2.5 w-2.5 rounded-full border border-[var(--surface2)] ${d.kind === "recovery" ? "bg-amber-500" : d.kind === "decision" ? "bg-emerald-500" : "bg-[var(--accent)]"}`} />
+                <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${d.kind === "recovery" ? "bg-amber-500/15 text-amber-700 dark:text-amber-300" : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"}`}>
+                      {kindLabel[d.kind]} · {d.title}
+                    </span>
+                    {d.confidence && (
+                      <span className="text-xs text-[var(--dim)]">
+                        {confLabel[d.confidence] ?? d.confidence}
+                      </span>
+                    )}
+                    <span className="text-xs text-[var(--dim)]">
+                      {statusLabel[d.status] ?? d.status}
+                    </span>
+                    <span className="ml-auto text-xs text-[var(--dim)] num">
+                      {new Date(d.at).toLocaleString("zh-CN", { hour12: false })}
+                    </span>
+                  </div>
+                  <p className="mt-1 break-words">{d.detail}</p>
+                  <p className="mt-0.5 text-xs text-[var(--dim)]">
+                    {[d.sourceLabel,
+                      d.reason ? `原因：${d.reason}` : "",
+                    ].filter(Boolean).join(" · ")}
+                  </p>
+                  {d.kind === "recovery" && (
+                    <p role="alert" className="mt-0.5 text-xs text-amber-700 dark:text-amber-300">
+                      该动作卡执行超时已自动回收为待确认，可在上方动作卡区重新确认或拒绝。
+                    </p>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ol>
           {q.data && (
-            <p className="text-xs text-[var(--dim)]">
-              共 {q.data.total} 条判定记录
+            <p className="mt-2 text-xs text-[var(--dim)]">
+              共 {q.data.total} 条
               {q.data.truncated
-                ? `，此处显示最近 ${q.data.limit} 条` : ""}
+                ? `，此处显示最近 ${q.data.limit} 条（按时间升序）` : ""}
               。{q.data.note}
             </p>
           )}
@@ -6817,7 +6829,7 @@ function AiActionCardsView({ conversationId, toast }: {
     void qc.invalidateQueries({
       queryKey: ["ai-action-cards", conversationId] });
     void qc.invalidateQueries({
-      queryKey: ["ai-decision-logs", conversationId] });
+      queryKey: ["ai-decision-chain", conversationId] });
   };
   const confirm = useMutation({
     mutationFn: (id: number) => api.confirmAiActionCard({ id }),
@@ -6893,7 +6905,18 @@ function AiActionCardsView({ conversationId, toast }: {
             )}
             {c.failureReason && c.status === "pending" && (
               <p role="alert" className="mt-0.5 text-xs text-[var(--danger)]">
-                上次执行失败：{c.failureReason}，可处理后重试确认或拒绝。
+                {c.recoveredCount > 0
+                  ? `超时回收：${c.failureReason}。`
+                  : `上次执行失败：${c.failureReason}，可处理后重试确认或拒绝。`}
+              </p>
+            )}
+            {c.recoveredCount > 0 && (
+              <p className="mt-0.5 text-xs text-amber-700 dark:text-amber-300">
+                已自动回收 {c.recoveredCount} 次
+                {c.lastRecoveredAt
+                  ? `（最近 ${new Date(c.lastRecoveredAt).toLocaleString("zh-CN", { hour12: false })}）`
+                  : ""}
+                ，回收后可重新确认或拒绝。
               </p>
             )}
             {c.status === "pending" && (
@@ -9513,7 +9536,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                 </section>
               )}
               <AiActionCardsView conversationId={conv.id} toast={toast} />
-              <AiDecisionLogsView conversationId={conv.id} />
+              <AiDecisionChainView conversationId={conv.id} />
               {detailQ.isError && (
                 <div role="alert" className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--danger-soft)] px-4 py-2 text-sm text-[var(--danger)]">
                   <span className="min-w-0 flex-1">对话内容加载失败，下方可能不是最新消息。</span>
