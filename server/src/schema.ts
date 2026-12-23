@@ -336,6 +336,35 @@ export const faqCandidates = sqliteTable("faq_candidates", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 
+// AI 知识自学每日自动提炼（迁移 0111，v4.9.9）：
+// config 单例（id=1，默认关闭、每日 02:00、回看
+// 7 天）；runs 记每次手动/自动运行的来源与计数，
+// 自动运行 run_date 部分唯一索引认领防并发重复，
+// 候选仍须人工审核才入知识库、绝不自动发布。
+export const aiLearningConfig = sqliteTable("ai_learning_config", {
+  id: integer("id").primaryKey(),
+  enabled: integer("enabled").notNull().default(0),
+  runTime: text("run_time").notNull().default("02:00"),
+  days: integer("days").notNull().default(7),
+  updatedBy: text("updated_by").notNull().default(""),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+export const aiLearningRuns = sqliteTable("ai_learning_runs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  runDate: text("run_date").notNull(),
+  trigger: text("trigger", { enum: ["manual", "auto"] }).notNull().default("auto"),
+  sourceType: text("source_type", { enum: ["model", "local_rule"] })
+    .notNull().default("local_rule"),
+  scannedConversations: integer("scanned_conversations").notNull().default(0),
+  scannedPairs: integer("scanned_pairs").notNull().default(0),
+  created: integer("created").notNull().default(0),
+  updated: integer("updated").notNull().default(0),
+  skipped: integer("skipped").notNull().default(0),
+  skippedSensitive: integer("skipped_sensitive").notNull().default(0),
+  notice: text("notice").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
 // AI 引导流程（迁移 0033，v2.8.1）：管理员维护名称/触发关键词/编号
 // 步骤；访客消息命中任一关键词（子串、不分大小写）时 AI 按编号步骤
 // 回复并计 hits，优先于知识库检索。steps/trigger_keywords 为 JSON。

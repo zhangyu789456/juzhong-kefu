@@ -735,6 +735,7 @@ const READ_ONLY = new Set([
   "listVisitorDataExports", "exportVisitorDataExportsCsv", // v4.9.0 数据副本导出台账只读（仅管理员）
   "listMemberInvites", "getMemberInvite", // v4.9.3 邀请清单/预览只读（创建/撤销/接受走全局写锁）
   "listStaffThreads", // v4.9.7 同事私聊清单只读（发送/打开标已读走全局写锁）
+  "getAiLearningStatus", // v4.9.9 AI 知识自学状态只读（保存配置/手动提炼走全局写锁，自动提炼经通知轮询懒扫描认领）
 ]);
 const locks = new Map<string, Promise<unknown>>();
 const lockDepths = new Map<string, number>();
@@ -859,6 +860,8 @@ const AUDIT_LABELS: Record<string, string> = {
   testEventWebhook: "测试事件通知", // v4.5.8 只记通道编号与投递结果
   retryEventWebhookDelivery: "重试事件通知投递", // v4.9.8 只记投递编号与结果，不记标题正文/地址
   discardEventWebhookRetry: "放弃事件通知重试", // v4.9.8 只记投递编号
+  saveAiLearningConfig: "保存 AI 知识自学配置", // v4.9.9 只记结果，不记时刻/天数
+  extractFaqCandidates: "手动提炼 FAQ 候选", // v4.9.9 只记候选计数，不记问答正文
   saveInboundEmailConfig: "保存邮件转工单配置", // v4.6.0 只记结果，不记入站密钥
   setTicketWaitingCustomer: "工单等待客户标记", // v4.6.3 只记工单编号
   addTicketTimeLog: "登记工单工时", // v4.6.4 只记工单编号，不记工作说明
@@ -908,6 +911,7 @@ const AUDIT_DETAIL_NUM_FIELDS = [
   "derivedQuestions", "financeRetained", "blocklistRetained", "removedMembers",
   "remindedCount", // v4.8.3 催读只记人数不记名单/正文
   "staffMessageId", // v4.9.7 同事私聊审计只记消息编号不记正文/收件人
+  "skippedSensitive", // v4.9.9 提炼敏感跳过只记组数不记问答正文
 ];
 function auditTargetOf(actionName: string, args: any): string {
   const parts: string[] = [];
