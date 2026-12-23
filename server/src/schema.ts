@@ -456,23 +456,35 @@ export const aiFlowRuns = sqliteTable("ai_flow_runs", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 
-// AI 办事动作卡（迁移 0115，v4.9.13）：访客办事
-// 意图（建工单/打标签）只生成待客服确认的动作
-// 卡，确认才执行、拒绝不执行，模型绝不自主写
-// 操作；查工单状态只读可直接执行。参数摘要脱
-// 敏，生成/确认/拒绝/执行成败落 ai_decision_logs
-// 审计链；会话删除连带删行，访客不可见。
+// AI 办事动作卡（迁移 0115，v4.9.13；迁移 0116，
+// v4.9.14 记客户信息）：访客办事意图（建工单/打
+// 标签/记客户信息）只生成待客服确认的动作卡，
+// 确认才执行、拒绝不执行，模型绝不自主写操作；
+// 查工单状态只读可直接执行。参数摘要与下发字段
+// 脱敏，记客户信息的真实值只存服务端受控列
+// secret_params_json（任何接口不下发、审计不落
+// 原文），执行/拒绝后清除，执行失败回待确认时
+// 保留供重试；生成/确认/拒绝/执行成败落
+// ai_decision_logs 审计链；会话删除连带删行，
+// 访客不可见。
 export const aiActionCards = sqliteTable("ai_action_cards", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   conversationId: integer("conversation_id").notNull(),
   visitorMessageId: integer("visitor_message_id").notNull().default(0),
   actionType: text("action_type",
-    { enum: ["create_ticket", "add_tags", "query_ticket_status"] })
+    { enum: ["create_ticket", "add_tags", "query_ticket_status",
+      "record_customer_info"] })
     .notNull().default("create_ticket"),
   status: text("status",
     { enum: ["pending", "executing", "executed", "rejected"] })
     .notNull().default("pending"),
   paramsJson: text("params_json").notNull().default("{}"),
+  // v4.9.14 受控真实值（仅 record_customer_info 待确认/
+  // 执行失败待重试时非空）：只供服务端确认执行时内部
+  // 写入客户资料，listAiActionCards 等接口绝不下发，
+  // 审计/日志/摘要只用脱敏值；执行或拒绝后清为 {}。
+  secretParamsJson: text("secret_params_json")
+    .notNull().default("{}"),
   paramSummary: text("param_summary").notNull().default(""),
   basis: text("basis").notNull().default(""),
   riskNote: text("risk_note").notNull().default(""),

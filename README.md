@@ -1,6 +1,6 @@
 # 聚众客服
 
-当前版本：**v4.9.13**
+当前版本：**v4.9.14**
 
 100% 独立开发的在线客服系统：访客聊天窗、客服工作台、AI 知识库回复与转人工、知识库、工单、数据统计，JS SDK 为 `window.juzhong` / `window.juzhongLink`。
 
@@ -34,12 +34,16 @@
 
 - 前端：React + TypeScript + Tailwind CSS，Bun 打包到 `public/`（构建产物，不入库）
 - 服务端：Bun + Drizzle + SQLite，动作层在 `server/src/actions.ts`，独立运行器 `server/src/runner.ts` 构建为根目录 `server.bundle.mjs`（构建产物，不入库）
-- 数据库迁移：`drizzle/0001–0115`，构建时复制到 `migrations/`，服务启动时自动执行（幂等，已执行的跳过）
+- 数据库迁移：`drizzle/0001–0116`，构建时复制到 `migrations/`，服务启动时自动执行（幂等，已执行的跳过）
 - 运行时数据：`data/`（`juzhong.db` + 上传文件 `blobs/`），已被 `.gitignore` 挡住，`git pull` 不会碰它
 - 配置：根目录 `.env`（模板 `.env.example`，含密钥不入库）
 - 一行嵌入 SDK：客户网站贴 `<script src="https://客服域名/embed.js" data-channel-id="渠道ID"></script>` 即出现悬浮客服按钮（圆形/胶囊/图标+文字、左右下、主题色、未读角标、移动端全屏），点击展开 iframe 悬浮对话框；样式在后台「设置 → 网站嵌入」选择预览并复制代码，`data-*` 可逐站覆盖，`window.juzhong` 命令契约不变
 - 本地 SDK 替代层：`server/src/sdk.ts` / `client/src/sdk-client.ts`（动作声明、特权契约、前端 RPC），全部原创实现，无外部平台依赖
 - 官方网站：`website/index.html`（单文件静态站，图片资源已内联，无需构建；含产品、解决方案、案例、价格、下载、帮助栏目）
+
+## v4.9.14 发布说明（审计/UI/售卖：记客户信息动作卡安全版）
+
+- 记客户信息动作卡安全版（访客自报信息先出待确认卡、客服拍板才记入资料，绝不自动写入）：此前访客在对话里留手机号/邮箱，专业版客户字段自动识别会未经人工核对直接填入资料，称呼/微信号/偏好则要客服手工抄到资料区，抄错、记到他人名下都无从追溯。现访客自报手机号、邮箱、微信号、称呼/姓名、偏好/备注等信息由本地规则识别，只生成「待客服确认的记客户信息动作卡」（record_customer_info，脱敏字段、预计写入位置、依据、风险提示、来源标注），工作台会话区明示，客服确认才写入客户资料、拒绝不写入；手机号/邮箱原自动识别直写已收口至此（订单号只填空字段的自动识别保留）。唯一口径：识别只经 detectCustomerInfoFields、生成只经 generateCustomerInfoCard（访客消息与图片 OCR 文本同口径，迁移 0116_record_customer_info_card.sql，drizzle/ 与 migrations/ 双份，drizzle/0001–0116），清单/确认/拒绝复用 listAiActionCards/confirmAiActionCard/rejectAiActionCard；确认/拒绝仅管理员/接待客服/无接待人公共池，访客与未登录拒绝，已处理不可再处理、并发双确认条件认领防双执行，执行失败卡片回待确认并明示原因可重试或拒绝。敏感字段脱敏：卡片参数摘要、接口下发字段（customerInfoFields 只含脱敏值）与 AI 判定审计链不落手机号/邮箱等原文（手机号如 138****1234）；真实值只存服务端受控列 secret_params_json，任何接口不下发、不进日志/审计，确认时服务端内部用真实值写入，执行或拒绝后清除，执行失败回待确认时保留供重试，会话删除/客户擦除连带删卡。写入复用现有校验不绕过：称呼 1–40 字、联系方式 ≤80 字且格式校验、备注总长 ≤1000 字、客户自定义字段经 normalizeFieldValue/writeCustomerFieldValue 且仅专业版写入自定义字段（标准版落联系方式/称呼/备注等基础资料）；身份已签名验证的称呼不被自报覆盖。同会话同值待确认卡去重、已记入资料的同值不重复出卡、演示会话不生成、非工作时间留言留联系方式照常出卡待上班确认；生成/确认/拒绝/执行成败接入已有 AI 判定审计链 ai_decision_logs（outcome 复用 action_pending/action_confirmed/action_rejected/action_executed/action_failed，sourceType=action_card，toolName=record_customer_info）。识别走本地规则不调用大模型，来源明示「本地规则识别（非 AI 生成）」；未配置大模型不冒充 AI 生成，配置了也不让模型决定写入。统计口径不新增，不改 test-v190 对照算法。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。回归 scripts/test-v4914-audit-sales-ui.mjs。管理端登录页未动（h-[330px]+max-w-[420px]）；微信/QQ 登录与在线支付未配置不变。
 
 ## v4.9.13 发布说明（审计/UI/售卖：AI 办事动作卡安全版）
 
