@@ -474,10 +474,11 @@ export const aiActionCards = sqliteTable("ai_action_cards", {
   visitorMessageId: integer("visitor_message_id").notNull().default(0),
   actionType: text("action_type",
     { enum: ["create_ticket", "add_tags", "query_ticket_status",
-      "record_customer_info"] })
+      "record_customer_info", "query_order_logistics"] })
     .notNull().default("create_ticket"),
   status: text("status",
-    { enum: ["pending", "executing", "executed", "rejected"] })
+    { enum: ["pending", "executing", "executed", "rejected",
+      "failed"] })
     .notNull().default("pending"),
   paramsJson: text("params_json").notNull().default("{}"),
   // v4.9.14 受控真实值（仅 record_customer_info 待确认/
@@ -499,6 +500,17 @@ export const aiActionCards = sqliteTable("ai_action_cards", {
   // v4.9.15 超时回收：executing 超 10 分钟未完成
   // 懒扫描回收 pending，计数与最近回收时刻留痕，
   // 回收原因写 failure_reason 明示可重试。
+  // v4.9.16 查订单/物流只读动作：查询结局与实际
+  // 工具（名称脱敏后落账），订单号/运单号原文不落
+  // 卡片/审计/下发，只在服务端内存受控传给工具，
+  // 查询结束即弃（secret_params_json 恒为 {}）。
+  queryStatus: text("query_status",
+    { enum: ["", "success", "failure", "not_configured",
+      "missing_param", "rate_limited", "duplicate"] })
+    .notNull().default(""),
+  toolKind: text("tool_kind", { enum: ["", "http", "mcp", "none"] })
+    .notNull().default(""),
+  toolName: text("tool_name").notNull().default(""),
   recoveredCount: integer("recovered_count").notNull().default(0),
   lastRecoveredAt: integer("last_recovered_at",
     { mode: "timestamp_ms" }),

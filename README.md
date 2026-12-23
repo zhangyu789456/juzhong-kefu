@@ -1,6 +1,6 @@
 # 聚众客服
 
-当前版本：**v4.9.15**
+当前版本：**v4.9.16**
 
 100% 独立开发的在线客服系统：访客聊天窗、客服工作台、AI 知识库回复与转人工、知识库、工单、数据统计，JS SDK 为 `window.juzhong` / `window.juzhongLink`。
 
@@ -34,12 +34,16 @@
 
 - 前端：React + TypeScript + Tailwind CSS，Bun 打包到 `public/`（构建产物，不入库）
 - 服务端：Bun + Drizzle + SQLite，动作层在 `server/src/actions.ts`，独立运行器 `server/src/runner.ts` 构建为根目录 `server.bundle.mjs`（构建产物，不入库）
-- 数据库迁移：`drizzle/0001–0117`，构建时复制到 `migrations/`，服务启动时自动执行（幂等，已执行的跳过）
+- 数据库迁移：`drizzle/0001–0118`，构建时复制到 `migrations/`，服务启动时自动执行（幂等，已执行的跳过）
 - 运行时数据：`data/`（`juzhong.db` + 上传文件 `blobs/`），已被 `.gitignore` 挡住，`git pull` 不会碰它
 - 配置：根目录 `.env`（模板 `.env.example`，含密钥不入库）
 - 一行嵌入 SDK：客户网站贴 `<script src="https://客服域名/embed.js" data-channel-id="渠道ID"></script>` 即出现悬浮客服按钮（圆形/胶囊/图标+文字、左右下、主题色、未读角标、移动端全屏），点击展开 iframe 悬浮对话框；样式在后台「设置 → 网站嵌入」选择预览并复制代码，`data-*` 可逐站覆盖，`window.juzhong` 命令契约不变
 - 本地 SDK 替代层：`server/src/sdk.ts` / `client/src/sdk-client.ts`（动作声明、特权契约、前端 RPC），全部原创实现，无外部平台依赖
 - 官方网站：`website/index.html`（单文件静态站，图片资源已内联，无需构建；含产品、解决方案、案例、价格、下载、帮助栏目）
+
+## v4.9.16 发布说明（审计/UI/售卖：MCP/HTTP 查订单物流只读动作安全版）
+
+- MCP/HTTP 查订单物流只读动作安全版（访客查订单/物流只经已配置只读工具真实查询，未配置不编造、单号脱敏、成败落审计）：此前访客问「我的订单到哪了」只能靠大模型工具规划（未配置大模型时根本不调工具、配置了也由模型决定调哪个工具填什么参数），工具成败与参数无统一脱敏口径，订单号可能原样进卡片与审计。现访客查订单/物流意图由本地规则识别（来源明示「本地规则识别（非 AI 生成）」，未配置大模型不冒充 AI 生成，配置了也不让模型决定查询参数之外的任何写操作，本动作只读、已处理的消息模型工具规划不再重复调用），只经已配置且启用的只读工具真实查询：HTTP 工具仅 GET 方法、MCP 仅查询类工具（名称/说明含创建/取消/退款/修改等写动作的工具绝不调用），工具名称/说明/参数须含订单/物流，参数按 order_no/tracking_no 等语义从访客本会话提供的单号填充，复用现有 httpTools/mcpServers 配置与 executeHttpTool/mcpCallTool 调用链（公网 https、SSRF 校验、超时、响应上限不变；本地假工具联调须显式设 JZ_TOOL_LOOPBACK_TEST=1 才允许回环地址，默认关、生产不得开启，局域网与云元数据仍拒绝）。未配置/未启用/无可用只读订单工具如实回 not_configured 并系统消息提示访客与客服，缺单号回 missing_param 请访客补单号，工具失败/超 10 秒回 failure 如实降级不阻塞对话，绝不编造订单/物流结果。唯一口径：识别只经 detectOrderLogisticsIntent、执行只经 generateOrderLogisticsQuery/callOrderLogisticsTool（动作类型 query_order_logistics，迁移 0118_order_logistics_query.sql，drizzle/ 与 migrations/ 双份，drizzle/0001–0118），清单复用 listAiActionCards（客服登录可见、访客与未登录拒绝），只读卡确认/拒绝明确拒绝。订单号/运单号原文只在服务端内存受控传给工具、查询后即弃，secret_params_json 恒为 {} 不存原文；卡片参数摘要、接口下发（maskedOrderNo/maskedTrackingNo 前 2 位 + **** + 后 2 位、queryStatus/toolKind/toolName/queryKind/resultSummary）、审计与日志只落脱敏值，工具结果中的单号原文与手机号/邮箱/长数字串同步脱敏、地址/姓名等敏感键不进结果摘要。权限：访客只能查本会话自己提供的单号（visitorSend 认本会话 visitorToken，跨会话令牌拒绝），工具侧应再按系统客户变量校验订单归属。同会话同单号 60 秒去重、1 分钟最多 3 次真实查询尝试限流（rate_limited）。成功/失败/未配置/缺参/限流/去重全部接入 AI 判定审计链 ai_decision_logs（outcome=action_readonly，toolName 认实际工具、toolStatus 认 success/failure/not_used）与判定时间线 getAiDecisionChain 可查。统计口径不新增，不改 test-v190 对照算法。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。回归 scripts/test-v4916-audit-sales-ui.mjs。管理端登录页未动（h-[330px]+max-w-[420px]）；微信/QQ 登录、在线支付未配置不变，大模型未配置如实标注本地规则。
 
 ## v4.9.15 发布说明（审计/UI/售卖：AI 决策链时间线与动作卡超时回收）
 
