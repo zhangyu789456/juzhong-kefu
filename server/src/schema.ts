@@ -430,6 +430,29 @@ export const aiFlows = sqliteTable("ai_flows", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 
+// AI 引导流程运行审计（迁移 0114，v4.9.12）：每次
+// 流程命中落一行运行记录，访客反馈推进/卡住/完成/
+// 转人工更新状态，管理员看完成率与卡点分布。存流程
+// 名与步骤快照（流程改名/改步骤/删除后历史仍可读），
+// 不存访客原文；会话删除连带删行。
+export const aiFlowRuns = sqliteTable("ai_flow_runs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  flowId: integer("flow_id").notNull().default(0),
+  flowName: text("flow_name").notNull().default(""),
+  conversationId: integer("conversation_id").notNull(),
+  visitorMessageId: integer("visitor_message_id").notNull().default(0),
+  matchedKeyword: text("matched_keyword").notNull().default(""),
+  stepsSnapshot: text("steps_snapshot").notNull().default("[]"),
+  totalSteps: integer("total_steps").notNull().default(0),
+  currentStep: integer("current_step").notNull().default(1),
+  stuckStep: integer("stuck_step").notNull().default(0),
+  status: text("status", { enum: ["started", "progressing", "stuck",
+    "completed", "transferred", "superseded"] })
+    .notNull().default("started"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
 export const phrases = sqliteTable("phrases", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   title: text("title").notNull(),

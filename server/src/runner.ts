@@ -737,6 +737,7 @@ const READ_ONLY = new Set([
   "listStaffThreads", // v4.9.7 同事私聊清单只读（发送/打开标已读走全局写锁）
   "getAiLearningStatus", // v4.9.9 AI 知识自学状态只读（保存配置/手动提炼走全局写锁，自动提炼经通知轮询懒扫描认领）
   "listAiDecisionLogs", // v4.9.10 AI 判定依据审计链只读（落账在访客发送写锁内）
+  "getAiFlowStats", // v4.9.12 AI 引导流程效果统计只读聚合（运行落账在访客发送写锁内）
 ]);
 const locks = new Map<string, Promise<unknown>>();
 const lockDepths = new Map<string, number>();
