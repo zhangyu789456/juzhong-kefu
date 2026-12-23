@@ -6693,6 +6693,100 @@ function handoffSourceLabel(source: string): string {
     : source === "local_rule" ? "本地规则提炼（非 AI 生成）"
     : source === "manual" ? "人工编辑" : "";
 }
+/* v4.9.10 AI 判定依据审计链：本会话每次 AI 判定
+   的结果/引用来源/置信强弱/工具成败/模型状态/
+   转人工原因，默认折叠不占接待空间；置信认检索
+   重叠口径不编造百分比，未配置大模型如实标注。 */
+function AiDecisionLogsView({ conversationId }: {
+  conversationId: number;
+}) {
+  const [open, setOpen] = useState(false);
+  const q = useQuery({
+    queryKey: ["ai-decision-logs", conversationId],
+    queryFn: () => api.listAiDecisionLogs({ conversationId }),
+    enabled: open,
+  });
+  const confLabel = { strong: "依据强", weak: "依据弱",
+    none: "无依据", "": "" } as const;
+  const modelLabel = { model: "大模型作答",
+    local_fallback: "本地知识匹配（大模型未配置或调用失败）",
+    not_called: "未调用大模型", "": "" } as const;
+  const toolLabel = { success: "工具调用成功",
+    failure: "工具调用失败", not_used: "未用工具", "": "" } as const;
+  return (
+    <section aria-label="AI 判定依据"
+      className="shrink-0 border-b border-[var(--border)] bg-[var(--surface2)] px-4 py-2 max-md:px-3.5">
+      <button type="button" aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className="flex w-full min-w-0 items-center gap-2 text-left">
+        <span className="text-sm font-bold">AI 判定依据</span>
+        <span className="min-w-0 flex-1 truncate text-xs text-[var(--dim)]">
+          查了哪条知识、为什么转人工、工具调没调
+        </span>
+        <span className="shrink-0 text-[13px] font-medium text-[var(--accent)]">
+          {open ? "收起 ⌃" : "展开 ⌄"}
+        </span>
+      </button>
+      {open && (
+        <div className="scrollthin mt-2 max-h-56 space-y-2 overflow-y-auto text-sm">
+          {q.isLoading && <p className="text-[var(--dim)]">加载判定记录…</p>}
+          {q.isError && (
+            <p role="alert" className="text-[var(--danger)]">
+              判定记录加载失败，请重试。
+            </p>
+          )}
+          {q.data && q.data.items.length === 0 && (
+            <p className="text-[var(--dim)]">
+              本会话暂无 AI 判定记录（升级前会话或未走 AI 接待）。
+            </p>
+          )}
+          {q.data?.items.map((d) => (
+            <div key={d.id}
+              className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${d.outcome === "transferred" ? "bg-amber-500/15 text-amber-700 dark:text-amber-300" : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"}`}>
+                  {d.outcome === "transferred" ? "转人工" : "AI 已答"}
+                </span>
+                {d.confidence && (
+                  <span className="text-xs text-[var(--dim)]">
+                    {confLabel[d.confidence]}
+                    {d.queryTokens > 0
+                      ? `（问题重叠 ${d.questionOverlap}/${d.queryTokens}，匹配分 ${d.matchScore}）`
+                      : ""}
+                  </span>
+                )}
+                <span className="ml-auto text-xs text-[var(--dim)] num">
+                  {new Date(d.createdAt).toLocaleString("zh-CN", { hour12: false })}
+                </span>
+              </div>
+              <p className="mt-1 break-words">
+                {d.sourceRef ? `依据：${d.sourceRef}` : "依据：无命中来源"}
+                {d.knowledgeId ? `（知识条目 #${d.knowledgeId}）` : ""}
+              </p>
+              <p className="mt-0.5 text-xs text-[var(--dim)]">
+                {[modelLabel[d.modelStatus],
+                  d.toolName
+                    ? `${toolLabel[d.toolStatus]}：${d.toolName}`
+                    : toolLabel[d.toolStatus],
+                  d.handoffReason
+                    ? `转人工原因：${d.handoffReason}` : "",
+                ].filter(Boolean).join(" · ")}
+              </p>
+            </div>
+          ))}
+          {q.data && (
+            <p className="text-xs text-[var(--dim)]">
+              共 {q.data.total} 条判定记录
+              {q.data.truncated
+                ? `，此处显示最近 ${q.data.limit} 条` : ""}
+              。{q.data.note}
+            </p>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
 function HandoffSummaryView({ conversationId, summary, source, confirmedBy, confirmedAt, toast, invalidate, editable }: {
   conversationId: number; summary: HandoffSummaryT | null; source: string;
   confirmedBy?: string; confirmedAt?: string | null;
@@ -9284,6 +9378,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                   </div>
                 </section>
               )}
+              <AiDecisionLogsView conversationId={conv.id} />
               {detailQ.isError && (
                 <div role="alert" className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--danger-soft)] px-4 py-2 text-sm text-[var(--danger)]">
                   <span className="min-w-0 flex-1">对话内容加载失败，下方可能不是最新消息。</span>
