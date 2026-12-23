@@ -6339,8 +6339,10 @@ function parseIdList(raw: string | null | undefined): number[] {
    访客对话（同未匹配记录口径）。 */
 type AiDecisionInput = {
   conversationId: number; visitorMessageId: number;
-  outcome: "answered" | "transferred";
-  sourceType: "knowledge" | "flow" | "none";
+  outcome: "answered" | "transferred" | "action_pending"
+    | "action_confirmed" | "action_rejected"
+    | "action_executed" | "action_failed" | "action_readonly";
+  sourceType: "knowledge" | "flow" | "none" | "action_card";
   sourceRef: string; knowledgeId: number | null;
   confidence: "strong" | "weak" | "none" | "";
   matchScore: number; questionOverlap: number;
@@ -6361,6 +6363,230 @@ async function recordAiDecision(
     });
   } catch { /* 审计落账失败不阻塞访客对话 */ }
 }
+
+/* v4.9.13 AI 办事动作卡安全版：访客办事意图
+   （建工单/打标签/查工单状态）由本地规则识别，
+   写动作只生成「待客服确认的动作卡」（类型/
+   参数摘要/依据/风险提示/来源标注），客服确认
+   才真正执行、拒绝则不执行，绝不让模型自主写
+   操作；查工单等只读动作可直接执行但落审计。
+   识别走本地规则不调用大模型，来源明示「本地
+   规则识别（非 AI 生成）」，未配置大模型不冒充
+   AI 生成、配置了也不让模型决定写操作。生成/
+   确认/拒绝/执行成败接入 ai_decision_logs 审计
+   链（listAiDecisionLogs 可查），参数摘要脱敏：
+   手机号/邮箱/长数字串不原样落审计与卡片摘要。
+   执行建工单/打标签复用现有工单/标签校验（必填
+   字段、标签治理、SLA、处理记录），不绕过权限
+   与档位（工单/标签全档位可用）。 */
+const ACTION_CARD_SOURCE_LABEL = "本地规则识别（非 AI 生成）";
+type ActionCardType = "create_ticket" | "add_tags"
+  | "query_ticket_status";
+type ActionIntent = {
+  type: ActionCardType;
+  params: Record<string, unknown>;
+  paramSummary: string; basis: string; riskNote: string;
+};
+function maskSensitiveParams(text: string): string {
+  return text
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
+      "[邮箱已脱敏]")
+    .replace(/(?:\+?86[-\s]?)?1[3-9](?:[-\s]?\d){9}/g,
+      "[手机号已脱敏]")
+    .replace(/\d(?:[-\s]?\d){14,}/g, "[长数字串已脱敏]")
+    .replace(/\d{7,}/g, "[数字串已脱敏]");
+}
+function detectActionIntents(body: string): ActionIntent[] {
+  const text = foldFullWidth(body).trim();
+  if (!text) return [];
+  const out: ActionIntent[] = [];
+  const queryHit = /(查|查询|查看|看一下|看看).{0,8}工单|工单.{0,8}(状态|进度|处理到|到哪|怎么样|好了吗)|我的工单/.test(text);
+  if (queryHit) {
+    const idMatch = text.match(/#\s*(\d{1,9})|工单号?\s*[:：]?\s*(\d{1,9})/);
+    const ticketId = idMatch
+      ? Number(idMatch[1] ?? idMatch[2]) : null;
+    out.push({
+      type: "query_ticket_status",
+      params: { ticketId },
+      paramSummary: ticketId
+        ? `查询本会话关联工单 #${ticketId} 的状态`
+        : "查询本会话关联工单的最新状态",
+      basis: "访客消息命中本地规则「查工单状态」",
+      riskNote: "只读查询，不修改任何数据；只查本会话关联工单，不跨会话查他人工单。",
+    });
+  }
+  const createHit = /(建|创建|新建|开|生成|提交|登记).{0,5}(工单|售后单|维修单)|帮我建单|我要报修|申请(售后|维修)/.test(text);
+  if (createHit) {
+    const after = text.split(/(?:工单|售后单|维修单|报修)\s*[:：,，]?\s*/)
+      .slice(1).join(" ").trim();
+    const rawTitle = (after || text).slice(0, 80);
+    const title = maskSensitiveParams(rawTitle)
+      .replace(/\[手机号已脱敏\]|\[邮箱已脱敏\]|\[长数字串已脱敏\]|\[数字串已脱敏\]/g, "")
+      .replace(/\s+/g, " ").trim().slice(0, 60)
+      || "访客申请建工单";
+    const priority = /紧急|加急|很急/.test(text) ? "高" : "普通";
+    out.push({
+      type: "create_ticket",
+      params: { title, description: maskSensitiveParams(text).slice(0, 500), priority },
+      paramSummary: maskSensitiveParams(
+        `新建工单「${title}」（优先级：${priority}，关联本会话）`),
+      basis: "访客消息命中本地规则「建工单」",
+      riskNote: "将新建工单并关联本会话；未确认不执行，确认前请核对标题、优先级与联系方式，敏感号码已脱敏不进摘要。",
+    });
+  }
+  const tagMatch = text.match(/(?:打|加|添加|标记|标注)(?:上|个)?标签\s*[:：为是]?\s*([^\s,，。;；、]{1,30})/)
+    ?? text.match(/(?:我是|属于)(VIP|老客户|企业客户)/i);
+  if (tagMatch) {
+    const tag = maskSensitiveParams((tagMatch[1] ?? "").trim()).slice(0, 30);
+    if (tag && !tag.includes("已脱敏")) {
+      out.push({
+        type: "add_tags",
+        params: { tags: [tag] },
+        paramSummary: `给本会话追加标签「${tag}」`,
+        basis: "访客消息命中本地规则「打标签」",
+        riskNote: "将给本会话追加标签（去重、不覆盖人工标签）；未确认不执行，确认前请核对标签是否属实。",
+      });
+    }
+  }
+  return out.slice(0, 3);
+}
+async function recordActionCardAudit(
+  ctx: Ctx,
+  card: { conversationId: number; visitorMessageId: number;
+    actionType: string; paramSummary: string },
+  outcome: AiDecisionInput["outcome"],
+  toolStatus: AiDecisionInput["toolStatus"],
+  detail: string,
+): Promise<void> {
+  await recordAiDecision(ctx, {
+    conversationId: card.conversationId,
+    visitorMessageId: card.visitorMessageId,
+    outcome, sourceType: "action_card",
+    sourceRef: maskSensitiveParams(
+      `动作卡 ${card.actionType}：${card.paramSummary}；${detail}`)
+      .slice(0, 300),
+    knowledgeId: null, confidence: "", matchScore: 0,
+    questionOverlap: 0, queryTokens: 0,
+    toolName: card.actionType, toolStatus,
+    modelStatus: "not_called", handoffReason: "",
+  });
+}
+async function generateActionCards(
+  ctx: Ctx, conv: ConvRow, visitorMessageId: number,
+  body: string, settings: Settings,
+): Promise<void> {
+  try {
+    if (conv.isDemo === 1) return;
+    const intents = detectActionIntents(body);
+    if (!intents.length) return;
+    const wh = workHoursState(settings);
+    const offHours = wh.enabled && !wh.inHours
+      && conv.status !== "active";
+    const db = ctx.db<typeof schema>();
+    for (const intent of intents) {
+      /* 非工作时间留言已自动转工单，不再生成建工单
+         卡防重复建单；只读查工单与打标签照常。 */
+      if (offHours && intent.type === "create_ticket") continue;
+      if (intent.type !== "query_ticket_status") {
+        const dup = (await db.select({ id: schema.aiActionCards.id })
+          .from(schema.aiActionCards)
+          .where(and(
+            eq(schema.aiActionCards.conversationId, conv.id),
+            eq(schema.aiActionCards.actionType, intent.type),
+            eq(schema.aiActionCards.status, "pending"),
+            eq(schema.aiActionCards.paramSummary,
+              intent.paramSummary)))
+          .limit(1))[0];
+        if (dup) continue;
+      }
+      const inserted = await db.insert(schema.aiActionCards)
+        .values({
+          conversationId: conv.id, visitorMessageId,
+          actionType: intent.type, status: "pending",
+          paramsJson: JSON.stringify(intent.params),
+          paramSummary: intent.paramSummary,
+          basis: intent.basis, riskNote: intent.riskNote,
+          sourceType: "local_rule",
+          sourceLabel: ACTION_CARD_SOURCE_LABEL,
+        }).returning({ id: schema.aiActionCards.id });
+      const cardId = inserted[0]?.id ?? 0;
+      const cardRef = { conversationId: conv.id,
+        visitorMessageId, actionType: intent.type,
+        paramSummary: intent.paramSummary };
+      if (intent.type === "query_ticket_status") {
+        /* 只读动作直接执行：只查本会话关联工单，
+           指定编号不属于本会话不泄露他人工单。 */
+        const wantId = typeof intent.params.ticketId === "number"
+          ? intent.params.ticketId : null;
+        const rows = await db.select({
+          id: schema.tickets.id, status: schema.tickets.status,
+        }).from(schema.tickets)
+          .where(and(
+            eq(schema.tickets.conversationId, conv.id),
+            eq(schema.tickets.isDemo, 0),
+            ne(schema.tickets.source, "low_rating"),
+            ...(wantId ? [eq(schema.tickets.id, wantId)] : [])))
+          .orderBy(desc(schema.tickets.id)).limit(5);
+        const result = rows.length
+          ? rows.map((r) => `工单 #${r.id} 状态：${r.status}`)
+            .join("；")
+          : "本会话暂无关联工单";
+        await db.update(schema.aiActionCards).set({
+          status: "executed", decidedBy: "系统（只读自动执行）",
+          decidedAt: new Date(), executedResult: result,
+          updatedAt: new Date(),
+        }).where(eq(schema.aiActionCards.id, cardId));
+        await recordActionCardAudit(ctx, cardRef,
+          "action_readonly", "success",
+          `只读已直接执行：${result}`);
+        await addMessage(ctx, conv.id, "system",
+          rows.length
+            ? `您关联的工单进度：${result}。`
+            : "暂未查到本会话关联的工单，如需建单请告诉客服。");
+      } else {
+        await recordActionCardAudit(ctx, cardRef,
+          "action_pending", "not_used",
+          "已生成待客服确认动作卡，未确认不执行");
+      }
+    }
+  } catch { /* 动作卡生成失败不阻塞访客对话 */ }
+}
+const aiActionCardOut = z.object({
+  id: z.number(), conversationId: z.number(),
+  visitorMessageId: z.number(),
+  actionType: z.enum(["create_ticket", "add_tags",
+    "query_ticket_status"]),
+  actionLabel: z.string(),
+  status: z.enum(["pending", "executing", "executed",
+    "rejected"]),
+  paramSummary: z.string(), basis: z.string(),
+  riskNote: z.string(), sourceType: z.string(),
+  sourceLabel: z.string(), decidedBy: z.string(),
+  decidedAt: z.string().nullable(),
+  executedResult: z.string(), failureReason: z.string(),
+  createdAt: z.string(),
+});
+function actionCardToOut(
+  r: typeof schema.aiActionCards.$inferSelect,
+): z.infer<typeof aiActionCardOut> {
+  const labels = { create_ticket: "建工单",
+    add_tags: "打标签",
+    query_ticket_status: "查工单状态" } as const;
+  return {
+    id: r.id, conversationId: r.conversationId,
+    visitorMessageId: r.visitorMessageId,
+    actionType: r.actionType,
+    actionLabel: labels[r.actionType], status: r.status,
+    paramSummary: r.paramSummary, basis: r.basis,
+    riskNote: r.riskNote, sourceType: r.sourceType,
+    sourceLabel: r.sourceLabel, decidedBy: r.decidedBy,
+    decidedAt: r.decidedAt?.toISOString() ?? null,
+    executedResult: r.executedResult,
+    failureReason: r.failureReason,
+    createdAt: r.createdAt.toISOString(),
+  };
+}
+
 async function recordUnmatchedQuestion(
   ctx: Ctx, conversationId: number, question: string,
   reason: "no_match" | "low_confidence" | "kb_empty" | "ai_unhelpful",
@@ -6769,6 +6995,9 @@ async function scrubDeletedConversationRefs(
      不留指向不存在会话的运行记录。 */
   await db.delete(schema.aiFlowRuns)
     .where(inArray(schema.aiFlowRuns.conversationId, convIds));
+  /* v4.9.13：会话被删连带删办事动作卡行。 */
+  await db.delete(schema.aiActionCards)
+    .where(inArray(schema.aiActionCards.conversationId, convIds));
   /* v4.6.6：会话被删连带删质检申诉（申诉理由含内部
      人事说明，不留指向不存在会话的孤儿行）。 */
   await db.delete(schema.qaAppeals)
@@ -11344,6 +11573,13 @@ function assertCanAccept(s: Settings) {
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
 const CURRENT_VERSION_DATE = "2026-12-22";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "4.9.13", date: "2026-12-23",
+    notes: [
+      "AI 办事动作卡安全版（AI 只提议、客服拍板：建工单/打标签先出待确认卡，确认才执行、拒绝不执行，模型绝不自主写操作）：此前访客在对话里说「帮我建工单/打个标签」，AI 只能答话，客服要手工去工单页/资料区重做一遍；若让模型直接写操作又不可控。现访客办事意图（建工单、打标签、查工单状态）由本地规则识别，写动作只生成「待客服确认的动作卡」（动作类型、参数摘要、依据、风险提示、来源标注），工作台会话区明示卡片，客服一键确认才真正执行、拒绝则不执行；查工单状态等只读动作可直接执行并回系统消息（只查本会话关联工单，不跨会话查他人工单）。唯一口径：识别只经 detectActionIntents、生成只经 generateActionCards（迁移 0115_ai_action_cards.sql，drizzle/ 与 migrations/ 双份，drizzle/0001–0115），清单只经 listAiActionCards（客服登录可见、登记 runner READ_ONLY）、确认只经 confirmAiActionCard、拒绝只经 rejectAiActionCard；确认/拒绝仅管理员/接待客服/无接待人公共池，访客与未登录拒绝，已处理不可再处理、并发双确认条件认领防双执行，执行失败卡片回待确认并明示原因可重试或拒绝。执行建工单/打标签复用现有校验（工单必填字段不绕过、标签治理与总长、SLA、处理记录、群机器人通知），全档位可用。生成/确认/拒绝/执行成败接入已有 AI 判定审计链 ai_decision_logs（listAiDecisionLogs 可查，动作卡事件单独标注），参数摘要脱敏：手机号/邮箱/长数字串不原样落审计与卡片摘要。识别走本地规则不调用大模型，来源明示「本地规则识别（非 AI 生成）」；未配置大模型不冒充 AI 生成，配置了也不让模型决定写操作。非工作时间留言已自动转工单时不再生成建工单卡防重复；同会话同类同摘要待确认卡不重复生成；会话删除连带删卡。统计口径不新增，不改 test-v190 对照算法。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。回归 scripts/test-v4913-audit-sales-ui.mjs。管理端登录页未动（h-[330px]+max-w-[420px]）；微信/QQ 登录与在线支付未配置不变。",
+      "管理端登录页尺寸未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
   {
     version: "4.9.12", date: "2026-12-23",
     notes: [
@@ -16989,6 +17225,11 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
      人工队列/AI 接待）之前统一打，首条消息与后续消息都覆盖；
      visitorStart 不带首问，访客首问必经 visitorSend。 */
   await applyIntentTags(ctx, conv, queryText, whSettings);
+  /* v4.9.13 办事动作卡：本地规则识别建工单/打标签/
+     查工单意图，写动作只生成待客服确认卡（未确认
+     不执行），只读查工单直接执行落审计。 */
+  await generateActionCards(ctx, conv, visitorMsgId,
+    bodyText, whSettings);
   /* 客户字段自动识别（v2.8.4）：与意图打标同位置，所有状态分支
      之前统一执行；只填空字段、不覆盖人工值，标准版不填。 */
   await applyDetectedCustomerFields(ctx, conv, queryText, whSettings);
@@ -34171,8 +34412,12 @@ export const Actions = {
     response: z.object({
       items: z.array(z.object({
         id: z.number(), visitorMessageId: z.number(),
-        outcome: z.enum(["answered", "transferred"]),
-        sourceType: z.enum(["knowledge", "flow", "none"]),
+        outcome: z.enum(["answered", "transferred",
+          "action_pending", "action_confirmed",
+          "action_rejected", "action_executed",
+          "action_failed", "action_readonly"]),
+        sourceType: z.enum(["knowledge", "flow", "none",
+          "action_card"]),
         sourceRef: z.string(), knowledgeId: z.number().nullable(),
         confidence: z.enum(["strong", "weak", "none", ""]),
         matchScore: z.number(), questionOverlap: z.number(),
@@ -34216,6 +34461,218 @@ export const Actions = {
         total, truncated: total > LIMIT, limit: LIMIT,
         note: "置信强/弱认知识检索重叠口径，不是模型自报百分比；未配置大模型时模型状态为本地降级或未调用，不冒充 AI 生成。存量会话升级前无判定记录。",
       };
+    },
+  }),
+
+
+  listAiActionCards: defineAction({
+    description: "列本会话 AI 办事动作卡（默认只列待客服确认，status=all 含已执行/已拒绝/只读已执行；客服登录可见，访客与未登录拒绝；参数摘要已脱敏）",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      conversationId: z.number().int().positive(),
+      status: z.enum(["pending", "all"]).default("pending"),
+    }),
+    response: z.object({
+      items: z.array(aiActionCardOut),
+      pendingCount: z.number(), note: z.string(),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const conv = (await db.select({ id: schema.conversations.id })
+        .from(schema.conversations)
+        .where(eq(schema.conversations.id, args.conversationId)))[0];
+      if (!conv) throw new Error("会话不存在");
+      const rows = await db.select().from(schema.aiActionCards)
+        .where(and(
+          eq(schema.aiActionCards.conversationId,
+            args.conversationId),
+          ...(args.status === "pending"
+            ? [eq(schema.aiActionCards.status, "pending")] : [])))
+        .orderBy(desc(schema.aiActionCards.id)).limit(50);
+      const pendingCount = Number((await db
+        .select({ n: sql<number>`count(*)` })
+        .from(schema.aiActionCards)
+        .where(and(
+          eq(schema.aiActionCards.conversationId,
+            args.conversationId),
+          eq(schema.aiActionCards.status, "pending"))))[0]?.n ?? 0);
+      return {
+        items: rows.map(actionCardToOut), pendingCount,
+        note: "写动作只生成待确认卡，客服确认才执行、拒绝不执行；识别为本地规则（非 AI 生成），参数摘要已脱敏。",
+      };
+    },
+  }),
+
+  confirmAiActionCard: defineAction({
+    description: "客服确认执行办事动作卡（建工单/打标签复用现有校验；仅管理员/接待客服/无接待人公共池可确认，访客与未登录拒绝；已处理不可再处理，执行失败卡片回待确认并落审计）",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      id: z.number().int().positive(),
+    }),
+    response: z.object({
+      ok: z.boolean(), card: aiActionCardOut,
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const card = (await db.select().from(schema.aiActionCards)
+        .where(eq(schema.aiActionCards.id, args.id)))[0];
+      if (!card) throw new Error("动作卡不存在");
+      const conv = (await db.select().from(schema.conversations)
+        .where(eq(schema.conversations.id, card.conversationId)))[0];
+      if (!conv) throw new Error("会话不存在");
+      assertConversationNotMerged(conv);
+      assertCanEditConversationInternals(authUser, conv);
+      if (card.status !== "pending") {
+        throw new Error(
+          `该动作卡已处理（${card.status}），不可重复确认或再处理`);
+      }
+      /* 条件认领防并发双确认双执行 */
+      const claimed = await db.update(schema.aiActionCards)
+        .set({ status: "executing", updatedAt: new Date() })
+        .where(and(eq(schema.aiActionCards.id, card.id),
+          eq(schema.aiActionCards.status, "pending")))
+        .returning({ id: schema.aiActionCards.id });
+      if (!claimed.length) {
+        throw new Error("该动作卡刚被他人处理，请刷新后重试");
+      }
+      await recordActionCardAudit(ctx, card,
+        "action_confirmed", "not_used",
+        `客服 ${authUser.agentName} 已确认执行`);
+      try {
+        const params = JSON.parse(card.paramsJson || "{}") as
+          Record<string, unknown>;
+        let result = "";
+        if (card.actionType === "create_ticket") {
+          const title = String(params.title ?? "").trim()
+            .slice(0, 200);
+          if (!title) throw new Error("工单标题为空，请手工建单");
+          const requiredDefs = (await listTicketFieldDefRows(ctx))
+            .filter((d) => d.enabled === 1 && d.required === 1);
+          if (requiredDefs.length) {
+            throw new Error(
+              `工单有必填字段（${requiredDefs.map((d) => d.name).join("、")}），动作卡不能绕过校验，请到工单页手工建单补填`);
+          }
+          const priority = (["低", "普通", "高", "紧急"]
+            .includes(String(params.priority))
+            ? String(params.priority) : "普通") as TicketPriority;
+          const inserted = await db.insert(schema.tickets).values({
+            title,
+            description: maskSensitiveParams(
+              String(params.description ?? "")).slice(0, 3000),
+            contact: conv.contact, priority, status: "待处理",
+            conversationId: conv.id, isDemo: conv.isDemo,
+            owner: "",
+            clientRequestId: `action-card:${card.id}`,
+            ...slaDueDates(await loadSettings(ctx), priority),
+          }).returning({ id: schema.tickets.id });
+          const ticketId = inserted[0]?.id ?? 0;
+          await addTicketEvent(ctx, ticketId, "create",
+            authUser.agentName,
+            "客服确认办事动作卡后创建了工单（本地规则识别、人工确认执行）");
+          if (conv.isDemo !== 1) {
+            emitEventWebhooks(ctx, "ticket_created",
+              "有新工单待处理",
+              `新工单 #${ticketId}「${title.slice(0, 60)}」（优先级 ${priority}），请到工单页处理。`,
+              "ticket", ticketId);
+          }
+          result = `已建工单 #${ticketId}`;
+        } else if (card.actionType === "add_tags") {
+          const tags = dedupeTagList(
+            (Array.isArray(params.tags) ? params.tags : [])
+              .map((t) => assertSingleGovernableTag(
+                String(t), "标签")));
+          if (!tags.length) throw new Error("标签为空，请手工打标签");
+          const merged = dedupeTagList(
+            [...splitTagList(conv.tags), ...tags]);
+          if (merged.join(",").length > 200) {
+            throw new Error("会话标签总长将超过 200 字，请先清理旧标签再确认");
+          }
+          const changed = await db.update(schema.conversations)
+            .set({ tags: merged.join(","), updatedAt: new Date() })
+            .where(and(eq(schema.conversations.id, conv.id),
+              eq(schema.conversations.tags, conv.tags)))
+            .returning({ id: schema.conversations.id });
+          if (!changed.length) {
+            throw new Error("会话标签刚被他人修改，请刷新后重试");
+          }
+          result = `已追加标签：${tags.join("、")}`;
+        } else {
+          throw new Error("只读动作卡已直接执行，无需确认");
+        }
+        await db.update(schema.aiActionCards).set({
+          status: "executed", decidedBy: authUser.agentName,
+          decidedAt: new Date(), executedResult: result,
+          failureReason: "", updatedAt: new Date(),
+        }).where(eq(schema.aiActionCards.id, card.id));
+        await recordActionCardAudit(ctx, card,
+          "action_executed", "success",
+          `客服 ${authUser.agentName} 确认后已执行：${result}`);
+        ctx.invalidateQueries();
+        const fresh = (await db.select()
+          .from(schema.aiActionCards)
+          .where(eq(schema.aiActionCards.id, card.id)))[0];
+        return { ok: true, card: actionCardToOut(fresh ?? card),
+          message: result };
+      } catch (e) {
+        const reason = e instanceof Error ? e.message : "执行失败";
+        await db.update(schema.aiActionCards).set({
+          status: "pending",
+          failureReason: maskSensitiveParams(reason).slice(0, 300),
+          updatedAt: new Date(),
+        }).where(eq(schema.aiActionCards.id, card.id));
+        await recordActionCardAudit(ctx, card,
+          "action_failed", "failure",
+          `客服 ${authUser.agentName} 确认后执行失败：${maskSensitiveParams(reason).slice(0, 120)}`);
+        throw e;
+      }
+    },
+  }),
+
+  rejectAiActionCard: defineAction({
+    description: "客服拒绝办事动作卡（拒绝后不执行；仅管理员/接待客服/无接待人公共池可拒绝，访客与未登录拒绝；已处理不可再处理）",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      id: z.number().int().positive(),
+    }),
+    response: z.object({
+      ok: z.boolean(), card: aiActionCardOut,
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const authUser = await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const card = (await db.select().from(schema.aiActionCards)
+        .where(eq(schema.aiActionCards.id, args.id)))[0];
+      if (!card) throw new Error("动作卡不存在");
+      const conv = (await db.select().from(schema.conversations)
+        .where(eq(schema.conversations.id, card.conversationId)))[0];
+      if (!conv) throw new Error("会话不存在");
+      assertCanEditConversationInternals(authUser, conv);
+      if (card.status !== "pending") {
+        throw new Error(
+          `该动作卡已处理（${card.status}），不可重复拒绝或再处理`);
+      }
+      const changed = await db.update(schema.aiActionCards)
+        .set({ status: "rejected",
+          decidedBy: authUser.agentName,
+          decidedAt: new Date(), updatedAt: new Date() })
+        .where(and(eq(schema.aiActionCards.id, card.id),
+          eq(schema.aiActionCards.status, "pending")))
+        .returning({ id: schema.aiActionCards.id });
+      if (!changed.length) {
+        throw new Error("该动作卡刚被他人处理，请刷新后重试");
+      }
+      await recordActionCardAudit(ctx, card,
+        "action_rejected", "not_used",
+        `客服 ${authUser.agentName} 已拒绝，未执行`);
+      ctx.invalidateQueries();
+      const fresh = (await db.select().from(schema.aiActionCards)
+        .where(eq(schema.aiActionCards.id, card.id)))[0];
+      return { ok: true, card: actionCardToOut(fresh ?? card),
+        message: "已拒绝，未执行" };
     },
   }),
 
