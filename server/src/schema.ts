@@ -399,6 +399,22 @@ export const aiDecisionLogs = sqliteTable("ai_decision_logs", {
     .notNull().$defaultFn(() => new Date()),
 });
 
+// 消息翻译缓存（迁移 0113，v4.9.11）：同一条消息同一
+// 目标语言只真实调用一次管理员自备翻译 Webhook，
+// 正文哈希对不上（编辑后）不复用旧译文；会话删除
+// 连带删行。无内置翻译引擎，未配置不产生缓存行。
+export const messageTranslations = sqliteTable("message_translations", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  conversationId: integer("conversation_id").notNull(),
+  messageId: integer("message_id").notNull(),
+  sourceLocale: text("source_locale").notNull().default(""),
+  targetLocale: text("target_locale").notNull().default(""),
+  bodyHash: text("body_hash").notNull().default(""),
+  translatedText: text("translated_text").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull().$defaultFn(() => new Date()),
+});
+
 // AI 引导流程（迁移 0033，v2.8.1）：管理员维护名称/触发关键词/编号
 // 步骤；访客消息命中任一关键词（子串、不分大小写）时 AI 按编号步骤
 // 回复并计 hits，优先于知识库检索。steps/trigger_keywords 为 JSON。

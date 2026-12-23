@@ -1,6 +1,6 @@
 # 聚众客服
 
-当前版本：**v4.9.10**
+当前版本：**v4.9.11**
 
 100% 独立开发的在线客服系统：访客聊天窗、客服工作台、AI 知识库回复与转人工、知识库、工单、数据统计，JS SDK 为 `window.juzhong` / `window.juzhongLink`。
 
@@ -40,6 +40,11 @@
 - 一行嵌入 SDK：客户网站贴 `<script src="https://客服域名/embed.js" data-channel-id="渠道ID"></script>` 即出现悬浮客服按钮（圆形/胶囊/图标+文字、左右下、主题色、未读角标、移动端全屏），点击展开 iframe 悬浮对话框；样式在后台「设置 → 网站嵌入」选择预览并复制代码，`data-*` 可逐站覆盖，`window.juzhong` 命令契约不变
 - 本地 SDK 替代层：`server/src/sdk.ts` / `client/src/sdk-client.ts`（动作声明、特权契约、前端 RPC），全部原创实现，无外部平台依赖
 - 官方网站：`website/index.html`（单文件静态站，图片资源已内联，无需构建；含产品、解决方案、案例、价格、下载、帮助栏目）
+
+## v4.9.11 发布说明（审计/UI/售卖：多语言自动匹配与翻译缓存）
+
+- 访客文本强信号语言识别（假名/谚文/汉字简繁/拉丁语系停用词，信号不足不猜）自动更新会话语言，AI 知识检索与系统回复随之匹配；翻译源语言按内容识别，译文按消息+目标语言+正文哈希缓存（迁移 `0113_message_translations.sql`，`drizzle/0001–0113`），编辑后自动失效，会话删除连带删缓存，响应明示 cached/sourceLocale。
+- 无内置翻译引擎：翻译仍经管理员自备公网 https Webhook，未开启/未配置如实回 disabled/not_configured，译文为空不机翻冒充。微信/QQ 登录与在线支付未配置不变；管理端登录页未动。回归 `scripts/test-v4911-audit-sales-ui.mjs`。
 
 ## v4.9.10 发布说明（审计/UI/售卖：AI 判定依据审计链）
 
