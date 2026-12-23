@@ -6280,6 +6280,37 @@ function parseIdList(raw: string | null | undefined): number[] {
       : [];
   } catch { return []; }
 }
+/* v4.9.10 AI 判定依据审计链：每次 AI 接待判定
+   落一行（结果/来源/命中条目/置信强弱/匹配分/
+   工具成败/模型状态/转人工原因），工作台按会话
+   查 listAiDecisionLogs。不存访客原文与工具
+   参数/结果，访客不可见；置信认检索重叠口径
+   分强/弱/无，不编造百分比。记录失败不阻塞
+   访客对话（同未匹配记录口径）。 */
+type AiDecisionInput = {
+  conversationId: number; visitorMessageId: number;
+  outcome: "answered" | "transferred";
+  sourceType: "knowledge" | "flow" | "none";
+  sourceRef: string; knowledgeId: number | null;
+  confidence: "strong" | "weak" | "none" | "";
+  matchScore: number; questionOverlap: number;
+  queryTokens: number; toolName: string;
+  toolStatus: "" | "success" | "failure" | "not_used";
+  modelStatus: "" | "model" | "local_fallback" | "not_called";
+  handoffReason: string;
+};
+async function recordAiDecision(
+  ctx: Ctx, d: AiDecisionInput,
+): Promise<void> {
+  try {
+    const db = ctx.db<typeof schema>();
+    await db.insert(schema.aiDecisionLogs).values({
+      ...d, sourceRef: d.sourceRef.slice(0, 300),
+      toolName: d.toolName.slice(0, 200),
+      handoffReason: d.handoffReason.slice(0, 300),
+    });
+  } catch { /* 审计落账失败不阻塞访客对话 */ }
+}
 async function recordUnmatchedQuestion(
   ctx: Ctx, conversationId: number, question: string,
   reason: "no_match" | "low_confidence" | "kb_empty" | "ai_unhelpful",
@@ -6676,6 +6707,10 @@ async function scrubDeletedConversationRefs(
      会话的导出记录。 */
   await db.delete(schema.visitorDataExports)
     .where(inArray(schema.visitorDataExports.conversationId, convIds));
+  /* v4.9.10：会话被删连带删 AI 判定依据审计行，
+     不留指向不存在会话的判定记录。 */
+  await db.delete(schema.aiDecisionLogs)
+    .where(inArray(schema.aiDecisionLogs.conversationId, convIds));
   /* v4.6.6：会话被删连带删质检申诉（申诉理由含内部
      人事说明，不留指向不存在会话的孤儿行）。 */
   await db.delete(schema.qaAppeals)
@@ -11210,6 +11245,13 @@ function assertCanAccept(s: Settings) {
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
 const CURRENT_VERSION_DATE = "2026-12-22";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "4.9.10", date: "2026-12-23",
+    notes: [
+      "AI 判定依据审计链（AI 查了哪条知识、为什么转人工、工具调没调，工作台逐条可查）：此前 AI 回复只有消息上一句来源标注，转人工分支还不带来源，匹配强弱、工具调用成败、模型是真作答还是本地降级、转人工原因无账可查，客服接手后只能翻聊天猜 AI 为什么这么答、为什么转过来。现工作台会话区新增「AI 判定依据」折叠区（全档位可用，判定可追溯是基础能力）：本会话每次 AI 接待判定逐条明示已答/转人工、引用来源与命中知识条目编号、依据强弱与问题重叠/匹配分、工具名与调用成败、模型状态、转人工原因与时刻，最近 50 条截断明示。唯一口径：落账只经 recordAiDecision（迁移 0112_ai_decision_logs.sql，drizzle/ 与 migrations/ 双份，drizzle/0001–0112），查询只经 listAiDecisionLogs（客服登录可见、访客不可见，登记 runner READ_ONLY）；引导流程命中、知识命中、知识库为空、未命中/低置信、访客要求转人工/投诉/AI 已关闭、工具成功/失败/未用、大模型作答/本地降级/未调用全分支落账，转人工的 AI 消息同步带来源标注。置信只分强/弱/无、认知识检索重叠口径，不编造模型自报百分比；未配置大模型时模型状态明示本地知识匹配或未调用，不冒充 AI 生成；不存访客原文与工具参数/结果（原文在会话消息里、工具结果不落审计），会话删除/清演示/保留清理连带删行，存量会话升级前无记录界面明示。统计口径不新增，不改 test-v190 对照算法。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。回归 scripts/test-v4910-audit-sales-ui.mjs。管理端登录页未动（h-[330px]+max-w-[420px]）；微信/QQ 登录与在线支付未配置不变。",
+      "管理端登录页尺寸未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
   {
     version: "4.9.9", date: "2026-12-23",
     notes: [
@@ -16943,6 +16985,15 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
   // AI 引导流程（v2.8.1）：触发关键词命中优先按编号步骤回复，
   // 不进知识库检索、不记未匹配；转人工/投诉/触发器已回复时不抢答
   let flowHit: { id: number; name: string; steps: AiFlowStep[] } | null = null;
+  /* v4.9.10 判定依据审计变量：各分支填充，出口
+     统一 recordAiDecision 落账。 */
+  let decisionSourceType: AiDecisionInput["sourceType"] = "none";
+  let decisionKnowledgeId: number | null = null;
+  let decisionConfidence: AiDecisionInput["confidence"] = "";
+  let decisionScore = 0, decisionOverlap = 0, decisionTokens = 0;
+  let decisionToolName = "";
+  let decisionToolStatus: AiDecisionInput["toolStatus"] = "";
+  let decisionModelStatus: AiDecisionInput["modelStatus"] = "not_called";
   if (!wantHuman && !isComplaint && !triggerRun.didAutoReply) {
     const flows = await db.select().from(schema.aiFlows)
       .where(eq(schema.aiFlows.enabled, 1))
@@ -16961,6 +17012,8 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
   if (flowHit) {
     reply = flowReplyText(flowHit.name, flowHit.steps);
     sourceRef = `引导流程：${flowHit.name}`;
+    decisionSourceType = "flow";
+    decisionConfidence = "strong";
     await db.update(schema.aiFlows)
       .set({ hits: sql`${schema.aiFlows.hits} + 1` })
       .where(eq(schema.aiFlows.id, flowHit.id));
@@ -16984,6 +17037,14 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
     const top = scored[0];
     const lowConfidence = !top || top.questionOverlap === 0
       || (top.questionOverlap / queryTokenCount < 0.3 && top.score < 10);
+    decisionTokens = queryTokenCount;
+    if (top) {
+      decisionScore = top.score;
+      decisionOverlap = top.questionOverlap;
+      decisionConfidence = lowConfidence ? "weak" : "strong";
+    } else {
+      decisionConfidence = "none";
+    }
     try {
       const history = await db.select().from(schema.messages)
         .where(eq(schema.messages.conversationId, conv.id)).orderBy(desc(schema.messages.id)).limit(8);
@@ -17028,7 +17089,9 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
                   ? (() => { try { return JSON.parse(raw) as unknown; } catch { return raw; } })()
                   : raw;
             }
+            decisionToolName = `${mcpPick.server.name}/${mcpPick.tool.name}`;
             const r = await mcpCallTool(mcpPick.server, mcpPick.tool.name, typedArgs);
+            decisionToolStatus = r.ok ? "success" : "failure";
             if (!r.ok) toolFailureReason = `工具调用失败（${mcpPick.server.name}/${mcpPick.tool.name}：${r.error}）`;
             toolResultText = r.ok
               ? `\n\n工具「${mcpPick.server.name}/${mcpPick.tool.name}」的真实查询结果（只能依据它回答，不要编造）：${r.text}`
@@ -17042,23 +17105,27 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
               if (raw === undefined || raw === "") continue;
               typedArgs[p.name] = p.type === "number" ? Number(raw) : p.type === "boolean" ? raw === "true" : p.type === "array" ? raw.split(/[，,]/).map((x) => x.trim()).filter(Boolean) : raw;
             }
+            decisionToolName = tool.name;
             const r = await executeHttpTool(tool, typedArgs, {
               customer_id: String(conv.id), customer_unique_id: conv.contact || String(conv.id),
               customer_name: conv.visitorName, customer_tel: /^1\d{10}$/.test(conv.contact) ? conv.contact : "",
               customer_email: conv.contact.includes("@") ? conv.contact : "",
             });
+            decisionToolStatus = r.ok ? "success" : "failure";
             if (!r.ok) toolFailureReason = `工具调用失败（${tool.name}${r.error ? `：${r.error}` : ""}）`;
             toolResultText = r.ok
               ? `\n\n工具「${tool.name}」的真实查询结果（只能依据它回答，不要编造）：${r.body}`
               : `\n\n工具「${tool.name}」调用失败（${r.error}），请礼貌说明暂时查不到并建议转人工，transfer 设为 true。`;
           }
         } catch { /* 工具规划失败时按纯知识库回答 */ }
+        if (!decisionToolStatus) decisionToolStatus = "not_used";
       }
       const result = await aiComplete(ctx, "ai_reply",
         `你是在线客服 AI「${s.aiName}」。只依据下面知识库${toolResultText ? "和工具查询结果" : ""}回答访客，简洁友好，一两句话。知识库没有相关内容、或访客情绪激动/投诉/要求人工时，transfer 设为 true 并礼貌说明正在转接。不要编造知识库之外的政策、价格、订单信息。\n\n知识库：\n${kbText}${toolResultText}\n\n最近对话：\n${histText}`,
         { schema: z.object({ reply: z.string().max(800), transfer: z.boolean() }) },
       );
       reply = result.reply;
+      decisionModelStatus = "model";
       /* v4.0.9：投诉不靠模型自觉，模型回 transfer=false 也强制转人工。 */
       transfer = result.transfer || Boolean(toolFailureReason) || isComplaint;
       if (transfer) {
@@ -17077,11 +17144,14 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
         const hit = relevant[0];
         if (hit) {
           sourceRef = `知识库：${hit.question}`;
+          decisionSourceType = "knowledge";
+          decisionKnowledgeId = hit.id;
           faqImageUrl = hit.imageUrl;
           await recordKnowledgeHit(ctx, hit.id); // v4.4.4 统一计数口径
         }
       }
     } catch {
+      decisionModelStatus = "local_fallback";
       const hit = relevant[0];
       if (!isComplaint && lowConfidence) {
         unmatchedReason = relevant.length === 0 ? "no_match" : "low_confidence";
@@ -17089,6 +17159,8 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
       if (hit) {
         reply = hit.answer;
         sourceRef = `知识库：${hit.question}`;
+        decisionSourceType = "knowledge";
+        decisionKnowledgeId = hit.id;
         faqImageUrl = hit.imageUrl;
         await recordKnowledgeHit(ctx, hit.id); // v4.4.4 统一计数口径
       } else {
@@ -17104,8 +17176,20 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
     const handoff = await buildHandoff(ctx, conv.id, queryText, handoffReason, reply);
     // 触发器已自动回复时不再追加一条 AI 转接回复，避免访客收到两条回复
     if (!triggerRun.didAutoReply) {
-      await addMessage(ctx, conv.id, "ai", reply || "好的，正在为您转接人工客服，请稍候。");
+      await addMessage(ctx, conv.id, "ai",
+        reply || "好的，正在为您转接人工客服，请稍候。",
+        undefined, sourceRef);
     }
+    await recordAiDecision(ctx, {
+      conversationId: conv.id, visitorMessageId: visitorMsgId,
+      outcome: "transferred", sourceType: decisionSourceType,
+      sourceRef, knowledgeId: decisionKnowledgeId,
+      confidence: decisionConfidence || "none",
+      matchScore: decisionScore, questionOverlap: decisionOverlap,
+      queryTokens: decisionTokens, toolName: decisionToolName,
+      toolStatus: decisionToolStatus,
+      modelStatus: decisionModelStatus, handoffReason,
+    });
     await db.update(schema.conversations).set({ status: "waiting", unread: sql`${schema.conversations.unread} + 1`, updatedAt: new Date(), ...handoff })
       .where(eq(schema.conversations.id, conv.id));
     await addMessage(ctx, conv.id, "system", "已转人工，等待客服接入");
@@ -17130,6 +17214,16 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
         { kind: "image", imageUrl: faqImageUrl });
     }
   }
+  await recordAiDecision(ctx, {
+    conversationId: conv.id, visitorMessageId: visitorMsgId,
+    outcome: "answered", sourceType: decisionSourceType,
+    sourceRef, knowledgeId: decisionKnowledgeId,
+    confidence: decisionConfidence,
+    matchScore: decisionScore, questionOverlap: decisionOverlap,
+    queryTokens: decisionTokens, toolName: decisionToolName,
+    toolStatus: decisionToolStatus,
+    modelStatus: decisionModelStatus, handoffReason: "",
+  });
   ctx.invalidateQueries();
   return { status: "bot" as const, offHours: false, ticketId: null };
 }
@@ -33824,6 +33918,63 @@ export const Actions = {
         message: args.enabled
           ? `已开启每日自动提炼：每天 ${args.runTime} 后（工作时间时区）从近 ${args.days} 天真实对话提炼待审核候选，候选须人工审核才入知识库。`
           : "已关闭每日自动提炼，仍可手动提炼候选。",
+      };
+    },
+  }),
+
+  listAiDecisionLogs: defineAction({
+    description: "AI 判定依据审计链：本会话每次 AI 接待判定的结果、引用来源、命中知识条目、置信强弱、匹配分、工具成败、模型状态与转人工原因（客服登录可见，访客不可见；不含访客原文与工具参数结果）",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      conversationId: z.number().int().positive(),
+    }),
+    response: z.object({
+      items: z.array(z.object({
+        id: z.number(), visitorMessageId: z.number(),
+        outcome: z.enum(["answered", "transferred"]),
+        sourceType: z.enum(["knowledge", "flow", "none"]),
+        sourceRef: z.string(), knowledgeId: z.number().nullable(),
+        confidence: z.enum(["strong", "weak", "none", ""]),
+        matchScore: z.number(), questionOverlap: z.number(),
+        queryTokens: z.number(), toolName: z.string(),
+        toolStatus: z.enum(["", "success", "failure", "not_used"]),
+        modelStatus: z.enum(["", "model", "local_fallback", "not_called"]),
+        handoffReason: z.string(), createdAt: z.string(),
+      })),
+      total: z.number(), truncated: z.boolean(), limit: z.number(),
+      note: z.string(),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const conv = (await db.select({ id: schema.conversations.id })
+        .from(schema.conversations)
+        .where(eq(schema.conversations.id, args.conversationId)))[0];
+      if (!conv) throw new Error("会话不存在");
+      const LIMIT = 50;
+      const total = Number((await db
+        .select({ n: sql<number>`count(*)` })
+        .from(schema.aiDecisionLogs)
+        .where(eq(schema.aiDecisionLogs.conversationId,
+          args.conversationId)))[0]?.n ?? 0);
+      const rows = await db.select().from(schema.aiDecisionLogs)
+        .where(eq(schema.aiDecisionLogs.conversationId,
+          args.conversationId))
+        .orderBy(desc(schema.aiDecisionLogs.id)).limit(LIMIT);
+      return {
+        items: rows.map((r) => ({
+          id: r.id, visitorMessageId: r.visitorMessageId,
+          outcome: r.outcome, sourceType: r.sourceType,
+          sourceRef: r.sourceRef, knowledgeId: r.knowledgeId,
+          confidence: r.confidence, matchScore: r.matchScore,
+          questionOverlap: r.questionOverlap,
+          queryTokens: r.queryTokens, toolName: r.toolName,
+          toolStatus: r.toolStatus, modelStatus: r.modelStatus,
+          handoffReason: r.handoffReason,
+          createdAt: r.createdAt.toISOString(),
+        })),
+        total, truncated: total > LIMIT, limit: LIMIT,
+        note: "置信强/弱认知识检索重叠口径，不是模型自报百分比；未配置大模型时模型状态为本地降级或未调用，不冒充 AI 生成。存量会话升级前无判定记录。",
       };
     },
   }),
