@@ -6349,7 +6349,8 @@ type AiDecisionInput = {
   conversationId: number; visitorMessageId: number;
   outcome: "answered" | "transferred" | "action_pending"
     | "action_confirmed" | "action_rejected"
-    | "action_executed" | "action_failed" | "action_readonly";
+    | "action_executed" | "action_failed" | "action_readonly"
+    | "action_recovered";
   sourceType: "knowledge" | "flow" | "none" | "action_card";
   sourceRef: string; knowledgeId: number | null;
   confidence: "strong" | "weak" | "none" | "";
@@ -6811,6 +6812,56 @@ async function recordActionCardAudit(
     modelStatus: "not_called", handoffReason: "",
   });
 }
+/* v4.9.15 动作卡超时回收：确认认领后进程重启/
+   执行中断会让卡永久停在 executing，既不能再
+   确认也不能拒绝。executing 超 10 分钟未完成
+   的卡在 listAiActionCards / getAiDecisionChain
+   打开时懒扫描回收 pending：条件更新认原状态
+   与原 updatedAt 防并发双回收，回收原因写
+   failureReason 明示可重试，recovered_count/
+   last_recovered_at 留痕，落 ai_decision_logs
+   审计（outcome=action_recovered）。记客户信息
+   卡回收保留受控真实值供重试（执行/拒绝后才
+   清除，同执行失败口径）。未超时不回收。 */
+const ACTION_CARD_EXECUTING_TIMEOUT_MS = 10 * 60 * 1000;
+const ACTION_CARD_RECOVERY_REASON =
+  "执行超过 10 分钟未完成（可能服务重启或执行中断），"
+  + "已自动回收为待确认，可重新确认或拒绝";
+async function recoverStaleActionCards(
+  ctx: Ctx, conversationId: number,
+): Promise<number> {
+  let recovered = 0;
+  try {
+    const db = ctx.db<typeof schema>();
+    const cutoff = new Date(
+      Date.now() - ACTION_CARD_EXECUTING_TIMEOUT_MS);
+    const rows = await db.select().from(schema.aiActionCards)
+      .where(and(
+        eq(schema.aiActionCards.conversationId, conversationId),
+        eq(schema.aiActionCards.status, "executing"),
+        lte(schema.aiActionCards.updatedAt, cutoff)))
+      .orderBy(asc(schema.aiActionCards.id)).limit(50);
+    for (const row of rows) {
+      const now = new Date();
+      const changed = await db.update(schema.aiActionCards).set({
+        status: "pending",
+        failureReason: ACTION_CARD_RECOVERY_REASON,
+        recoveredCount: sql`${schema.aiActionCards.recoveredCount} + 1`,
+        lastRecoveredAt: now, updatedAt: now,
+      }).where(and(eq(schema.aiActionCards.id, row.id),
+        eq(schema.aiActionCards.status, "executing"),
+        eq(schema.aiActionCards.updatedAt, row.updatedAt)))
+        .returning({ id: schema.aiActionCards.id });
+      if (!changed.length) continue;
+      recovered++;
+      await recordActionCardAudit(ctx, row,
+        "action_recovered", "failure",
+        `${ACTION_CARD_RECOVERY_REASON}`
+        + `（第 ${row.recoveredCount + 1} 次回收）`);
+    }
+  } catch { /* 回收失败不阻塞清单/时间线读取，下次打开再扫 */ }
+  return recovered;
+}
 async function generateActionCards(
   ctx: Ctx, conv: ConvRow, visitorMessageId: number,
   body: string, settings: Settings,
@@ -6917,6 +6968,10 @@ const aiActionCardOut = z.object({
   sourceLabel: z.string(), decidedBy: z.string(),
   decidedAt: z.string().nullable(),
   executedResult: z.string(), failureReason: z.string(),
+  /* v4.9.15 超时回收留痕：回收次数与最近回收时刻，
+     回收原因在 failureReason 明示可重试。 */
+  recoveredCount: z.number().default(0),
+  lastRecoveredAt: z.string().nullable().default(null),
   createdAt: z.string(),
 });
 function actionCardToOut(
@@ -6952,7 +7007,232 @@ function actionCardToOut(
     decidedAt: r.decidedAt?.toISOString() ?? null,
     executedResult: r.executedResult,
     failureReason: r.failureReason,
+    recoveredCount: r.recoveredCount,
+    lastRecoveredAt: r.lastRecoveredAt?.toISOString() ?? null,
     createdAt: r.createdAt.toISOString(),
+  };
+}
+
+/* v4.9.15 AI 决策链时间线：把本会话判定记录
+   （ai_decision_logs）、动作卡（ai_action_cards）、
+   引导流程运行（ai_flow_runs）与关联本会话的
+   自学/FAQ 候选（faq_candidates 认
+   source_conversation_ids 含本会话）按时间升序
+   合并；自学运行记录 ai_learning_runs 无会话
+   关联字段，不列入并在 note 明示。全部认真实
+   落账字段：置信只分强/弱/无（检索重叠口径，
+   不编造百分比），未配置大模型明示本地规则/
+   本地知识匹配（非 AI 生成），自由文本脱敏后
+   下发。最近 LIMIT 条（截断明示 total）。 */
+type AiDecisionChainItem = {
+  key: string;
+  kind: "decision" | "action_card" | "flow_run"
+    | "learning_candidate" | "recovery";
+  at: string; title: string; detail: string;
+  sourceLabel: string; confidence: string;
+  reason: string; status: string; refId: number;
+};
+const AI_DECISION_CHAIN_LIMIT = 100;
+async function buildAiDecisionChain(
+  ctx: Ctx, conversationId: number,
+): Promise<{ items: AiDecisionChainItem[]; total: number;
+  truncated: boolean; limit: number; note: string }> {
+  const db = ctx.db<typeof schema>();
+  const LIMIT = AI_DECISION_CHAIN_LIMIT;
+  const countOf = async (table: typeof schema.aiDecisionLogs
+    | typeof schema.aiActionCards | typeof schema.aiFlowRuns) =>
+    Number((await db.select({ n: sql<number>`count(*)` })
+      .from(table as typeof schema.aiDecisionLogs)
+      .where(eq((table as typeof schema.aiDecisionLogs)
+        .conversationId, conversationId)))[0]?.n ?? 0);
+  const [decisionTotal, cardTotal, flowTotal] = await Promise.all([
+    countOf(schema.aiDecisionLogs),
+    countOf(schema.aiActionCards),
+    countOf(schema.aiFlowRuns),
+  ]);
+  const decisions = await db.select().from(schema.aiDecisionLogs)
+    .where(eq(schema.aiDecisionLogs.conversationId, conversationId))
+    .orderBy(desc(schema.aiDecisionLogs.id)).limit(LIMIT);
+  const cards = await db.select().from(schema.aiActionCards)
+    .where(eq(schema.aiActionCards.conversationId, conversationId))
+    .orderBy(desc(schema.aiActionCards.id)).limit(LIMIT);
+  const flows = await db.select().from(schema.aiFlowRuns)
+    .where(eq(schema.aiFlowRuns.conversationId, conversationId))
+    .orderBy(desc(schema.aiFlowRuns.id)).limit(LIMIT);
+  /* FAQ 候选无 conversation_id 列，认
+     source_conversation_ids JSON 含本会话。 */
+  const faqRefs = await db.select({
+    id: schema.faqCandidates.id,
+    sourceConversationIds:
+      schema.faqCandidates.sourceConversationIds,
+  }).from(schema.faqCandidates);
+  const faqIds = faqRefs
+    .filter((r) => parseIdList(r.sourceConversationIds)
+      .includes(conversationId))
+    .map((r) => r.id);
+  const faqs = faqIds.length
+    ? await db.select().from(schema.faqCandidates)
+      .where(inArray(schema.faqCandidates.id, faqIds))
+      .orderBy(desc(schema.faqCandidates.id)).limit(LIMIT)
+    : [];
+  const outcomeTitle: Record<string, string> = {
+    answered: "AI 已答", transferred: "转人工",
+    action_pending: "动作卡待确认",
+    action_confirmed: "动作卡已确认",
+    action_rejected: "动作卡已拒绝",
+    action_executed: "动作卡已执行",
+    action_failed: "动作卡执行失败",
+    action_readonly: "只读动作已执行",
+    action_recovered: "动作卡超时回收",
+  };
+  const modelLabel: Record<string, string> = {
+    model: "大模型作答",
+    local_fallback: "本地知识匹配（大模型未配置或调用失败，非 AI 生成）",
+    not_called: "未调用大模型（本地规则/审计记录）",
+    "": "模型状态未记录",
+  };
+  const sourceTypeLabel: Record<string, string> = {
+    knowledge: "知识库", flow: "引导流程",
+    action_card: "动作卡审计", none: "无命中来源",
+  };
+  const toolLabel: Record<string, string> = {
+    success: "工具调用成功", failure: "工具调用失败",
+    not_used: "未用工具", "": "",
+  };
+  const cardStatusLabel: Record<string, string> = {
+    pending: "待客服确认", executing: "执行中",
+    executed: "已执行", rejected: "已拒绝",
+  };
+  const flowStatusLabel: Record<string, string> = {
+    started: "已开始", progressing: "进行中",
+    stuck: "卡住", completed: "已完成",
+    transferred: "已转人工", superseded: "已被新流程替代",
+  };
+  const faqStatusLabel: Record<string, string> = {
+    pending: "待审核", approved: "已通过入知识库",
+    rejected: "已驳回",
+  };
+  const mask = (v: string) => maskSensitiveParams(v ?? "");
+  const items: AiDecisionChainItem[] = [];
+  for (const r of decisions) {
+    const detail = [
+      r.sourceRef ? `依据：${mask(r.sourceRef)}` : "依据：无命中来源",
+      r.knowledgeId ? `知识条目 #${r.knowledgeId}` : "",
+      r.queryTokens > 0
+        ? `问题重叠 ${r.questionOverlap}/${r.queryTokens}，匹配分 ${r.matchScore}` : "",
+      r.toolName
+        ? `${toolLabel[r.toolStatus] ?? ""}：${mask(r.toolName)}`
+        : (toolLabel[r.toolStatus] ?? ""),
+    ].filter(Boolean).join("；");
+    items.push({
+      key: `${r.outcome === "action_recovered"
+        ? "recovery" : "decision"}:${r.id}`,
+      kind: r.outcome === "action_recovered"
+        ? "recovery" : "decision",
+      at: r.createdAt.toISOString(),
+      title: outcomeTitle[r.outcome] ?? r.outcome,
+      detail,
+      sourceLabel: `${sourceTypeLabel[r.sourceType] ?? r.sourceType}`
+        + ` · ${modelLabel[r.modelStatus] ?? r.modelStatus}`,
+      confidence: r.confidence,
+      reason: mask(r.handoffReason)
+        || (r.outcome === "action_recovered"
+          ? ACTION_CARD_RECOVERY_REASON : ""),
+      status: r.outcome, refId: r.id,
+    });
+  }
+  for (const r of cards) {
+    const out = actionCardToOut(r);
+    const detail = [
+      mask(r.paramSummary),
+      `当前状态：${cardStatusLabel[r.status] ?? r.status}`,
+      r.basis ? `依据：${mask(r.basis)}` : "",
+      r.executedResult
+        ? `执行结果：${mask(r.executedResult)}` : "",
+      r.decidedBy ? `处理人：${mask(r.decidedBy)}` : "",
+      r.recoveredCount > 0
+        ? `已超时回收 ${r.recoveredCount} 次`
+          + (r.lastRecoveredAt
+            ? `（最近 ${r.lastRecoveredAt.toISOString()}）` : "")
+          + "，回收后可重新确认或拒绝"
+        : "",
+    ].filter(Boolean).join("；");
+    items.push({
+      key: `action_card:${r.id}`, kind: "action_card",
+      at: r.createdAt.toISOString(),
+      title: `${out.actionLabel}动作卡`,
+      detail,
+      sourceLabel: r.sourceLabel
+        || "本地规则识别（非 AI 生成）",
+      confidence: "",
+      reason: mask(r.failureReason) || mask(r.basis),
+      status: r.status, refId: r.id,
+    });
+  }
+  for (const r of flows) {
+    const detail = [
+      r.matchedKeyword
+        ? `触发词：${mask(r.matchedKeyword)}` : "",
+      `进度：第 ${r.currentStep}/${r.totalSteps} 步`,
+      r.stuckStep > 0 ? `卡在第 ${r.stuckStep} 步` : "",
+      `状态：${flowStatusLabel[r.status] ?? r.status}`,
+      `最近更新：${r.updatedAt.toISOString()}`,
+    ].filter(Boolean).join("；");
+    items.push({
+      key: `flow_run:${r.id}`, kind: "flow_run",
+      at: r.createdAt.toISOString(),
+      title: `引导流程「${mask(r.flowName) || "未命名流程"}」`,
+      detail,
+      sourceLabel: "引导流程运行记录（本地流程，非 AI 生成）",
+      confidence: "",
+      reason: r.stuckStep > 0
+        ? `访客反馈卡在第 ${r.stuckStep} 步` : "",
+      status: r.status, refId: r.id,
+    });
+  }
+  for (const r of faqs) {
+    const detail = [
+      `分类：${mask(r.category)}`,
+      `出现 ${r.occurrences} 次`,
+      `审核状态：${faqStatusLabel[r.status] ?? r.status}`,
+      r.reviewedBy ? `审核人：${mask(r.reviewedBy)}` : "",
+      r.knowledgeId ? `已入知识条目 #${r.knowledgeId}` : "",
+    ].filter(Boolean).join("；");
+    items.push({
+      key: `learning_candidate:${r.id}`,
+      kind: "learning_candidate",
+      at: r.createdAt.toISOString(),
+      title: `自学/FAQ 候选「${mask(r.question).slice(0, 120)}」`,
+      detail,
+      sourceLabel: r.sourceType === "model"
+        ? "大模型提炼候选（须人工审核才入知识库）"
+        : "本地规则提炼候选（非 AI 生成，须人工审核才入知识库）",
+      confidence: "",
+      reason: "来源会话含本会话（source_conversation_ids 关联）",
+      status: r.status, refId: r.id,
+    });
+  }
+  const kindRank: Record<AiDecisionChainItem["kind"], number> = {
+    decision: 0, flow_run: 1, action_card: 2,
+    learning_candidate: 3, recovery: 4,
+  };
+  items.sort((a, b) => a.at.localeCompare(b.at)
+    || kindRank[a.kind] - kindRank[b.kind]
+    || a.refId - b.refId);
+  const total = decisionTotal + cardTotal + flowTotal
+    + faqIds.length;
+  return {
+    items: items.slice(-LIMIT), total,
+    truncated: total > LIMIT, limit: LIMIT,
+    note: "时间线合并本会话判定记录、动作卡、引导流程运行与"
+      + "关联本会话的自学/FAQ 候选（认 source_conversation_ids），"
+      + "按时间升序；自学运行记录无会话关联字段，不列入本会话时间线。"
+      + "置信强/弱认知识检索重叠口径，不是模型自报百分比；"
+      + "未配置大模型时明示本地规则/本地知识匹配（非 AI 生成），"
+      + "不编造推理过程。动作卡执行超过 10 分钟未完成会在打开"
+      + "清单或本时间线时自动回收为待确认并留审计。"
+      + (total > LIMIT
+        ? `共 ${total} 条，此处显示最近 ${LIMIT} 条。` : ""),
   };
 }
 
@@ -11949,6 +12229,13 @@ function assertCanAccept(s: Settings) {
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
 const CURRENT_VERSION_DATE = "2026-12-23";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "4.9.15", date: "2026-12-23",
+    notes: [
+      "AI 决策链时间线与动作卡超时回收（判定、动作卡、引导流程、自学候选串成一条时间线，执行卡死不再永久卡住）：此前 AI 判定依据、办事动作卡、引导流程运行、自学/FAQ 候选各查各的，客服接手要拼凑 AI 先查了什么、提议了什么、流程走到哪步；动作卡确认后若服务重启或执行中断，卡片会永久停在 executing，既不能再确认也不能拒绝。现工作台「AI 判定依据」升级为决策链时间线（全档位可用）：本会话判定记录、动作卡、流程运行与关联本会话的自学/FAQ 候选按时间升序合并展示，每条明示类型、标题、详情、来源标注、置信强弱、原因、状态与时刻，最近 100 条截断明示；动作卡 executing 超过 10 分钟未完成时，在打开动作卡清单或决策链时间线时自动回收为待确认，明示回收原因与次数，客服可重新确认或拒绝。唯一口径：时间线只经 getAiDecisionChain（客服登录可见、访客与未登录拒绝、会话不存在拒绝，登记 runner READ_ONLY，懒回收条件认领防并发同 listMyReminders 口径）、回收只经 recoverStaleActionCards（迁移 0117_action_card_recovery.sql，drizzle/ 与 migrations/ 双份，drizzle/0001–0117），listAiActionCards 与 getAiDecisionChain 两入口触发懒扫描，条件更新认原 executing 状态与原更新时刻防并发双回收，回收落 ai_decision_logs 审计链（新 outcome=action_recovered，sourceType=action_card），卡片 recovered_count/last_recovered_at 经 aiActionCardOut 下发，记客户信息卡回收保留受控真实值供重试、确认执行或拒绝后照常清除。来源关联如实：判定/动作卡/流程运行认 conversation_id，FAQ 候选认 source_conversation_ids 含本会话才列入，自学运行记录 ai_learning_runs 无会话关联字段不列入本会话时间线并在接口 note 明示；全部字段认真实落账，置信只分强/弱/无认检索重叠口径不编造百分比，未配置大模型时明示本地规则/本地知识匹配（非 AI 生成）不冒充 AI 推理，敏感内容脱敏后下发。统计口径不新增，不改 test-v190 对照算法。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。回归 scripts/test-v4915-audit-sales-ui.mjs。管理端登录页未动（h-[330px]+max-w-[420px]）；微信/QQ 登录、在线支付未配置不变，大模型未配置时如实标注本地规则。",
+      "管理端登录页尺寸未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
   {
     version: "4.9.14", date: "2026-12-23",
     notes: [
@@ -34799,7 +35086,8 @@ export const Actions = {
         outcome: z.enum(["answered", "transferred",
           "action_pending", "action_confirmed",
           "action_rejected", "action_executed",
-          "action_failed", "action_readonly"]),
+          "action_failed", "action_readonly",
+          "action_recovered"]),
         sourceType: z.enum(["knowledge", "flow", "none",
           "action_card"]),
         sourceRef: z.string(), knowledgeId: z.number().nullable(),
@@ -34848,6 +35136,36 @@ export const Actions = {
     },
   }),
 
+  getAiDecisionChain: defineAction({
+    description: "AI 决策链时间线：本会话判定记录、动作卡、引导流程运行与关联本会话的自学/FAQ 候选按时间升序合并（客服登录可见，访客与未登录拒绝，会话不存在拒绝；真实落账字段、敏感脱敏，未配置大模型明示本地规则不编造推理；打开时懒回收 executing 超 10 分钟的动作卡）",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      conversationId: z.number().int().positive(),
+    }),
+    response: z.object({
+      items: z.array(z.object({
+        key: z.string(),
+        kind: z.enum(["decision", "action_card", "flow_run",
+          "learning_candidate", "recovery"]),
+        at: z.string(), title: z.string(), detail: z.string(),
+        sourceLabel: z.string(), confidence: z.string(),
+        reason: z.string(), status: z.string(),
+        refId: z.number(),
+      })),
+      total: z.number(), truncated: z.boolean(),
+      limit: z.number(), note: z.string(),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken);
+      const db = ctx.db<typeof schema>();
+      const conv = (await db.select({ id: schema.conversations.id })
+        .from(schema.conversations)
+        .where(eq(schema.conversations.id, args.conversationId)))[0];
+      if (!conv) throw new Error("会话不存在");
+      await recoverStaleActionCards(ctx, args.conversationId);
+      return buildAiDecisionChain(ctx, args.conversationId);
+    },
+  }),
 
   listAiActionCards: defineAction({
     description: "列本会话 AI 办事动作卡（默认只列待客服确认，status=all 含已执行/已拒绝/只读已执行；客服登录可见，访客与未登录拒绝；参数摘要与记客户信息字段已脱敏，真实值只存服务端受控列不下发）",
@@ -34867,6 +35185,9 @@ export const Actions = {
         .from(schema.conversations)
         .where(eq(schema.conversations.id, args.conversationId)))[0];
       if (!conv) throw new Error("会话不存在");
+      /* v4.9.15 打开清单时懒回收 executing 超
+         10 分钟的卡（条件认领防并发）。 */
+      await recoverStaleActionCards(ctx, args.conversationId);
       const rows = await db.select().from(schema.aiActionCards)
         .where(and(
           eq(schema.aiActionCards.conversationId,
@@ -34883,7 +35204,7 @@ export const Actions = {
           eq(schema.aiActionCards.status, "pending"))))[0]?.n ?? 0);
       return {
         items: rows.map(actionCardToOut), pendingCount,
-        note: "写动作只生成待确认卡，客服确认才执行、拒绝不执行；记客户信息未确认不写入资料。识别为本地规则（非 AI 生成），参数摘要与客户信息字段已脱敏，真实值不下发。",
+        note: "写动作只生成待确认卡，客服确认才执行、拒绝不执行；记客户信息未确认不写入资料。识别为本地规则（非 AI 生成），参数摘要与客户信息字段已脱敏，真实值不下发。执行超过 10 分钟未完成的卡会在打开清单或决策链时间线时自动回收为待确认，明示回收原因与次数，可重新确认或拒绝。",
       };
     },
   }),
