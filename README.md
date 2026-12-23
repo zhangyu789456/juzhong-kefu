@@ -1,6 +1,6 @@
 # 聚众客服
 
-当前版本：**v4.9.16**
+当前版本：**v4.9.17**
 
 100% 独立开发的在线客服系统：访客聊天窗、客服工作台、AI 知识库回复与转人工、知识库、工单、数据统计，JS SDK 为 `window.juzhong` / `window.juzhongLink`。
 
@@ -34,12 +34,16 @@
 
 - 前端：React + TypeScript + Tailwind CSS，Bun 打包到 `public/`（构建产物，不入库）
 - 服务端：Bun + Drizzle + SQLite，动作层在 `server/src/actions.ts`，独立运行器 `server/src/runner.ts` 构建为根目录 `server.bundle.mjs`（构建产物，不入库）
-- 数据库迁移：`drizzle/0001–0118`，构建时复制到 `migrations/`，服务启动时自动执行（幂等，已执行的跳过）
+- 数据库迁移：`drizzle/0001–0119`，构建时复制到 `migrations/`，服务启动时自动执行（幂等，已执行的跳过）
 - 运行时数据：`data/`（`juzhong.db` + 上传文件 `blobs/`），已被 `.gitignore` 挡住，`git pull` 不会碰它
 - 配置：根目录 `.env`（模板 `.env.example`，含密钥不入库）
 - 一行嵌入 SDK：客户网站贴 `<script src="https://客服域名/embed.js" data-channel-id="渠道ID"></script>` 即出现悬浮客服按钮（圆形/胶囊/图标+文字、左右下、主题色、未读角标、移动端全屏），点击展开 iframe 悬浮对话框；样式在后台「设置 → 网站嵌入」选择预览并复制代码，`data-*` 可逐站覆盖，`window.juzhong` 命令契约不变
 - 本地 SDK 替代层：`server/src/sdk.ts` / `client/src/sdk-client.ts`（动作声明、特权契约、前端 RPC），全部原创实现，无外部平台依赖
 - 官方网站：`website/index.html`（单文件静态站，图片资源已内联，无需构建；含产品、解决方案、案例、价格、下载、帮助栏目）
+
+## v4.9.17 发布说明（审计/UI/售卖：看图片办事安全版）
+
+- 看图片办事安全版（访客发订单截图/故障照片，识别文字生成脱敏摘要与待确认动作卡，客服拍板才办事，未配置不编造）：此前图片文字提取只有一段原文贴在图片下方，客服要自己从截图里找订单号、抄手机号、判断要不要建工单，识别失败/未配置与已识别混在一起，图片里明明写着退款故障也不会生成任何待办。现访客发图片后经已配置 OCR/视觉 Webhook 识别文字（复用 ocrEnabled/ocrWebhookUrl/ocrWebhookToken 配置口径，不新造配置体系，本系统不内置 OCR 引擎），工作台图片下方明示识别摘要：识别状态（done/disabled/not_configured/failed/pending）、脱敏识别要点、关键字段脱敏高亮（订单号/运单号前 2 位 + **** + 后 2 位、手机号 138****1234 式、邮箱首字母打码、长数字串脱敏）、来源标注（OCR Webhook/未配置）与关联动作卡编号。未启用/未配置如实标注「未配置图片识别，请人工查看原图」绝不编造识别结果，失败如实标注可重新提取（复用 extractImageText，识别文字可能有误请对照原图）。识别文本办事意图由本地规则提议、只生成待客服确认动作卡：订单号/运单号走查订单物流只读卡（v4.9.16 口径，只经已配置只读工具真实查询、未配置如实回 not_configured 不编造结果），故障/退款/投诉/售后走建工单待确认卡，联系方式/称呼/偏好走记客户信息待确认卡，明确建工单/打标签说法同访客文本口径；写动作确认才执行、拒绝不执行，绝不自主写操作。唯一口径：识别只经 initImageOcr/runOcrWebhook/finishOcr、摘要只经 imageOcrSummaryOf、意图生成只经 generateImageActionCards 复用 generateActionCards/generateOrderLogisticsQuery/generateCustomerInfoCard 去重与限流（迁移 0119_image_recognition.sql，drizzle/ 与 migrations/ 双份，drizzle/0001–0119，只给 ai_action_cards 加 origin 列不加新表），清单/确认/拒绝复用 listAiActionCards/confirmAiActionCard/rejectAiActionCard。动作卡来源标注「图片识别」：origin=image_ocr、sourceType=image_ocr、originLabel=图片识别、sourceMessageId 关联图片消息，访客文本卡 origin=visitor_message。识别事件（成功/失败/未配置/限流/生成动作卡）接入 AI 判定审计链 ai_decision_logs（outcome=image_recognition、sourceType=image_ocr、toolName=ocr_webhook）与判定时间线 getAiDecisionChain（kind=image_recognition），摘要/卡片/审计只落脱敏值不落识别原文，识别原文只存 messages.ocr_text 供接待客服核对。权限：识别摘要、原文与重新提取只对管理员/接待客服/无接待人公共池下发，访客/未登录/非接待客服拒绝或恒空（同动作卡确认权限口径）；图片大小/类型校验沿用现有，同会话图片识别 1 分钟最多 6 次真实 Webhook 调用限流（自动与手动共用，超限记 failed 可稍后重试，参考查单限流）；本地假 OCR 联调须显式设 JZ_TOOL_LOOPBACK_TEST=1 才允许回环地址，默认关、生产不得开启。统计口径不新增，不改 test-v190 对照算法。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。回归 scripts/test-v4917-audit-sales-ui.mjs。管理端登录页未动（h-[330px]+max-w-[420px]）；微信/QQ 登录、在线支付未配置不变，大模型未配置如实标注本地规则，图片识别未配置如实标注请人工查看原图。
 
 ## v4.9.16 发布说明（审计/UI/售卖：MCP/HTTP 查订单物流只读动作安全版）
 

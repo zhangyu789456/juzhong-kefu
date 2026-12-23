@@ -379,10 +379,11 @@ export const aiDecisionLogs = sqliteTable("ai_decision_logs", {
   outcome: text("outcome", { enum: ["answered", "transferred",
     "action_pending", "action_confirmed", "action_rejected",
     "action_executed", "action_failed", "action_readonly",
-    "action_recovered"] })
+    "action_recovered", "image_recognition"] })
     .notNull().default("answered"),
   sourceType: text("source_type",
-    { enum: ["knowledge", "flow", "none", "action_card"] })
+    { enum: ["knowledge", "flow", "none", "action_card",
+      "image_ocr"] })
     .notNull().default("none"),
   sourceRef: text("source_ref").notNull().default(""),
   knowledgeId: integer("knowledge_id"),
@@ -490,8 +491,15 @@ export const aiActionCards = sqliteTable("ai_action_cards", {
   paramSummary: text("param_summary").notNull().default(""),
   basis: text("basis").notNull().default(""),
   riskNote: text("risk_note").notNull().default(""),
-  sourceType: text("source_type", { enum: ["local_rule"] })
+  sourceType: text("source_type",
+    { enum: ["local_rule", "image_ocr"] })
     .notNull().default("local_rule"),
+  // v4.9.17 看图片办事：卡片来源区分访客文本消息与
+  // 图片识别（origin=image_ocr 时 visitor_message_id
+  // 即图片消息编号，来源标注明示「图片识别」）。
+  origin: text("origin",
+    { enum: ["visitor_message", "image_ocr"] })
+    .notNull().default("visitor_message"),
   sourceLabel: text("source_label").notNull().default(""),
   decidedBy: text("decided_by").notNull().default(""),
   decidedAt: integer("decided_at", { mode: "timestamp_ms" }),
