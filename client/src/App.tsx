@@ -6745,7 +6745,14 @@ function AiDecisionLogsView({ conversationId }: {
               className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2">
               <div className="flex flex-wrap items-center gap-2">
                 <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${d.outcome === "transferred" ? "bg-amber-500/15 text-amber-700 dark:text-amber-300" : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"}`}>
-                  {d.outcome === "transferred" ? "转人工" : "AI 已答"}
+                  {{ answered: "AI 已答", transferred: "转人工",
+                    action_pending: "动作卡待确认",
+                    action_confirmed: "动作卡已确认",
+                    action_rejected: "动作卡已拒绝",
+                    action_executed: "动作卡已执行",
+                    action_failed: "动作卡执行失败",
+                    action_readonly: "只读动作已执行",
+                  }[d.outcome]}
                 </span>
                 {d.confidence && (
                   <span className="text-xs text-[var(--dim)]">
@@ -6784,6 +6791,110 @@ function AiDecisionLogsView({ conversationId }: {
           )}
         </div>
       )}
+    </section>
+  );
+}
+
+/* v4.9.13 AI 办事动作卡安全版：访客办事意图
+   （建工单/打标签）只生成待客服确认卡，客服
+   一键确认才执行、拒绝不执行；查工单只读直接
+   执行。卡片明示参数摘要（脱敏）/依据/风险
+   提示/来源标注（本地规则识别，非 AI 生成）。 */
+function AiActionCardsView({ conversationId, toast }: {
+  conversationId: number; toast: (t: string) => void;
+}) {
+  const qc = useQueryClient();
+  const q = useQuery({
+    queryKey: ["ai-action-cards", conversationId],
+    queryFn: () => api.listAiActionCards({
+      conversationId, status: "all" }),
+    refetchInterval: 15000,
+  });
+  const refresh = () => {
+    void qc.invalidateQueries({
+      queryKey: ["ai-action-cards", conversationId] });
+    void qc.invalidateQueries({
+      queryKey: ["ai-decision-logs", conversationId] });
+  };
+  const confirm = useMutation({
+    mutationFn: (id: number) => api.confirmAiActionCard({ id }),
+    onSuccess: (r) => { toast(r.message); refresh(); },
+    onError: (e) => toast(e instanceof Error && e.message
+      ? e.message : "确认执行失败"),
+  });
+  const reject = useMutation({
+    mutationFn: (id: number) => api.rejectAiActionCard({ id }),
+    onSuccess: (r) => { toast(r.message); refresh(); },
+    onError: (e) => toast(e instanceof Error && e.message
+      ? e.message : "拒绝失败"),
+  });
+  const items = q.data?.items ?? [];
+  if (!items.length) return null;
+  const statusLabel = { pending: "待客服确认",
+    executing: "执行中", executed: "已执行",
+    rejected: "已拒绝" } as const;
+  return (
+    <section aria-label="待确认动作卡"
+      className="shrink-0 border-b border-[var(--border)] bg-[var(--surface2)] px-4 py-2 max-md:px-3.5">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm font-bold">办事动作卡</span>
+        <span className="text-xs text-[var(--dim)]">
+          待确认 {q.data?.pendingCount ?? 0} 张 · 写动作确认后才执行，拒绝不执行
+        </span>
+      </div>
+      <div className="scrollthin mt-2 max-h-64 space-y-2 overflow-y-auto text-sm">
+        {items.map((c) => (
+          <div key={c.id}
+            className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-xs font-medium text-[var(--accent)]">
+                {c.actionLabel}
+              </span>
+              <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${c.status === "pending" ? "bg-amber-500/15 text-amber-700 dark:text-amber-300" : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"}`}>
+                {statusLabel[c.status]}
+              </span>
+              <span className="text-xs text-[var(--dim)]">
+                {c.sourceLabel}
+              </span>
+              <span className="ml-auto text-xs text-[var(--dim)] num">
+                {new Date(c.createdAt).toLocaleString("zh-CN", { hour12: false })}
+              </span>
+            </div>
+            <p className="mt-1 break-words">{c.paramSummary}</p>
+            <p className="mt-0.5 text-xs text-[var(--dim)]">
+              依据：{c.basis}。风险提示：{c.riskNote}
+            </p>
+            {c.executedResult && (
+              <p className="mt-0.5 text-xs text-[var(--dim)]">
+                执行结果：{c.executedResult}
+                {c.decidedBy ? `（${c.decidedBy}）` : ""}
+              </p>
+            )}
+            {c.failureReason && c.status === "pending" && (
+              <p role="alert" className="mt-0.5 text-xs text-[var(--danger)]">
+                上次执行失败：{c.failureReason}，可处理后重试确认或拒绝。
+              </p>
+            )}
+            {c.status === "pending" && (
+              <div className="mt-2 flex flex-wrap justify-end gap-2">
+                <button type="button" className={ghostCls}
+                  disabled={reject.isPending || confirm.isPending}
+                  onClick={() => reject.mutate(c.id)}>
+                  拒绝（不执行）
+                </button>
+                <button type="button" className={btnCls}
+                  disabled={confirm.isPending || reject.isPending}
+                  onClick={() => confirm.mutate(c.id)}>
+                  {confirm.isPending ? "执行中…" : "确认执行"}
+                </button>
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+      <p className="mt-1 text-xs text-[var(--dim)]">
+        {q.data?.note}
+      </p>
     </section>
   );
 }
@@ -9378,6 +9489,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                   </div>
                 </section>
               )}
+              <AiActionCardsView conversationId={conv.id} toast={toast} />
               <AiDecisionLogsView conversationId={conv.id} />
               {detailQ.isError && (
                 <div role="alert" className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--danger-soft)] px-4 py-2 text-sm text-[var(--danger)]">
