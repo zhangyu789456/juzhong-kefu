@@ -20094,6 +20094,22 @@ function EventWebhooksPanel({ currentUser, toast }: {
     },
     onError: (e) => setTestResult(e instanceof Error && e.message ? e.message : "测试失败，请重试"),
   });
+  const retryDelivery = useMutation({
+    mutationFn: (id: number) => api.retryEventWebhookDelivery({ id }),
+    onSuccess: (r) => {
+      setTestResult(r.message);
+      void hooksQ.refetch();
+    },
+    onError: (e) => setTestResult(e instanceof Error && e.message ? e.message : "重试失败，请刷新后重试"),
+  });
+  const discardRetry = useMutation({
+    mutationFn: (id: number) => api.discardEventWebhookRetry({ id }),
+    onSuccess: () => {
+      setTestResult("已放弃这条投递的重试，正文已清除，失败记录保留留痕。");
+      void hooksQ.refetch();
+    },
+    onError: (e) => setTestResult(e instanceof Error && e.message ? e.message : "放弃失败，请刷新后重试"),
+  });
   if (!isAdmin) {
     return <p className="text-sm text-[var(--dim)]">事件通知通道仅管理员可配置，普通客服无入口（推送到群里后全员可见）。</p>;
   }
@@ -20106,7 +20122,9 @@ function EventWebhooksPanel({ currentUser, toast }: {
         客服没打开工作台也不会漏单。在群设置里添加机器人后，把机器人 Webhook 地址粘贴进来即可；
         钉钉选「加签」、飞书开启签名校验时，把签名密钥一并填上（企业微信机器人无签名，靠地址本身保密，请勿外泄）。
         地址与密钥在服务端加密保存、不会再显示；推送只带编号与摘要，不带客户联系方式与聊天正文，明细回工作台查看。
-        投递失败会在下方如实显示，不会假装送达；站内通知不受影响，仍作兜底。
+        投递失败会在下方如实显示，不会假装送达；真实事件失败会自动退避重试（1 / 5 / 15 / 60 分钟，最多 5 次尝试，
+        重试标题带【重试】，对方已收到但响应超时时可能重复一条），修好机器人地址后也可在投递记录里手动立即重试或放弃；
+        通道停用期间不自动重试、启用后补发，没人打开工作台时下次打开补发。站内通知不受影响，仍作兜底。
       </p>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Field label="通道名称（如：客服值班群）">
@@ -20209,12 +20227,38 @@ function EventWebhooksPanel({ currentUser, toast }: {
           ))}
           {hooksQ.data.deliveries.length > 0 && (
             <div className="space-y-1 pt-1">
-              <p className="text-xs font-medium text-[var(--dim)]">最近投递记录</p>
+              <p className="text-xs font-medium text-[var(--dim)]">
+                最近投递记录
+                {hooksQ.data.retryPending > 0
+                  ? ` · 待自动重试 ${hooksQ.data.retryPending} 条` : ""}
+                {hooksQ.data.retryExhausted > 0
+                  ? ` · 重试次数用尽 ${hooksQ.data.retryExhausted} 条（修好通道后可手动重试）` : ""}
+              </p>
               {hooksQ.data.deliveries.slice(0, 10).map((d) => (
-                <p key={d.id} className="text-xs text-[var(--dim)]">
-                  {fmtTime(d.createdAt)} · 通道 #{d.webhookId} · {d.event === "test" ? "测试消息"
-                    : EVENT_WEBHOOK_EVENT_LABELS.find((l) => l.event === d.event)?.label ?? d.event}
-                  {" · "}{d.ok ? "成功" : `失败（HTTP ${d.httpStatus || "无响应"}${d.message ? `，${d.message}` : ""}）`}
+                <p key={d.id} className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--dim)]">
+                  <span>
+                    {fmtTime(d.createdAt)} · 通道 #{d.webhookId} · {d.event === "test" ? "测试消息"
+                      : EVENT_WEBHOOK_EVENT_LABELS.find((l) => l.event === d.event)?.label ?? d.event}
+                    {" · "}{d.ok ? "成功" : `失败（HTTP ${d.httpStatus || "无响应"}${d.message ? `，${d.message}` : ""}）`}
+                    {d.attempts > 1 ? ` · 已尝试 ${d.attempts} 次` : ""}
+                    {d.status === "pending_retry" && d.nextRetryAt
+                      ? ` · 下次自动重试 ${fmtTime(d.nextRetryAt)}` : ""}
+                    {d.status === "exhausted" ? " · 自动重试次数已用尽" : ""}
+                  </span>
+                  {(d.status === "pending_retry" || d.status === "exhausted") && (
+                    <>
+                      <button className={ghostCls}
+                        disabled={retryDelivery.isPending || discardRetry.isPending}
+                        onClick={() => { setTestResult(""); retryDelivery.mutate(d.id); }}>
+                        {retryDelivery.isPending ? "重试中…" : "立即重试"}
+                      </button>
+                      <button className={ghostCls}
+                        disabled={retryDelivery.isPending || discardRetry.isPending}
+                        onClick={() => { setTestResult(""); discardRetry.mutate(d.id); }}>
+                        放弃重试
+                      </button>
+                    </>
+                  )}
                 </p>
               ))}
             </div>
