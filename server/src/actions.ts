@@ -182,6 +182,56 @@ function normalizeVisitorLocale(value: string): VisitorLocale {
   if (v.startsWith("de")) return "de";
   return "zh-CN";
 }
+/* 访客语言内容识别（v4.9.11）：此前会话语言只认建
+   会话时浏览器语言，访客实际用日语/韩语/英语等发
+   消息时 AI 知识检索与系统回复仍按旧语言。现对访
+   客文本做强信号识别（假名→日语、谚文→韩语、汉
+   字→简/繁、拉丁语系停用词计分），信号不足回
+   null 不猜；识别与会话语言不一致时更新会话语言，
+   后续 AI/系统回复随之匹配。无内置翻译引擎，识别
+   只定语言不定译文。 */
+const LOCALE_STOPWORDS: Record<string, readonly string[]> = {
+  en: ["the", "is", "are", "can", "you", "please", "how", "what",
+    "when", "where", "my", "order", "help", "thank", "thanks", "i"],
+  es: ["hola", "gracias", "por", "favor", "como", "cuando", "donde",
+    "mi", "pedido", "quiero", "necesito", "puedo", "esta"],
+  fr: ["bonjour", "merci", "comment", "quand", "ou", "mon", "ma",
+    "commande", "je", "vous", "pouvez", "aide"],
+  de: ["hallo", "danke", "wie", "wann", "wo", "meine", "mein",
+    "bestellung", "ich", "kann", "bitte", "hilfe"],
+};
+const TRADITIONAL_HINT = "這裡們麼為國時會來個說對開關門問題謝謝訂單還沒麼";
+const SIMPLIFIED_HINT = "这里们么为国时会来个说对开关门问题谢谢订单还没";
+function detectLocaleFromText(text: string): VisitorLocale | null {
+  const t = (text || "").trim();
+  if (t.length < 2) return null;
+  const kana = (t.match(/[\u3040-\u30ff]/g) ?? []).length;
+  if (kana >= 2) return "ja";
+  const hangul = (t.match(/[\uac00-\ud7af]/g) ?? []).length;
+  if (hangul >= 2) return "ko";
+  const han = (t.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  if (han >= 2) {
+    const trad = [...t].filter((c) => TRADITIONAL_HINT.includes(c)).length;
+    const simp = [...t].filter((c) => SIMPLIFIED_HINT.includes(c)).length;
+    return trad >= 2 && trad > simp ? "zh-TW" : "zh-CN";
+  }
+  const words = t.toLowerCase().normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .split(/[^a-z]+/).filter(Boolean);
+  if (words.length < 3) return null;
+  const scores: [VisitorLocale, number][] = [];
+  for (const [loc, stops] of Object.entries(LOCALE_STOPWORDS)) {
+    let score = words.filter((w) => stops.includes(w)).length;
+    if (loc === "es" && /[ñ¿¡]/.test(t)) score += 2;
+    if (loc === "de" && /[äöüß]/i.test(t)) score += 2;
+    if (loc === "fr" && /[àâçèêëîïôùû]/i.test(t)) score += 2;
+    scores.push([loc as VisitorLocale, score]);
+  }
+  scores.sort((a, b) => b[1] - a[1]);
+  const [best, second] = scores;
+  return best && best[1] >= 2 && best[1] > (second?.[1] ?? 0)
+    ? best[0] : null;
+}
 /* 按语言存的文案表：只存非默认语言（zh-CN 用主字段），空串不存。 */
 const localizedTextSchema = (max: number) =>
   z.partialRecord(visitorLocaleEnum, z.string().trim().max(max)).default({});
@@ -6711,6 +6761,10 @@ async function scrubDeletedConversationRefs(
      不留指向不存在会话的判定记录。 */
   await db.delete(schema.aiDecisionLogs)
     .where(inArray(schema.aiDecisionLogs.conversationId, convIds));
+  /* v4.9.11：会话被删连带删翻译缓存行（含译文），
+     不留指向不存在会话/消息的缓存。 */
+  await db.delete(schema.messageTranslations)
+    .where(inArray(schema.messageTranslations.conversationId, convIds));
   /* v4.6.6：会话被删连带删质检申诉（申诉理由含内部
      人事说明，不留指向不存在会话的孤儿行）。 */
   await db.delete(schema.qaAppeals)
@@ -11245,6 +11299,13 @@ function assertCanAccept(s: Settings) {
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
 const CURRENT_VERSION_DATE = "2026-12-22";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "4.9.11", date: "2026-12-23",
+    notes: [
+      "多语言自动匹配与翻译缓存（访客用什么语言发消息，AI 与系统回复就跟到哪种语言；同一条消息不重复调用翻译服务）：此前会话语言只认建会话时浏览器语言，访客实际用日语、韩语、英语等发消息时 AI 知识检索与系统回复仍按旧语言，翻译每次重复调用管理员自备 Webhook 且源语言一律按会话语言猜（客服中文消息也按访客语言报源语言）。现访客文本强信号识别（假名→日语、谚文→韩语、汉字→简/繁、拉丁语系停用词计分，信号不足不猜不改）与会话语言不一致时自动更新会话语言，本轮 AI 知识检索、系统回复与转人工文案即按新语言；翻译源语言按消息内容识别、识别不出回退会话语言，译文按消息+目标语言+正文哈希缓存（迁移 0113_message_translations.sql，drizzle/ 与 migrations/ 双份，drizzle/0001–0113），正文编辑后哈希对不上自动失效重译，响应明示 cached 与 sourceLocale，会话删除连带删缓存。无内置翻译引擎：翻译仍经管理员自备公网 https Webhook，未开启/未配置如实回 disabled/not_configured 且译文为空，不机翻冒充。统计口径不新增，不改 test-v190 对照算法。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。回归 scripts/test-v4911-audit-sales-ui.mjs。管理端登录页未动（h-[330px]+max-w-[420px]）；微信/QQ 登录与在线支付未配置不变。",
+      "管理端登录页尺寸未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
   {
     version: "4.9.10", date: "2026-12-23",
     notes: [
@@ -16838,6 +16899,19 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
     memberId: conv.memberId, contact: conv.contact, visitorName: conv.visitorName,
   });
   const quote = await resolveQuote(ctx, conv.id, args.quotedMessageId);
+  /* v4.9.11 访客语言自动匹配：强信号识别与会话语言
+     不一致时更新会话语言（本地行同步改，后续 AI 知识
+     检索/系统回复/转人工文案本轮即按新语言），信号
+     不足不猜、不改。卡片摘要不识别，只认访客正文。 */
+  if (args.body.trim()) {
+    const detected = detectLocaleFromText(args.body);
+    if (detected && detected !== normalizeVisitorLocale(conv.locale)) {
+      await db.update(schema.conversations)
+        .set({ locale: detected, updatedAt: new Date() })
+        .where(eq(schema.conversations.id, conv.id));
+      conv.locale = detected;
+    }
+  }
   const visitorMsgId = await addMessage(ctx, conv.id, "visitor", bodyText,
     undefined, "", undefined, "", quote,
     scopedClientMsgId("visitor", args.clientMessageId), card);
@@ -22653,7 +22727,7 @@ export const Actions = {
      AI HTTP 工具：https、公网解析、不跟随重定向、13 秒超时、
      响应限 64KB），失败回 failed 不编造译文。 */
   translateMessage: defineAction({
-    description: "翻译本会话一条文本消息到目标语言：翻译开关未开回 disabled、开启未配 Webhook 回 not_configured（译文为空、显示原文），配置后经管理员自备公网 https Webhook 真实翻译，失败回 failed 不编造；未送达消息不可翻译（v4.0.3）；访客模式翻译按低频敏感动作限流（默认 30 次/分钟/IP，与建会话同桶，客服翻译不受影响，v4.0.5）",
+    description: "翻译本会话一条文本消息到目标语言（v4.9.11 源语言按内容识别、同消息同目标语言正文未变回缓存译文不重复调用 Webhook）：翻译开关未开回 disabled、开启未配 Webhook 回 not_configured（译文为空、显示原文），配置后经管理员自备公网 https Webhook 真实翻译，失败回 failed 不编造；未送达消息不可翻译（v4.0.3）；访客模式翻译按低频敏感动作限流（默认 30 次/分钟/IP，与建会话同桶，客服翻译不受影响，v4.0.5）",
     request: z.object({
       sessionToken: sessionTokenField, visitorToken: visitorTokenField,
       conversationId: z.number().int().positive(),
@@ -22663,6 +22737,10 @@ export const Actions = {
     response: z.object({
       status: z.enum(["disabled", "not_configured", "ok", "failed"]),
       translatedText: z.string(), targetLocale: visitorLocaleEnum, message: z.string(),
+      /* v4.9.11：源语言按消息内容识别（识别不出回退
+         会话语言）、cached 明示译文来自缓存未再调用
+         Webhook。旧客户端忽略新字段。 */
+      sourceLocale: visitorLocaleEnum, cached: z.boolean(),
     }),
     async handler(ctx, args) {
       const targetLocale = normalizeVisitorLocale(args.targetLocale);
@@ -22682,26 +22760,42 @@ export const Actions = {
       const s = await loadSettings(ctx);
       if (!s.translationEnabled) {
         return { status: "disabled" as const, translatedText: "", targetLocale,
-          message: "双向翻译未开启，消息按原文显示" };
+          message: "双向翻译未开启，消息按原文显示",
+          sourceLocale: detectLocaleFromText(msg.body) ?? normalizeVisitorLocale(conv.locale), cached: false };
       }
       if (!s.translationConfigured) {
         return { status: "not_configured" as const, translatedText: "", targetLocale,
-          message: "双向翻译已开启但未配置翻译 Webhook，消息按原文显示" };
+          message: "双向翻译已开启但未配置翻译 Webhook，消息按原文显示",
+          sourceLocale: detectLocaleFromText(msg.body) ?? normalizeVisitorLocale(conv.locale), cached: false };
       }
-      const sourceLocale = normalizeVisitorLocale(conv.locale);
+      const sourceLocale = detectLocaleFromText(msg.body)
+        ?? normalizeVisitorLocale(conv.locale);
+      /* v4.9.11 翻译缓存：同消息同目标语言正文未变
+         直接回缓存译文，不再调用 Webhook 计费/限流；
+         正文编辑后哈希对不上自动失效重译。 */
+      const bodyHash = await sha256Hex(msg.body);
+      const cachedRow = (await db.select().from(schema.messageTranslations)
+        .where(and(eq(schema.messageTranslations.messageId, msg.id),
+          eq(schema.messageTranslations.targetLocale, targetLocale),
+          eq(schema.messageTranslations.bodyHash, bodyHash))))[0];
+      if (cachedRow?.translatedText) {
+        return { status: "ok" as const,
+          translatedText: cachedRow.translatedText, targetLocale,
+          message: "", sourceLocale, cached: true };
+      }
       let url: URL;
       try { url = new URL(s.translationWebhookUrl); } catch {
         return { status: "failed" as const, translatedText: "", targetLocale,
-          message: "翻译 Webhook 地址不合法，消息按原文显示" };
+          message: "翻译 Webhook 地址不合法，消息按原文显示", sourceLocale, cached: false };
       }
       if (url.protocol !== "https:" || url.username || url.password
         || isPrivateHostLiteral(url.hostname)) {
         return { status: "failed" as const, translatedText: "", targetLocale,
-          message: "翻译 Webhook 必须是公网 https 地址，消息按原文显示" };
+          message: "翻译 Webhook 必须是公网 https 地址，消息按原文显示", sourceLocale, cached: false };
       }
       try { await assertPublicHost(url); } catch {
         return { status: "failed" as const, translatedText: "", targetLocale,
-          message: "翻译 Webhook 域名解析到内网或无法解析，消息按原文显示" };
+          message: "翻译 Webhook 域名解析到内网或无法解析，消息按原文显示", sourceLocale, cached: false };
       }
       try {
         const res = await fetch(url.toString(), {
@@ -22716,25 +22810,32 @@ export const Actions = {
         });
         if (res.status >= 300 && res.status < 400) {
           return { status: "failed" as const, translatedText: "", targetLocale,
-            message: "翻译 Webhook 返回重定向，已拒绝跟随，消息按原文显示" };
+            message: "翻译 Webhook 返回重定向，已拒绝跟随，消息按原文显示", sourceLocale, cached: false };
         }
         const buf = await readBodyCapped(res, 64 * 1024);
         if (!buf || !res.ok) {
           return { status: "failed" as const, translatedText: "", targetLocale,
-            message: `翻译服务调用失败（HTTP ${res.status}），消息按原文显示` };
+            message: `翻译服务调用失败（HTTP ${res.status}），消息按原文显示`, sourceLocale, cached: false };
         }
         const data = JSON.parse(new TextDecoder().decode(buf)) as Record<string, unknown>;
         const text = typeof data.translatedText === "string" ? data.translatedText.trim() : "";
         if (!text || text.length > 4000) {
           return { status: "failed" as const, translatedText: "", targetLocale,
-            message: "翻译服务未返回有效译文（需 JSON {translatedText}），消息按原文显示" };
+            message: "翻译服务未返回有效译文（需 JSON {translatedText}），消息按原文显示", sourceLocale, cached: false };
         }
-        return { status: "ok" as const, translatedText: text, targetLocale, message: "" };
+        await db.insert(schema.messageTranslations).values({
+          conversationId: args.conversationId, messageId: msg.id,
+          sourceLocale, targetLocale, bodyHash, translatedText: text,
+          createdAt: new Date(),
+        }).onConflictDoNothing();
+        return { status: "ok" as const, translatedText: text, targetLocale,
+          message: "", sourceLocale, cached: false };
       } catch (e) {
         return { status: "failed" as const, translatedText: "", targetLocale,
           message: e instanceof Error && e.name === "TimeoutError"
             ? "翻译服务超过 13 秒超时，消息按原文显示"
-            : "翻译服务调用失败，消息按原文显示" };
+            : "翻译服务调用失败，消息按原文显示",
+          sourceLocale, cached: false };
       }
     },
   }),
