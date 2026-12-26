@@ -15,6 +15,16 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+      - name: Read version from pubspec.yaml
+        id: version
+        shell: pwsh
+        run: |
+          $match = Select-String -Path desktop-client/pubspec.yaml -Pattern '^version:\s*(.+)$' | Select-Object -First 1
+          if (-not $match) { throw 'version not found in desktop-client/pubspec.yaml' }
+          $version = $match.Matches[0].Groups[1].Value.Trim().Trim('"').Trim("'") -replace '\+.*$', ''
+          if (-not $version) { throw 'version is empty in desktop-client/pubspec.yaml' }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Version: $version"
       - name: Decode binary assets (stored as base64 text)
         shell: pwsh
         run: |
@@ -45,20 +55,25 @@ jobs:
           flutter build windows --release
       - name: Package zip
         shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           $src = 'desktop-client/build/windows/x64/runner/Release'
           if (-not (Test-Path "$src/juzhong_kefu.exe")) { throw 'juzhong_kefu.exe not found' }
-          Compress-Archive -Path "$src/*" -DestinationPath 'juzhong-kefu-windows-0.7.0.zip' -Force
+          Compress-Archive -Path "$src/*" -DestinationPath "juzhong-kefu-windows-$env:VERSION.zip" -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: juzhong-kefu-windows-0.7.0
-          path: juzhong-kefu-windows-0.7.0.zip
+          name: juzhong-kefu-windows-${{ steps.version.outputs.version }}
+          path: juzhong-kefu-windows-${{ steps.version.outputs.version }}.zip
       - name: Publish to GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $tag = 'windows-v0.7.0'
+          $tag = "windows-v$env:VERSION"
           gh release view $tag 2>$null
-          if ($LASTEXITCODE -ne 0) { gh release create $tag --title '聚众客服 Windows 客户端 v0.7.0' --notes '解压运行 juzhong_kefu.exe，只需输入账号密码' }
-          gh release upload $tag juzhong-kefu-windows-0.7.0.zip --clobber
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title "聚众客服 Windows 客户端 v$env:VERSION" --notes "解压后运行 juzhong_kefu.exe。未签名（SmartScreen 可能提示），未真机验证。"
+          }
+          gh release upload $tag "juzhong-kefu-windows-$env:VERSION.zip" --clobber
