@@ -4862,7 +4862,7 @@ function timeDividerLabel(iso: string, locale: Locale): string {
    头像只在换人时出现（访客/AI 用小聚主形象，客服用真实头像照片）；
    跨天或间隔 30 分钟以上插入居中时间分隔；系统消息居中灰色小字；
    图片消息圆角缩略图点开放大；转账/红包卡片按时间并入聊天流。 */
-type TranslateResult = { status: "disabled" | "not_configured" | "ok" | "failed"; translatedText: string; message: string; sourceLocale?: string; cached?: boolean };
+type TranslateResult = { status: "disabled" | "not_configured" | "ok" | "failed" | "uncertain" | "same_locale"; translatedText: string; message: string; sourceLocale?: string; cached?: boolean; localeSource?: string; localeUncertain?: boolean; machineTranslated?: boolean };
 function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective = "agent",
   visitorName = "", transfers = [], transferBusy = false, onClaimTransfer, onReturnTransfer,
   isAdmin = false, onConfirmCollection, onPayoutTransfer, demoMode = false,
@@ -4893,7 +4893,8 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
      未配置时服务端如实回状态，界面 toast 明示且保持原文。 */
   onTranslate?: (messageId: number) => Promise<TranslateResult>;
   translateLabels?: { translate: string; showOriginal: string; translating: string;
-    disabledMsg: string; notConfiguredMsg: string; failedMsg: string };
+    disabledMsg: string; notConfiguredMsg: string; failedMsg: string;
+    machineTranslated?: string };
   /* AI 回答反馈（v4.1.7）：访客对知识库/引导流程 AI 回答点
      有帮助/没解决（资格认服务端 aiFeedbackEligible）；没解决在
      AI 接待中转人工。客服侧不传此回调，只看反馈结果标记。 */
@@ -4923,6 +4924,10 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
   const ref = useRef<HTMLDivElement>(null);
   const [visibleCount, setVisibleCount] = useState(THREAD_PAGE);
   const [translations, setTranslations] = useState<Record<number, string>>({});
+  /* v4.9.18 译文消息原文查看：机器翻译发送的消息
+     默认显示译文，点「原文」切换客服原文。 */
+  const [showTranslationOriginal, setShowTranslationOriginal] =
+    useState<Record<number, boolean>>({});
   const [translatingId, setTranslatingId] = useState<number | null>(null);
   /* 图片文字提取（v2.8.9）：手动重新提取的结果先本地覆盖展示，
      轮询刷新后以服务端落库状态为准；未配置如实 toast 不编造。 */
@@ -4962,7 +4967,7 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
       } else {
         toast?.(r.status === "disabled" ? translateLabels.disabledMsg
           : r.status === "not_configured" ? translateLabels.notConfiguredMsg
-          : translateLabels.failedMsg);
+          : r.message || translateLabels.failedMsg);
       }
     } catch { toast?.(translateLabels.failedMsg); }
     finally { setTranslatingId(null); }
@@ -5289,8 +5294,33 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                           : (m.quotedAgentName || agentLabel)}：{m.quotedBody}
                       </span>
                     )}
-                    {renderTextWithLinks(translations[m.id] ?? m.body)}
+                    {renderTextWithLinks(translations[m.id]
+                      ?? (showTranslationOriginal[m.id]
+                        && m.translationOriginalBody
+                        ? m.translationOriginalBody : m.body))}
                   </div>
+                )}
+                {/* v4.9.18 机器翻译标注：手动翻译译文与
+                    译文发送消息均明示，原文可切换查看 */}
+                {!m.recalledAt && (translations[m.id]
+                  || m.machineTranslated) && (
+                  <p className={`mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--dim)] ${own ? "justify-end" : ""}`}>
+                    <span className="rounded-full bg-[var(--accent)]/12 px-1.5 py-0.5 font-semibold text-[var(--accent)]">
+                      {translateLabels?.machineTranslated ?? "机器翻译"}
+                      {m.machineTranslated && m.translationSourceLocale
+                        ? `（${m.translationSourceLocale}→${m.translationTargetLocale}）` : ""}
+                    </span>
+                    {m.machineTranslated && m.translationOriginalBody && (
+                      <button className="rounded-full px-1.5 py-0.5 font-medium hover:bg-[var(--surface2)] hover:text-[var(--accent)]"
+                        aria-pressed={Boolean(showTranslationOriginal[m.id])}
+                        onClick={() => setShowTranslationOriginal((prev) => ({
+                          ...prev, [m.id]: !prev[m.id] }))}>
+                        {showTranslationOriginal[m.id]
+                          ? (translateLabels?.translate ?? "译文")
+                          : (translateLabels?.showOriginal ?? "原文")}
+                      </button>
+                    )}
+                  </p>
                 )}
                 {m.sender === "ai" && (
                   <p className={`mt-1 flex flex-wrap items-center gap-1.5 ${own ? "justify-end" : ""}`}>
@@ -6757,7 +6787,8 @@ function AiDecisionChainView({ conversationId }: {
   });
   const kindLabel = { decision: "判定", action_card: "动作卡",
     flow_run: "引导流程", learning_candidate: "自学候选",
-    recovery: "超时回收", image_recognition: "图片识别" } as const;
+    recovery: "超时回收", image_recognition: "图片识别",
+    translation: "实时互译" } as const;
   const confLabel: Record<string, string> = {
     strong: "依据强", weak: "依据弱", none: "无依据", "": "" };
   const statusLabel: Record<string, string> = {
@@ -6770,6 +6801,7 @@ function AiDecisionChainView({ conversationId }: {
     action_readonly: "只读动作已执行",
     action_recovered: "动作卡超时回收",
     image_recognition: "图片识别",
+    translation: "实时互译",
     pending: "待确认/待审核", executing: "执行中",
     executed: "已执行", rejected: "已拒绝/已驳回",
     started: "已开始", progressing: "进行中",
@@ -6784,7 +6816,7 @@ function AiDecisionChainView({ conversationId }: {
         className="flex w-full min-w-0 items-center gap-2 text-left">
         <span className="text-sm font-bold">AI 判定依据 · 决策链时间线</span>
         <span className="min-w-0 flex-1 truncate text-xs text-[var(--dim)]">
-          判定、动作卡、流程、自学候选一条时间线
+          判定、动作卡、流程、自学候选、实时互译一条时间线
         </span>
         <span className="shrink-0 text-[13px] font-medium text-[var(--accent)]">
           {open ? "收起 ⌃" : "展开 ⌄"}
@@ -7665,18 +7697,34 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
   }, [selected, detailQ.data]);
 
   // 敏感词发送前提醒：服务端命中敏感词且未确认时不发送，弹提醒由客服决定改后重发或确认坚持发送
-  const [sensitiveAlert, setSensitiveAlert] = useState<{ hits: string[]; body: string; clientMessageId: string; conversationId: number } | null>(null);
+  const [sensitiveAlert, setSensitiveAlert] = useState<{ hits: string[]; body: string; clientMessageId: string; conversationId: number; translation?: { originalBody: string; sourceLocale: string; targetLocale: string } } | null>(null);
+  /* v4.9.18 回复译文预览：草稿译成访客语言预览，
+     可改回原文、确认发送译文；自动互译模式明示。 */
+  const [replyTranslation, setReplyTranslation] = useState<{
+    conversationId: number; originalText: string;
+    translatedText: string; sourceLocale: string;
+    targetLocale: string; message: string } | null>(null);
+  const [replyTranslationBusy, setReplyTranslationBusy] =
+    useState(false);
   const sensitiveRef = useModalFocus(sensitiveAlert !== null, () => setSensitiveAlert(null));
   const send = useMutation({
-    mutationFn: (v: { body: string; confirmSensitive?: boolean; clientMessageId: string; conversationId: number }) => api.agentSend({
+    mutationFn: (v: { body: string; confirmSensitive?: boolean; clientMessageId: string; conversationId: number; translation?: { originalBody: string; sourceLocale: string; targetLocale: string } }) => api.agentSend({
       conversationId: v.conversationId, body: v.body, agentName: currentUser.agentName, simulateFailure,
       confirmSensitive: v.confirmSensitive ?? false,
       quotedMessageId: quote?.id ?? 0,
       clientMessageId: v.clientMessageId,
+      ...(v.translation ? {
+        translationOriginalBody: v.translation.originalBody,
+        translationSourceLocale: v.translation.sourceLocale,
+        translationTargetLocale: v.translation.targetLocale,
+        translationConfirmed: true,
+      } : {}),
     }),
     onSuccess: (r, v) => {
-      if (r.needConfirm) { setSensitiveAlert({ hits: r.hits, body: v.body, clientMessageId: v.clientMessageId, conversationId: v.conversationId }); return; }
+      if (r.needConfirm) { setSensitiveAlert({ hits: r.hits, body: v.body, clientMessageId: v.clientMessageId, conversationId: v.conversationId, translation: v.translation }); return; }
       setSensitiveAlert(null);
+      setReplyTranslation(null);
+      if (r.translationMessage) toast(r.translationMessage);
       /* v4.1.4：只清发送所在会话的草稿；发送途中切走时，
          新会话里正在写的草稿不能被这次发送成功清掉 */
       setDraftFor(v.conversationId, "");
@@ -7712,6 +7760,33 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
     });
     if (r.ok) invalidate();
     return r;
+  };
+  /* v4.9.18 草稿译成访客语言预览：未配置/未开启/
+     不确定/同语言/限流如实 toast 不乱译，成功展示
+     译文预览待客服确认（可改回原文）。 */
+  const previewReply = async () => {
+    if (selected == null || !draft.trim()
+      || replyTranslationBusy) return;
+    setReplyTranslationBusy(true);
+    try {
+      const r = await api.previewReplyTranslation({
+        conversationId: selected, text: draft.trim() });
+      if (r.status === "ok" && r.translatedText) {
+        setReplyTranslation({
+          conversationId: selected,
+          originalText: r.originalText,
+          translatedText: r.translatedText,
+          sourceLocale: r.sourceLocale,
+          targetLocale: r.targetLocale,
+          message: r.message });
+      } else {
+        setReplyTranslation(null);
+        toast(r.message || "翻译预览未成功，回复将按原文发送");
+      }
+    } catch (e) {
+      toast(e instanceof Error && e.message
+        ? e.message : "翻译预览失败，回复将按原文发送");
+    } finally { setReplyTranslationBusy(false); }
   };
   /* 消息置顶（v4.8.6）：重要消息置顶常驻双方聊天
      顶部；权限与标签备注同口径，非接待客服不传
@@ -9651,8 +9726,9 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                 })}
                 translateLabels={{ translate: "翻译", showOriginal: "原文", translating: "翻译中…",
                   disabledMsg: "双向翻译未开启，消息按原文显示",
-                  notConfiguredMsg: "双向翻译已开启但未配置翻译 Webhook，消息按原文显示",
-                  failedMsg: "翻译失败，消息按原文显示" }}
+                  notConfiguredMsg: "未配置实时互译，消息按原文显示",
+                  failedMsg: "翻译失败，消息按原文显示",
+                  machineTranslated: "机器翻译" }}
                 readReceipt={{ peerReadMessageId: conv.visitorReadMessageId ?? 0,
                   label: "访客已读" }} />
               <div ref={composerKb.ref} style={composerKb.inset ? { paddingBottom: `calc(${composerKb.inset}px + 0.75rem)` } : undefined}
@@ -9811,6 +9887,25 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                         : !draft.trim() ? "先在输入框写好回复内容，再约发送时间"
                         : "把输入框回复约到未来时刻自动送达访客"}
                     onClick={openSchedule}>定时发送</button>
+                  {/* v4.9.18 译成访客语言预览：未配置明示
+                      未配置实时互译，不编造译文 */}
+                  <button className={`${ghostCls} !px-2.5 !py-1.5 text-xs`}
+                    disabled={occupiedByOther || !draft.trim()
+                      || replyTranslationBusy || conv.isDemo
+                      || conv.status === "closed"}
+                    title={!settings.translationEnabled
+                      ? "双向翻译未开启，回复将按原文发送"
+                      : !settings.translationConfigured
+                        ? "未配置实时互译，回复将按原文发送"
+                        : "把输入框草稿译成访客语言预览，确认后再发送译文"}
+                    onClick={() => void previewReply()}>
+                    {replyTranslationBusy ? "翻译中…"
+                      : !settings.translationEnabled
+                        ? "译成访客语言（未开启）"
+                        : !settings.translationConfigured
+                          ? "未配置实时互译"
+                          : "译成访客语言预览"}
+                  </button>
                   {conv.status !== "closed" && (
                     <button className={`${ghostCls} !px-2.5 !py-1.5 text-xs`} disabled={occupiedByOther || conv.isDemo}
                       title={conv.isDemo ? "演示会话不能转接" : undefined}
@@ -9855,6 +9950,57 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
                         )}
                       </div>
                     ))}
+                  </div>
+                )}
+                {/* v4.9.18 自动互译模式明示条 + 译文预览 */}
+                {settings.translationAutoReplyEnabled && (
+                  <p role="status" className="mb-2 rounded-lg bg-[var(--accent)]/10 px-3 py-2 text-[13px] leading-relaxed">
+                    自动互译模式已开启：回复非中文会话时将自动译成访客语言发送（译文标注机器翻译、原文存档可查），翻译失败降级发原文并明示。
+                    {!settings.translationEnabled
+                      ? "当前双向翻译未开启，自动互译不会生效，回复按原文发送。"
+                      : !settings.translationConfigured
+                        ? "当前未配置实时互译，自动互译不会生效，回复按原文发送。"
+                        : ""}
+                  </p>
+                )}
+                {replyTranslation
+                  && replyTranslation.conversationId === conv.id && (
+                  <div className="mb-2 space-y-1.5 rounded-lg border border-[var(--accent)]/40 bg-[var(--accent)]/5 p-2.5 text-sm leading-relaxed"
+                    aria-label="译文预览">
+                    <p className="text-xs font-semibold text-[var(--accent)]">
+                      机器翻译预览（{replyTranslation.sourceLocale}→{replyTranslation.targetLocale}）· {replyTranslation.message}
+                    </p>
+                    <p className="whitespace-pre-wrap break-words">{replyTranslation.translatedText}</p>
+                    <p className="whitespace-pre-wrap break-words text-xs text-[var(--dim)]">
+                      原文：{replyTranslation.originalText}
+                    </p>
+                    <span className="flex flex-wrap gap-2">
+                      <button className={`${btnCls} !px-3 !py-1.5 text-xs`}
+                        disabled={send.isPending}
+                        onClick={() => send.mutate({
+                          body: replyTranslation.translatedText,
+                          clientMessageId: newClientMessageId(),
+                          conversationId: conv.id,
+                          translation: {
+                            originalBody: replyTranslation.originalText,
+                            sourceLocale: replyTranslation.sourceLocale,
+                            targetLocale: replyTranslation.targetLocale,
+                          } })}>
+                        确认发送译文
+                      </button>
+                      <button className={`${ghostCls} !px-3 !py-1.5 text-xs`}
+                        onClick={() => {
+                          setDraftFor(conv.id,
+                            replyTranslation.originalText);
+                          setReplyTranslation(null);
+                        }}>
+                        改回原文
+                      </button>
+                      <button className={`${ghostCls} !px-3 !py-1.5 text-xs`}
+                        onClick={() => setReplyTranslation(null)}>
+                        取消预览
+                      </button>
+                    </span>
                   </div>
                 )}
                 <div className="flex items-end gap-2">
@@ -10161,7 +10307,7 @@ function Workbench({ conversations, settings, currentUser, selected, setSelected
             <div className="mt-4 flex flex-wrap justify-end gap-2">
               <button className={ghostCls} onClick={() => setSensitiveAlert(null)}>修改后发送</button>
               <button className="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white" disabled={send.isPending}
-                onClick={() => send.mutate({ body: sensitiveAlert.body, confirmSensitive: true, clientMessageId: sensitiveAlert.clientMessageId, conversationId: sensitiveAlert.conversationId })}>确认坚持发送</button>
+                onClick={() => send.mutate({ body: sensitiveAlert.body, confirmSensitive: true, clientMessageId: sensitiveAlert.clientMessageId, conversationId: sensitiveAlert.conversationId, translation: sensitiveAlert.translation })}>确认坚持发送</button>
             </div>
           </div>
         </div>
@@ -11851,7 +11997,8 @@ function EmbedVisitorInner({ params, applyLocale, visitorLocale }: {
             })}
             translateLabels={{ translate: vt.translate, showOriginal: vt.showOriginal,
               translating: vt.translating, disabledMsg: vt.translateDisabledMsg,
-              notConfiguredMsg: vt.translateNotConfiguredMsg, failedMsg: vt.translateFailedMsg }}
+              notConfiguredMsg: vt.translateNotConfiguredMsg, failedMsg: vt.translateFailedMsg,
+              machineTranslated: vt.machineTranslated }}
             onAiFeedback={async (messageId, feedback) => {
               const r = await api.submitAiFeedback({
                 conversationId: convId, messageId, feedback,
@@ -12495,7 +12642,8 @@ function Visitor({ settings, sdk, setSdk, emit, toast, invalidate }: {
                   })}
                   translateLabels={{ translate: vt.translate, showOriginal: vt.showOriginal,
                     translating: vt.translating, disabledMsg: vt.translateDisabledMsg,
-                    notConfiguredMsg: vt.translateNotConfiguredMsg, failedMsg: vt.translateFailedMsg }}
+                    notConfiguredMsg: vt.translateNotConfiguredMsg, failedMsg: vt.translateFailedMsg,
+              machineTranslated: vt.machineTranslated }}
                   onAiFeedback={async (messageId, feedback) => {
                     const r = await api.submitAiFeedback({
                       conversationId: convId, messageId, feedback,
@@ -23710,6 +23858,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         welcome: s.welcome, offlineMessage: s.offlineMessage, aiMode: s.aiMode,
         welcomeByLocale: s.welcomeByLocale, offlineByLocale: s.offlineByLocale,
         translationEnabled: s.translationEnabled,
+        translationAutoReplyEnabled: s.translationAutoReplyEnabled,
         translationWebhookUrl: s.translationWebhookUrl,
         translationWebhookToken: isForm && s.translationWebhookToken ? "•" : "",
         intentAutoTag: s.intentAutoTag,
@@ -23786,6 +23935,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         next.welcomeByLocale = settings.welcomeByLocale;
         next.offlineByLocale = settings.offlineByLocale;
         next.translationEnabled = settings.translationEnabled;
+        next.translationAutoReplyEnabled = settings.translationAutoReplyEnabled;
         next.translationWebhookUrl = settings.translationWebhookUrl;
         next.hasTranslationWebhookToken = settings.hasTranslationWebhookToken;
         next.translationConfigured = settings.translationConfigured;
@@ -23963,6 +24113,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         payload.welcomeByLocale = form.welcomeByLocale;
         payload.offlineByLocale = form.offlineByLocale;
         payload.translationEnabled = form.translationEnabled;
+        payload.translationAutoReplyEnabled = form.translationAutoReplyEnabled;
         payload.translationWebhookUrl = form.translationWebhookUrl;
         payload.translationWebhookToken = form.translationWebhookToken;
         payload.aiMode = form.aiMode; payload.intentAutoTag = form.intentAutoTag;
@@ -24373,9 +24524,16 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
             {!form.translationEnabled
               ? "当前未开启：访客窗与工作台消息按原文显示，翻译入口明示未开启。"
               : form.translationWebhookUrl.trim()
-                ? "已开启且已配置翻译 Webhook：消息下点「翻译」真实互译，失败如实提示并显示原文。"
-                : "已开启但未配置翻译 Webhook：消息按原文显示，翻译入口明示未配置，不编造译文。"}
+                ? "已开启且已配置翻译 Webhook：消息下点「翻译」真实互译，工作台可把回复草稿译成访客语言预览确认发送，失败如实提示并显示原文。"
+                : "已开启但未配置实时互译：消息按原文显示，翻译入口明示未配置实时互译，不编造译文。"}
           </p>
+          <label className="flex items-start gap-2 text-sm font-medium">
+            <input type="checkbox" className="mt-0.5"
+              checked={form.translationAutoReplyEnabled}
+              aria-label="自动互译模式开关"
+              onChange={(e) => setForm({ ...form, translationAutoReplyEnabled: e.target.checked })} />
+            <span>自动互译模式（默认关闭）：开启后客服回复非中文会话时自动译成访客语言发送，工作台明示、译文标注机器翻译且原文存档可查，翻译失败降级发原文。关闭时客服须先预览译文并确认才发送译文。普通客服可见此状态，Webhook 地址与 Token 仍仅管理员可见。</span>
+          </label>
           <Field label="翻译 Webhook 地址（公网 https，自备服务）">
             <input aria-label="翻译 Webhook 地址" className={inputCls} value={form.translationWebhookUrl}
               placeholder="https://your-service.example.com/translate"
