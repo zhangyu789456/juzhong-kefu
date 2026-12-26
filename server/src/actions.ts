@@ -147,6 +147,11 @@ const channelConfig = z.object({
   welcome: z.string().trim().max(300).default(""),
   offlineMessage: z.string().trim().max(300).default(""),
   aiMode: z.enum(["inherit", "always", "offline", "off"]).default("inherit"),
+  /* v4.9.19 渠道级转人工阈值：null=未配置沿用全局
+     aiHandoffThreshold；数值=本渠道独立阈值（知识
+     问题重叠率低于此值且匹配分<10 判低置信转人工，
+     与既有低置信口径同源，0.3 为存量默认）。 */
+  aiHandoffThreshold: z.number().min(0).max(0.9).nullable().default(null),
   assignGroup: z.string().trim().max(30).default(""),
 });
 type ChannelConfig = z.infer<typeof channelConfig>;
@@ -158,6 +163,7 @@ const channelConfigSave = channelConfig.extend({
   welcome: z.string().trim().max(300).optional(),
   offlineMessage: z.string().trim().max(300).optional(),
   aiMode: z.enum(["inherit", "always", "offline", "off"]).optional(),
+  aiHandoffThreshold: z.number().min(0).max(0.9).nullable().optional(),
   assignGroup: z.string().trim().max(30).optional(),
 });
 const statusEnum = z.enum(["bot", "waiting", "active", "closed", "snoozed"]);
@@ -462,6 +468,9 @@ const settingsSchema = z.object({
   hasOcrWebhookToken: z.boolean().default(false),
   ocrConfigured: z.boolean().default(false),
   aiMode: z.enum(["always", "offline", "off"]),
+  /* v4.9.19 全局转人工阈值（知识问题重叠率下限，
+     默认 0.3=存量低置信口径）；渠道未配置时沿用。 */
+  aiHandoffThreshold: z.number().min(0).max(0.9).default(0.3),
   aiName: z.string().trim().min(1).max(30),
   widgetColor: z.string().max(20),
   embed: embedSchema,
@@ -918,7 +927,7 @@ const SETTINGS_BUNDLE_FIELDS = [
   "offlineByLocale", "translationEnabled",
   "translationAutoReplyEnabled", "translationWebhookUrl",
   "pushCallbackEnabled", "pushCallbackUrl", "ocrEnabled",
-  "ocrWebhookUrl", "aiMode", "aiName", "widgetColor", "embed",
+  "ocrWebhookUrl", "aiMode", "aiHandoffThreshold", "aiName", "widgetColor", "embed",
   "intentAutoTag", "sensitiveMode", "piiMaskEnabled",
   "conversationRetentionDays",
   "attachmentRetentionDays", "idleAutoCloseMinutes",
@@ -980,6 +989,7 @@ const settingsBundleSettingsSchema = z.object({
   ocrEnabled: z.boolean().optional(),
   ocrWebhookUrl: z.string().trim().max(500).optional(),
   aiMode: z.enum(["always", "offline", "off"]).optional(),
+  aiHandoffThreshold: z.number().min(0).max(0.9).optional(),
   aiName: z.string().trim().min(1).max(30).optional(),
   widgetColor: z.string().max(20).optional(),
   embed: embedInnerSchema.required().optional(),
@@ -1064,7 +1074,7 @@ function settingsBundleOf(s: Settings): SettingsBundleSettings {
     pushCallbackEnabled: s.pushCallbackEnabled,
     pushCallbackUrl: s.pushCallbackUrl,
     ocrEnabled: s.ocrEnabled, ocrWebhookUrl: s.ocrWebhookUrl,
-    aiMode: s.aiMode, aiName: s.aiName, widgetColor: s.widgetColor,
+    aiMode: s.aiMode, aiHandoffThreshold: s.aiHandoffThreshold, aiName: s.aiName, widgetColor: s.widgetColor,
     embed: s.embed, intentAutoTag: s.intentAutoTag,
     sensitiveMode: s.sensitiveMode, piiMaskEnabled: s.piiMaskEnabled,
     conversationRetentionDays: s.conversationRetentionDays,
@@ -1168,6 +1178,7 @@ const defaultSettings: Settings = {
   hasOcrWebhookToken: false,
   ocrConfigured: false,
   aiMode: "always",
+  aiHandoffThreshold: 0.3,
   aiName: "AI 客服",
   widgetColor: "#2563eb",
   embed: { style: "circle", position: "bottom-right", color: "", label: "在线客服", offsetX: 20, offsetY: 20, proactiveDelaySec: 30, proactiveText: "您好，有什么可以帮您？", allowedOrigins: [] },
@@ -1203,7 +1214,7 @@ const defaultSettings: Settings = {
   quickButtons: ["怎么退款？", "查一下物流", "转人工客服"],
   channels: (["网站", "公众号", "小程序", "APP", "对话链接"] as const).map((name) => ({
     name, enabled: true, windowTitle: "", widgetColor: "", welcome: "",
-    offlineMessage: "", aiMode: "inherit" as const, assignGroup: "",
+    offlineMessage: "", aiMode: "inherit" as const, aiHandoffThreshold: null, assignGroup: "",
   })),
   agents: [
     { name: "我", group: "售前组", online: true, account: "me", presence: "online", enabled: true, capacity: 5, languages: [] },
@@ -2511,7 +2522,7 @@ function normalizeChannels(channels: ChannelConfig[]): ChannelConfig[] {
     channels.find((c) => c.name === name) ?? {
       name, enabled: false, windowTitle: "", widgetColor: "",
       welcome: "", offlineMessage: "", aiMode: "inherit" as const,
-      assignGroup: "",
+      aiHandoffThreshold: null, assignGroup: "",
     });
 }
 function assertChannelEnabled(s: Settings, channel: string): void {
@@ -2529,6 +2540,29 @@ function inviteChannelOf(s: Settings): string {
 function effectiveAiMode(s: Settings, channel: string): "always" | "offline" | "off" {
   const mode = channelConfigOf(s, channel)?.aiMode;
   return mode && mode !== "inherit" ? mode : s.aiMode;
+}
+/* v4.9.19 渠道级 AI 配置生效口径唯一入口：开关认
+   渠道 aiMode（inherit 沿用全局 aiMode），转人工
+   阈值认渠道 aiHandoffThreshold（null 沿用全局
+   aiHandoffThreshold），来源明示 channel/global，
+   访客判定、试运行、配置清单三处共用不另判。 */
+function effectiveChannelAi(s: Settings, channel: string): {
+  aiMode: "always" | "offline" | "off";
+  aiModeSource: "channel" | "global";
+  handoffThreshold: number;
+  thresholdSource: "channel" | "global";
+} {
+  const cfg = channelConfigOf(s, channel);
+  const ownMode = cfg?.aiMode && cfg.aiMode !== "inherit";
+  const ownThreshold = cfg?.aiHandoffThreshold !== null
+    && cfg?.aiHandoffThreshold !== undefined;
+  return {
+    aiMode: ownMode ? cfg.aiMode as "always" | "offline" | "off" : s.aiMode,
+    aiModeSource: ownMode ? "channel" : "global",
+    handoffThreshold: ownThreshold
+      ? cfg.aiHandoffThreshold as number : s.aiHandoffThreshold,
+    thresholdSource: ownThreshold ? "channel" : "global",
+  };
 }
 function wechatKfConfigOf(s: Settings): WechatKfConfig {
   return {
@@ -6388,9 +6422,10 @@ type AiDecisionInput = {
     | "action_confirmed" | "action_rejected"
     | "action_executed" | "action_failed" | "action_readonly"
     | "action_recovered" | "image_recognition"
-    | "translation";
+    | "translation" | "flow_validation" | "flow_dry_run"
+    | "channel_ai_config";
   sourceType: "knowledge" | "flow" | "none" | "action_card"
-    | "image_ocr" | "translation";
+    | "image_ocr" | "translation" | "admin_config";
   sourceRef: string; knowledgeId: number | null;
   confidence: "strong" | "weak" | "none" | "";
   matchScore: number; questionOverlap: number;
@@ -9687,6 +9722,180 @@ function flowStepText(name: string, steps: AiFlowStep[], step: number): string {
   const s = steps[step - 1];
   if (!s) return "";
   return `「${name}」第 ${step}/${steps.length} 步：${s.title}${s.title && s.body ? "：" : ""}${s.body}`;
+}
+
+/* v4.9.19 AI 流程节点链与保存前校验唯一口径：现有
+   流程是线性编号步骤（ai_flows.steps 只存 title/body，
+   无分支/跳转字段），节点链按真实结构呈现为
+   触发条件→第1步→…→第N步→结束，每步另有「回复
+   转人工」出口到转人工节点；不硬造分支数据模型、
+   不落库 nodeLinks。校验认同一图口径：内容问题
+   （空步骤/超长/关键词）与结构问题（断链指向不存
+   在节点、不可达步骤、无出口死循环、死端）逐项
+   明示；validateAiFlow 可带拟议 nodeLinks 预检结构，
+   saveAiFlow 保存前跑同一校验（线性结构由构造保
+   证无断链/死循环，内容问题保存时拒绝）。 */
+type AiFlowNode = {
+  id: string; kind: "trigger" | "step" | "handoff" | "end";
+  label: string; detail: string; stepIndex: number;
+};
+type AiFlowEdge = { from: string; to: string; label: string };
+type AiFlowIssue = {
+  code: string; severity: "error" | "warning";
+  message: string; nodeId: string;
+};
+const aiFlowNodeSchema = z.object({
+  id: z.string(), kind: z.enum(["trigger", "step", "handoff", "end"]),
+  label: z.string(), detail: z.string(), stepIndex: z.number(),
+});
+const aiFlowEdgeSchema = z.object({
+  from: z.string(), to: z.string(), label: z.string() });
+const aiFlowChainSchema = z.object({
+  nodes: z.array(aiFlowNodeSchema),
+  edges: z.array(aiFlowEdgeSchema),
+  linear: z.boolean(), branchSupported: z.boolean(),
+  note: z.string(),
+});
+function buildAiFlowNodeChain(
+  name: string, keywords: string[], steps: AiFlowStep[],
+  nodeLinks?: { from: string; to: string; label?: string }[],
+): { nodes: AiFlowNode[]; edges: AiFlowEdge[];
+  linear: boolean; branchSupported: boolean; note: string } {
+  const nodes: AiFlowNode[] = [{
+    id: "trigger", kind: "trigger",
+    label: `触发条件：${name || "未命名流程"}`,
+    detail: keywords.length
+      ? `访客消息含任一关键词触发：${keywords.join("、")}`
+      : "未填触发关键词",
+    stepIndex: 0,
+  }, ...steps.map((st, i) => ({
+    id: `step:${i + 1}`, kind: "step" as const,
+    label: `第 ${i + 1} 步${st.title ? `：${st.title}` : ""}`,
+    detail: st.body, stepIndex: i + 1,
+  })), {
+    id: "handoff", kind: "handoff", label: "转人工",
+    detail: "访客回复「转人工」或投诉/明确要求人工时进人工队列",
+    stepIndex: 0,
+  }, {
+    id: "end", kind: "end", label: "结束",
+    detail: "访客回复「完成了/解决了」或走完最后一步后结束流程",
+    stepIndex: 0,
+  }];
+  const edges: AiFlowEdge[] = nodeLinks?.length
+    ? nodeLinks.map((l) => ({
+      from: l.from, to: l.to, label: l.label ?? "" }))
+    : [
+      ...(steps.length
+        ? [{ from: "trigger", to: "step:1", label: "命中关键词" }]
+        : [{ from: "trigger", to: "end", label: "无步骤" }]),
+      ...steps.flatMap((_, i) => [
+        { from: `step:${i + 1}`,
+          to: i + 1 < steps.length ? `step:${i + 2}` : "end",
+          label: i + 1 < steps.length ? "下一步" : "走完最后一步" },
+        { from: `step:${i + 1}`, to: "handoff",
+          label: "回复转人工" },
+      ]),
+    ];
+  return { nodes, edges, linear: true, branchSupported: false,
+    note: "当前流程为线性编号步骤（无分支/跳转字段），节点链按真实结构呈现：触发→编号步骤→结束，每步可转人工；拟议连线仅供校验预检，不落库。" };
+}
+function validateAiFlowDraft(draft: {
+  name: string; triggerKeywords: string[]; steps: AiFlowStep[];
+  nodeLinks?: { from: string; to: string; label?: string }[];
+}): { valid: boolean; issues: AiFlowIssue[];
+  nodeChain: ReturnType<typeof buildAiFlowNodeChain> } {
+  const issues: AiFlowIssue[] = [];
+  const add = (code: string, message: string, nodeId = "",
+    severity: "error" | "warning" = "error") =>
+    issues.push({ code, severity, message, nodeId });
+  if (!draft.name.trim()) add("empty_name", "流程名称不能为空", "trigger");
+  if (draft.name.trim().length > 60) {
+    add("name_too_long",
+      `流程名称超长（${draft.name.trim().length}/60 字）`, "trigger");
+  }
+  const keywords = draft.triggerKeywords
+    .map((k) => k.trim()).filter(Boolean);
+  if (!keywords.length) {
+    add("empty_keywords", "请至少填一个触发关键词", "trigger");
+  }
+  if (keywords.length > 20) {
+    add("too_many_keywords",
+      `触发关键词过多（${keywords.length}/20 个）`, "trigger");
+  }
+  keywords.forEach((k) => {
+    if (k.length > 60) {
+      add("keyword_too_long",
+        `触发关键词「${k.slice(0, 20)}…」超长（${k.length}/60 字）`,
+        "trigger");
+    }
+  });
+  if (!draft.steps.length) {
+    add("empty_steps", "引导流程至少写一步（标题或说明）");
+  }
+  if (draft.steps.length > 20) {
+    add("too_many_steps",
+      `步骤过多（${draft.steps.length}/20 步）`);
+  }
+  draft.steps.forEach((st, i) => {
+    const nodeId = `step:${i + 1}`;
+    if (!st.title.trim() && !st.body.trim()) {
+      add("empty_step", `第 ${i + 1} 步为空（标题与说明都未填）`, nodeId);
+    }
+    if (st.title.trim().length > 120) {
+      add("step_title_too_long",
+        `第 ${i + 1} 步标题超长（${st.title.trim().length}/120 字）`,
+        nodeId);
+    }
+    if (st.body.trim().length > 500) {
+      add("step_body_too_long",
+        `第 ${i + 1} 步说明超长（${st.body.trim().length}/500 字）`,
+        nodeId);
+    }
+  });
+  const nodeChain = buildAiFlowNodeChain(
+    draft.name.trim(), keywords, draft.steps, draft.nodeLinks);
+  const nodeIds = new Set(nodeChain.nodes.map((n) => n.id));
+  const out = new Map<string, string[]>();
+  const into = new Map<string, string[]>();
+  for (const e of nodeChain.edges) {
+    if (!nodeIds.has(e.from) || !nodeIds.has(e.to)) {
+      add("broken_link",
+        `断链：连线 ${e.from} → ${e.to} 指向不存在的节点`,
+        nodeIds.has(e.from) ? e.from : e.to);
+      continue;
+    }
+    out.set(e.from, [...(out.get(e.from) ?? []), e.to]);
+    into.set(e.to, [...(into.get(e.to) ?? []), e.from]);
+  }
+  const reach = (starts: string[],
+    graph: Map<string, string[]>): Set<string> => {
+    const seen = new Set(starts);
+    const queue = [...starts];
+    while (queue.length) {
+      const cur = queue.shift() as string;
+      for (const next of graph.get(cur) ?? []) {
+        if (!seen.has(next)) { seen.add(next); queue.push(next); }
+      }
+    }
+    return seen;
+  };
+  const fromTrigger = reach(["trigger"], out);
+  const canExit = reach(["end", "handoff"], into);
+  draft.steps.forEach((_, i) => {
+    const nodeId = `step:${i + 1}`;
+    if (!fromTrigger.has(nodeId)) {
+      add("unreachable_step",
+        `第 ${i + 1} 步不可达（从触发条件走不到这一步）`, nodeId);
+    } else if (!(out.get(nodeId)?.length)) {
+      add("dead_end",
+        `第 ${i + 1} 步是死端（没有下一步/结束/转人工出口）`, nodeId);
+    } else if (!canExit.has(nodeId)) {
+      add("dead_loop",
+        `第 ${i + 1} 步陷入无出口回路（走不到结束或转人工）`, nodeId);
+    }
+  });
+  return { valid: !issues.some((x) => x.severity === "error"),
+    issues, nodeChain };
 }
 
 const STARTER_KB: [string, string, string][] = [
@@ -13284,6 +13493,13 @@ function assertCanAccept(s: Settings) {
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
 const CURRENT_VERSION_DATE = "2026-12-23";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "4.9.19", date: "2026-12-23",
+    notes: [
+      "AI 流程编排校验/试运行/渠道级 AI 配置（流程先看清节点链、保存前拦住坏流程、试运行不骚扰访客、每渠道 AI 开关与转人工阈值可独立配）：此前引导流程只有名称/关键词/编号步骤列表，管理员看不到触发→步骤→转人工/结束的完整链路，空步骤/超长文本只能靠保存报错猜，流程与 AI 判定只能拿真实访客验证，渠道只有 AI 模式、转人工低置信阈值写死 0.3 无从按渠道调。现核对真实结构：流程为线性编号步骤（ai_flows.steps 只存 title/body、无分支/跳转字段），节点链按真实结构呈现触发条件→编号步骤→结束、每步可转人工，不硬造分支数据模型；listAiFlows 每条带 nodeChain（nodes/edges/linear/branchSupported/note）。保存前校验只经 validateAiFlow/validateAiFlowDraft（仅管理员）：空名称/空关键词/空步骤/空步/标题超 120/说明超 500/关键词超长与拟议连线断链（指向不存在节点）/不可达步骤/无出口死循环/死端逐项明示，saveAiFlow 保存前跑同一校验、不过明示具体问题拒绝保存，拟议 nodeLinks 仅供预检不落库。试运行只经 dryRunAiFlow（仅管理员）：模拟访客消息隔离模拟渠道 AI 配置、转人工/投诉意图、流程关键词、知识检索低置信、办事动作卡识别，逐步明示命中原因、将回复内容、是否转人工与将生成的动作卡，绝不真发消息、绝不执行写动作/工具/大模型、绝不写客户资料/流程命中/知识命中，结果标注「试运行，未发送」，大模型已配置也只给本地知识答案预览并明示真实回复可能改写，未配置明示本地规则非 AI 生成。渠道级 AI 配置复用既有 channels[].aiMode（inherit 沿用全局）并新增 channels[].aiHandoffThreshold（null 沿用全局 aiHandoffThreshold，默认 0.3 为存量低置信口径，生效判定只经 effectiveChannelAi，访客低置信判定/试运行/配置清单同口径），getChannelAiConfig 登录客服只读明示配置值/生效值/来源，saveChannelAiConfig 仅管理员可改，公开访客配置不下发渠道 AI 模式与阈值。校验/试运行/配置变更接入 AI 判定审计链 ai_decision_logs（outcome=flow_validation/flow_dry_run/channel_ai_config、conversationId=0 单独标注不混真实会话，迁移 0121_flow_orchestration.sql 双份同步，`drizzle/0001–0121`，只补 outcome 索引），模拟输入与流程名脱敏落审计；权限逐项：访客/未登录/非管理员不可见编排校验与试运行、不可改渠道配置，普通客服只读渠道配置。统计口径不新增，不改 test-v190 对照算法。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。回归 scripts/test-v4919-audit-sales-ui.mjs。管理端登录页未动（h-[330px]+max-w-[420px]）；微信/QQ 登录、在线支付未配置不变，大模型/翻译未配置如实标注。",
+      "管理端登录页尺寸未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
   {
     version: "4.9.18", date: "2026-12-23",
     notes: [
@@ -19228,8 +19444,13 @@ async function processVisitorMessage(ctx: Ctx, conv: ConvRow, args: {
     // （只靠分类/答案蹭到分），或覆盖率过低且无整句包含加分
     const queryTokenCount = Math.max(1, textTokens(queryText).size);
     const top = scored[0];
+    /* v4.9.19 转人工阈值认渠道生效值（未配置沿用
+       全局 0.3 存量口径）；重叠为 0 恒低置信。 */
+    const handoffThreshold = effectiveChannelAi(s, conv.channel)
+      .handoffThreshold;
     const lowConfidence = !top || top.questionOverlap === 0
-      || (top.questionOverlap / queryTokenCount < 0.3 && top.score < 10);
+      || (top.questionOverlap / queryTokenCount < handoffThreshold
+        && top.score < 10);
     decisionTokens = queryTokenCount;
     if (top) {
       decisionScore = top.score;
@@ -19692,6 +19913,7 @@ const saveSettingsAction = defineAction({
         ocrEnabled: z.boolean().optional(),
         ocrWebhookUrl: z.string().trim().max(500).optional(),
         ocrWebhookToken: z.string().max(500).optional(),
+        aiHandoffThreshold: z.number().min(0).max(0.9).optional(),
         // v2.8.1 MCP：旧客户端不带时保留原配置，不被默认清空
         mcpServers: z.array(mcpServer).max(10).optional(),
         // v4.8.2 坐席接待语言：旧客户端保存坐席不带
@@ -19766,6 +19988,8 @@ const saveSettingsAction = defineAction({
           proactiveText: args.settings.embed.proactiveText ?? prev.embed.proactiveText,
           allowedOrigins: args.settings.embed.allowedOrigins ?? prev.embed.allowedOrigins,
         } : prev.embed,
+        aiHandoffThreshold: args.settings.aiHandoffThreshold
+          ?? prev.aiHandoffThreshold,
         intentAutoTag: args.settings.intentAutoTag ?? prev.intentAutoTag,
         sensitiveMode: args.settings.sensitiveMode ?? prev.sensitiveMode,
         piiMaskEnabled: args.settings.piiMaskEnabled ?? prev.piiMaskEnabled,
@@ -19863,6 +20087,9 @@ const saveSettingsAction = defineAction({
             welcome: c.welcome ?? prevChannel?.welcome ?? "",
             offlineMessage: c.offlineMessage ?? prevChannel?.offlineMessage ?? "",
             aiMode: c.aiMode ?? prevChannel?.aiMode ?? "inherit" as const,
+            aiHandoffThreshold: c.aiHandoffThreshold !== undefined
+              ? c.aiHandoffThreshold
+              : prevChannel?.aiHandoffThreshold ?? null,
             assignGroup: c.assignGroup ?? prevChannel?.assignGroup ?? "",
           };
           }),
@@ -24695,7 +24922,7 @@ export const Actions = {
            effectiveAiMode 与 frame-ancestors 判定仍读原设置，
            不受公开下发归一影响。 */
         channels: s.channels.map((c) => ({
-          ...c, assignGroup: "", aiMode: "inherit" as const,
+          ...c, assignGroup: "", aiMode: "inherit" as const, aiHandoffThreshold: null,
         })),
         channelId: s.channelId,
         embed: { ...s.embed, allowedOrigins: [] },
@@ -36527,9 +36754,11 @@ export const Actions = {
           "action_rejected", "action_executed",
           "action_failed", "action_readonly",
           "action_recovered", "image_recognition",
-          "translation"]),
+          "translation", "flow_validation", "flow_dry_run",
+          "channel_ai_config"]),
         sourceType: z.enum(["knowledge", "flow", "none",
-          "action_card", "image_ocr", "translation"]),
+          "action_card", "image_ocr", "translation",
+          "admin_config"]),
         sourceRef: z.string(), knowledgeId: z.number().nullable(),
         confidence: z.enum(["strong", "weak", "none", ""]),
         matchScore: z.number(), questionOverlap: z.number(),
@@ -45539,17 +45768,23 @@ export const Actions = {
       id: z.number(), name: z.string(), triggerKeywords: z.array(z.string()),
       steps: z.array(z.object({ title: z.string(), body: z.string() })),
       enabled: z.boolean(), sortOrder: z.number(), hits: z.number(),
+      nodeChain: aiFlowChainSchema,
     })) }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.aiFlows)
         .orderBy(asc(schema.aiFlows.sortOrder), asc(schema.aiFlows.id)) /* v2.9.2 去 100 截断：靠后引导流程此前永不命中/不可见 */;
-      return { items: rows.map((r) => ({
-        id: r.id, name: r.name, triggerKeywords: parseFlowKeywords(r.triggerKeywords),
-        steps: parseFlowSteps(r.steps), enabled: r.enabled === 1,
-        sortOrder: r.sortOrder, hits: r.hits,
-      })) };
+      return { items: rows.map((r) => {
+        const keywords = parseFlowKeywords(r.triggerKeywords);
+        const steps = parseFlowSteps(r.steps);
+        return {
+          id: r.id, name: r.name, triggerKeywords: keywords,
+          steps, enabled: r.enabled === 1,
+          sortOrder: r.sortOrder, hits: r.hits,
+          nodeChain: buildAiFlowNodeChain(r.name, keywords, steps),
+        };
+      }) };
     },
   }),
 
@@ -45558,19 +45793,37 @@ export const Actions = {
     request: z.object({
       sessionToken: sessionTokenField,
       id: z.number().int().positive().optional(),
-      name: z.string().trim().min(1).max(60),
-      triggerKeywords: z.array(z.string().trim().min(1).max(60)).min(1).max(20),
+      name: z.string().trim().max(200),
+      triggerKeywords: z.array(z.string().trim().max(200)).max(30),
       steps: z.array(z.object({
-        title: z.string().trim().max(120), body: z.string().trim().max(500),
-      })).min(1).max(20),
+        title: z.string().trim().max(300), body: z.string().trim().max(2000),
+      })).max(30),
       enabled: z.boolean().default(true),
       sortOrder: z.number().int().min(0).max(999).default(0),
     }),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
       await requireAuth(ctx, args.sessionToken, { admin: true });
+      /* v4.9.19 保存前校验：空步骤/超长/关键词问题
+         逐项明示拒绝保存（线性结构无断链/死循环，
+         结构预检见 validateAiFlow）。 */
+      const validation = validateAiFlowDraft({
+        name: args.name, triggerKeywords: args.triggerKeywords,
+        steps: args.steps });
+      if (!validation.valid) {
+        await recordAiDecision(ctx, {
+          conversationId: 0, visitorMessageId: 0,
+          outcome: "flow_validation", sourceType: "flow",
+          sourceRef: `流程保存校验未通过「${maskSensitiveParams(args.name).slice(0, 60) || "未命名"}」：${validation.issues.map((x) => x.code).join(",")}`,
+          knowledgeId: null, confidence: "", matchScore: 0,
+          questionOverlap: 0, queryTokens: 0, toolName: "",
+          toolStatus: "not_used", modelStatus: "not_called",
+          handoffReason: validation.issues
+            .map((x) => x.message).join("；").slice(0, 300),
+        });
+        throw new Error(`流程校验未通过：${validation.issues.map((x) => x.message).join("；")}`);
+      }
       const steps = args.steps.filter((s) => s.title || s.body);
-      if (!steps.length) throw new Error("引导流程至少写一步（标题或说明）");
       /* v3.4.3：关键词按身份去重（Refund/refund/全角同一触发词，
          此前原样并存占名额）；流程名身份不可重复——同名流程
          列表与回复来源标注分不清哪条在答（与宏/触发器同口径）。 */
@@ -45706,6 +45959,406 @@ export const Actions = {
         })),
         note: "完成率认访客明确反馈完成（回复完成了/走完最后一步），没反馈不算完成；卡住认访客反馈卡在第几步。存量命中（升级前）无运行记录不回填，已删除流程的运行只进总计与最近记录。",
       };
+    },
+  }),
+
+
+  /* v4.9.19 流程保存前校验（仅管理员）：草稿不落库，
+     内容与结构问题逐项明示；校验事件落 AI 判定审计
+     链（outcome=flow_validation、conversationId=0，
+     不混真实会话），只记流程名脱敏与问题代码。 */
+  validateAiFlow: defineAction({
+    description: "AI 引导流程保存前校验（仅管理员，v4.9.19）：草稿按线性节点链校验空步骤/超长文本/断链/不可达步骤/无出口死循环/死端，返回结构化节点链与逐项问题；不保存、不发送，校验事件落 AI 判定审计链单独标注",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      name: z.string().max(200).default(""),
+      triggerKeywords: z.array(z.string().max(200)).max(30).default([]),
+      steps: z.array(z.object({
+        title: z.string().max(300), body: z.string().max(2000),
+      })).max(30).default([]),
+      nodeLinks: z.array(z.object({
+        from: z.string().trim().min(1).max(40),
+        to: z.string().trim().min(1).max(40),
+        label: z.string().max(60).optional(),
+      })).max(80).optional(),
+    }),
+    response: z.object({
+      valid: z.boolean(),
+      issues: z.array(z.object({
+        code: z.string(), severity: z.enum(["error", "warning"]),
+        message: z.string(), nodeId: z.string(),
+      })),
+      nodeChain: aiFlowChainSchema,
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const result = validateAiFlowDraft({
+        name: args.name, triggerKeywords: args.triggerKeywords,
+        steps: args.steps, nodeLinks: args.nodeLinks });
+      await recordAiDecision(ctx, {
+        conversationId: 0, visitorMessageId: 0,
+        outcome: "flow_validation", sourceType: "flow",
+        sourceRef: `流程校验「${maskSensitiveParams(args.name.trim()).slice(0, 60) || "未命名"}」`
+          + (result.valid ? "通过" : `未通过：${result.issues.map((x) => x.code).join(",")}`),
+        knowledgeId: null, confidence: "", matchScore: 0,
+        questionOverlap: 0, queryTokens: 0, toolName: "",
+        toolStatus: "not_used", modelStatus: "not_called",
+        handoffReason: result.valid ? ""
+          : result.issues.map((x) => x.message).join("；").slice(0, 300),
+      });
+      return result;
+    },
+  }),
+
+  /* v4.9.19 流程/AI 判定试运行 dry-run（仅管理员）：
+     隔离模拟渠道 AI 开关与阈值、转人工意图、流程
+     关键词、知识检索低置信、办事动作卡识别，逐步
+     明示命中原因与将回复内容。绝不真发消息、绝不
+     执行写动作/工具/大模型、绝不写客户资料/流程
+     命中/知识命中/未匹配；唯一落账是审计链一条
+     outcome=flow_dry_run（conversationId=0 单独标
+     注，模拟输入脱敏后才进审计）。 */
+  dryRunAiFlow: defineAction({
+    description: "AI 引导流程试运行 dry-run（仅管理员，v4.9.19）：输入模拟访客消息，隔离模拟渠道 AI 配置/转人工意图/流程命中/知识检索/动作卡识别，逐步展示命中原因、将回复内容、是否转人工与将生成的动作卡；绝不真发消息、绝不执行写动作或工具、绝不写客户资料，结果标注试运行未发送，审计单独标注且模拟输入脱敏",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      message: z.string().trim().min(1).max(1000),
+      channel: channelEnum.default("网站"),
+      flowId: z.number().int().positive().optional(),
+      draft: z.object({
+        name: z.string().trim().min(1).max(60),
+        triggerKeywords: z.array(z.string().trim().min(1).max(60)).min(1).max(20),
+        steps: z.array(z.object({
+          title: z.string().trim().max(120),
+          body: z.string().trim().max(500),
+        })).min(1).max(20),
+      }).optional(),
+    }),
+    response: z.object({
+      dryRun: z.literal(true), label: z.string(),
+      maskedMessage: z.string(), channel: z.string(),
+      effective: z.object({
+        aiMode: z.enum(["always", "offline", "off"]),
+        aiModeSource: z.enum(["channel", "global"]),
+        handoffThreshold: z.number(),
+        thresholdSource: z.enum(["channel", "global"]),
+      }),
+      stages: z.array(z.object({
+        stage: z.string(), label: z.string(), hit: z.boolean(),
+        reason: z.string(), detail: z.string(),
+      })),
+      wouldReply: z.string(), wouldTransfer: z.boolean(),
+      handoffReason: z.string(),
+      matchedFlow: z.object({
+        id: z.number(), name: z.string(), keyword: z.string(),
+      }).nullable(),
+      knowledge: z.object({
+        id: z.number(), question: z.string(), score: z.number(),
+        questionOverlap: z.number(), queryTokens: z.number(),
+        confidence: z.enum(["strong", "weak", "none"]),
+      }).nullable(),
+      actionCards: z.array(z.object({
+        type: z.string(), paramSummary: z.string(),
+        basis: z.string(), willExecute: z.literal(false),
+      })),
+      nodeChain: aiFlowChainSchema.nullable(),
+      note: z.string(),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const db = ctx.db<typeof schema>();
+      const s = await loadSettings(ctx);
+      const effective = effectiveChannelAi(s, args.channel);
+      const maskedMessage = maskSensitiveParams(args.message);
+      const stages: { stage: string; label: string; hit: boolean;
+        reason: string; detail: string }[] = [];
+      const intent = visitorHandoffIntent(args.message);
+      const aiOff = effective.aiMode === "off";
+      stages.push({
+        stage: "channel_ai", label: "渠道 AI 配置", hit: !aiOff,
+        reason: aiOff
+          ? `「${args.channel}」渠道 AI 自动回复已关闭（来源：${effective.aiModeSource === "channel" ? "渠道独立配置" : "全局配置"}），将直接转人工`
+          : `「${args.channel}」渠道 AI 模式 ${effective.aiMode}（来源：${effective.aiModeSource === "channel" ? "渠道独立配置" : "全局配置"}），转人工阈值 ${effective.handoffThreshold}（来源：${effective.thresholdSource === "channel" ? "渠道独立配置" : "全局配置"}）`,
+        detail: effective.aiMode === "offline"
+          ? "offline 模式仅在无客服在线时由 AI 接待，试运行按 AI 接待模拟"
+          : "",
+      });
+      stages.push({
+        stage: "handoff_intent", label: "转人工/投诉意图",
+        hit: intent.wantHuman || intent.isComplaint,
+        reason: intent.isComplaint
+          ? "命中投诉/情绪激动说法，将强制转人工（可先给知识答案）"
+          : intent.wantHuman
+            ? "命中明确要求人工说法，将转人工且不抢答流程"
+            : "未命中转人工/投诉说法，继续 AI 判定",
+        detail: "",
+      });
+      /* 动作卡识别只跑纯识别函数，不生成卡、不执行。 */
+      const cardIntents = detectActionIntents(args.message);
+      const customerFields = detectCustomerInfoFields(args.message);
+      const orderIntent = detectOrderLogisticsIntent(args.message);
+      const actionCards = [
+        ...cardIntents.map((c) => ({
+          type: c.type as string,
+          paramSummary: maskSensitiveParams(c.paramSummary),
+          basis: c.basis, willExecute: false as const })),
+        ...(customerFields.length ? [{
+          type: "record_customer_info",
+          paramSummary: `将生成记客户信息待确认卡（${customerFields.map((f) => `${f.label} ${f.maskedValue}`).join("、")}），客服确认才写入`,
+          basis: "访客自报信息命中本地规则「记客户信息」",
+          willExecute: false as const }] : []),
+        ...(orderIntent ? [{
+          type: "query_order_logistics",
+          paramSummary: maskSensitiveParams(orderIntent.paramSummary),
+          basis: orderIntent.basis, willExecute: false as const }] : []),
+      ];
+      stages.push({
+        stage: "action_cards", label: "办事动作卡识别",
+        hit: actionCards.length > 0,
+        reason: actionCards.length
+          ? `将生成 ${actionCards.length} 张动作卡（${actionCards.map((c) => c.type).join("、")}），试运行不生成、不执行`
+          : "未命中建工单/打标签/查工单/记客户信息/查订单物流意图",
+        detail: actionCards.map((c) => c.paramSummary).join("；"),
+      });
+      let matchedFlow: { id: number; name: string;
+        keyword: string } | null = null;
+      let nodeChain: ReturnType<typeof buildAiFlowNodeChain> | null = null;
+      let wouldReply = "";
+      let wouldTransfer = aiOff || intent.wantHuman
+        || intent.isComplaint;
+      let handoffReason = aiOff ? "AI 已关闭，转人工"
+        : intent.isComplaint ? "访客投诉或情绪激动"
+        : intent.wantHuman ? "访客要求转人工" : "";
+      let knowledge: { id: number; question: string; score: number;
+        questionOverlap: number; queryTokens: number;
+        confidence: "strong" | "weak" | "none" } | null = null;
+      const flowCandidates: { id: number; name: string;
+        keywords: string[]; steps: AiFlowStep[]; enabled: boolean }[] = [];
+      if (args.draft) {
+        flowCandidates.push({ id: 0, name: args.draft.name,
+          keywords: args.draft.triggerKeywords,
+          steps: args.draft.steps, enabled: true });
+      } else {
+        const rows = await db.select().from(schema.aiFlows)
+          .orderBy(asc(schema.aiFlows.sortOrder), asc(schema.aiFlows.id));
+        for (const r of rows) {
+          if (args.flowId && r.id !== args.flowId) continue;
+          flowCandidates.push({ id: r.id, name: r.name,
+            keywords: parseFlowKeywords(r.triggerKeywords),
+            steps: parseFlowSteps(r.steps), enabled: r.enabled === 1 });
+        }
+        if (args.flowId && !flowCandidates.length) {
+          throw new Error("引导流程不存在");
+        }
+      }
+      const lowerBody = foldFullWidth(args.message).toLowerCase();
+      if (!aiOff && !intent.wantHuman && !intent.isComplaint) {
+        for (const f of flowCandidates) {
+          if (!args.draft && !args.flowId && !f.enabled) continue;
+          const kw = f.keywords.find((k) =>
+            lowerBody.includes(foldFullWidth(k).toLowerCase()));
+          if (kw && f.steps.length) {
+            matchedFlow = { id: f.id, name: f.name, keyword: kw };
+            nodeChain = buildAiFlowNodeChain(f.name, f.keywords, f.steps);
+            wouldReply = flowReplyText(f.name, f.steps);
+            if (!f.enabled) {
+              stages.push({ stage: "flow_enabled", label: "流程启用状态",
+                hit: false,
+                reason: `流程「${f.name}」当前已停用，真实访客不会命中；试运行按指定流程模拟`,
+                detail: "" });
+            }
+            break;
+          }
+        }
+      }
+      stages.push({
+        stage: "flow_match", label: "引导流程命中",
+        hit: Boolean(matchedFlow),
+        reason: matchedFlow
+          ? `命中流程「${matchedFlow.name}」触发关键词「${matchedFlow.keyword}」，优先于知识库检索，将按编号步骤回复`
+          : aiOff || intent.wantHuman || intent.isComplaint
+            ? "转人工/投诉/AI 关闭时不抢答引导流程"
+            : "未命中任何启用流程的触发关键词，继续知识库检索",
+        detail: matchedFlow && nodeChain
+          ? nodeChain.nodes.map((n) => n.label).join(" → ") : "",
+      });
+      if (!matchedFlow && !aiOff && !intent.wantHuman) {
+        const kb = await db.select().from(schema.knowledge)
+          .where(knowledgePublicCond(new Date(), "zh-CN"));
+        if (!kb.length) {
+          wouldReply = "暂无相关资料，已为您转接人工客服";
+          wouldTransfer = true;
+          if (!intent.isComplaint) {
+            handoffReason = "AI 答不上来（知识库为空）";
+          }
+          stages.push({ stage: "knowledge", label: "知识库检索",
+            hit: false,
+            reason: "启用的公开知识库为空，将固定回复并转人工",
+            detail: "" });
+        } else {
+          const scored = rankKnowledgeScored(kb, args.message, 5);
+          const top = scored[0];
+          const queryTokens = Math.max(1, textTokens(args.message).size);
+          const lowConfidence = !top || top.questionOverlap === 0
+            || (top.questionOverlap / queryTokens
+              < effective.handoffThreshold && top.score < 10);
+          if (top) {
+            knowledge = { id: top.k.id, question: top.k.question,
+              score: top.score, questionOverlap: top.questionOverlap,
+              queryTokens,
+              confidence: lowConfidence ? "weak" : "strong" };
+            wouldReply = top.k.answer;
+          }
+          if (!top) {
+            wouldTransfer = true;
+            if (!intent.isComplaint) {
+              handoffReason = "AI 答不上来（知识库无相关内容）";
+            }
+          }
+          stages.push({ stage: "knowledge", label: "知识库检索",
+            hit: Boolean(top),
+            reason: top
+              ? `最相关知识「${top.k.question}」匹配分 ${top.score}、问题重叠 ${top.questionOverlap}/${queryTokens}，阈值 ${effective.handoffThreshold}，置信${lowConfidence ? "弱（低置信，将记未匹配供补知识）" : "强"}`
+              : "无相关知识条目，将转人工",
+            detail: aiModelConfigured()
+              ? "大模型已配置但试运行不调用模型：将回复内容为本地知识答案预览，真实回复可能由模型改写或决定转人工"
+              : "大模型未配置：将回复内容为本地知识匹配答案（非 AI 生成）",
+          });
+        }
+      } else if (!matchedFlow) {
+        stages.push({ stage: "knowledge", label: "知识库检索",
+          hit: false,
+          reason: aiOff
+            ? "AI 已关闭，不进知识库检索"
+            : "访客明确要求人工，不进知识库检索",
+          detail: "" });
+      }
+      if (wouldTransfer && !wouldReply) {
+        wouldReply = "好的，正在为您转接人工客服，请稍候。";
+      }
+      stages.push({
+        stage: "outcome", label: "试运行结论", hit: !wouldTransfer,
+        reason: wouldTransfer
+          ? `将转人工（${handoffReason}）`
+          : "将由 AI/流程自动回复，不转人工",
+        detail: "试运行，未发送：未真发消息、未执行写动作/工具、未写客户资料",
+      });
+      await recordAiDecision(ctx, {
+        conversationId: 0, visitorMessageId: 0,
+        outcome: "flow_dry_run",
+        sourceType: matchedFlow ? "flow" : knowledge ? "knowledge" : "none",
+        sourceRef: `试运行（未发送）渠道 ${args.channel} 模拟消息：${maskedMessage.slice(0, 120)}`
+          + (matchedFlow ? ` 命中流程「${matchedFlow.name}」` : ""),
+        knowledgeId: knowledge?.id ?? null,
+        confidence: knowledge?.confidence ?? (matchedFlow ? "strong" : "none"),
+        matchScore: knowledge?.score ?? 0,
+        questionOverlap: knowledge?.questionOverlap ?? 0,
+        queryTokens: knowledge?.queryTokens ?? 0,
+        toolName: "", toolStatus: "not_used",
+        modelStatus: "not_called",
+        handoffReason: wouldTransfer ? handoffReason : "",
+      });
+      return {
+        dryRun: true as const, label: "试运行，未发送",
+        maskedMessage, channel: args.channel, effective, stages,
+        wouldReply, wouldTransfer, handoffReason, matchedFlow,
+        knowledge, actionCards, nodeChain,
+        note: "试运行，未发送：隔离模拟，不真发消息、不执行写动作/工具/大模型、不写客户资料、不计流程/知识命中；审计单独标注 flow_dry_run 且模拟输入已脱敏。",
+      };
+    },
+  }),
+
+  /* v4.9.19 渠道级 AI 配置清单（登录客服只读）：
+     每渠道开关与转人工阈值的配置值、生效值与来源
+     （渠道独立/沿用全局）明示；普通客服只读，改
+     配置只经 saveChannelAiConfig（仅管理员）。 */
+  getChannelAiConfig: defineAction({
+    description: "渠道级 AI 配置清单（登录客服只读，v4.9.19）：五渠道 AI 自动回复模式与转人工阈值的配置值/生效值/来源（渠道独立或沿用全局），含全局值；访客与未登录拒绝",
+    request: z.object({ sessionToken: sessionTokenField }),
+    response: z.object({
+      global: z.object({
+        aiMode: z.enum(["always", "offline", "off"]),
+        handoffThreshold: z.number(),
+      }),
+      items: z.array(z.object({
+        channel: z.string(), enabled: z.boolean(),
+        aiMode: z.enum(["inherit", "always", "offline", "off"]),
+        effectiveAiMode: z.enum(["always", "offline", "off"]),
+        aiModeSource: z.enum(["channel", "global"]),
+        handoffThreshold: z.number().nullable(),
+        effectiveHandoffThreshold: z.number(),
+        thresholdSource: z.enum(["channel", "global"]),
+      })),
+      canEdit: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireAuth(ctx, args.sessionToken);
+      const s = await loadSettings(ctx);
+      return {
+        global: { aiMode: s.aiMode,
+          handoffThreshold: s.aiHandoffThreshold },
+        items: normalizeChannels(s.channels).map((c) => {
+          const eff = effectiveChannelAi(s, c.name);
+          return {
+            channel: c.name, enabled: c.enabled, aiMode: c.aiMode,
+            effectiveAiMode: eff.aiMode, aiModeSource: eff.aiModeSource,
+            handoffThreshold: c.aiHandoffThreshold,
+            effectiveHandoffThreshold: eff.handoffThreshold,
+            thresholdSource: eff.thresholdSource,
+          };
+        }),
+        canEdit: user.role === "admin",
+      };
+    },
+  }),
+
+  /* v4.9.19 渠道级 AI 配置保存（仅管理员）：只改
+     指定渠道 aiMode 与转人工阈值（null=沿用全局），
+     其余渠道配置原样保留；变更落 AI 判定审计链
+     （outcome=channel_ai_config）与操作审计。 */
+  saveChannelAiConfig: defineAction({
+    description: "保存渠道级 AI 配置（仅管理员，v4.9.19）：按渠道独立设置 AI 自动回复模式（inherit 沿用全局）与转人工阈值（null 沿用全局），普通客服只读不可改；变更落 AI 判定审计链",
+    request: z.object({
+      sessionToken: sessionTokenField,
+      channel: channelEnum,
+      aiMode: z.enum(["inherit", "always", "offline", "off"]),
+      handoffThreshold: z.number().min(0).max(0.9).nullable(),
+    }),
+    response: z.object({
+      channel: z.string(),
+      effectiveAiMode: z.enum(["always", "offline", "off"]),
+      aiModeSource: z.enum(["channel", "global"]),
+      effectiveHandoffThreshold: z.number(),
+      thresholdSource: z.enum(["channel", "global"]),
+    }),
+    async handler(ctx, args) {
+      await requireAuth(ctx, args.sessionToken, { admin: true });
+      const s = await loadSettings(ctx);
+      const before = effectiveChannelAi(s, args.channel);
+      const next = await mutateSettings(ctx, (cur) => ({
+        ...cur,
+        channels: normalizeChannels(cur.channels).map((c) =>
+          c.name === args.channel
+            ? { ...c, aiMode: args.aiMode,
+              aiHandoffThreshold: args.handoffThreshold } : c),
+      }));
+      const after = effectiveChannelAi(next, args.channel);
+      await recordAiDecision(ctx, {
+        conversationId: 0, visitorMessageId: 0,
+        outcome: "channel_ai_config", sourceType: "admin_config",
+        sourceRef: `渠道「${args.channel}」AI 配置变更：模式 ${before.aiMode}→${after.aiMode}`
+          + `（来源 ${after.aiModeSource}），转人工阈值 ${before.handoffThreshold}→${after.handoffThreshold}`
+          + `（来源 ${after.thresholdSource}）`,
+        knowledgeId: null, confidence: "", matchScore: 0,
+        questionOverlap: 0, queryTokens: 0, toolName: "",
+        toolStatus: "not_used", modelStatus: "not_called",
+        handoffReason: "",
+      });
+      ctx.invalidateQueries();
+      return { channel: args.channel,
+        effectiveAiMode: after.aiMode, aiModeSource: after.aiModeSource,
+        effectiveHandoffThreshold: after.handoffThreshold,
+        thresholdSource: after.thresholdSource };
     },
   }),
 
