@@ -1613,6 +1613,7 @@ export type VisitorStrings = {
   inviteAccepted: string; inviteDeclined: string; inviteIgnored: string; inviteFail: string;
   translate: string; translateOff: string; translateNotConfigured: string;
   translateDisabledMsg: string; translateNotConfiguredMsg: string; translateFailedMsg: string;
+  machineTranslated: string;
   showOriginal: string; translating: string;
   /* AI 回答反馈（v4.1.7）：知识库/引导流程 AI 回答下点有帮助/没解决 */
   aiHelpful: string; aiUnhelpful: string; aiFeedbackThanks: string;
@@ -1698,7 +1699,7 @@ const VISITOR_ZH: VisitorStrings = {
   translate: "翻译", translateOff: "双向翻译（未开启）", translateNotConfigured: "双向翻译（未配置）",
   translateDisabledMsg: "双向翻译未开启，消息按原文显示",
   translateNotConfiguredMsg: "双向翻译已开启但未配置翻译服务，消息按原文显示",
-  translateFailedMsg: "翻译失败，消息按原文显示",
+  translateFailedMsg: "翻译失败，消息按原文显示", machineTranslated: "机器翻译",
   showOriginal: "原文", translating: "翻译中…",
   aiHelpful: "有帮助", aiUnhelpful: "没解决", aiFeedbackThanks: "感谢反馈，已记录",
   aiFeedbackTransferred: "已为您转人工客服，请稍候", aiFeedbackRecorded: "已记录反馈，客服会跟进处理",
@@ -1733,7 +1734,7 @@ const VISITOR_EN: VisitorStrings = {
   translate: "Translate", translateOff: "Translation (off)", translateNotConfigured: "Translation (not configured)",
   translateDisabledMsg: "Translation is off; messages are shown in the original language",
   translateNotConfiguredMsg: "Translation is on but no translation service is configured; messages are shown in the original language",
-  translateFailedMsg: "Translation failed; showing the original message",
+  translateFailedMsg: "Translation failed; showing the original message", machineTranslated: "Machine translation",
   showOriginal: "Original", translating: "Translating…",
   aiHelpful: "Helpful", aiUnhelpful: "Not solved", aiFeedbackThanks: "Thanks, feedback recorded",
   aiFeedbackTransferred: "Connecting you to a human agent, please wait", aiFeedbackRecorded: "Feedback recorded; our team will follow up",
@@ -1774,7 +1775,7 @@ export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
     translate: "翻譯", translateOff: "雙向翻譯（未開啟）", translateNotConfigured: "雙向翻譯（未配置）",
     translateDisabledMsg: "雙向翻譯未開啟，訊息按原文顯示",
     translateNotConfiguredMsg: "雙向翻譯已開啟但未配置翻譯服務，訊息按原文顯示",
-    translateFailedMsg: "翻譯失敗，訊息按原文顯示", showOriginal: "原文", translating: "翻譯中…",
+    translateFailedMsg: "翻譯失敗，訊息按原文顯示", machineTranslated: "機器翻譯", showOriginal: "原文", translating: "翻譯中…",
     aiHelpful: "有幫助", aiUnhelpful: "沒解決", aiFeedbackThanks: "感謝回饋，已記錄",
     aiFeedbackTransferred: "已為您轉人工客服，請稍候", aiFeedbackRecorded: "已記錄回饋，客服會跟進處理",
     aiFeedbackFail: "回饋提交失敗，請重試",
@@ -1810,7 +1811,7 @@ export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
     translate: "翻訳", translateOff: "翻訳（オフ）", translateNotConfigured: "翻訳（未設定）",
     translateDisabledMsg: "翻訳はオフです。原文で表示します",
     translateNotConfiguredMsg: "翻訳はオンですが翻訳サービスが未設定のため原文で表示します",
-    translateFailedMsg: "翻訳に失敗しました。原文で表示します", showOriginal: "原文", translating: "翻訳中…",
+    translateFailedMsg: "翻訳に失敗しました。原文で表示します", machineTranslated: "機械翻訳", showOriginal: "原文", translating: "翻訳中…",
     aiHelpful: "役に立った", aiUnhelpful: "解決していない", aiFeedbackThanks: "フィードバックありがとうございます",
     aiFeedbackTransferred: "担当者におつなぎしています。少々お待ちください", aiFeedbackRecorded: "フィードバックを記録しました。担当者が対応します",
     aiFeedbackFail: "送信に失敗しました。再試行してください",
@@ -1846,7 +1847,7 @@ export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
     translate: "번역", translateOff: "번역(꺼짐)", translateNotConfigured: "번역(미설정)",
     translateDisabledMsg: "번역이 꺼져 있어 원문으로 표시합니다",
     translateNotConfiguredMsg: "번역은 켜져 있지만 번역 서비스가 설정되지 않아 원문으로 표시합니다",
-    translateFailedMsg: "번역에 실패해 원문으로 표시합니다", showOriginal: "원문", translating: "번역 중…",
+    translateFailedMsg: "번역에 실패해 원문으로 표시합니다", machineTranslated: "기계 번역", showOriginal: "원문", translating: "번역 중…",
     aiHelpful: "도움이 됐어요", aiUnhelpful: "해결 안 됐어요", aiFeedbackThanks: "피드백 감사합니다. 기록되었습니다",
     aiFeedbackTransferred: "상담원에게 연결 중입니다. 잠시만 기다려 주세요", aiFeedbackRecorded: "피드백이 기록되었습니다. 상담원이 후속 처리합니다",
     aiFeedbackFail: "피드백 제출에 실패했습니다. 다시 시도해 주세요",
@@ -1882,7 +1883,7 @@ export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
     translate: "Traducir", translateOff: "Traducción (desactivada)", translateNotConfigured: "Traducción (sin configurar)",
     translateDisabledMsg: "La traducción está desactivada; se muestra el texto original",
     translateNotConfiguredMsg: "La traducción está activada pero no hay servicio configurado; se muestra el texto original",
-    translateFailedMsg: "La traducción falló; se muestra el texto original", showOriginal: "Original", translating: "Traduciendo…",
+    translateFailedMsg: "La traducción falló; se muestra el texto original", machineTranslated: "Traducción automática", showOriginal: "Original", translating: "Traduciendo…",
     aiHelpful: "Útil", aiUnhelpful: "No resuelto", aiFeedbackThanks: "Gracias, comentario registrado",
     aiFeedbackTransferred: "Conectando con un agente, espere un momento", aiFeedbackRecorded: "Comentario registrado; nuestro equipo hará seguimiento",
     aiFeedbackFail: "No se pudo enviar, inténtelo de nuevo",
@@ -1918,7 +1919,7 @@ export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
     translate: "Traduire", translateOff: "Traduction (désactivée)", translateNotConfigured: "Traduction (non configurée)",
     translateDisabledMsg: "La traduction est désactivée ; texte original affiché",
     translateNotConfiguredMsg: "La traduction est activée mais aucun service n'est configuré ; texte original affiché",
-    translateFailedMsg: "Échec de la traduction ; texte original affiché", showOriginal: "Original", translating: "Traduction…",
+    translateFailedMsg: "Échec de la traduction ; texte original affiché", machineTranslated: "Traduction automatique", showOriginal: "Original", translating: "Traduction…",
     aiHelpful: "Utile", aiUnhelpful: "Non résolu", aiFeedbackThanks: "Merci, retour enregistré",
     aiFeedbackTransferred: "Mise en relation avec un conseiller, merci de patienter", aiFeedbackRecorded: "Retour enregistré ; notre équipe assurera le suivi",
     aiFeedbackFail: "Échec de l'envoi, veuillez réessayer",
@@ -1954,7 +1955,7 @@ export const VISITOR_STRINGS: Record<VisitorLocale, VisitorStrings> = {
     translate: "Übersetzen", translateOff: "Übersetzung (aus)", translateNotConfigured: "Übersetzung (nicht konfiguriert)",
     translateDisabledMsg: "Übersetzung ist aus; Originaltext wird angezeigt",
     translateNotConfiguredMsg: "Übersetzung ist an, aber kein Dienst konfiguriert; Originaltext wird angezeigt",
-    translateFailedMsg: "Übersetzung fehlgeschlagen; Originaltext wird angezeigt", showOriginal: "Original", translating: "Übersetzen…",
+    translateFailedMsg: "Übersetzung fehlgeschlagen; Originaltext wird angezeigt", machineTranslated: "Maschinelle Übersetzung", showOriginal: "Original", translating: "Übersetzen…",
     aiHelpful: "Hilfreich", aiUnhelpful: "Nicht gelöst", aiFeedbackThanks: "Danke, Feedback gespeichert",
     aiFeedbackTransferred: "Verbindung mit einem Mitarbeiter, bitte einen Moment Geduld", aiFeedbackRecorded: "Feedback gespeichert; unser Team kümmert sich darum",
     aiFeedbackFail: "Senden fehlgeschlagen, bitte erneut versuchen",

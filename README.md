@@ -1,6 +1,6 @@
 # 聚众客服
 
-当前版本：**v4.9.17**
+当前版本：**v4.9.18**
 
 100% 独立开发的在线客服系统：访客聊天窗、客服工作台、AI 知识库回复与转人工、知识库、工单、数据统计，JS SDK 为 `window.juzhong` / `window.juzhongLink`。
 
@@ -34,12 +34,16 @@
 
 - 前端：React + TypeScript + Tailwind CSS，Bun 打包到 `public/`（构建产物，不入库）
 - 服务端：Bun + Drizzle + SQLite，动作层在 `server/src/actions.ts`，独立运行器 `server/src/runner.ts` 构建为根目录 `server.bundle.mjs`（构建产物，不入库）
-- 数据库迁移：`drizzle/0001–0119`，构建时复制到 `migrations/`，服务启动时自动执行（幂等，已执行的跳过）
+- 数据库迁移：`drizzle/0001–0120`，构建时复制到 `migrations/`，服务启动时自动执行（幂等，已执行的跳过）
 - 运行时数据：`data/`（`juzhong.db` + 上传文件 `blobs/`），已被 `.gitignore` 挡住，`git pull` 不会碰它
 - 配置：根目录 `.env`（模板 `.env.example`，含密钥不入库）
 - 一行嵌入 SDK：客户网站贴 `<script src="https://客服域名/embed.js" data-channel-id="渠道ID"></script>` 即出现悬浮客服按钮（圆形/胶囊/图标+文字、左右下、主题色、未读角标、移动端全屏），点击展开 iframe 悬浮对话框；样式在后台「设置 → 网站嵌入」选择预览并复制代码，`data-*` 可逐站覆盖，`window.juzhong` 命令契约不变
 - 本地 SDK 替代层：`server/src/sdk.ts` / `client/src/sdk-client.ts`（动作声明、特权契约、前端 RPC），全部原创实现，无外部平台依赖
 - 官方网站：`website/index.html`（单文件静态站，图片资源已内联，无需构建；含产品、解决方案、案例、价格、下载、帮助栏目）
+
+## v4.9.18 发布说明（审计/UI/售卖：双向实时互译安全版）
+
+- 双向实时互译安全版（访客消息与客服回复双向互译，语言判定明示、敏感占位保护、译文确认才发送、自动模式可开，未配置不编造）：此前只有手动单条翻译，源语言按内容猜、识别不出也硬译，客服回复不能先译成访客语言预览确认，手机号/邮箱/订单号原样进翻译 Webhook，翻译成败无审计账。现设置新增自动互译模式 translationAutoReplyEnabled（默认关，普通客服可见状态、Webhook 地址与 Token 口径不变仅管理员可见）；translateMessage 响应新增 localeSource（window/text/uncertain）/localeUncertain/machineTranslated，语言判定访客窗会话语言优先、消息文字强信号为辅，文字识别不出用会话语言，会话语言为默认且无强信号回 uncertain 明示不确定不乱译，同语言回 same_locale，译文为空明示；手机号/邮箱/长数字串/订单号样式翻译前占位符保护、译后还原，占位符丢失回 failed 不发错译；原文超 4000 字拒绝不截断并明示上限。新 previewReplyTranslation 把客服草稿译成访客会话语言预览（仅管理员/接待客服/无接待人公共池，非接待客服、访客、未登录拒绝，限流 20 次/分钟/客服+会话，访客语言不确定回 uncertain、同语言回 same_locale、未开启 disabled、未配置 not_configured 明示未配置实时互译）。agentSend 带译文元数据时 body 为译文、原文存档，须 translationConfirmed=true 或自动模式开启且目标语言等于会话语言，否则拒绝；自动模式开启且会话语言非 zh-CN 且未带元数据时服务端自动翻译后发送，失败降级发原文，translationStatus/translationMessage 明示；迁移 0120_realtime_translation.sql（drizzle/ 与 migrations/ 双份，drizzle/0001–0120）messages 加 translation_original_body/translation_source_locale/translation_target_locale 三列，消息下发新增原文/语言对/machineTranslated，客服与本会话访客可查原文、他人不可见，撤回清空译文原文列。翻译事件（成功/失败/未配置/未开启/不确定/同语言/限流，含语言对与方向）接入 ai_decision_logs 审计链（outcome=translation、sourceType=translation、toolName=translation_webhook）与判定时间线 getAiDecisionChain（kind=translation），审计不落原文译文敏感值。唯一口径：判定只经 resolveMessageLocale、调用只经 runTranslation、占位只经 protectSensitiveForTranslation/restoreSensitiveFromTranslation、审计只经 recordTranslationAudit。工作台回复区「译成访客语言预览」按钮、译文预览可改回原文、确认发送译文、自动模式明示条、未配置提示未配置实时互译；访客与客服消息译文标注机器翻译、原文可切换查看。本地假翻译联调须显式设 JZ_TOOL_LOOPBACK_TEST=1 才允许回环 http（同假 OCR/假工具口径，默认关、生产不得开启，局域网与云元数据仍拒绝）。统计口径不新增，不改 test-v190 对照算法。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。回归 scripts/test-v4918-audit-sales-ui.mjs。管理端登录页未动（h-[330px]+max-w-[420px]）；微信/QQ 登录、在线支付未配置不变，大模型未配置如实标注本地规则，实时互译未配置如实标注未配置实时互译。
 
 ## v4.9.17 发布说明（审计/UI/售卖：看图片办事安全版）
 

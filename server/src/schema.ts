@@ -180,6 +180,17 @@ export const messages = sqliteTable("messages", {
   editedAt: integer("edited_at", { mode: "timestamp_ms" }),
   editCount: integer("edit_count").notNull().default(0),
   originalBody: text("original_body").notNull().default(""),
+  // 实时互译译文原文（迁移 0120，v4.9.18）：客服回复经
+  // 机器翻译发送时 body 存译文、translation_original_body
+  // 存客服原文，source/target 记语言对；访客（本会话）与
+  // 客服可查原文，他人不可见；撤回同步清空三列。非译文
+  // 消息三列恒为空串。
+  translationOriginalBody: text("translation_original_body")
+    .notNull().default(""),
+  translationSourceLocale: text("translation_source_locale")
+    .notNull().default(""),
+  translationTargetLocale: text("translation_target_locale")
+    .notNull().default(""),
   // 发送幂等键（迁移 0029）：客户端每次发送生成的 clientMessageId，
   // 同会话内唯一（部分索引，空串=旧客户端不去重）
   clientMsgId: text("client_msg_id").notNull().default(""),
@@ -379,11 +390,12 @@ export const aiDecisionLogs = sqliteTable("ai_decision_logs", {
   outcome: text("outcome", { enum: ["answered", "transferred",
     "action_pending", "action_confirmed", "action_rejected",
     "action_executed", "action_failed", "action_readonly",
-    "action_recovered", "image_recognition"] })
+    "action_recovered", "image_recognition",
+    "translation"] })
     .notNull().default("answered"),
   sourceType: text("source_type",
     { enum: ["knowledge", "flow", "none", "action_card",
-      "image_ocr"] })
+      "image_ocr", "translation"] })
     .notNull().default("none"),
   sourceRef: text("source_ref").notNull().default(""),
   knowledgeId: integer("knowledge_id"),
