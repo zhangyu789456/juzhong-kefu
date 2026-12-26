@@ -4927,7 +4927,9 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
   /* 图片文字提取（v2.8.9）：手动重新提取的结果先本地覆盖展示，
      轮询刷新后以服务端落库状态为准；未配置如实 toast 不编造。 */
   const [ocrOverrides, setOcrOverrides] = useState<
-    Record<number, { status: string; text: string }>>({});
+    Record<number, { status: string; text: string;
+      summary: string; sourceLabel: string;
+      highlights: string[]; cardIds: number[] }>>({});
   const [ocrBusyId, setOcrBusyId] = useState<number | null>(null);
   const retryOcr = async (m: Msg) => {
     if (ocrBusyId === m.id) return;
@@ -4937,7 +4939,10 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
         conversationId: m.conversationId, messageId: m.id,
       });
       setOcrOverrides((prev) => ({ ...prev,
-        [m.id]: { status: r.status, text: r.ocrText } }));
+        [m.id]: { status: r.status, text: r.ocrText,
+          summary: r.ocrSummary, sourceLabel: r.ocrSourceLabel,
+          highlights: r.ocrHighlights,
+          cardIds: r.ocrActionCardIds } }));
       toast?.(r.message);
     } catch (e) {
       toast?.(e instanceof Error && e.message ? e.message : "提取失败，请稍后重试");
@@ -5335,28 +5340,70 @@ function Thread({ messages, agentLabel, threadKey, toast, onRetry, perspective =
                     未配置如实标注；提取文字供复制核对订单号等信息 */}
                 {perspective !== "visitor" && m.sender === "visitor"
                   && m.kind === "image" && !m.recalledAt && (() => {
-                    const ocr = ocrOverrides[m.id]
-                      ?? { status: m.ocrStatus, text: m.ocrText };
+                    /* v4.9.17 看图片办事：图片下方明示识别
+                       摘要（脱敏要点/来源标注/关键字段高亮/
+                       关联动作卡），未配置明示请人工查看
+                       原图，失败可重新提取；识别原文供接待
+                       客服对照原图核对。 */
+                    const ocr = ocrOverrides[m.id] ?? {
+                      status: m.ocrStatus, text: m.ocrText,
+                      summary: m.ocrSummary,
+                      sourceLabel: m.ocrSourceLabel,
+                      highlights: m.ocrHighlights,
+                      cardIds: m.ocrActionCardIds };
                     if (!ocr.status || ocr.status === "skipped") return null;
-                    const label = ocr.status === "done"
-                      ? (ocr.text ? `图片文字：${ocr.text}` : "图片文字：未识别到文字")
-                      : ocr.status === "pending" ? "图片文字提取中…"
-                      : ocr.status === "failed" ? "图片文字提取失败"
-                      : ocr.status === "disabled"
-                        ? "图片文字未提取（提取未启用）"
-                        : "图片文字未提取（OCR 未配置）";
+                    const label = ocr.summary
+                      || (ocr.status === "done"
+                        ? (ocr.text ? `图片文字：${ocr.text}` : "图片文字：未识别到文字")
+                        : ocr.status === "pending" ? "图片识别中…"
+                        : ocr.status === "failed"
+                          ? "图片识别失败，可重新提取或人工查看原图"
+                          : "未配置图片识别，请人工查看原图");
                     return (
-                      <p className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-[var(--dim)]">
-                        <span className="whitespace-pre-wrap break-words">{label}</span>
-                        {ocr.status !== "pending" && ocr.status !== "done" && (
-                          <button className="rounded-full bg-[var(--surface2)] px-2 py-0.5 font-medium text-[var(--accent)]"
-                            disabled={ocrBusyId === m.id}
-                            aria-label="重新提取这张图片的文字"
-                            onClick={() => void retryOcr(m)}>
-                            {ocrBusyId === m.id ? "提取中…" : "重新提取"}
-                          </button>
+                      <div aria-label="图片识别摘要"
+                        className="mt-1 space-y-1 text-xs text-[var(--dim)]">
+                        <p className="flex flex-wrap items-center gap-1.5">
+                          <span className="rounded-full bg-[var(--surface2)] px-2 py-0.5 font-medium">
+                            图片识别{ocr.sourceLabel
+                              ? ` · 来源：${ocr.sourceLabel}` : ""}
+                          </span>
+                          <span className="whitespace-pre-wrap break-words">
+                            {ocr.status === "done" && ocr.text
+                              ? `识别摘要（脱敏）：${label}` : label}
+                          </span>
+                          {ocr.status !== "pending" && ocr.status !== "done" && (
+                            <button className="rounded-full bg-[var(--surface2)] px-2 py-0.5 font-medium text-[var(--accent)]"
+                              disabled={ocrBusyId === m.id}
+                              aria-label="重新提取这张图片的文字"
+                              onClick={() => void retryOcr(m)}>
+                              {ocrBusyId === m.id ? "提取中…" : "重新提取"}
+                            </button>
+                          )}
+                        </p>
+                        {ocr.highlights.length > 0 && (
+                          <p className="flex flex-wrap items-center gap-1.5">
+                            {ocr.highlights.map((h) => (
+                              <span key={h}
+                                className="rounded-full bg-[var(--surface2)] px-2 py-0.5 num">
+                                {h}
+                              </span>
+                            ))}
+                            <span>（脱敏展示，原文不进摘要）</span>
+                          </p>
                         )}
-                      </p>
+                        {ocr.cardIds.length > 0 && (
+                          <p>
+                            已生成图片识别动作卡 {ocr.cardIds.length} 张
+                            （编号 {ocr.cardIds.join("、")}），
+                            写动作待客服在上方动作卡区确认才执行。
+                          </p>
+                        )}
+                        {ocr.status === "done" && ocr.text && (
+                          <p className="whitespace-pre-wrap break-words">
+                            识别原文（对照原图核对）：{ocr.text}
+                          </p>
+                        )}
+                      </div>
                     );
                   })()}
                 {m.sensitiveHits && perspective !== "visitor" && (
@@ -6710,7 +6757,7 @@ function AiDecisionChainView({ conversationId }: {
   });
   const kindLabel = { decision: "判定", action_card: "动作卡",
     flow_run: "引导流程", learning_candidate: "自学候选",
-    recovery: "超时回收" } as const;
+    recovery: "超时回收", image_recognition: "图片识别" } as const;
   const confLabel: Record<string, string> = {
     strong: "依据强", weak: "依据弱", none: "无依据", "": "" };
   const statusLabel: Record<string, string> = {
@@ -6722,6 +6769,7 @@ function AiDecisionChainView({ conversationId }: {
     action_failed: "动作卡执行失败",
     action_readonly: "只读动作已执行",
     action_recovered: "动作卡超时回收",
+    image_recognition: "图片识别",
     pending: "待确认/待审核", executing: "执行中",
     executed: "已执行", rejected: "已拒绝/已驳回",
     started: "已开始", progressing: "进行中",
@@ -6874,6 +6922,11 @@ function AiActionCardsView({ conversationId, toast }: {
               <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${c.status === "pending" ? "bg-amber-500/15 text-amber-700 dark:text-amber-300" : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"}`}>
                 {statusLabel[c.status]}
               </span>
+              {c.origin === "image_ocr" && (
+                <span className="rounded-full bg-violet-500/15 px-2 py-0.5 text-xs font-medium text-violet-700 dark:text-violet-300">
+                  图片识别 · 关联图片消息 #{c.sourceMessageId}
+                </span>
+              )}
               <span className="text-xs text-[var(--dim)]">
                 {c.sourceLabel}
               </span>
@@ -24866,8 +24919,10 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
           </div>
           <p className="text-xs leading-relaxed text-[var(--dim)]">
             规则先行：本系统无内置 OCR 引擎。启用并填写你自备 OCR 服务的 Webhook 地址后，
-            访客发的图片会发往该服务提取文字（POST imageBase64，回 {"{text}"}），提取文字
-            显示在工作台图片下方，并参与全文搜索与手机号/邮箱/订单号自动识别。未启用/
+            访客发的图片会发往该服务提取文字（POST imageBase64，回 {"{text}"}），工作台图片
+            下方明示脱敏识别摘要与来源标注（未配置明示请人工查看原图、失败可重新提取），
+            识别文本中的订单号/故障退款/联系方式只生成待客服确认动作卡、确认才办事，绝不
+            自主写操作；提取文字同时参与全文搜索与订单号自动识别。未启用/
             未填地址时不提取、图片照常收发；已成功提取的文字不会因停用、未配置或
             重新提取失败被清掉，只有成功重新提取才覆盖。访客发真实图片按低频敏感动作限流（默认每 IP 30 次/分钟，与建会话同桶），防刷磁盘与 OCR 成本；表情与客服发图不受影响。Token 加密存服务端、回读不显示，留空不改。
           </p>
