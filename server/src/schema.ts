@@ -391,11 +391,12 @@ export const aiDecisionLogs = sqliteTable("ai_decision_logs", {
     "action_pending", "action_confirmed", "action_rejected",
     "action_executed", "action_failed", "action_readonly",
     "action_recovered", "image_recognition",
-    "translation"] })
+    "translation", "flow_validation", "flow_dry_run",
+    "channel_ai_config"] })
     .notNull().default("answered"),
   sourceType: text("source_type",
     { enum: ["knowledge", "flow", "none", "action_card",
-      "image_ocr", "translation"] })
+      "image_ocr", "translation", "admin_config"] })
     .notNull().default("none"),
   sourceRef: text("source_ref").notNull().default(""),
   knowledgeId: integer("knowledge_id"),

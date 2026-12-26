@@ -1,6 +1,6 @@
 # 聚众客服
 
-当前版本：**v4.9.18**
+当前版本：**v4.9.19**
 
 100% 独立开发的在线客服系统：访客聊天窗、客服工作台、AI 知识库回复与转人工、知识库、工单、数据统计，JS SDK 为 `window.juzhong` / `window.juzhongLink`。
 
@@ -40,6 +40,10 @@
 - 一行嵌入 SDK：客户网站贴 `<script src="https://客服域名/embed.js" data-channel-id="渠道ID"></script>` 即出现悬浮客服按钮（圆形/胶囊/图标+文字、左右下、主题色、未读角标、移动端全屏），点击展开 iframe 悬浮对话框；样式在后台「设置 → 网站嵌入」选择预览并复制代码，`data-*` 可逐站覆盖，`window.juzhong` 命令契约不变
 - 本地 SDK 替代层：`server/src/sdk.ts` / `client/src/sdk-client.ts`（动作声明、特权契约、前端 RPC），全部原创实现，无外部平台依赖
 - 官方网站：`website/index.html`（单文件静态站，图片资源已内联，无需构建；含产品、解决方案、案例、价格、下载、帮助栏目）
+
+## v4.9.19 发布说明（审计/UI/售卖：AI 流程编排校验/试运行/渠道级 AI 配置）
+
+- AI 流程编排校验/试运行/渠道级 AI 配置（流程先看清节点链、保存前拦住坏流程、试运行不骚扰访客、每渠道 AI 开关与转人工阈值可独立配）：此前引导流程只有名称/关键词/编号步骤列表，管理员看不到触发→步骤→转人工/结束的完整链路，空步骤/超长文本只能靠保存报错猜，流程与 AI 判定只能拿真实访客验证，渠道只有 AI 模式、转人工低置信阈值写死 0.3 无从按渠道调。现核对真实结构：流程为线性编号步骤（ai_flows.steps 只存 title/body、无分支/跳转字段），节点链按真实结构呈现触发条件→编号步骤→结束、每步可转人工，不硬造分支数据模型；listAiFlows 每条带 nodeChain（nodes/edges/linear/branchSupported/note）。保存前校验只经 validateAiFlow/validateAiFlowDraft（仅管理员）：空名称/空关键词/空步骤/空步/标题超 120/说明超 500/关键词超长与拟议连线断链（指向不存在节点）/不可达步骤/无出口死循环/死端逐项明示，saveAiFlow 保存前跑同一校验、不过明示具体问题拒绝保存，拟议 nodeLinks 仅供预检不落库。试运行只经 dryRunAiFlow（仅管理员）：模拟访客消息隔离模拟渠道 AI 配置、转人工/投诉意图、流程关键词、知识检索低置信、办事动作卡识别，逐步明示命中原因、将回复内容、是否转人工与将生成的动作卡，绝不真发消息、绝不执行写动作/工具/大模型、绝不写客户资料/流程命中/知识命中，结果标注「试运行，未发送」，大模型已配置也只给本地知识答案预览并明示真实回复可能改写，未配置明示本地规则非 AI 生成。渠道级 AI 配置复用既有 channels[].aiMode（inherit 沿用全局）并新增 channels[].aiHandoffThreshold（null 沿用全局 aiHandoffThreshold，默认 0.3 为存量低置信口径，生效判定只经 effectiveChannelAi，访客低置信判定/试运行/配置清单同口径），getChannelAiConfig 登录客服只读明示配置值/生效值/来源，saveChannelAiConfig 仅管理员可改，公开访客配置不下发渠道 AI 模式与阈值。校验/试运行/配置变更接入 AI 判定审计链 ai_decision_logs（outcome=flow_validation/flow_dry_run/channel_ai_config、conversationId=0 单独标注不混真实会话，迁移 0121_flow_orchestration.sql 双份同步，`drizzle/0001–0121`，只补 outcome 索引），模拟输入与流程名脱敏落审计；权限逐项：访客/未登录/非管理员不可见编排校验与试运行、不可改渠道配置，普通客服只读渠道配置。统计口径不新增，不改 test-v190 对照算法。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。回归 scripts/test-v4919-audit-sales-ui.mjs。管理端登录页未动（h-[330px]+max-w-[420px]）；微信/QQ 登录、在线支付未配置不变，大模型/翻译未配置如实标注。
 
 ## v4.9.18 发布说明（审计/UI/售卖：双向实时互译安全版）
 

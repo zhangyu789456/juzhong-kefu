@@ -740,6 +740,7 @@ const READ_ONLY = new Set([
   "getAiFlowStats", // v4.9.12 AI 引导流程效果统计只读聚合（运行落账在访客发送写锁内）
   "listAiActionCards", // v4.9.13 AI 办事动作卡清单（生成在访客发送写锁内，确认/拒绝走写锁；v4.9.15 打开时懒回收超时 executing 卡，条件认领防并发）
   "getAiDecisionChain", // v4.9.15 AI 决策链时间线（判定/动作卡/流程/自学候选合并；打开时同口径懒回收超时卡）
+  "getChannelAiConfig", // v4.9.19 渠道级 AI 配置清单只读（保存走全局写锁）
 ]);
 const locks = new Map<string, Promise<unknown>>();
 const lockDepths = new Map<string, number>();
@@ -835,6 +836,8 @@ const AUDIT_LABELS: Record<string, string> = {
   publishSystemNotice: "发布系统公告", deactivateSystemNotice: "停用系统公告",
   remindSystemNoticeUnread: "催读系统通知", // v4.8.3 只记通知编号与催读人数
   saveAiFlow: "保存 AI 流程", deleteAiFlow: "删除 AI 流程",
+  validateAiFlow: "校验 AI 流程", dryRunAiFlow: "AI 流程试运行", // v4.9.19 只记结果，不记模拟消息原文
+  saveChannelAiConfig: "保存渠道 AI 配置", // v4.9.19 只记结果
   loadDemo: "载入演示数据", clearDemo: "清除演示数据", loadStarter: "载入入门数据",
   exportAuditLogsCsv: "导出审计日志",
   exportAgentPerformanceCsv: "导出客服绩效明细", // v4.3.4
