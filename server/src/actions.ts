@@ -3845,6 +3845,14 @@ const msgOut = z.object({
   ocrText: z.string(),
   ocrStatus: z.enum(["", "skipped", "disabled", "not_configured", "pending", "done", "failed"]),
   ocrAt: z.string().nullable(),
+  /* 看图片办事识别摘要（v4.9.17）：脱敏要点/来源标注/
+     关键字段脱敏高亮/关联图片识别动作卡编号，只对
+     管理员/接待客服/无接待人公共池下发，访客与非
+     接待客服恒为空；未配置明示请人工查看原图。 */
+  ocrSummary: z.string().default(""),
+  ocrSourceLabel: z.string().default(""),
+  ocrHighlights: z.array(z.string()).default([]),
+  ocrActionCardIds: z.array(z.number()).default([]),
   /* AI 回答反馈（v4.1.7）：aiFeedback 为访客已点结果（空=未反馈，
      访客/客服模式同下发，客服侧据此看访客是否认可这条回答）；
      aiFeedbackEligible 由服务端按唯一口径判定（知识库/引导流程
@@ -6350,8 +6358,9 @@ type AiDecisionInput = {
   outcome: "answered" | "transferred" | "action_pending"
     | "action_confirmed" | "action_rejected"
     | "action_executed" | "action_failed" | "action_readonly"
-    | "action_recovered";
-  sourceType: "knowledge" | "flow" | "none" | "action_card";
+    | "action_recovered" | "image_recognition";
+  sourceType: "knowledge" | "flow" | "none" | "action_card"
+    | "image_ocr";
   sourceRef: string; knowledgeId: number | null;
   confidence: "strong" | "weak" | "none" | "";
   matchScore: number; questionOverlap: number;
@@ -6389,6 +6398,21 @@ async function recordAiDecision(
    字段、标签治理、SLA、处理记录），不绕过权限
    与档位（工单/标签全档位可用）。 */
 const ACTION_CARD_SOURCE_LABEL = "本地规则识别（非 AI 生成）";
+/* v4.9.17 看图片办事安全版：访客图片经已配置
+   OCR/视觉 Webhook 识别文字后，识别文本中的办事
+   意图（订单号/故障退款投诉/联系方式）只生成待
+   客服确认动作卡（查订单物流只读按 v4.9.16 口径
+   直接查询），绝不自主写操作。卡片 origin=
+   image_ocr、sourceType=image_ocr、来源标注明示
+   「图片识别」；识别成功/失败/未配置/生成动作卡
+   落 ai_decision_logs（outcome=image_recognition、
+   sourceType=image_ocr），摘要与审计只落脱敏值，
+   不落识别原文。未配置如实标注请人工查看原图，
+   绝不编造识别结果。 */
+const IMAGE_OCR_SOURCE_LABEL =
+  "图片识别（OCR Webhook 识别文字，本地规则提议，非 AI 生成）";
+type ActionCardOrigin = "visitor_message" | "image_ocr";
+type ActionCardGenOpts = { origin?: ActionCardOrigin };
 type ActionCardType = "create_ticket" | "add_tags"
   | "query_ticket_status" | "record_customer_info"
   | "query_order_logistics";
@@ -6591,7 +6615,9 @@ async function planCustomerInfoTargets(
 async function generateCustomerInfoCard(
   ctx: Ctx, conv: ConvRow, visitorMessageId: number,
   body: string, settings: Settings,
+  opts: ActionCardGenOpts = {},
 ): Promise<void> {
+  const fromImage = opts.origin === "image_ocr";
   if (conv.isDemo === 1) return;
   let fields = detectCustomerInfoFields(body);
   if (!fields.length) return;
@@ -6655,17 +6681,19 @@ async function generateCustomerInfoCard(
       fields: fields.map((f) => ({ field: f.field, value: f.value })),
     }),
     paramSummary,
-    basis: `访客消息命中本地规则「记客户信息」（${fields
+    basis: `${fromImage ? "图片识别文字" : "访客消息"}命中本地规则「记客户信息」（${fields
       .map((f) => f.label).join("、")}）`,
     riskNote: "将把访客自报信息写入客户资料（联系方式/称呼可能覆盖现有值，偏好追加到备注）；未确认不写入。卡片与审计只显示脱敏值，真实值仅存服务端受控字段、执行或拒绝后清除；确认前请核对是否为访客本人信息。",
-    sourceType: "local_rule",
-    sourceLabel: ACTION_CARD_SOURCE_LABEL,
+    sourceType: fromImage ? "image_ocr" : "local_rule",
+    sourceLabel: fromImage
+      ? IMAGE_OCR_SOURCE_LABEL : ACTION_CARD_SOURCE_LABEL,
+    origin: fromImage ? "image_ocr" : "visitor_message",
   });
   await recordActionCardAudit(ctx,
     { conversationId: conv.id, visitorMessageId,
       actionType: "record_customer_info", paramSummary },
     "action_pending", "not_used",
-    "已生成待客服确认记客户信息卡，未确认不写入客户资料");
+    `已生成待客服确认记客户信息卡${fromImage ? "（图片识别）" : ""}，未确认不写入客户资料`);
 }
 function validateCustomerInfoField(f: CustomerInfoField): void {
   const v = f.value.trim();
@@ -7150,9 +7178,22 @@ const orderQueryDedup = new Map<string,
 async function generateOrderLogisticsQuery(
   ctx: Ctx, conv: ConvRow, visitorMessageId: number,
   body: string, settings: Settings, contextText = "",
+  opts: ActionCardGenOpts = {},
 ): Promise<boolean> {
   const intent = detectOrderLogisticsIntent(body, contextText);
   if (!intent) return false;
+  const fromImage = opts.origin === "image_ocr";
+  if (fromImage) {
+    intent.basis = "图片识别文字命中本地规则「查订单/物流」";
+  }
+  const cardSource = {
+    sourceType: fromImage ? "image_ocr" as const
+      : "local_rule" as const,
+    sourceLabel: fromImage
+      ? IMAGE_OCR_SOURCE_LABEL : ACTION_CARD_SOURCE_LABEL,
+    origin: fromImage ? "image_ocr" as const
+      : "visitor_message" as const,
+  };
   const db = ctx.db<typeof schema>();
   const cardRef = { conversationId: conv.id, visitorMessageId,
     actionType: "query_order_logistics",
@@ -7193,8 +7234,7 @@ async function generateOrderLogisticsQuery(
           maskedTrackingNo: intent.maskedTrackingNo }),
         secretParamsJson: "{}",
         paramSummary: intent.paramSummary, basis: intent.basis,
-        riskNote: intent.riskNote, sourceType: "local_rule",
-        sourceLabel: ACTION_CARD_SOURCE_LABEL,
+        riskNote: intent.riskNote, ...cardSource,
         decidedBy: "系统（只读自动执行）", decidedAt: new Date(),
         failureReason: "同会话 1 分钟内查询已达 3 次上限，已限流，未调用工具",
         queryStatus: "rate_limited", toolKind: "none", toolName: "",
@@ -7222,8 +7262,7 @@ async function generateOrderLogisticsQuery(
       maskedTrackingNo: intent.maskedTrackingNo }),
     secretParamsJson: "{}",
     paramSummary: intent.paramSummary, basis: intent.basis,
-    riskNote: intent.riskNote, sourceType: "local_rule",
-    sourceLabel: ACTION_CARD_SOURCE_LABEL,
+    riskNote: intent.riskNote, ...cardSource,
   }).returning({ id: schema.aiActionCards.id });
   const cardId = inserted[0]?.id ?? 0;
   let outcome: OrderToolOutcome;
@@ -7280,11 +7319,17 @@ async function generateOrderLogisticsQuery(
 async function generateActionCards(
   ctx: Ctx, conv: ConvRow, visitorMessageId: number,
   body: string, settings: Settings, contextText = "",
+  opts: ActionCardGenOpts & {
+    extraIntents?: ActionIntent[];
+    orderQueryBody?: string;
+  } = {},
 ): Promise<{ orderQueryHandled: boolean }> {
   let orderQueryHandled = false;
+  const fromImage = opts.origin === "image_ocr";
   try {
     if (conv.isDemo === 1) return { orderQueryHandled };
-    const intents = detectActionIntents(body);
+    const intents = [...detectActionIntents(body),
+      ...(opts.extraIntents ?? [])].slice(0, 3);
     const wh = workHoursState(settings);
     const offHours = wh.enabled && !wh.inHours
       && conv.status !== "active";
@@ -7312,8 +7357,10 @@ async function generateActionCards(
           paramsJson: JSON.stringify(intent.params),
           paramSummary: intent.paramSummary,
           basis: intent.basis, riskNote: intent.riskNote,
-          sourceType: "local_rule",
-          sourceLabel: ACTION_CARD_SOURCE_LABEL,
+          sourceType: fromImage ? "image_ocr" : "local_rule",
+          sourceLabel: fromImage
+            ? IMAGE_OCR_SOURCE_LABEL : ACTION_CARD_SOURCE_LABEL,
+          origin: fromImage ? "image_ocr" : "visitor_message",
         }).returning({ id: schema.aiActionCards.id });
       const cardId = inserted[0]?.id ?? 0;
       const cardRef = { conversationId: conv.id,
@@ -7352,19 +7399,20 @@ async function generateActionCards(
       } else {
         await recordActionCardAudit(ctx, cardRef,
           "action_pending", "not_used",
-          "已生成待客服确认动作卡，未确认不执行");
+          `已生成待客服确认动作卡${fromImage ? "（图片识别）" : ""}，未确认不执行`);
       }
     }
     /* v4.9.16 查订单/物流只读动作：本地规则识别、
        只读工具直接查询落审计；已处理时上方 AI 工具
        规划不再重复调用工具。 */
     orderQueryHandled = await generateOrderLogisticsQuery(
-      ctx, conv, visitorMessageId, body, settings, contextText);
+      ctx, conv, visitorMessageId,
+      opts.orderQueryBody ?? body, settings, contextText, opts);
     /* v4.9.14 记客户信息：与办事意图同入口生成待确认
        卡；非工作时间留言留联系方式同样出卡（客服上班
        确认后才写入），演示会话上方已拦截。 */
     await generateCustomerInfoCard(ctx, conv,
-      visitorMessageId, body, settings);
+      visitorMessageId, body, settings, opts);
   } catch { /* 动作卡生成失败不阻塞访客对话 */ }
   return { orderQueryHandled };
 }
@@ -7401,7 +7449,16 @@ const aiActionCardOut = z.object({
   resultSummary: z.string().default(""),
   paramSummary: z.string(), basis: z.string(),
   riskNote: z.string(), sourceType: z.string(),
-  sourceLabel: z.string(), decidedBy: z.string(),
+  sourceLabel: z.string(),
+  /* v4.9.17 动作卡来源：origin 区分访客文本消息与
+     图片识别，originLabel 明示「图片识别/访客消息」，
+     sourceMessageId 为触发卡片的消息（图片卡即图片
+     消息编号，供客户端关联识别摘要）。 */
+  origin: z.enum(["visitor_message", "image_ocr"])
+    .default("visitor_message"),
+  originLabel: z.string().default("访客消息"),
+  sourceMessageId: z.number().default(0),
+  decidedBy: z.string(),
   decidedAt: z.string().nullable(),
   executedResult: z.string(), failureReason: z.string(),
   /* v4.9.15 超时回收留痕：回收次数与最近回收时刻，
@@ -7462,7 +7519,13 @@ function actionCardToOut(
       .slice(0, 600),
     paramSummary: r.paramSummary, basis: r.basis,
     riskNote: r.riskNote, sourceType: r.sourceType,
-    sourceLabel: r.sourceLabel, decidedBy: r.decidedBy,
+    sourceLabel: r.sourceLabel,
+    origin: r.origin === "image_ocr" || r.sourceType === "image_ocr"
+      ? "image_ocr" : "visitor_message",
+    originLabel: r.origin === "image_ocr"
+      || r.sourceType === "image_ocr" ? "图片识别" : "访客消息",
+    sourceMessageId: r.visitorMessageId,
+    decidedBy: r.decidedBy,
     decidedAt: r.decidedAt?.toISOString() ?? null,
     executedResult: r.executedResult,
     failureReason: r.failureReason,
@@ -7470,6 +7533,194 @@ function actionCardToOut(
     lastRecoveredAt: r.lastRecoveredAt?.toISOString() ?? null,
     createdAt: r.createdAt.toISOString(),
   };
+}
+
+/* v4.9.17 看图片办事：识别摘要（脱敏要点+来源标注+
+   关键字段脱敏高亮）、识别事件审计、识别限流与
+   识别文本办事意图生成。摘要只认真实 ocrStatus/
+   ocrText：未配置/未启用明示请人工查看原图，失败
+   明示可重新提取，绝不编造识别结果；订单号/运单
+   号前 2 位 + **** + 后 2 位，手机号/邮箱/长数字
+   串脱敏，原文只保留在 messages.ocr_text 供接待
+   客服核对，不进摘要/审计/动作卡。 */
+type ImageOcrSummary = {
+  summary: string; sourceLabel: string; highlights: string[];
+};
+function imageOcrHighlights(text: string): string[] {
+  const out: string[] = [];
+  const detected = detectCustomerFields(text);
+  const tracking = text.match(
+    /(?:快递单号|运单号|物流单号)\s*[:：#]?\s*([A-Za-z0-9][A-Za-z0-9-]{5,63})/);
+  if (detected.orderNo) {
+    out.push(`订单号 ${maskOrderValue(detected.orderNo)}`);
+  }
+  if (tracking?.[1] && tracking[1] !== detected.orderNo) {
+    out.push(`运单号 ${maskOrderValue(tracking[1])}`);
+  }
+  if (detected.phone) {
+    out.push(`手机号 ${maskCustomerInfoValue("phone", detected.phone)}`);
+  }
+  if (detected.email) {
+    out.push(`邮箱 ${maskCustomerInfoValue("email", detected.email)}`);
+  }
+  return out.slice(0, 6);
+}
+function maskImageOcrText(text: string): string {
+  let out = text;
+  const detected = detectCustomerFields(text);
+  const tracking = text.match(
+    /(?:快递单号|运单号|物流单号)\s*[:：#]?\s*([A-Za-z0-9][A-Za-z0-9-]{5,63})/);
+  for (const raw of [detected.orderNo ?? "", tracking?.[1] ?? ""]) {
+    if (raw) out = out.split(raw).join(maskOrderValue(raw));
+  }
+  return maskSensitiveParams(out).replace(/\s+/g, " ").trim()
+    .slice(0, 300);
+}
+function imageOcrSummaryOf(
+  status: string, text: string,
+): ImageOcrSummary {
+  switch (status) {
+    case "done":
+      return {
+        summary: text
+          ? maskImageOcrText(text)
+          : "图片识别完成，未识别到文字，请人工查看原图",
+        sourceLabel: "OCR Webhook",
+        highlights: text ? imageOcrHighlights(text) : [],
+      };
+    case "pending":
+      return { summary: "图片识别中…",
+        sourceLabel: "OCR Webhook", highlights: [] };
+    case "failed":
+      return {
+        summary: "图片识别失败，可重新提取或人工查看原图",
+        sourceLabel: "OCR Webhook", highlights: [],
+      };
+    case "disabled":
+      return {
+        summary: "未配置图片识别（未启用），请人工查看原图",
+        sourceLabel: "未配置", highlights: [],
+      };
+    case "not_configured":
+      return {
+        summary: "未配置图片识别，请人工查看原图",
+        sourceLabel: "未配置", highlights: [],
+      };
+    default:
+      return { summary: "", sourceLabel: "", highlights: [] };
+  }
+}
+/* 识别事件审计：成功/失败/未配置/限流/生成动作卡
+   全部落 ai_decision_logs（outcome=image_recognition、
+   sourceType=image_ocr、toolName=ocr_webhook），
+   sourceRef 只带状态与脱敏要点，不落识别原文。 */
+async function recordImageRecognitionAudit(
+  ctx: Ctx, conversationId: number, messageId: number,
+  status: string, toolStatus: AiDecisionInput["toolStatus"],
+  detail: string,
+): Promise<void> {
+  await recordAiDecision(ctx, {
+    conversationId, visitorMessageId: messageId,
+    outcome: "image_recognition", sourceType: "image_ocr",
+    sourceRef: maskSensitiveParams(
+      `图片识别 status=${status}；${detail}`).slice(0, 300),
+    knowledgeId: null, confidence: "", matchScore: 0,
+    questionOverlap: 0, queryTokens: 0,
+    toolName: "ocr_webhook", toolStatus,
+    modelStatus: "not_called", handoffReason: "",
+  });
+}
+/* 识别限流：同会话 1 分钟最多 6 次真实 OCR Webhook
+   调用尝试（自动识别与手动重新提取共用计数，参考
+   查单限流口径），防访客刷图烧管理员 OCR 成本；
+   超限不调用 Webhook、状态记 failed 可稍后重试。 */
+const IMAGE_OCR_RATE_LIMIT = 6;
+const imageOcrAttempts = new Map<number, number[]>();
+function claimImageOcrAttempt(conversationId: number): boolean {
+  const now = Date.now();
+  const recent = (imageOcrAttempts.get(conversationId) ?? [])
+    .filter((at) => now - at < 60_000);
+  if (recent.length >= IMAGE_OCR_RATE_LIMIT) {
+    imageOcrAttempts.set(conversationId, recent);
+    return false;
+  }
+  recent.push(now);
+  imageOcrAttempts.set(conversationId, recent);
+  if (imageOcrAttempts.size > 5000) {
+    for (const [k, v] of imageOcrAttempts) {
+      if (!v.some((at) => now - at < 60_000)) {
+        imageOcrAttempts.delete(k);
+      }
+    }
+  }
+  return true;
+}
+/* 识别文本故障/退款/投诉意图：截图里出现故障、退款、
+   投诉等字样只生成待客服确认建工单卡（确认才建单），
+   标题/描述只落脱敏要点；已有明确建工单意图时不重复。 */
+function detectImageFaultIntent(text: string): ActionIntent | null {
+  const t = foldFullWidth(text).trim();
+  const hit = t.match(
+    /故障|损坏|破损|坏了|不能用|无法使用|报错|退款|退货|投诉|维修|少件|漏发|质量问题|售后/);
+  if (!hit) return null;
+  const masked = maskImageOcrText(t);
+  const title = (masked.split(/[。；;\n]/)[0] ?? "")
+    .replace(/\[手机号已脱敏\]|\[邮箱已脱敏\]|\[长数字串已脱敏\]|\[数字串已脱敏\]/g, "")
+    .replace(/\s+/g, " ").trim().slice(0, 60)
+    || `图片识别售后问题（${hit[0]}）`;
+  const priority = /紧急|加急|投诉/.test(t) ? "高" : "普通";
+  return {
+    type: "create_ticket",
+    params: { title, description: masked.slice(0, 500), priority },
+    paramSummary: maskSensitiveParams(
+      `新建工单「${title}」（优先级：${priority}，关联本会话，图片识别）`),
+    basis: `图片识别文字命中本地规则「故障/退款/投诉建工单」（${hit[0]}）`,
+    riskNote: "将新建工单并关联本会话；未确认不执行。识别文字可能有误，确认前请对照原图核对标题、优先级与联系方式，敏感号码已脱敏不进摘要。",
+  };
+}
+/* 识别成功后生成办事动作卡：订单号/运单号走查订单
+   物流只读卡（v4.9.16 口径，未配置查询工具如实回
+   not_configured 不编造），故障/退款/投诉走建工单
+   待确认卡，联系方式走记客户信息待确认卡，明确
+   建工单/打标签说法同访客文本口径；全部 origin=
+   image_ocr，写动作未确认绝不执行。返回本次新生成
+   的图片识别动作卡编号供摘要关联与审计。 */
+async function generateImageActionCards(
+  ctx: Ctx, conv: ConvRow, messageId: number,
+  text: string, settings: Settings,
+): Promise<number[]> {
+  const db = ctx.db<typeof schema>();
+  const before = new Set((await db.select({
+    id: schema.aiActionCards.id,
+  }).from(schema.aiActionCards).where(and(
+    eq(schema.aiActionCards.conversationId, conv.id),
+    eq(schema.aiActionCards.visitorMessageId, messageId),
+    eq(schema.aiActionCards.origin, "image_ocr"))))
+    .map((r) => r.id));
+  const detected = detectCustomerFields(text);
+  const tracking = text.match(
+    /(?:快递单号|运单号|物流单号)\s*[:：#]?\s*([A-Za-z0-9][A-Za-z0-9-]{5,63})/);
+  const orderQueryBody = detected.orderNo
+    ? `查一下订单状态，订单号：${detected.orderNo}`
+    : tracking?.[1]
+      ? `查一下物流，运单号：${tracking[1]}` : undefined;
+  const fault = detectActionIntents(text)
+    .some((i) => i.type === "create_ticket")
+    ? null : detectImageFaultIntent(text);
+  await generateActionCards(ctx, conv, messageId, text, settings,
+    "", {
+      origin: "image_ocr",
+      extraIntents: fault ? [fault] : [],
+      orderQueryBody,
+    });
+  const after = await db.select({
+    id: schema.aiActionCards.id,
+    actionType: schema.aiActionCards.actionType,
+  }).from(schema.aiActionCards).where(and(
+    eq(schema.aiActionCards.conversationId, conv.id),
+    eq(schema.aiActionCards.visitorMessageId, messageId),
+    eq(schema.aiActionCards.origin, "image_ocr")));
+  return after.filter((r) => !before.has(r.id)).map((r) => r.id);
 }
 
 /* v4.9.15 AI 决策链时间线：把本会话判定记录
@@ -7486,7 +7737,8 @@ function actionCardToOut(
 type AiDecisionChainItem = {
   key: string;
   kind: "decision" | "action_card" | "flow_run"
-    | "learning_candidate" | "recovery";
+    | "learning_candidate" | "recovery"
+    | "image_recognition";
   at: string; title: string; detail: string;
   sourceLabel: string; confidence: string;
   reason: string; status: string; refId: number;
@@ -7543,6 +7795,7 @@ async function buildAiDecisionChain(
     action_failed: "动作卡执行失败",
     action_readonly: "只读动作已执行",
     action_recovered: "动作卡超时回收",
+    image_recognition: "图片识别",
   };
   const modelLabel: Record<string, string> = {
     model: "大模型作答",
@@ -7553,6 +7806,7 @@ async function buildAiDecisionChain(
   const sourceTypeLabel: Record<string, string> = {
     knowledge: "知识库", flow: "引导流程",
     action_card: "动作卡审计", none: "无命中来源",
+    image_ocr: "图片识别（OCR Webhook）",
   };
   const toolLabel: Record<string, string> = {
     success: "工具调用成功", failure: "工具调用失败",
@@ -7586,9 +7840,13 @@ async function buildAiDecisionChain(
     ].filter(Boolean).join("；");
     items.push({
       key: `${r.outcome === "action_recovered"
-        ? "recovery" : "decision"}:${r.id}`,
+        ? "recovery"
+        : r.outcome === "image_recognition"
+          ? "image_recognition" : "decision"}:${r.id}`,
       kind: r.outcome === "action_recovered"
-        ? "recovery" : "decision",
+        ? "recovery"
+        : r.outcome === "image_recognition"
+          ? "image_recognition" : "decision",
       at: r.createdAt.toISOString(),
       title: outcomeTitle[r.outcome] ?? r.outcome,
       detail,
@@ -7673,8 +7931,8 @@ async function buildAiDecisionChain(
     });
   }
   const kindRank: Record<AiDecisionChainItem["kind"], number> = {
-    decision: 0, flow_run: 1, action_card: 2,
-    learning_candidate: 3, recovery: 4,
+    decision: 0, image_recognition: 1, flow_run: 2,
+    action_card: 3, learning_candidate: 4, recovery: 5,
   };
   items.sort((a, b) => a.at.localeCompare(b.at)
     || kindRank[a.kind] - kindRank[b.kind]
@@ -7684,7 +7942,7 @@ async function buildAiDecisionChain(
   return {
     items: items.slice(-LIMIT), total,
     truncated: total > LIMIT, limit: LIMIT,
-    note: "时间线合并本会话判定记录、动作卡、引导流程运行与"
+    note: "时间线合并本会话判定记录、图片识别事件、动作卡、引导流程运行与"
       + "关联本会话的自学/FAQ 候选（认 source_conversation_ids），"
       + "按时间升序；自学运行记录无会话关联字段，不列入本会话时间线。"
       + "置信强/弱认知识检索重叠口径，不是模型自报百分比；"
@@ -8584,16 +8842,31 @@ async function readBodyCapped(res: Response, maxBytes: number): Promise<Uint8Arr
    请求并如实回 disabled/not_configured，绝不假装已推送/已提取。 */
 async function postIntegrationWebhook(
   url: string, headers: Record<string, string>, body: string, timeoutMs: number,
+  opts: { loopbackTest?: boolean } = {},
 ): Promise<{ ok: boolean; status: number; text: string; message: string }> {
   let parsed: URL;
   try { parsed = new URL(url); } catch {
     return { ok: false, status: 0, text: "", message: "Webhook 地址不合法" };
   }
-  if (!isHttpsWebhookUrl(url) || isPrivateHostLiteral(parsed.hostname)) {
+  /* v4.9.17 本地假 OCR 联调：仅部署环境显式设
+     JZ_TOOL_LOOPBACK_TEST=1 时 OCR Webhook 可指向
+     本机回环（同 v4.9.16 假工具口径，默认关、生产
+     不得开启，局域网与云元数据仍拒绝）。 */
+  const loopbackOk = Boolean(opts.loopbackTest)
+    && toolLoopbackTestEnabled()
+    && isLoopbackHost(parsed.hostname)
+    && (parsed.protocol === "http:"
+      || parsed.protocol === "https:")
+    && !parsed.username && !parsed.password;
+  if (!loopbackOk
+    && (!isHttpsWebhookUrl(url)
+      || isPrivateHostLiteral(parsed.hostname))) {
     return { ok: false, status: 0, text: "", message: "Webhook 必须是公网 https 地址" };
   }
-  try { await assertPublicHost(parsed); } catch {
-    return { ok: false, status: 0, text: "", message: "Webhook 域名解析到内网或无法解析" };
+  if (!loopbackOk) {
+    try { await assertPublicHost(parsed); } catch {
+      return { ok: false, status: 0, text: "", message: "Webhook 域名解析到内网或无法解析" };
+    }
   }
   try {
     const res = await fetch(parsed.toString(), {
@@ -8668,7 +8941,7 @@ async function runOcrWebhook(
   const r = await postIntegrationWebhook(s.ocrWebhookUrl, {
     ...(s.ocrWebhookToken
       ? { Authorization: `Bearer ${s.ocrWebhookToken}` } : {}),
-  }, JSON.stringify(input), 15000);
+  }, JSON.stringify(input), 15000, { loopbackTest: true });
   if (!r.ok) return { ok: false, text: "", message: r.message || "OCR 服务调用失败" };
   let data: Record<string, unknown>;
   try { data = JSON.parse(r.text) as Record<string, unknown>; }
@@ -8704,19 +8977,45 @@ async function finishOcr(
       ocrStatus: schema.messages.ocrStatus, ocrText: schema.messages.ocrText });
   const current = changed[0]
     ? { status: changed[0].ocrStatus, text: changed[0].ocrText } : null;
-  if (!changed.length || !result.ok || !result.text) return current;
+  if (!changed.length) return current;
+  if (!result.ok) {
+    /* v4.9.17 识别失败落审计（已有文字保留时明示
+       保留此前识别文字），摘要/审计不落原文。 */
+    await recordImageRecognitionAudit(ctx, conversationId,
+      messageId, current?.text ? "done" : "failed", "failure",
+      current?.text
+        ? "重新识别失败，已保留此前识别文字"
+        : "识别失败，可重新提取或人工查看原图");
+    return current;
+  }
+  if (!result.text) {
+    await recordImageRecognitionAudit(ctx, conversationId,
+      messageId, "done", "success",
+      "识别完成，未识别到文字，请人工查看原图");
+    ctx.invalidateQueries();
+    return current;
+  }
   const conv = (await db.select().from(schema.conversations)
     .where(eq(schema.conversations.id, conversationId)))[0];
+  let cardIds: number[] = [];
   if (conv) {
     const ocrSettings = await loadSettings(ctx);
     await applyDetectedCustomerFields(ctx, conv, result.text, ocrSettings);
-    /* v4.9.14：图片 OCR 识别出的联系方式/称呼/偏好
-       同样只生成待确认记客户信息卡，不自动写入。 */
+    /* v4.9.17 看图片办事：识别文本办事意图只生成待
+       客服确认动作卡（订单号查订单物流只读、故障/
+       退款/投诉建工单、联系方式记客户信息），
+       origin=image_ocr，未确认绝不写操作。 */
     try {
-      await generateCustomerInfoCard(ctx, conv, messageId,
-        result.text, ocrSettings);
+      cardIds = await generateImageActionCards(ctx, conv,
+        messageId, result.text, ocrSettings);
     } catch { /* 出卡失败不回滚 OCR 落库 */ }
   }
+  await recordImageRecognitionAudit(ctx, conversationId,
+    messageId, "done", "success",
+    `识别成功（脱敏要点：${maskImageOcrText(result.text).slice(0, 120)}）`
+    + (cardIds.length
+      ? `；已生成图片识别动作卡 ${cardIds.length} 张（编号 ${cardIds.join("、")}），写动作待客服确认`
+      : "；未命中办事意图，未生成动作卡"));
   ctx.invalidateQueries();
   return current;
 }
@@ -8727,16 +9026,36 @@ async function initImageOcr(
   ctx: Ctx, conversationId: number, messageId: number,
   sender: "visitor" | "agent", isSticker: boolean,
   imageBase64: string, mimeType: string,
-): Promise<Exclude<OcrStatus, "" | "done" | "failed">> {
+): Promise<Exclude<OcrStatus, "" | "done">> {
   const s = await loadSettings(ctx);
-  const status = ocrInitialStatus({
+  let status: Exclude<OcrStatus, "" | "done"> = ocrInitialStatus({
     sender, isSticker, enabled: s.ocrEnabled, url: s.ocrWebhookUrl,
   });
+  /* v4.9.17 识别限流：同会话 1 分钟最多 6 次真实
+     OCR 调用，超限不调用 Webhook、记 failed 可稍后
+     重新提取，审计明示 rate_limited。 */
+  let rateLimited = false;
+  if (status === "pending"
+    && !claimImageOcrAttempt(conversationId)) {
+    status = "failed";
+    rateLimited = true;
+  }
   const db = ctx.db<typeof schema>();
   await db.update(schema.messages)
     .set({ ocrStatus: status, ocrAt: status === "pending" ? null : new Date(),
       updatedAt: new Date() })
     .where(eq(schema.messages.id, messageId));
+  if (sender === "visitor" && !isSticker
+    && status !== "pending") {
+    await recordImageRecognitionAudit(ctx, conversationId,
+      messageId, rateLimited ? "rate_limited" : status,
+      "not_used",
+      rateLimited
+        ? "同会话图片识别限流（1 分钟最多 6 次），未调用 OCR Webhook，可稍后重新提取"
+        : status === "disabled"
+          ? "未配置图片识别（未启用），请人工查看原图，未编造识别结果"
+          : "未配置图片识别，请人工查看原图，未编造识别结果");
+  }
   if (status === "pending") {
     void (async () => {
       try {
@@ -12722,6 +13041,13 @@ function assertCanAccept(s: Settings) {
    在线更新未配置更新服务时，检查更新只读这份清单并如实提示。 */
 const CURRENT_VERSION_DATE = "2026-12-23";
 const VERSION_HISTORY: { version: string; date: string; notes: string[] }[] = [
+  {
+    version: "4.9.17", date: "2026-12-23",
+    notes: [
+      "看图片办事安全版（访客发订单截图/故障照片，识别文字生成脱敏摘要与待确认动作卡，客服拍板才办事，未配置不编造）：此前图片文字提取只有一段原文贴在图片下方，客服要自己从截图里找订单号、抄手机号、判断要不要建工单，识别失败/未配置与已识别混在一起，图片里明明写着退款故障也不会生成任何待办。现访客发图片后经已配置 OCR/视觉 Webhook 识别文字（复用 ocrEnabled/ocrWebhookUrl/ocrWebhookToken 配置口径，不新造配置体系，本系统不内置 OCR 引擎），工作台图片下方明示识别摘要：识别状态（done/disabled/not_configured/failed/pending）、脱敏识别要点、关键字段脱敏高亮（订单号/运单号前 2 位 + **** + 后 2 位、手机号 138****1234 式、邮箱首字母打码、长数字串脱敏）、来源标注（OCR Webhook/未配置）与关联动作卡编号。未启用/未配置如实标注「未配置图片识别，请人工查看原图」绝不编造识别结果，失败如实标注可重新提取（复用 extractImageText，识别文字可能有误请对照原图）。识别文本办事意图由本地规则提议、只生成待客服确认动作卡：订单号/运单号走查订单物流只读卡（v4.9.16 口径，只经已配置只读工具真实查询、未配置如实回 not_configured 不编造结果），故障/退款/投诉/售后走建工单待确认卡，联系方式/称呼/偏好走记客户信息待确认卡，明确建工单/打标签说法同访客文本口径；写动作确认才执行、拒绝不执行，绝不自主写操作。唯一口径：识别只经 initImageOcr/runOcrWebhook/finishOcr、摘要只经 imageOcrSummaryOf、意图生成只经 generateImageActionCards 复用 generateActionCards/generateOrderLogisticsQuery/generateCustomerInfoCard 去重与限流（迁移 0119_image_recognition.sql，drizzle/ 与 migrations/ 双份，drizzle/0001–0119，只给 ai_action_cards 加 origin 列不加新表），清单/确认/拒绝复用 listAiActionCards/confirmAiActionCard/rejectAiActionCard。动作卡来源标注「图片识别」：origin=image_ocr、sourceType=image_ocr、originLabel=图片识别、sourceMessageId 关联图片消息，访客文本卡 origin=visitor_message。识别事件（成功/失败/未配置/限流/生成动作卡）接入 AI 判定审计链 ai_decision_logs（outcome=image_recognition、sourceType=image_ocr、toolName=ocr_webhook）与判定时间线 getAiDecisionChain（kind=image_recognition），摘要/卡片/审计只落脱敏值不落识别原文，识别原文只存 messages.ocr_text 供接待客服核对。权限：识别摘要、原文与重新提取只对管理员/接待客服/无接待人公共池下发，访客/未登录/非接待客服拒绝或恒空（同动作卡确认权限口径）；图片大小/类型校验沿用现有，同会话图片识别 1 分钟最多 6 次真实 Webhook 调用限流（自动与手动共用，超限记 failed 可稍后重试，参考查单限流）；本地假 OCR 联调须显式设 JZ_TOOL_LOOPBACK_TEST=1 才允许回环地址，默认关、生产不得开启。统计口径不新增，不改 test-v190 对照算法。定价口径不变（标准版 9,800/5 坐席、专业版 19,800/20 坐席、企业版 39,800/不限，维护费授权价 15%，AI 额度包 99/299/699）。回归 scripts/test-v4917-audit-sales-ui.mjs。管理端登录页未动（h-[330px]+max-w-[420px]）；微信/QQ 登录、在线支付未配置不变，大模型未配置如实标注本地规则，图片识别未配置如实标注请人工查看原图。",
+      "管理端登录页尺寸未动，微信/QQ 登录与在线支付未配置状态不变",
+    ],
+  },
   {
     version: "4.9.16", date: "2026-12-23",
     notes: [
@@ -19421,7 +19747,9 @@ const saveSettingsAction = defineAction({
       if (merged.pushCallbackUrl && !isHttpsWebhookUrl(merged.pushCallbackUrl)) {
         throw new Error("离线推送回调请填写公网 https 地址（或留空表示未配置，不发送推送回调）");
       }
-      if (merged.ocrWebhookUrl && !isHttpsWebhookUrl(merged.ocrWebhookUrl)) {
+      if (merged.ocrWebhookUrl
+        && !isHttpsWebhookUrl(merged.ocrWebhookUrl)
+        && !toolUrlAllowed(merged.ocrWebhookUrl)) {
         throw new Error("图片文字提取 Webhook 请填写公网 https 地址（或留空表示未配置，不提取图片文字）");
       }
       for (const srv of merged.mcpServers) {
@@ -26256,6 +26584,29 @@ export const Actions = {
         .where(and(eq(schema.messages.conversationId, args.id),
           eq(schema.messages.deliveryStatus, "failed")))).map((r) => r.id))
         : new Set<number>();
+      /* v4.9.17 看图片办事：识别摘要/原文/关联动作卡
+         只对管理员/接待客服/无接待人公共池下发，访客
+         与非接待客服恒为空（同动作卡确认权限口径）。 */
+      const canSeeImageOcr = !visitorMode && Boolean(authUser)
+        && (authUser?.role === "admin" || !row.assignee
+          || identityKey(row.assignee)
+            === identityKey(authUser?.agentName ?? ""));
+      const ocrCardIdsByMessage = new Map<number, number[]>();
+      if (canSeeImageOcr) {
+        const ocrCards = await db.select({
+          id: schema.aiActionCards.id,
+          visitorMessageId: schema.aiActionCards.visitorMessageId,
+        }).from(schema.aiActionCards).where(and(
+          eq(schema.aiActionCards.conversationId, args.id),
+          eq(schema.aiActionCards.origin, "image_ocr")))
+          .orderBy(asc(schema.aiActionCards.id)).limit(200);
+        for (const c of ocrCards) {
+          const list = ocrCardIdsByMessage
+            .get(c.visitorMessageId) ?? [];
+          list.push(c.id);
+          ocrCardIdsByMessage.set(c.visitorMessageId, list);
+        }
+      }
       return {
         /* v3.4.8：已结束会话不下发待接手交接卡（存量 pending
            靠重开/接手/拒绝自愈取消，卡片按钮点下去必被拦）。 */
@@ -26300,10 +26651,24 @@ export const Actions = {
           editedAt: m.editedAt ? m.editedAt.toISOString() : null,
           editCount: m.editCount,
           originalBody: visitorMode || m.recalledAt ? "" : m.originalBody,
-          ocrText: visitorMode || m.recalledAt ? "" : m.ocrText,
-          ocrStatus: visitorMode ? "" as const
+          ocrText: !canSeeImageOcr || m.recalledAt ? "" : m.ocrText,
+          ocrStatus: !canSeeImageOcr ? "" as const
             : (m.ocrStatus as "" | "skipped" | "disabled" | "not_configured" | "pending" | "done" | "failed"),
-          ocrAt: visitorMode || !m.ocrAt ? null : m.ocrAt.toISOString(),
+          ocrAt: !canSeeImageOcr || !m.ocrAt ? null : m.ocrAt.toISOString(),
+          ...(() => {
+            if (!canSeeImageOcr || m.recalledAt
+              || m.sender !== "visitor" || m.kind !== "image") {
+              return { ocrSummary: "", ocrSourceLabel: "",
+                ocrHighlights: [] as string[],
+                ocrActionCardIds: [] as number[] };
+            }
+            const sum = imageOcrSummaryOf(m.ocrStatus, m.ocrText);
+            return { ocrSummary: sum.summary,
+              ocrSourceLabel: sum.sourceLabel,
+              ocrHighlights: sum.highlights,
+              ocrActionCardIds:
+                ocrCardIdsByMessage.get(m.id) ?? [] };
+          })(),
           /* v4.1.8 文件消息：fileUrl 落库无签名路径、读时现签下载
              地址（签名过期刷新对话重新签发）；撤回后字段已清为空。 */
           fileName: m.recalledAt ? "" : m.fileName,
@@ -26462,9 +26827,16 @@ export const Actions = {
     response: z.object({
       status: z.enum(["disabled", "not_configured", "done", "failed"]),
       ocrText: z.string(), message: z.string(),
+      /* v4.9.17 识别摘要下发字段（脱敏要点/来源标注/
+         高亮/关联图片识别动作卡），同 getConversation
+         消息字段口径。 */
+      ocrSummary: z.string().default(""),
+      ocrSourceLabel: z.string().default(""),
+      ocrHighlights: z.array(z.string()).default([]),
+      ocrActionCardIds: z.array(z.number()).default([]),
     }),
     async handler(ctx, args) {
-      await requireAuth(ctx, args.sessionToken);
+      const authUser = await requireAuth(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
       const msg = (await db.select().from(schema.messages)
         .where(and(eq(schema.messages.id, args.messageId),
@@ -26473,6 +26845,31 @@ export const Actions = {
         || msg.recalledAt || !msg.imageUrl.startsWith("/blobs/")) {
         throw new Error("这条消息不是可提取的访客图片");
       }
+      /* v4.9.17 识别摘要与重新提取只认管理员/接待客服/
+         无接待人公共池（同动作卡确认权限），非接待
+         客服拒绝，访客/未登录上方已拒绝。 */
+      const ocrConv = (await db.select()
+        .from(schema.conversations)
+        .where(eq(schema.conversations.id, args.conversationId)))[0];
+      if (!ocrConv) throw new Error("会话不存在");
+      assertCanEditConversationInternals(authUser, ocrConv);
+      const summaryFields = async (
+        status: string, text: string,
+      ) => {
+        const sum = imageOcrSummaryOf(status, text);
+        const cards = await db.select({
+          id: schema.aiActionCards.id,
+        }).from(schema.aiActionCards).where(and(
+          eq(schema.aiActionCards.conversationId,
+            args.conversationId),
+          eq(schema.aiActionCards.visitorMessageId, msg.id),
+          eq(schema.aiActionCards.origin, "image_ocr")))
+          .orderBy(asc(schema.aiActionCards.id));
+        return { ocrSummary: sum.summary,
+          ocrSourceLabel: sum.sourceLabel,
+          ocrHighlights: sum.highlights,
+          ocrActionCardIds: cards.map((c) => c.id) };
+      };
       const s = await loadSettings(ctx);
       const status = integrationStatus(s.ocrEnabled, s.ocrWebhookUrl);
       if (status !== "configured") {
@@ -26483,18 +26880,48 @@ export const Actions = {
             .set({ ocrStatus: "done", updatedAt: new Date() })
             .where(and(eq(schema.messages.id, msg.id),
               isNull(schema.messages.recalledAt)));
+          await recordImageRecognitionAudit(ctx,
+            args.conversationId, msg.id, status, "not_used",
+            "手动重新提取时未配置图片识别，已保留此前识别文字，请人工查看原图");
           return { status: "done" as const, ocrText: msg.ocrText,
             message: status === "disabled"
               ? "图片文字提取未启用，本次未重新提取，已保留此前提取的文字"
-              : "图片文字提取未配置 OCR Webhook 地址，本次未重新提取，已保留此前提取的文字" };
+              : "图片文字提取未配置 OCR Webhook 地址，本次未重新提取，已保留此前提取的文字",
+            ...(await summaryFields("done", msg.ocrText)) };
         }
         await db.update(schema.messages)
           .set({ ocrStatus: status, ocrText: "", ocrAt: new Date(),
             updatedAt: new Date() })
           .where(eq(schema.messages.id, msg.id));
+        await recordImageRecognitionAudit(ctx,
+          args.conversationId, msg.id, status, "not_used",
+          "未配置图片识别，请人工查看原图，未编造识别结果");
         return { status, ocrText: "", message: status === "disabled"
           ? "图片文字提取未启用，未提取（设置「渠道」启用并配置 OCR Webhook 后可提取）"
-          : "图片文字提取未配置 OCR Webhook 地址，未提取" };
+          : "图片文字提取未配置 OCR Webhook 地址，未提取",
+          ...(await summaryFields(status, "")) };
+      }
+      /* v4.9.17 手动重新提取同走同会话识别限流
+         （1 分钟最多 6 次真实调用），超限不调用
+         Webhook、已有文字保留。 */
+      if (!claimImageOcrAttempt(args.conversationId)) {
+        await recordImageRecognitionAudit(ctx,
+          args.conversationId, msg.id, "rate_limited",
+          "not_used",
+          "同会话图片识别限流（1 分钟最多 6 次），未调用 OCR Webhook，可稍后重新提取");
+        if (msg.ocrText) {
+          return { status: "done" as const, ocrText: msg.ocrText,
+            message: "图片识别太频繁（同会话 1 分钟最多 6 次），本次未重新提取，已保留此前识别文字",
+            ...(await summaryFields("done", msg.ocrText)) };
+        }
+        await db.update(schema.messages)
+          .set({ ocrStatus: "failed", ocrAt: new Date(),
+            updatedAt: new Date() })
+          .where(and(eq(schema.messages.id, msg.id),
+            isNull(schema.messages.recalledAt)));
+        return { status: "failed" as const, ocrText: "",
+          message: "图片识别太频繁（同会话 1 分钟最多 6 次），请稍后重新提取或人工查看原图",
+          ...(await summaryFields("failed", "")) };
       }
       const key = blobKeyOf(msg.imageUrl);
       const bytes = key ? await ctx.blobs.get(key) : null;
@@ -26503,10 +26930,12 @@ export const Actions = {
           { ok: false, text: "" });
         if (cur?.text) {
           return { status: "done" as const, ocrText: cur.text,
-            message: "原图已不可读（可能已被附件保留策略清理），本次未重新提取，已保留此前提取的文字" };
+            message: "原图已不可读（可能已被附件保留策略清理），本次未重新提取，已保留此前提取的文字",
+            ...(await summaryFields("done", cur.text)) };
         }
         return { status: "failed" as const, ocrText: "",
-          message: "原图已不可读（可能已被附件保留策略清理），无法提取" };
+          message: "原图已不可读（可能已被附件保留策略清理），无法提取",
+          ...(await summaryFields("failed", "")) };
       }
       const ext = key.split(".").pop()?.toLowerCase() ?? "";
       const mimeType = ext === "png" ? "image/png" : ext === "webp" ? "image/webp"
@@ -26523,15 +26952,18 @@ export const Actions = {
       const cur = await finishOcr(ctx, args.conversationId, msg.id, r);
       if (r.ok) {
         return { status: "done" as const, ocrText: r.text,
-          message: r.text ? "图片文字已提取" : "提取完成，图中未识别到文字" };
+          message: r.text ? "图片文字已提取" : "提取完成，图中未识别到文字",
+          ...(await summaryFields("done", r.text)) };
       }
       /* v4.0.2：Webhook 失败保留此前文字（如实明示失败原因）。 */
       if (cur?.text) {
         return { status: "done" as const, ocrText: cur.text,
-          message: `重新提取失败：${r.message}，已保留此前提取的文字` };
+          message: `重新提取失败：${r.message}，已保留此前提取的文字`,
+          ...(await summaryFields("done", cur.text)) };
       }
       return { status: "failed" as const, ocrText: "",
-        message: `提取失败：${r.message}` };
+        message: `提取失败：${r.message}，可重新提取或人工查看原图`,
+        ...(await summaryFields("failed", "")) };
     },
   }),
 
@@ -35595,9 +36027,9 @@ export const Actions = {
           "action_pending", "action_confirmed",
           "action_rejected", "action_executed",
           "action_failed", "action_readonly",
-          "action_recovered"]),
+          "action_recovered", "image_recognition"]),
         sourceType: z.enum(["knowledge", "flow", "none",
-          "action_card"]),
+          "action_card", "image_ocr"]),
         sourceRef: z.string(), knowledgeId: z.number().nullable(),
         confidence: z.enum(["strong", "weak", "none", ""]),
         matchScore: z.number(), questionOverlap: z.number(),
@@ -35654,7 +36086,8 @@ export const Actions = {
       items: z.array(z.object({
         key: z.string(),
         kind: z.enum(["decision", "action_card", "flow_run",
-          "learning_candidate", "recovery"]),
+          "learning_candidate", "recovery",
+          "image_recognition"]),
         at: z.string(), title: z.string(), detail: z.string(),
         sourceLabel: z.string(), confidence: z.string(),
         reason: z.string(), status: z.string(),
@@ -35712,7 +36145,7 @@ export const Actions = {
           eq(schema.aiActionCards.status, "pending"))))[0]?.n ?? 0);
       return {
         items: rows.map(actionCardToOut), pendingCount,
-        note: "写动作只生成待确认卡，客服确认才执行、拒绝不执行；记客户信息未确认不写入资料；查订单物流为只读动作直接执行（queryStatus 明示成功/失败/未配置/缺参/限流/去重，单号只下发脱敏值）。识别为本地规则（非 AI 生成），参数摘要与客户信息字段已脱敏，真实值不下发。执行超过 10 分钟未完成的卡会在打开清单或决策链时间线时自动回收为待确认，明示回收原因与次数，可重新确认或拒绝。",
+        note: "写动作只生成待确认卡，客服确认才执行、拒绝不执行；记客户信息未确认不写入资料；查订单物流为只读动作直接执行（queryStatus 明示成功/失败/未配置/缺参/限流/去重，单号只下发脱敏值）。origin=image_ocr 为图片识别卡（sourceMessageId 关联图片消息），origin=visitor_message 为访客文本卡。识别为本地规则（非 AI 生成），参数摘要与客户信息字段已脱敏，真实值不下发。执行超过 10 分钟未完成的卡会在打开清单或决策链时间线时自动回收为待确认，明示回收原因与次数，可重新确认或拒绝。",
       };
     },
   }),
@@ -45146,7 +45579,7 @@ sendImageMessage: defineAction({
   response: z.object({ ok: z.boolean(), messageId: z.number(), imageUrl: z.string(),
     // 图片文字提取状态（v2.8.9）：访客真实图片按 OCR 配置登记，
     // 客服图/表情 skipped，未启用/未配置如实标注
-    ocrStatus: z.enum(["skipped", "disabled", "not_configured", "pending"]) }),
+    ocrStatus: z.enum(["skipped", "disabled", "not_configured", "pending", "failed"]) }),
   async handler(ctx, args) {
     const db = ctx.db<typeof schema>();
     const conv = (await db.select().from(schema.conversations)
@@ -45176,7 +45609,7 @@ sendImageMessage: defineAction({
             decodeURIComponent(dupUrl.slice("/blobs/".length).split("?")[0] ?? ""));
         } catch { /* 文件缺失时回存储路径，界面按破图处理 */ }
       }
-      const dupOcr = (["skipped", "disabled", "not_configured", "pending"] as const)
+      const dupOcr = (["skipped", "disabled", "not_configured", "pending", "failed"] as const)
         .find((x) => x === dupImage.ocrStatus) ?? "skipped";
       return { ok: true, messageId: dupImage.id, imageUrl: dupUrl, ocrStatus: dupOcr };
     }
