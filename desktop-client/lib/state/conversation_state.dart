@@ -187,10 +187,19 @@ class SendOutcome {
   final List<String> hits;
   final String message;
 
+  /// 实时互译结局（服务端 v4.9.18 agentSend 响应
+  /// translationStatus/translationMessage）：非 ok
+  /// 表示已按原文发送，界面如实提示；未涉及互译/
+  /// 旧服务端为空串。
+  final String translationStatus;
+  final String translationMessage;
+
   const SendOutcome({
     required this.kind,
     this.hits = const [],
     this.message = '',
+    this.translationStatus = '',
+    this.translationMessage = '',
   });
 }
 
@@ -652,6 +661,13 @@ class ConversationState extends ChangeNotifier {
   List<Macro> macros = [];
   List<SkillGroup> skillGroups = [];
   Settings? settings;
+
+  /// 双向实时互译自动模式是否开启（settings.
+  /// translationAutoReplyEnabled，服务端 v4.9.18；
+  /// 设置未加载/旧服务端缺失按关闭，回复区不显示
+  /// 明示条、不冒充已开启）。
+  bool get translationAutoReplyEnabled =>
+      settings?.translationAutoReplyEnabled ?? false;
 
   /// 会员等级名（settings.memberLevelNames，缺失时用默认四档）。
   List<String> get memberLevelNames =>
@@ -1192,6 +1208,10 @@ class ConversationState extends ChangeNotifier {
   Future<SendOutcome> sendText(
     String body, {
     bool confirmSensitive = false,
+    String? translationOriginalBody,
+    String? translationSourceLocale,
+    String? translationTargetLocale,
+    bool? translationConfirmed,
   }) async {
     final id = selectedId;
     if (id == null) {
@@ -1217,6 +1237,10 @@ class ConversationState extends ChangeNotifier {
           conversationId: id,
           body: text,
           confirmSensitive: confirmSensitive ? true : null,
+          translationOriginalBody: translationOriginalBody,
+          translationSourceLocale: translationSourceLocale,
+          translationTargetLocale: translationTargetLocale,
+          translationConfirmed: translationConfirmed,
         ),
       );
       if (result.needConfirm) {
@@ -1237,9 +1261,15 @@ class ConversationState extends ChangeNotifier {
         return SendOutcome(
           kind: SendOutcomeKind.failed,
           message: result.failureReason.isEmpty ? '发送失败' : result.failureReason,
+          translationStatus: result.translationStatus,
+          translationMessage: result.translationMessage,
         );
       }
-      return const SendOutcome(kind: SendOutcomeKind.sent);
+      return SendOutcome(
+        kind: SendOutcomeKind.sent,
+        translationStatus: result.translationStatus,
+        translationMessage: result.translationMessage,
+      );
     } on ApiException catch (e) {
       _pending = _pending
           .map(
@@ -1781,5 +1811,6 @@ Settings _copySettingsWithLevels(Settings s, Map<String, int> levels) {
     hasPayApiKey: s.hasPayApiKey,
     sla: s.sla,
     occupancyTimeoutMinutes: s.occupancyTimeoutMinutes,
+    translationAutoReplyEnabled: s.translationAutoReplyEnabled,
   );
 }

@@ -98,11 +98,22 @@ class _ChannelsSettingsPanelState extends State<ChannelsSettingsPanel> {
   }
 
   void _setChannel(String name, bool enabled) {
-    final map = _channelMap();
-    map[name] = enabled;
+    // 保留每渠道独立配置（窗口标题/欢迎语/AI 模式/
+    // 转人工阈值/分配组等）原样带回，只改开关，
+    // 不重建只剩 name/enabled 冲掉渠道 AI 配置。
+    final existing = <String, Map<String, dynamic>>{
+      for (final item in asMapList(widget.draft['channels']))
+        asString(item['name']): Map<String, dynamic>.from(item),
+    };
     _set(
       'channels',
-      _channelNames.map((n) => {'name': n, 'enabled': map[n]}).toList(),
+      _channelNames.map((n) {
+        final item = existing[n] ?? <String, dynamic>{'name': n};
+        item['name'] = n;
+        if (n == name) item['enabled'] = enabled;
+        item['enabled'] = asBool(item['enabled'], true);
+        return item;
+      }).toList(),
     );
   }
 

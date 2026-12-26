@@ -370,7 +370,9 @@ class TakeoverResult {
   }
 }
 
-/// 客服发送消息结果（agentSend 返回）。
+/// 客服发送消息结果（agentSend 返回；服务端 v4.9.18
+/// 新增 translationStatus/translationMessage 实时
+/// 互译结局，旧服务端缺失按空串兼容）。
 class AgentSendResult {
   final bool ok;
   final bool delivered;
@@ -382,12 +384,24 @@ class AgentSendResult {
   /// 命中的敏感词。
   final List<String> hits;
 
+  /// 实时互译结局（服务端 v4.9.18）：ok 已译发送 /
+  /// disabled 未开启 / not_configured 未配置实时互译 /
+  /// failed 翻译失败 / uncertain 语言不确定 /
+  /// same_locale 同语言等；非 ok 时按原文发送，
+  /// 界面如实提示。未涉及互译/旧服务端为空串。
+  final String translationStatus;
+
+  /// 互译结局说明（服务端原话，空串表示无提示）。
+  final String translationMessage;
+
   const AgentSendResult({
     this.ok = false,
     this.delivered = false,
     this.failureReason = '',
     this.needConfirm = false,
     this.hits = const [],
+    this.translationStatus = '',
+    this.translationMessage = '',
   });
 
   factory AgentSendResult.fromJson(Map<String, dynamic> json) {
@@ -397,6 +411,8 @@ class AgentSendResult {
       failureReason: asString(json['failureReason']),
       needConfirm: asBool(json['needConfirm']),
       hits: asStringList(json['hits']),
+      translationStatus: asString(json['translationStatus']),
+      translationMessage: asString(json['translationMessage']),
     );
   }
 }
@@ -423,6 +439,10 @@ class RetryMessageResult {
 }
 
 /// 图片/表情消息发送结果（sendImageMessage 返回）。
+/// 客户端 v0.33.0 候选对齐服务端 v4.9.17 候选：
+/// ocrStatus 枚举 skipped|disabled|not_configured|
+/// pending|failed（新增 failed，如识别限流/调用
+/// 失败）；旧服务端缺失按空串兼容。
 class SendImageResult {
   final bool ok;
   final int messageId;
@@ -430,10 +450,15 @@ class SendImageResult {
   /// 图片地址：blobs 可访问地址，或表情 "sticker:<表情名>"。
   final String imageUrl;
 
+  /// 图片识别状态（访客真实图片按 OCR 配置登记，
+  /// 客服图/表情 skipped，未配置如实标注）。
+  final String ocrStatus;
+
   const SendImageResult({
     this.ok = false,
     this.messageId = 0,
     this.imageUrl = '',
+    this.ocrStatus = '',
   });
 
   factory SendImageResult.fromJson(Map<String, dynamic> json) {
@@ -441,8 +466,20 @@ class SendImageResult {
       ok: asBool(json['ok']),
       messageId: asInt(json['messageId']),
       imageUrl: asString(json['imageUrl']),
+      ocrStatus: asString(json['ocrStatus']),
     );
   }
+
+  /// 识别状态中文：未启用/未配置/识别中/失败/不提取；
+  /// 未知原值照单展示，空串（旧服务端）为空。
+  String get ocrStatusLabel => switch (ocrStatus) {
+    'disabled' => '图片识别未启用',
+    'not_configured' => '未配置图片识别，请人工查看原图',
+    'pending' => '图片识别中…',
+    'failed' => '图片识别失败，可重新提取',
+    'skipped' => '不提取图片文字',
+    _ => ocrStatus,
+  };
 }
 
 /// AI 回复建议项（suggestReply 返回的 suggestions 项）。

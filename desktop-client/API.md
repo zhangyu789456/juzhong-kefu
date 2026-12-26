@@ -1058,3 +1058,497 @@ getLiveKitToken 未封装（LiveKit 路线见
 VOICE-LIVEKIT-RESEARCH.md，通话 P2P 回退）。
 sendVoiceMessage 已于客户端 v0.24.0 封装（录音
 record 6.2.1、内嵌播放 audioplayers 6.7.1）。
+
+## 14. AI 知识自学组（客户端 v0.25.0 候选对齐服务端 v4.9.9 候选，未推送）
+
+- 自学状态（仅管理员）：`getAiLearningStatus`（回
+  config{enabled/runTime/days/updatedBy/updatedAt}、
+  runs 最近 7 次{runDate/trigger manual|auto/
+  sourceType model|local_rule/扫描与新建/更新/跳过/
+  敏感跳过计数/notice}、pendingCandidates、
+  unmatchedPending、modelConfigured、sourceNote；
+  未配置大模型时 sourceNote 明示本地规则提炼非
+  AI 生成）。
+- 保存自学配置（仅管理员）：`saveAiLearningConfig
+  ({enabled, runTime HH:MM, days 1–30})`（默认关闭；
+  开启后到点由通知轮询懒扫描提炼待审核候选，非
+  准点定时任务；候选须人工审核才入知识库，绝不
+  自动发布；保存进操作审计）。
+- 手动提炼 `extractFaqCandidates` 结果补
+  `skippedSensitive`（含手机号/邮箱/长数字串整对
+  跳过组数，旧服务端缺失按 0）。
+- 知识库新增「AI 知识自学」页签展示上述口径；
+  普通客服知识库整体无入口，服务端同样拦截。
+  对隔离候选服务端 v4.9.9 scratch 冒烟 12/12；
+  真实大模型提炼路径未验。
+
+## 15. AI 判定依据组（客户端 v0.26.0 候选对齐服务端 v4.9.10 候选，未推送）
+
+- 判定记录（客服登录可见，访客不可见）：
+  `listAiDecisionLogs({conversationId})`（回
+  items 最近 50 条{id/visitorMessageId/
+  outcome answered|transferred/
+  sourceType knowledge|flow|none/sourceRef/
+  knowledgeId/confidence strong|weak|none/
+  matchScore/questionOverlap/queryTokens/
+  toolName/toolStatus success|failure|not_used/
+  modelStatus model|local_fallback|not_called/
+  handoffReason/createdAt}、total、truncated、
+  limit、note；不存在会话明确拒绝，不含访客原文
+  与工具参数/结果）。
+- 工作台聊天区「AI 判定依据」折叠区展示上述口径：
+  默认折叠展开才请求、切换会话重置、错误原样展示
+  可重试、截断与存量无记录明示；置信认检索重叠
+  口径不编造百分比，未配置大模型明示本地降级/
+  未调用不冒充 AI 生成。对隔离候选服务端 v4.9.10
+  scratch 冒烟 10/10；真实大模型作答与真实工具
+  调用路径未验。
+
+## 16. 翻译源语言/缓存组（客户端 v0.27.0 候选对齐服务端 v4.9.11 候选，未推送）
+
+- `translateMessage` 响应新增 `sourceLocale`
+  （服务端按消息内容识别、识别不出回退会话语言）
+  与 `cached`（译文来自服务端缓存、未再调用翻译
+  Webhook）；旧服务端缺失时客户端按空/false。
+- 翻译弹窗展示识别源语言，缓存译文标注「译文
+  缓存（未再调用翻译服务）」；未开启/未配置如实
+  显示服务端原话与识别源语言，不编造译文，无
+  内置翻译引擎。对隔离候选服务端 v4.9.11 scratch
+  冒烟 7/7；真实翻译 Webhook 成功调用未验。
+
+## 17. AI 引导流程效果统计组（客户端 v0.28.0 候选对齐服务端 v4.9.12 候选，未推送）
+
+- `getAiFlowStats()`（仅管理员）：回 items 每条
+  {flowId/flowName/runs/completed/stuck/transferred/
+  inProgress/completionRate（无运行样本为 null）/
+  topStuckStep（0=暂无卡点）/lastRunAt}、totals
+  {runs/completed/stuck/transferred/completionRate}、
+  recentRuns 最近 20 次 {id/flowId/flowName/
+  conversationId/matchedKeyword/totalSteps/
+  currentStep/stuckStep/status
+  started|progressing|stuck|completed|transferred|
+  superseded/createdAt/updatedAt} 与 note 口径说明；
+  不含访客原文，已删除流程的运行只进总计与最近记录。
+- 知识库「AI 引导流程」每条展示上述统计，无样本
+  完成率明示「完成率暂无样本」不拿 0 冒充；底部
+  总计、最近运行记录与 note 照单展示。统计加载
+  失败如实展示服务端原话，流程列表仍可用。对隔离
+  候选服务端 v4.9.12 scratch 冒烟 11/11；浏览器
+  实点未验。
+
+## 18. AI 办事动作卡组（客户端 v0.29.0 候选对齐服务端 v4.9.13 候选，未推送）
+
+- 动作卡清单（客服登录可见，访客与未登录拒绝）：
+  `listAiActionCards({conversationId, status})`
+  （status 默认 `pending` 只列待客服确认，`all`
+  含已执行/已拒绝/只读已执行；回 items 每张
+  {id/conversationId/visitorMessageId/actionType
+  create_ticket|add_tags|query_ticket_status/
+  actionLabel 建工单|打标签|查工单状态/status
+  pending|executing|executed|rejected/
+  paramSummary 脱敏参数摘要/basis 依据/riskNote
+  风险提示/sourceType local_rule/sourceLabel
+  「本地规则识别（非 AI 生成）」/decidedBy/
+  decidedAt/executedResult/failureReason/
+  createdAt}、pendingCount、note 口径说明）。
+- 确认执行：`confirmAiActionCard({id})`（建工单/
+  打标签复用现有校验，必填字段不绕过；仅管理员/
+  接待客服/无接待人公共池，非接待客服服务端拒绝；
+  已处理不可再处理，执行失败卡片回待确认并明示
+  failureReason 可重试或拒绝；回 ok/card/message）。
+- 拒绝：`rejectAiActionCard({id})`（拒绝后不执行；
+  权限与重复处理口径同确认；回 ok/card/message，
+  message 为「已拒绝，未执行」）。
+- 工作台会话区「办事动作卡」区展示上述口径：待
+  确认卡有「确认执行」「拒绝（不执行）」按钮，
+  处理中禁用防重复点击，服务端错误原样提示，
+  处理后刷新动作卡列表、AI 判定审计与会话详情。
+  识别走本地规则不调用大模型，未配置大模型不
+  冒充 AI 生成，配置了也不让模型决定写操作。
+- AI 判定审计 `listAiDecisionLogs` 新增 outcome
+  action_pending/action_confirmed/action_rejected/
+  action_executed/action_failed/action_readonly
+  与 sourceType action_card，判定依据折叠区中文
+  标注为动作卡待确认/已确认/已拒绝/已执行/执行
+  失败/只读动作已执行与来源「办事动作卡」，
+  toolName 动作类型同样中文展示。
+- 差距清单进展：服务端 v4.9.13 新增 3 个 action
+  （listAiActionCards/confirmAiActionCard/
+  rejectAiActionCard）客户端已全部封装；最终剩余
+  未封装口径不变（访客侧写入口 7 项只展示不封装、
+  getLiveKitToken 未封装通话 P2P 回退，见 §13）。
+  对隔离候选服务端 v4.9.13 scratch 冒烟 19/19
+  （访客意图生成卡、列表可见、确认建工单/打标签
+  生效、拒绝不执行、重复处理拒绝、审计可查）；
+  Windows 包本机编不了、真机未测。
+
+## 19. 记客户信息动作卡（客户端 v0.30.0 候选对齐服务端 v4.9.14 候选，未推送）
+
+- 动作类型新增 `record_customer_info`（actionLabel
+  「记客户信息」），与 create_ticket/add_tags/
+  query_ticket_status 并列；接口复用 §18 的
+  `listAiActionCards({conversationId, status})`
+  （客服登录，status pending/all）、
+  `confirmAiActionCard({id})`、
+  `rejectAiActionCard({id})`，无新接口。访客自报
+  手机号/邮箱/微信号/称呼/偏好由本地规则识别，
+  只生成待客服确认卡，确认才写入客户资料、拒绝
+  不写入，绝不自动写入；确认/拒绝权限与重复处理
+  口径同 §18（仅管理员/接待客服/无接待人公共池，
+  访客与未登录拒绝，已处理不可再处理，执行失败
+  卡片回待确认并明示 failureReason 可重试或拒绝）。
+- 卡片下发新增字段 `customerInfoFields`：
+  [{field phone|email|wechat|name|preference、
+  label 中文名、maskedValue 脱敏值、targetLabel
+  预计写入位置（如「客户字段「手机号」」「联系
+  方式」「客户备注（追加）」「访客称呼」）}]；
+  其它动作类型为空数组，旧服务端缺失时客户端按
+  空数组兼容。真实值永不下发（只存服务端受控列、
+  执行或拒绝后清除），客户端只展示脱敏值，绝不
+  试图展示原文；paramSummary/basis/riskNote/
+  sourceLabel「本地规则识别（非 AI 生成）」照单
+  展示，识别走本地规则不调用大模型，未配置大
+  模型不冒充 AI 生成。
+- 工作台办事动作卡区展示记客户信息卡：脱敏字段
+  列表（label+maskedValue+预计写入位置）、风险
+  提示、来源标注；待确认卡确认按钮文案「确认
+  记入资料」、拒绝按钮「拒绝（不记入）」，处理中
+  禁用防重复点击（记入中…/处理中…），服务端
+  拒绝原样提示，处理后刷新动作卡列表、AI 判定
+  审计与会话详情。动作卡区高度上限放宽（400）
+  保证字段较多的单卡确认按钮直接可见，多卡仍
+  区内滚动。
+- AI 判定审计无新枚举：outcome 复用
+  action_pending/action_confirmed/action_rejected/
+  action_executed/action_failed，sourceType=
+  action_card，toolName=record_customer_info，
+  判定依据折叠区中文标注「记客户信息」与来源
+  「办事动作卡」，审计不落手机号/邮箱等原文。
+- 差距清单进展：服务端 v4.9.14 无新增 action
+  （复用动作卡三接口），客户端已全部对齐；最终
+  剩余未封装口径不变（访客侧写入口 7 项只展示
+  不封装、getLiveKitToken 未封装通话 P2P 回退，
+  见 §13）。对隔离候选服务端 v4.9.14 scratch
+  冒烟 20/20（健康 4.9.14、访客自报手机号/邮箱/
+  偏好生成卡、列卡脱敏字段与预计写入位置、卡片
+  与审计无原文、未确认客户资料未写、确认后写入、
+  拒绝不写、未登录/访客拒绝、重复确认拒绝、建
+  工单卡 customerInfoFields 为空数组）；登录只输
+  账号密码加二步验证码、服务器地址内置隐藏、
+  不套壳，微信/QQ/支付未配置如实标注；Windows
+  包本机编不了、真机未测。
+
+## 20. AI 判定链与动作卡执行回收（客户端 v0.31.0 候选对齐服务端 v4.9.15 候选，未推送）
+
+- 判定链（客服登录可见，访客不可见）：
+  `getAiDecisionChain({conversationId})`（回
+  items 每条 {key/kind
+  decision|action_card|flow_run|
+  learning_candidate|recovery/at/title/detail/
+  sourceLabel/confidence/reason/status/refId}、
+  total、truncated、limit（服务端 v4.9.15
+  =100，最近 100 条）、note；截断与口径
+  说明照单展示）。decision/recovery 条目
+  status 为判定 outcome（answered/transferred/
+  action_pending/action_confirmed/action_rejected/
+  action_executed/action_failed/action_readonly/
+  action_recovered），action_card 为卡片状态、
+  flow_run 为流程状态、learning_candidate 为
+  候选审核状态；confidence 为 strong/weak/none
+  或空字符串（非判定条目），refId 为数字。
+  客户端模型 AiDecisionChain/
+  AiDecisionChainItem：kind 中文标注为 AI 判定/
+  办事动作卡/引导流程/知识自学候选/动作卡回收，
+  置信/状态已知枚举中文、未知原值照单展示不
+  编造，refId 数字或字符串统一按文本，时间线
+  按 at 升序（无时刻排最后、同时刻保持下发
+  顺序）。
+- 工作台「AI 判定依据」折叠区升级为判定链
+  时间线：默认折叠展开才请求、切换会话重置、
+  动作卡处理后刷新；逐条展示标题/详情/来源/
+  置信/原因/状态/关联编号与时刻，无记录明示，
+  截断与 note 照单展示；加载失败原样展示可
+  重试，旧服务端无 getAiDecisionChain（未知
+  接口）时如实提示升级服务端至 v4.9.15 并附
+  服务端原话，只影响本折叠区不拖垮工作台。
+  原 listAiDecisionLogs 封装保留（判定审计
+  明细口径见 §15），界面改走判定链。
+- 动作卡执行回收：服务端 executing 超 10 分钟
+  未完成回收回 pending，aiActionCardOut 可能
+  新增 recoveredCount（回收次数）与
+  lastRecoveredAt（最近回收时刻）；旧服务端
+  缺失时客户端按 0/null 兼容。办事动作卡区
+  对曾回收的卡明示「曾因执行超时被服务端回收
+  N 次（已回待确认，可重新确认或拒绝），最近
+  回收：时刻」，不冒充执行成功，待确认按钮
+  照常可用。
+- 差距清单进展：服务端 v4.9.15 新增 1 个
+  action（getAiDecisionChain）客户端已封装；
+  最终剩余未封装口径不变（访客侧写入口 7 项
+  只展示不封装、getLiveKitToken 未封装通话
+  P2P 回退，见 §13）。2026-12-23 已对服务端
+  v4.9.15 候选真实本地冒烟（health 4.9.15、
+  判定链字段逐项对齐、超时回收字段实测下发、
+  访客/未登录/会话不存在拒绝），status
+  outcome 枚举中文与 limit=100 已对齐；
+  登录只输账号密码加二步
+  验证码、服务器地址内置隐藏、不套壳，微信/
+  QQ/支付未配置如实标注；Windows 包本机编
+  不了、真机未测。
+
+## 21. 查订单物流只读卡（客户端 v0.32.0 候选对齐服务端 v4.9.16 候选，未推送）
+
+- 无新 action：访客查订单/物流意图由本地规则识别，
+  经 `visitorSend` 触发，服务端只经已配置且启用的
+  只读工具真实查询（HTTP 仅 GET、MCP 仅查询类，
+  写工具绝不调用）；客服经
+  `listAiActionCards({conversationId, status: 'all'})`
+  查看，`listAiDecisionLogs` / `getAiDecisionChain`
+  看审计与判定时间线。未配置大模型不冒充 AI 生成，
+  来源标注「本地规则识别（非 AI 生成）」。
+- 动作卡新增类型 `query_order_logistics`
+  （actionLabel「查订单物流」），status 新增
+  `failed`（只读卡 `executed|failed`）。卡片新增
+  字段：`queryStatus`
+  success|failure|not_configured|missing_param|
+  rate_limited|duplicate（结局中文：成功/失败/
+  未配置/缺单号/限流/重复）、`toolKind`
+  http|mcp|none（网页接口工具（HTTP）/MCP 工具/
+  未用工具）、`toolName`（MCP 为「服务器名/工具名」，
+  已脱敏）、`queryKind` order|logistics|
+  order_logistics（查订单/查物流/查订单与物流）、
+  `maskedOrderNo`/`maskedTrackingNo`（脱敏如
+  JZ****01，原文永不下发）、`resultSummary`
+  （脱敏摘要，失败为空、原因在 `failureReason`）。
+  其它动作类型这些字段为空串，旧服务端缺失时
+  客户端按空串兼容。
+- 工作台办事动作卡区展示查订单物流卡：结局中文、
+  查询类型、工具类型与名称、脱敏单号（原文不
+  下发）、结果摘要/失败原因、来源标注本地规则
+  识别。只读卡不给确认/拒绝按钮（已执行无需客服
+  确认、失败可由访客补单号或重新发送重试），
+  客户端绝不误调 `confirmAiActionCard` /
+  `rejectAiActionCard`（服务端对只读卡明确报错）。
+- 审计：outcome=`action_readonly`，toolStatus
+  success|failure|not_used，toolName 认实际工具
+  （或 query_order_logistics 时中文标注「查订单
+  物流」）；判定时间线含 decision + action_card
+  条目，action_readonly / query_order_logistics
+  英文枚举在标题/详情中补中文标注，失败条目标红。
+- 差距清单进展：服务端 v4.9.16 无新增 action
+  （复用 visitorSend/listAiActionCards/
+  listAiDecisionLogs/getAiDecisionChain），客户端
+  已全部对齐；最终剩余未封装口径不变（访客侧写
+  入口 7 项只展示不封装、getLiveKitToken 未封装
+  通话 P2P 回退，见 §13）。对候选服务端 v4.9.16
+  真实本地 scratch 冒烟 16/16（临时数据目录、
+  JZ_TOOL_LOOPBACK_TEST=1 本地假 HTTP 工具：
+  health 4.9.16、未配置/缺单号/成功/失败字段与
+  客户端模型对齐、脱敏无原文、审计/判定链、
+  未登录/访客拒绝、只读卡 confirm/reject 报错；
+  未改候选副本、未混改冻结/候选快照、未冒充
+  已推）+ 真实卡片喂客户端模型对齐 5/5；登录
+  只输账号密码加二步验证码、服务器地址内置隐藏、
+  不套壳，微信/QQ/支付/AI 未配置如实标注；
+  Windows 包本机编不了、真机未测。
+
+## 22. 看图片办事安全版（客户端 v0.33.0 候选对齐服务端 v4.9.17 候选，未推送）
+
+- 无新 action：访客发图片经已配置 OCR Webhook
+  识别文字（复用 ocrEnabled/ocrWebhookUrl/
+  ocrWebhookToken 配置，本系统不内置 OCR 引擎），
+  识别意图由本地规则提议生成办事动作卡；客服经
+  `getConversation` 看图片下方识别摘要、经
+  `extractImageText` 重新提取、经
+  `listAiActionCards(status=all)` 处理图片识别卡、
+  经 `listAiDecisionLogs` / `getAiDecisionChain`
+  看识别审计与判定时间线。未配置大模型不冒充
+  AI 生成，图片识别未配置如实标注请人工查看原图。
+- 识别摘要下发（`getConversation` 消息字段与
+  `extractImageText` 响应同口径）：`ocrSummary`
+  脱敏要点（未配置/失败为如实文案，未配置含
+  「未配置图片识别，请人工查看原图」）、
+  `ocrSourceLabel`「OCR Webhook」|「未配置」|
+  空串、`ocrHighlights` 关键字段脱敏高亮
+  （如订单号 JZ****17、手机号 138****8517，
+  原文不进摘要）、`ocrActionCardIds` 关联图片
+  识别动作卡编号；既有 `ocrStatus`/`ocrText`/
+  `ocrAt` 不变。只对管理员/接待客服/无接待人
+  公共池下发，非接待客服与访客恒为空，客户端
+  恒空不展示；旧服务端缺失按空字符串/空数组
+  兼容，气泡退回 ocrText/ocrStatus 旧文案。
+  `sendImageMessage` 的 `ocrStatus` 枚举新增
+  `failed`（skipped|disabled|not_configured|
+  pending|failed）。
+- 工作台图片消息下方展示识别摘要：来源徽标
+  「图片识别 · 来源：OCR Webhook/未配置」、脱敏
+  要点、高亮胶囊、关联动作卡编号、识别原文
+  （对照原图核对）；未配置如实提示人工查看原图
+  不编造，失败/未配置给「重新提取」按钮复用
+  `extractImageText` 入口（识别中/已完成不给，
+  提取后同步刷新动作卡区与判定链，响应带
+  ocrActionCardIds 时提示新生成卡编号）。
+- 动作卡新增来源字段：`origin`
+  visitor_message|image_ocr、`originLabel`
+  「访客消息」|「图片识别」、`sourceMessageId`
+  触发消息编号（图片卡即关联图片消息）；图片卡
+  `sourceType="image_ocr"`、`sourceLabel=
+  "图片识别（OCR Webhook 识别文字，本地规则
+  提议，非 AI 生成）"`。旧服务端缺失默认
+  visitor_message（sourceType=image_ocr 亦按
+  图片卡认，同服务端下发口径）。工作台动作卡区
+  图片卡明示「图片识别 · 关联图片消息 #编号」
+  徽标；待确认卡确认/拒绝沿用现有逻辑（写动作
+  确认才执行/记入、拒绝不执行/不写入），只读卡
+  （查订单物流/查工单状态）不给确认/拒绝按钮，
+  绝不误调 confirm/reject。
+- 审计：`listAiDecisionLogs` 新增
+  outcome=`image_recognition`、
+  sourceType=`image_ocr`（toolName=ocr_webhook
+  中文标注「图片识别 Webhook」，摘要只落脱敏值
+  不落识别原文）；`getAiDecisionChain` 新增
+  kind=`image_recognition`、title=「图片识别」
+  条目，判定依据时间线中文展示（失败标红、
+  未配置/限流标黄）。
+- 差距清单进展：服务端 v4.9.17 无新增 action
+  （复用 getConversation/extractImageText/
+  sendImageMessage/listAiActionCards/
+  listAiDecisionLogs/getAiDecisionChain），客户端
+  已全部对齐；最终剩余未封装口径不变（访客侧写
+  入口 7 项只展示不封装、getLiveKitToken 未封装
+  通话 P2P 回退，见 §13）。对候选服务端 v4.9.17
+  真实本地 scratch 冒烟 21/21（临时数据目录、
+  JZ_TOOL_LOOPBACK_TEST=1 本地假 OCR Webhook +
+  假只读订单工具：health 4.9.17、未配置摘要请
+  人工查看原图、识别成功脱敏摘要/高亮/关联卡、
+  动作卡 origin、审计与判定链、失败重新提取、
+  非接待/访客恒空与权限拒绝、只读卡 confirm
+  报错；未改候选副本、未混改冻结/候选快照、
+  未冒充已推）+ 真实载荷喂客户端模型对齐
+  10/10；登录只输账号密码加二步验证码、服务器
+  地址内置隐藏、不套壳，微信/QQ/支付/AI/图片
+  识别未配置如实标注；Windows 包本机编不了、
+  真机未测。
+
+## 23. 双向实时互译组（客户端 v0.34.0 候选对齐服务端 v4.9.18 候选，未推送）
+
+- 设置新增 `settings.translationAutoReplyEnabled`
+  布尔（自动互译模式，默认关闭、仅管理员开启）：
+  开启后访客消息自动译成客服语言、客服回复自动
+  译成访客语言。客户端设置「基础与聊天窗口」展示
+  并可保存（入判脏清单、整包保存带回防覆盖；旧
+  服务端未下发且未开启时不整包带该字段，管理员
+  开启时照常提交）；普通客服在账号组只看只读
+  状态，工作台回复区明示条「自动互译已开启，
+  回复将自动译成访客语言」。翻译经管理员自备
+  翻译 Webhook，无内置翻译引擎；未配置实时互译
+  或语言不确定只显示/发送原文，不编造译文。
+- 新 action `previewReplyTranslation({conversationId,
+  text})`：回复发送前译成访客语言预览，本身不
+  发送、不落消息。响应 `{status, translatedText,
+  originalText, sourceLocale, targetLocale,
+  localeSource, localeUncertain, autoReplyEnabled,
+  message}`；status 认 ok|disabled|not_configured|
+  failed|uncertain|same_locale|rate_limited，非 ok
+  译文为空只能发送原文。localeSource 认 window
+  访客窗口语言|text 按文本识别|uncertain 语言
+  不确定。回复区「译成访客语言」弹窗对照原文/
+  译文（机器翻译，可修改译文、改回发送原文、
+  确认发送译文、取消不发送保留输入）；旧服务端
+  无此 action 时如实提示可发原文。
+- `agentSend` 可带 `translationOriginalBody`/
+  `translationSourceLocale`/`translationTargetLocale`/
+  `translationConfirmed`（预览确认发送译文时 body
+  为译文、translationConfirmed=true；自动模式不带
+  元数据由服务端自动译；不带翻译参数时请求与旧版
+  一致）。响应新增 `translationStatus`/
+  `translationMessage` 明示互译结局，非 ok 表示已
+  按原文发送，回复区如实提示；旧服务端缺失按
+  空串兼容。
+- `translateMessage` 响应新增 `localeSource`
+  （window|text|uncertain）、`localeUncertain`、
+  `machineTranslated`，status 新增 `uncertain`
+  语言不确定/`same_locale` 与目标同语言（既有
+  disabled|not_configured|ok|failed 与
+  translatedText/targetLocale/sourceLocale/cached/
+  message 不变）；非 ok 译文为空、明示只显示原文，
+  译文标注「机器翻译」与判定来源。
+- 消息模型（msgOut）新增 `translationOriginalBody`/
+  `translationSourceLocale`/`translationTargetLocale`/
+  `machineTranslated`：machineTranslated 时 body 为
+  译文、原文在 translationOriginalBody，访客与客服
+  译文气泡标注「机器翻译」与源→目标语言，可切换
+  查看原文/译文；旧服务端缺失按空字符串/false
+  兼容，不误标。
+- 判定审计/时间线新增 outcome=`translation`、
+  sourceType=`translation`（判定链 kind=
+  `translation`），中文标注「实时互译」；失败标红，
+  未配置/语言不确定/限流标黄。
+- 本轮不对真实服务端冒烟（父级整合时做），未冒充
+  已联调；登录只输账号密码加二步验证码、服务器
+  地址内置隐藏、不套壳，微信/QQ/支付/AI/翻译
+  未配置如实标注；Windows 包本机编不了、真机未测。
+
+## 24. AI 流程编排组（客户端 v0.35.0 候选对齐服务端 v4.9.19 候选，未推送）
+
+- `listAiFlows` 每条新增 `nodeChain {nodes[{id,
+  kind: trigger|step|handoff|end, label, detail,
+  stepIndex}], edges[{from,to,label}], linear:true,
+  branchSupported:false, note}`：现有流程为线性
+  编号步骤无分支/跳转，节点链按真实结构呈现
+  触发→编号步骤→结束、每步可转人工，note 照单
+  展示；旧服务端缺失按 null 兼容、界面明示无
+  节点链数据。
+- 新 action `validateAiFlow({name, triggerKeywords[],
+  steps[{title,body}], nodeLinks?})`（仅管理员）：
+  草稿不落库、不发送，回 `{valid, issues[{code,
+  severity: error|warning, message, nodeId}],
+  nodeChain}`；拟议 nodeLinks 仅供断链/不可达/
+  死循环/死端预检不落库。编辑器保存前先校验、
+  错误拦保存并逐项展示问题；`saveAiFlow` 保存前
+  跑同一校验、不过明示具体问题拒绝保存。旧服务
+  端无此 action 时明示后按原规则保存。
+- 新 action `dryRunAiFlow({message, channel,
+  flowId?, draft?})`（仅管理员）：隔离模拟渠道
+  AI 配置/转人工意图/流程命中/知识检索/动作卡
+  识别，回 `{dryRun:true, label:"试运行，未发送",
+  maskedMessage, channel, effective{aiMode,
+  aiModeSource, handoffThreshold, thresholdSource},
+  stages[{stage,label,hit,reason,detail}],
+  wouldReply, wouldTransfer, handoffReason,
+  matchedFlow, knowledge, actionCards[{type,
+  paramSummary, basis, willExecute:false}],
+  nodeChain, note}`。绝不真发消息/执行写动作/
+  工具/大模型/写客户资料；大模型已配置也只给
+  本地知识答案预览并明示真实回复可能改写，未
+  配置明示本地规则非 AI 生成。channel 认五渠道
+  枚举（网站/公众号/小程序/APP/对话链接）。
+- 新 action `getChannelAiConfig`（登录客服只读）：
+  回 `{global{aiMode,handoffThreshold}, items[{
+  channel, enabled, aiMode, effectiveAiMode,
+  aiModeSource, handoffThreshold,
+  effectiveHandoffThreshold, thresholdSource}],
+  canEdit}`，配置值/生效值/来源（channel 渠道
+  独立配置/global 沿用全局）分开明示，canEdit
+  认服务端下发（管理员 true、普通客服只读）。
+  `saveChannelAiConfig({channel, aiMode,
+  handoffThreshold})`（仅管理员）：aiMode 认
+  inherit/always/offline/off，handoffThreshold
+  0–0.9 或 null（沿用全局，须显式传 null），回
+  保存后生效值与来源。设置「渠道 AI 配置」分组
+  普通客服可见只读、管理员可编辑。
+- `settings` 新增 `aiHandoffThreshold`（全局转
+  人工阈值，默认 0.3）与 `channels[].
+  aiHandoffThreshold`（null 沿用全局）；旧服务端
+  缺失按 0.3/null 兼容，整包保存带回防覆盖，旧
+  服务端未下发且为默认值时不整包带全局字段，
+  渠道开关切换保留渠道独立配置原样带回。
+- 判定审计新增 outcome=`flow_validation` 流程
+  校验/`flow_dry_run` 流程试运行（未发送）/
+  `channel_ai_config` 渠道 AI 配置，sourceType
+  新增 `admin_config` 管理员配置（三者
+  conversationId=0 单独标注不混真实会话）；
+  未知 outcome/sourceType 原文兼容不冒充。
+- 登录仍只输账号密码加二步验证码、服务器地址
+  内置隐藏、不套壳；微信/QQ/支付/AI/翻译未配置
+  如实标注；Windows 包本机编不了、真机未测。

@@ -530,6 +530,10 @@ class FaqExtractResult {
   final int created;
   final int updated;
   final int skipped;
+
+  /// 含手机号/邮箱/长数字串被敏感闸门整对跳过的组数
+  /// （服务端 v4.9.9 起下发，旧服务端缺失时为 0）。
+  final int skippedSensitive;
   final bool truncated;
 
   const FaqExtractResult({
@@ -540,6 +544,7 @@ class FaqExtractResult {
     this.created = 0,
     this.updated = 0,
     this.skipped = 0,
+    this.skippedSensitive = 0,
     this.truncated = false,
   });
 
@@ -552,6 +557,121 @@ class FaqExtractResult {
         created: asInt(json['created']),
         updated: asInt(json['updated']),
         skipped: asInt(json['skipped']),
+        skippedSensitive: asInt(json['skippedSensitive']),
         truncated: asBool(json['truncated']),
       );
+}
+
+/// AI 知识自学每日自动提炼配置（服务端 v4.9.9，仅管理员；
+/// 默认关闭，开启后到点由通知轮询懒扫描提炼待审核候选，
+/// 绝不自动发布）。
+class AiLearningConfig {
+  final bool enabled;
+  final String runTime; // HH:MM，工作时间时区
+  final int days; // 回看天数 1–30
+  final String updatedBy;
+  final String? updatedAt;
+
+  const AiLearningConfig({
+    this.enabled = false,
+    this.runTime = '02:00',
+    this.days = 7,
+    this.updatedBy = '',
+    this.updatedAt,
+  });
+
+  factory AiLearningConfig.fromJson(Map<String, dynamic> json) =>
+      AiLearningConfig(
+        enabled: asBool(json['enabled']),
+        runTime: asString(json['runTime'], '02:00'),
+        days: asInt(json['days'], 7),
+        updatedBy: asString(json['updatedBy']),
+        updatedAt: asNullableString(json['updatedAt']),
+      );
+}
+
+/// AI 知识自学一次运行记录（手动/自动，含来源标注与
+/// 敏感跳过计数；失败时 notice 记说明）。
+class AiLearningRun {
+  final int id;
+  final String runDate;
+  final String trigger; // manual | auto
+  final String sourceType; // model | local_rule
+  final int scannedConversations;
+  final int scannedPairs;
+  final int created;
+  final int updated;
+  final int skipped;
+  final int skippedSensitive;
+  final String notice;
+  final String createdAt;
+
+  const AiLearningRun({
+    this.id = 0,
+    this.runDate = '',
+    this.trigger = 'manual',
+    this.sourceType = 'local_rule',
+    this.scannedConversations = 0,
+    this.scannedPairs = 0,
+    this.created = 0,
+    this.updated = 0,
+    this.skipped = 0,
+    this.skippedSensitive = 0,
+    this.notice = '',
+    this.createdAt = '',
+  });
+
+  factory AiLearningRun.fromJson(Map<String, dynamic> json) => AiLearningRun(
+    id: asInt(json['id']),
+    runDate: asString(json['runDate']),
+    trigger: asString(json['trigger'], 'manual'),
+    sourceType: asString(json['sourceType'], 'local_rule'),
+    scannedConversations: asInt(json['scannedConversations']),
+    scannedPairs: asInt(json['scannedPairs']),
+    created: asInt(json['created']),
+    updated: asInt(json['updated']),
+    skipped: asInt(json['skipped']),
+    skippedSensitive: asInt(json['skippedSensitive']),
+    notice: asString(json['notice']),
+    createdAt: asString(json['createdAt']),
+  );
+
+  String get triggerLabel => trigger == 'auto' ? '自动' : '手动';
+
+  String get sourceLabel => sourceType == 'model' ? '大模型提炼' : '本地规则提炼';
+}
+
+/// AI 知识自学状态（配置、最近 7 次运行记录、待审核候选数、
+/// 未匹配待处理数与大模型配置状态；未配置大模型时
+/// sourceNote 明示本地规则提炼非 AI 生成）。
+class AiLearningStatus {
+  final AiLearningConfig config;
+  final List<AiLearningRun> runs;
+  final int pendingCandidates;
+  final int unmatchedPending;
+  final bool modelConfigured;
+  final String sourceNote;
+
+  const AiLearningStatus({
+    this.config = const AiLearningConfig(),
+    this.runs = const [],
+    this.pendingCandidates = 0,
+    this.unmatchedPending = 0,
+    this.modelConfigured = false,
+    this.sourceNote = '',
+  });
+
+  factory AiLearningStatus.fromJson(Map<String, dynamic> json) {
+    final config = json['config'] is Map
+        ? Map<String, dynamic>.from(json['config'] as Map)
+        : const <String, dynamic>{};
+    return AiLearningStatus(
+      config: AiLearningConfig.fromJson(config),
+      runs: asMapList(json['runs']).map(AiLearningRun.fromJson).toList(),
+      pendingCandidates: asInt(json['pendingCandidates']),
+      unmatchedPending: asInt(json['unmatchedPending']),
+      modelConfigured: asBool(json['modelConfigured']),
+      sourceNote: asString(json['sourceNote']),
+    );
+  }
 }

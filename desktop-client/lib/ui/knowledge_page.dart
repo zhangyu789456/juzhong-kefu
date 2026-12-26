@@ -28,6 +28,7 @@ import '../models/models.dart';
 import '../theme/app_theme.dart';
 import 'admin_ops_tabs.dart';
 import 'ai_flows_tab.dart';
+import 'ai_learning_tab.dart';
 import 'export_import.dart';
 
 String _fmtDateTime(DateTime? dt) {
@@ -110,7 +111,7 @@ class _KnowledgePageState extends State<KnowledgePage>
   @override
   void initState() {
     super.initState();
-    _tabs = TabController(length: 7, vsync: this);
+    _tabs = TabController(length: 8, vsync: this);
   }
 
   @override
@@ -186,6 +187,7 @@ class _KnowledgePageState extends State<KnowledgePage>
               Tab(text: '导入'),
               Tab(text: '导入记录'),
               Tab(text: 'AI 引导流程'),
+              Tab(text: 'AI 知识自学'),
             ],
           ),
           const SizedBox(height: 16),
@@ -203,6 +205,7 @@ class _KnowledgePageState extends State<KnowledgePage>
                 _KnowledgeImportTab(api: widget.api),
                 _KnowledgeImportRecordsTab(api: widget.api),
                 AiFlowsTab(api: widget.api),
+                AiLearningTab(api: widget.api),
               ],
             ),
           ),

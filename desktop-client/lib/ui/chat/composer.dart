@@ -87,6 +87,9 @@ class _ChatComposerState extends State<ChatComposer> {
   bool _hasText = false;
   bool _suggestLoading = false;
   bool _polishLoading = false;
+
+  /// 回复译文预览请求中（previewReplyTranslation）。
+  bool _previewTranslationBusy = false;
   SuggestReplyResult? _suggestions;
 
   /// 本会话定时消息（仅展示 pending / failed，见 _loadScheduled）。
@@ -211,24 +214,39 @@ class _ChatComposerState extends State<ChatComposer> {
     return KeyEventResult.ignored;
   }
 
-  Future<void> _send({bool confirmSensitive = false}) async {
-    final text = _controller.text;
-    if (text.trim().isEmpty || !widget.enabled) return;
+  /// 当前输入拼上引用前缀后的待发送正文（发送与译文
+  /// 预览共用，保证预览译的正是将要发送的内容）。
+  String _composedBody(String text) {
     final quoted = widget.quotedMessage;
-    var body = text;
-    if (quoted != null) {
-      final q = quoted.body.replaceAll('\n', ' ');
-      final truncated = q.length > 100 ? '${q.substring(0, 100)}…' : q;
-      final who = quoted.sender == 'visitor'
-          ? '访客'
-          : quoted.sender == 'ai'
-          ? 'AI'
-          : '我';
-      body = '$who：$truncated\n$text';
-    }
+    if (quoted == null) return text;
+    final q = quoted.body.replaceAll('\n', ' ');
+    final truncated = q.length > 100 ? '${q.substring(0, 100)}…' : q;
+    final who = quoted.sender == 'visitor'
+        ? '访客'
+        : quoted.sender == 'ai'
+        ? 'AI'
+        : '我';
+    return '$who：$truncated\n$text';
+  }
+
+  Future<void> _send({
+    bool confirmSensitive = false,
+    String? bodyOverride,
+    String? translationOriginalBody,
+    String? translationSourceLocale,
+    String? translationTargetLocale,
+    bool? translationConfirmed,
+  }) async {
+    final text = _controller.text;
+    final body = bodyOverride ?? _composedBody(text);
+    if (body.trim().isEmpty || !widget.enabled) return;
     final outcome = await widget.state.sendText(
       body,
       confirmSensitive: confirmSensitive,
+      translationOriginalBody: translationOriginalBody,
+      translationSourceLocale: translationSourceLocale,
+      translationTargetLocale: translationTargetLocale,
+      translationConfirmed: translationConfirmed,
     );
     switch (outcome.kind) {
       case SendOutcomeKind.sent:
@@ -237,14 +255,40 @@ class _ChatComposerState extends State<ChatComposer> {
         widget.onClearQuote?.call();
         setState(() => _draftSavedAt = null);
         _focusNode.requestFocus();
+        // 实时互译结局如实提示（未配置/语言不确定/
+        // 失败时服务端按原文发送，不冒充已译）。
+        if (outcome.translationMessage.isNotEmpty) {
+          _snack(outcome.translationMessage);
+        } else if (outcome.translationStatus.isNotEmpty &&
+            outcome.translationStatus != 'ok') {
+          _snack(
+            '实时互译未完成（${translationStatusLabel(outcome.translationStatus)}），已按原文发送',
+          );
+        }
       case SendOutcomeKind.needConfirm:
-        _showSensitiveConfirm(text, outcome.hits);
+        _showSensitiveConfirm(
+          text,
+          outcome.hits,
+          bodyOverride: bodyOverride,
+          translationOriginalBody: translationOriginalBody,
+          translationSourceLocale: translationSourceLocale,
+          translationTargetLocale: translationTargetLocale,
+          translationConfirmed: translationConfirmed,
+        );
       case SendOutcomeKind.failed:
         _snack(outcome.message.isEmpty ? '发送失败' : outcome.message);
     }
   }
 
-  Future<void> _showSensitiveConfirm(String text, List<String> hits) async {
+  Future<void> _showSensitiveConfirm(
+    String text,
+    List<String> hits, {
+    String? bodyOverride,
+    String? translationOriginalBody,
+    String? translationSourceLocale,
+    String? translationTargetLocale,
+    bool? translationConfirmed,
+  }) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -265,7 +309,76 @@ class _ChatComposerState extends State<ChatComposer> {
       ),
     );
     if (confirmed == true) {
-      await _send(confirmSensitive: true);
+      await _send(
+        confirmSensitive: true,
+        bodyOverride: bodyOverride,
+        translationOriginalBody: translationOriginalBody,
+        translationSourceLocale: translationSourceLocale,
+        translationTargetLocale: translationTargetLocale,
+        translationConfirmed: translationConfirmed,
+      );
+    }
+  }
+
+  /// 回复译文预览（服务端 v4.9.18
+  /// previewReplyTranslation）：把当前回复译成访客
+  /// 语言弹窗预览，可修改译文、改回发送原文、确认
+  /// 发送译文（agentSend 带翻译元数据 +
+  /// translationConfirmed=true），取消不发送、保留
+  /// 输入。未配置实时互译/语言不确定/失败/限流/
+  /// 同语言如实提示，只能发送原文；旧服务端无此
+  /// action 时同样如实提示可发原文。
+  Future<void> _previewReplyTranslation() async {
+    final id = widget.state.selectedId;
+    final original = _composedBody(_controller.text);
+    if (id == null || original.trim().isEmpty || !widget.enabled) {
+      _snack('请先输入要发送的回复内容');
+      return;
+    }
+    setState(() => _previewTranslationBusy = true);
+    PreviewReplyTranslationResult? result;
+    String? error;
+    try {
+      result = await widget.state.api.previewReplyTranslation(
+        conversationId: id,
+        text: original,
+      );
+    } on ApiException catch (e) {
+      error = e.message;
+    } catch (e) {
+      error = '$e';
+    } finally {
+      if (mounted) setState(() => _previewTranslationBusy = false);
+    }
+    if (!mounted) return;
+    final choice = await showDialog<_TranslationPreviewChoice>(
+      context: context,
+      builder: (ctx) => _ReplyTranslationPreviewDialog(
+        originalText: original,
+        result: result,
+        error: error,
+      ),
+    );
+    if (choice == null || !mounted) return;
+    switch (choice.kind) {
+      case _TranslationPreviewChoiceKind.sendOriginal:
+        await _send(bodyOverride: original);
+      case _TranslationPreviewChoiceKind.sendTranslated:
+        final r = result;
+        if (r == null) return;
+        await _send(
+          bodyOverride: choice.translatedText,
+          translationOriginalBody: r.originalText.isNotEmpty
+              ? r.originalText
+              : original,
+          translationSourceLocale: r.sourceLocale.isEmpty
+              ? null
+              : r.sourceLocale,
+          translationTargetLocale: r.targetLocale.isEmpty
+              ? null
+              : r.targetLocale,
+          translationConfirmed: true,
+        );
     }
   }
 
@@ -803,6 +916,39 @@ class _ChatComposerState extends State<ChatComposer> {
             ),
           if (quoted != null)
             _QuoteBar(message: quoted, onClear: widget.onClearQuote),
+          // 自动互译模式明示条（settings.
+          // translationAutoReplyEnabled，管理员开启；
+          // 普通客服只看状态）：回复将自动译成访客
+          // 语言，未配置/语言不确定时按原文发送并提示。
+          if (state.translationAutoReplyEnabled)
+            Container(
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: AppColors.primaryLightBg,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: AppColors.primary.withValues(alpha: 0.4),
+                ),
+              ),
+              child: const Row(
+                children: [
+                  Icon(Icons.translate, size: 16, color: AppColors.primary),
+                  SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '自动互译已开启，回复将自动译成访客语言'
+                      '（未配置实时互译或语言不确定时按原文发送并提示）',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: AppColors.primary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           // 定时消息待发/失败清单（有条目才显示；失败原因明示，
           // pending 可取消/改期，failed 可改期重约。清单拉取失败
           // 且无条目时不常驻报错面板占输入区，点「定时」会重试拉取）。
@@ -867,6 +1013,13 @@ class _ChatComposerState extends State<ChatComposer> {
                         label: _polishLoading ? '润色中…' : '润色',
                         enabled: enabled && !_polishLoading && _hasText,
                         onPressed: _polish,
+                      ),
+                      _ToolButton(
+                        icon: Icons.translate,
+                        label: _previewTranslationBusy ? '翻译中…' : '译成访客语言',
+                        enabled:
+                            enabled && !_previewTranslationBusy && _hasText,
+                        onPressed: _previewReplyTranslation,
                       ),
                       IconButton(
                         icon: Icon(
@@ -1693,5 +1846,156 @@ class _PhraseDialogState extends State<_PhraseDialog> {
     } catch (e) {
       if (mounted) exportImportSnack(context, '导入失败：$e');
     }
+  }
+}
+
+/// 回复译文预览弹窗的选择：发送原文 / 确认发送译文
+/// （取消返回 null，不发送、保留输入）。
+enum _TranslationPreviewChoiceKind { sendOriginal, sendTranslated }
+
+class _TranslationPreviewChoice {
+  const _TranslationPreviewChoice(this.kind, [this.translatedText = '']);
+
+  final _TranslationPreviewChoiceKind kind;
+
+  /// 确认发送的译文（客服可在弹窗内修改后发送）。
+  final String translatedText;
+}
+
+/// 回复译文预览弹窗（服务端 v4.9.18
+/// previewReplyTranslation）：原文与译文（机器翻译，
+/// 可修改）对照，确认发送译文/改回发送原文/取消；
+/// 未配置实时互译、语言不确定、失败、限流、同语言
+/// 或旧服务端无此接口时如实提示，只能发送原文。
+class _ReplyTranslationPreviewDialog extends StatefulWidget {
+  const _ReplyTranslationPreviewDialog({
+    required this.originalText,
+    required this.result,
+    required this.error,
+  });
+
+  final String originalText;
+  final PreviewReplyTranslationResult? result;
+  final String? error;
+
+  @override
+  State<_ReplyTranslationPreviewDialog> createState() =>
+      _ReplyTranslationPreviewDialogState();
+}
+
+class _ReplyTranslationPreviewDialogState
+    extends State<_ReplyTranslationPreviewDialog> {
+  late final TextEditingController _translatedController;
+
+  @override
+  void initState() {
+    super.initState();
+    _translatedController = TextEditingController(
+      text: widget.result?.translatedText ?? '',
+    );
+    _translatedController.addListener(_onChanged);
+  }
+
+  void _onChanged() => setState(() {});
+
+  @override
+  void dispose() {
+    _translatedController.removeListener(_onChanged);
+    _translatedController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final r = widget.result;
+    final canSendTranslated =
+        r != null &&
+        r.canSendTranslated &&
+        _translatedController.text.trim().isNotEmpty;
+    final localeLine = r == null
+        ? ''
+        : [
+            if (r.sourceLocaleLabel.isNotEmpty &&
+                r.targetLocaleLabel.isNotEmpty)
+              '${r.sourceLocaleLabel} → ${r.targetLocaleLabel}',
+            if (r.localeSourceLabel.isNotEmpty) '判定：${r.localeSourceLabel}',
+          ].join(' · ');
+    return AlertDialog(
+      title: const Text('译成访客语言预览'),
+      content: SizedBox(
+        width: 520,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (r != null && r.autoReplyEnabled) ...[
+              const Text(
+                '自动互译已开启，回复将自动译成访客语言；'
+                '本次也可预览确认后发送。',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.primary,
+                ),
+              ),
+              const SizedBox(height: 12),
+            ],
+            const Text(
+              '原文',
+              style: TextStyle(fontSize: 12, color: AppColors.textHint),
+            ),
+            const SizedBox(height: 4),
+            SelectableText(widget.originalText),
+            const SizedBox(height: 12),
+            if (r != null && r.isOk) ...[
+              Text(
+                '译文（机器翻译${localeLine.isEmpty ? '' : ' · $localeLine'}）',
+                style: const TextStyle(fontSize: 12, color: AppColors.textHint),
+              ),
+              const SizedBox(height: 4),
+              TextField(
+                controller: _translatedController,
+                maxLines: 5,
+                minLines: 1,
+                decoration: const InputDecoration(hintText: '译文（可修改，或改回发送原文）'),
+              ),
+            ] else
+              Text(
+                widget.error != null
+                    ? '译文预览失败：${widget.error}，可发送原文'
+                    : '${r!.noticeText}'
+                          '${localeLine.isEmpty ? '' : '（$localeLine）'}',
+                style: const TextStyle(color: AppColors.warningText),
+              ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        OutlinedButton(
+          onPressed: () => Navigator.of(context).pop(
+            const _TranslationPreviewChoice(
+              _TranslationPreviewChoiceKind.sendOriginal,
+            ),
+          ),
+          child: const Text('发送原文'),
+        ),
+        if (r != null && r.isOk)
+          FilledButton(
+            onPressed: canSendTranslated
+                ? () => Navigator.of(context).pop(
+                    _TranslationPreviewChoice(
+                      _TranslationPreviewChoiceKind.sendTranslated,
+                      _translatedController.text.trim(),
+                    ),
+                  )
+                : null,
+            child: const Text('确认发送译文'),
+          ),
+      ],
+    );
   }
 }

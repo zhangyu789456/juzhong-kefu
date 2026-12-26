@@ -296,29 +296,200 @@ class HandoffSummaryUpdateResult {
       );
 }
 
+/// 语言代码展示名（未知代码原样展示，不猜；空串为空）。
+String translateLocaleLabel(String locale) {
+  for (final (code, label) in translateLocales) {
+    if (code == locale) return label;
+  }
+  return locale;
+}
+
+/// 访客语言判定来源中文标注（服务端 v4.9.18
+/// localeSource）：window 访客窗口语言 /
+/// text 按文本识别 / uncertain 语言不确定；
+/// 旧服务端缺失或未知值为空串，不冒充。
+String translationLocaleSourceLabel(String localeSource) =>
+    switch (localeSource) {
+      'window' => '访客窗口语言',
+      'text' => '按文本识别',
+      'uncertain' => '语言不确定',
+      _ => '',
+    };
+
+/// 翻译状态中文标注（translateMessage /
+/// previewReplyTranslation 共用）：非 ok 一律
+/// 只显示/发送原文，不编造译文。
+String translationStatusLabel(String status) => switch (status) {
+  'ok' => '已译',
+  'disabled' => '实时互译未开启',
+  'not_configured' => '未配置实时互译',
+  'failed' => '翻译失败',
+  'uncertain' => '语言不确定',
+  'same_locale' => '与目标语言相同，无需翻译',
+  'rate_limited' => '翻译调用过于频繁',
+  _ => status,
+};
+
 /// 消息翻译结果（translateMessage）。status:
 /// disabled 未开启 / not_configured 未配置 Webhook /
-/// ok 已译 / failed 调用失败；非 ok 时译文为空、显示原文。
+/// ok 已译 / failed 调用失败 / uncertain 语言不确定 /
+/// same_locale 与目标语言相同（后两类服务端 v4.9.18
+/// 新增）；非 ok 时译文为空、只显示原文。
 class TranslateMessageResult {
   final String status;
   final String translatedText;
   final String targetLocale;
   final String message;
 
+  /// 服务端按消息内容识别的源语言（v4.9.11 候选新增；旧服务端为空）。
+  final String sourceLocale;
+
+  /// 译文来自服务端缓存、未再调用翻译 Webhook（v4.9.11 候选新增）。
+  final bool cached;
+
+  /// 访客语言判定来源（服务端 v4.9.18）：
+  /// window 访客窗口语言 / text 按文本识别 /
+  /// uncertain 语言不确定；旧服务端缺失为空串。
+  final String localeSource;
+
+  /// 语言判定不确定（服务端 v4.9.18）：只显示原文，
+  /// 不按猜测的语言翻译。旧服务端缺失为 false。
+  final bool localeUncertain;
+
+  /// 译文为机器翻译（服务端 v4.9.18）：界面须标注
+  /// 「机器翻译」。旧服务端缺失为 false，界面按
+  /// status=ok 兜底标注。
+  final bool machineTranslated;
+
   const TranslateMessageResult({
     this.status = '',
     this.translatedText = '',
     this.targetLocale = 'zh-CN',
     this.message = '',
+    this.sourceLocale = '',
+    this.cached = false,
+    this.localeSource = '',
+    this.localeUncertain = false,
+    this.machineTranslated = false,
   });
 
+  /// 源语言展示名（未知代码原样展示，不猜）。
+  String get sourceLocaleLabel => translateLocaleLabel(sourceLocale);
+
+  /// 目标语言展示名（未知代码原样展示，不猜）。
+  String get targetLocaleLabel => translateLocaleLabel(targetLocale);
+
+  /// 语言判定来源中文标注（缺失/未知为空）。
+  String get localeSourceLabel => translationLocaleSourceLabel(localeSource);
+
   bool get isOk => status == 'ok' && translatedText.isNotEmpty;
+
+  /// 语言不确定：status=uncertain 或服务端明示
+  /// localeUncertain，只显示原文。
+  bool get isUncertain => status == 'uncertain' || localeUncertain;
+
+  bool get isNotConfigured => status == 'not_configured';
+  bool get isDisabled => status == 'disabled';
+  bool get isSameLocale => status == 'same_locale';
+
+  /// 非 ok 时的如实提示（服务端原话优先，缺失时按
+  /// 状态补中文说明；一律明示只显示原文）。
+  String get noticeText {
+    if (isOk) return '';
+    final base = message.isNotEmpty
+        ? message
+        : '${translationStatusLabel(status)}，消息按原文显示';
+    return base.contains('原文') ? base : '$base（只显示原文）';
+  }
 
   factory TranslateMessageResult.fromJson(Map<String, dynamic> j) =>
       TranslateMessageResult(
         status: asString(j['status']),
         translatedText: asString(j['translatedText']),
         targetLocale: asString(j['targetLocale'], 'zh-CN'),
+        message: asString(j['message']),
+        sourceLocale: asString(j['sourceLocale']),
+        cached: asBool(j['cached']),
+        localeSource: asString(j['localeSource']),
+        localeUncertain: asBool(j['localeUncertain']),
+        machineTranslated: asBool(j['machineTranslated']),
+      );
+}
+
+/// 回复译文预览结果（previewReplyTranslation，服务端
+/// v4.9.18 新增）：客服回复发送前先译成访客语言预览，
+/// 客服确认后才带翻译元数据走 agentSend 发送；status
+/// 非 ok（disabled 未开启 / not_configured 未配置实时
+/// 互译 / failed 失败 / uncertain 语言不确定 /
+/// same_locale 与访客同语言 / rate_limited 限流）时
+/// 译文为空，只能发送原文，不编造译文。旧服务端无此
+/// action 时调用抛错，界面如实提示可发原文。
+class PreviewReplyTranslationResult {
+  final String status;
+  final String translatedText;
+  final String originalText;
+  final String sourceLocale;
+  final String targetLocale;
+
+  /// 访客语言判定来源：window / text / uncertain。
+  final String localeSource;
+  final bool localeUncertain;
+
+  /// 自动互译模式是否开启（settings.
+  /// translationAutoReplyEnabled 的服务端回读）。
+  final bool autoReplyEnabled;
+  final String message;
+
+  const PreviewReplyTranslationResult({
+    this.status = '',
+    this.translatedText = '',
+    this.originalText = '',
+    this.sourceLocale = '',
+    this.targetLocale = '',
+    this.localeSource = '',
+    this.localeUncertain = false,
+    this.autoReplyEnabled = false,
+    this.message = '',
+  });
+
+  bool get isOk => status == 'ok' && translatedText.isNotEmpty;
+
+  /// 可确认发送译文（ok 且有译文）。
+  bool get canSendTranslated => isOk;
+
+  bool get isUncertain => status == 'uncertain' || localeUncertain;
+  bool get isNotConfigured => status == 'not_configured';
+  bool get isDisabled => status == 'disabled';
+  bool get isSameLocale => status == 'same_locale';
+  bool get isRateLimited => status == 'rate_limited';
+
+  String get sourceLocaleLabel => translateLocaleLabel(sourceLocale);
+  String get targetLocaleLabel => translateLocaleLabel(targetLocale);
+  String get localeSourceLabel => translationLocaleSourceLabel(localeSource);
+
+  /// 状态中文标注。
+  String get statusLabel => translationStatusLabel(status);
+
+  /// 非 ok 时的如实提示（服务端原话优先；一律明示
+  /// 可发送原文）。
+  String get noticeText {
+    if (isOk) return '';
+    final base = message.isNotEmpty
+        ? message
+        : '${translationStatusLabel(status)}，未生成译文';
+    return base.contains('原文') ? base : '$base，可发送原文';
+  }
+
+  factory PreviewReplyTranslationResult.fromJson(Map<String, dynamic> j) =>
+      PreviewReplyTranslationResult(
+        status: asString(j['status']),
+        translatedText: asString(j['translatedText']),
+        originalText: asString(j['originalText']),
+        sourceLocale: asString(j['sourceLocale']),
+        targetLocale: asString(j['targetLocale']),
+        localeSource: asString(j['localeSource']),
+        localeUncertain: asBool(j['localeUncertain']),
+        autoReplyEnabled: asBool(j['autoReplyEnabled']),
         message: asString(j['message']),
       );
 }

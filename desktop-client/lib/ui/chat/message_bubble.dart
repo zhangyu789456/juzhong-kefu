@@ -12,6 +12,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../models/automation_knowledge.dart';
 import '../../models/message.dart';
+import '../../models/workbench_advanced.dart';
 import '../../state/conversation_state.dart';
 import '../../theme/app_theme.dart';
 import 'chat_format.dart';
@@ -172,6 +173,10 @@ class MessageBubble extends StatefulWidget {
 
 class _MessageBubbleState extends State<MessageBubble> {
   bool _hovered = false;
+
+  /// 机器翻译消息当前是否显示原文（默认显示译文
+  /// 正文，点「查看原文」切换，服务端 v4.9.18）。
+  bool _showTranslationOriginal = false;
 
   /// 链接预览缓存（同链接只请求一次，滚动重建不重复抓）。
   static final Map<String, Future<LinkPreview>> _previewCache = {};
@@ -402,9 +407,23 @@ class _MessageBubbleState extends State<MessageBubble> {
               ),
             ),
           ),
-          // 图片文字提取结果（服务端下发 ocrText/ocrStatus）：
-          // 未配置/未启用如实标注，不编造文字。
-          if (message.ocrText.isNotEmpty) ...[
+          // 图片识别摘要（服务端 v4.9.17 下发
+          // ocrSummary/ocrSourceLabel/ocrHighlights/
+          // ocrActionCardIds）：脱敏要点、高亮字段、
+          // 来源标注与关联动作卡编号；未配置如实提示
+          // 人工查看原图，失败可重新提取（复用悬停同
+          // 一 extractImageText 入口）。非接待客服/
+          // 访客服务端恒空不展示；旧服务端无摘要字段
+          // 时退回 ocrText/ocrStatus 旧口径文案。
+          if (message.hasOcrSummary) ...[
+            const SizedBox(height: 6),
+            _OcrSummaryBlock(
+              message: message,
+              onReExtract: message.canReExtractOcr
+                  ? widget.onExtractImageText
+                  : null,
+            ),
+          ] else if (message.ocrText.isNotEmpty) ...[
             const SizedBox(height: 6),
             SelectableText(
               '图片文字：${message.ocrText}',
@@ -418,15 +437,12 @@ class _MessageBubbleState extends State<MessageBubble> {
               message.ocrStatus == 'failed' ||
               message.ocrStatus == 'pending') ...[
             const SizedBox(height: 6),
-            Text(
-              switch (message.ocrStatus) {
-                'disabled' => '图片文字提取未启用',
-                'not_configured' => '图片文字提取未配置 OCR Webhook',
-                'failed' => '图片文字提取失败，可悬停重新提取',
-                _ => '图片文字提取中…',
-              },
-              style: const TextStyle(fontSize: 12, color: AppColors.textHint),
-            ),
+            Text(switch (message.ocrStatus) {
+              'disabled' => '图片文字提取未启用',
+              'not_configured' => '图片文字提取未配置 OCR Webhook',
+              'failed' => '图片文字提取失败，可悬停重新提取',
+              _ => '图片文字提取中…',
+            }, style: const TextStyle(fontSize: 12, color: AppColors.textHint)),
           ],
         ],
       );
@@ -500,17 +516,254 @@ class _MessageBubbleState extends State<MessageBubble> {
       );
     }
     final url = firstUrlInText(message.body);
+    final showOriginal =
+        _showTranslationOriginal && message.hasTranslationOriginal;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
         SelectableText(
-          message.body,
+          showOriginal ? message.translationOriginalBody : message.body,
           style: const TextStyle(fontSize: 14, color: AppColors.textPrimary),
         ),
+        // 实时互译译文（服务端 v4.9.18）：标注
+        // 「机器翻译」与源/目标语言，原文可切换查看；
+        // 未翻译/旧服务端不展示，不误标。
+        if (message.hasMachineTranslation)
+          _MachineTranslationBlock(
+            message: message,
+            showingOriginal: showOriginal,
+            onToggleOriginal: message.hasTranslationOriginal
+                ? () => setState(
+                    () => _showTranslationOriginal = !_showTranslationOriginal,
+                  )
+                : null,
+          ),
         if (url != null && widget.onLinkPreview != null)
           _LinkPreviewCard(url: url, future: _previewFuture(url)),
       ],
+    );
+  }
+}
+
+/// 图片识别摘要块（服务端 v4.9.17，客户端 v0.33.0
+/// 候选）：图片下方明示「图片识别 · 来源：OCR
+/// Webhook/未配置」徽标、脱敏识别要点、关键字段
+/// 脱敏高亮胶囊（原文不进摘要）、关联图片识别动作
+/// 卡编号与识别原文（供接待客服对照原图核对）；
+/// 未配置摘要含「未配置图片识别，请人工查看原图」
+/// 如实展示不编造，失败/未配置给「重新提取」按钮
+/// （复用 extractImageText 入口，识别中/已完成不给）。
+class _OcrSummaryBlock extends StatelessWidget {
+  const _OcrSummaryBlock({required this.message, this.onReExtract});
+
+  final Message message;
+  final VoidCallback? onReExtract;
+
+  @override
+  Widget build(BuildContext context) {
+    final summary = message.ocrSummary;
+    final done = message.ocrStatus == 'done';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Wrap(
+          spacing: 6,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+              decoration: BoxDecoration(
+                color: AppColors.draftBg,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: AppColors.border),
+              ),
+              child: Text(
+                message.ocrSourceLabel.isEmpty
+                    ? '图片识别'
+                    : '图片识别 · 来源：${message.ocrSourceLabel}',
+                style: const TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.textSecondary,
+                ),
+              ),
+            ),
+            if (onReExtract != null)
+              InkWell(
+                onTap: onReExtract,
+                borderRadius: BorderRadius.circular(999),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppColors.primaryLightBg,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: const Text(
+                    '重新提取',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: AppColors.primary,
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+        if (summary.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: SelectableText(
+              done ? '识别摘要（脱敏）：$summary' : summary,
+              style: TextStyle(
+                fontSize: 12,
+                color: message.isOcrFailed
+                    ? AppColors.danger
+                    : AppColors.textSecondary,
+              ),
+            ),
+          ),
+        if (message.ocrHighlights.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                for (final h in message.ocrHighlights)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: AppColors.draftBg,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      h,
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: AppColors.textSecondary,
+                      ),
+                    ),
+                  ),
+                const Text(
+                  '（脱敏展示，原文不进摘要）',
+                  style: TextStyle(fontSize: 11, color: AppColors.textHint),
+                ),
+              ],
+            ),
+          ),
+        if (message.ocrActionCardsLine.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(
+              message.ocrActionCardsLine,
+              style: const TextStyle(
+                fontSize: 12,
+                color: AppColors.textSecondary,
+              ),
+            ),
+          ),
+        if (done && message.ocrText.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: SelectableText(
+              '识别原文（对照原图核对）：${message.ocrText}',
+              style: const TextStyle(
+                fontSize: 12,
+                color: AppColors.textSecondary,
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+/// 机器翻译标注块（服务端 v4.9.18，客户端 v0.34.0
+/// 候选）：译文下方明示「机器翻译」徽标与源→目标
+/// 语言，原文下发时给「查看原文/查看译文」切换；
+/// 原文未下发时只标注机器翻译，不编造原文。
+class _MachineTranslationBlock extends StatelessWidget {
+  const _MachineTranslationBlock({
+    required this.message,
+    required this.showingOriginal,
+    this.onToggleOriginal,
+  });
+
+  final Message message;
+  final bool showingOriginal;
+  final VoidCallback? onToggleOriginal;
+
+  @override
+  Widget build(BuildContext context) {
+    final source = translateLocaleLabel(message.translationSourceLocale);
+    final target = translateLocaleLabel(message.translationTargetLocale);
+    final localeLine = source.isNotEmpty && target.isNotEmpty
+        ? '$source → $target'
+        : (source.isNotEmpty ? '源语言：$source' : '');
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Wrap(
+        spacing: 6,
+        runSpacing: 4,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+            decoration: BoxDecoration(
+              color: AppColors.primaryLightBg,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(
+                color: AppColors.primary.withValues(alpha: 0.4),
+              ),
+            ),
+            child: const Text(
+              '机器翻译',
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: AppColors.primary,
+              ),
+            ),
+          ),
+          if (localeLine.isNotEmpty)
+            Text(
+              localeLine,
+              style: const TextStyle(fontSize: 11, color: AppColors.textHint),
+            ),
+          if (onToggleOriginal != null)
+            InkWell(
+              onTap: onToggleOriginal,
+              borderRadius: BorderRadius.circular(999),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: AppColors.draftBg,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: AppColors.border),
+                ),
+                child: Text(
+                  showingOriginal ? '查看译文' : '查看原文',
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.textSecondary,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
     );
   }
 }

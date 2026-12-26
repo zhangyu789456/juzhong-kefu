@@ -705,12 +705,25 @@ class JuzhongApi {
   /// 发送成功清零该会话未读；客服首次人工回复记工单
   /// sla_first_response_at。命中敏感词需确认时 needConfirm=true，
   /// 本次未发送，调用方二次确认后带 confirmSensitive=true 再调一次。
+  /// 实时互译（服务端 v4.9.18）：客服经
+  /// previewReplyTranslation 预览并确认发送译文时，
+  /// body 为译文、另带 translationOriginalBody 原文 /
+  /// translationSourceLocale / translationTargetLocale /
+  /// translationConfirmed=true；自动互译模式开启时不带
+  /// 元数据由服务端自动译。响应 translationStatus/
+  /// translationMessage 明示互译结局（非 ok 按原文
+  /// 发送），旧服务端缺失按空串兼容；不带翻译参数时
+  /// 请求与旧版一致。
   Future<AgentSendResult> agentSend({
     required int conversationId,
     required String body,
     String? agentName,
     String? simulateFailure,
     bool? confirmSensitive,
+    String? translationOriginalBody,
+    String? translationSourceLocale,
+    String? translationTargetLocale,
+    bool? translationConfirmed,
   }) async {
     final data = await _client.call(
       'agentSend',
@@ -720,12 +733,18 @@ class JuzhongApi {
         'agentName': agentName,
         'simulateFailure': simulateFailure,
         'confirmSensitive': confirmSensitive,
+        'translationOriginalBody': translationOriginalBody,
+        'translationSourceLocale': translationSourceLocale,
+        'translationTargetLocale': translationTargetLocale,
+        'translationConfirmed': translationConfirmed,
       }),
     );
     return AgentSendResult.fromJson(_asMap(data));
   }
 
-  /// 发送图片/小聚表情消息。
+  /// 发送图片/小聚表情消息。响应 ocrStatus 认
+  /// skipped/disabled/not_configured/pending/failed
+  /// （服务端 v4.9.17 新增 failed）。
   /// G4：图片走 Base64 进动作参数（dataBase64 ≤7,200,000 字符，
   /// 二进制 ≤5MB，无独立上传端点）；sticker 时 imageUrl="sticker:<名>"
   /// 且不传 dataBase64；12 个表情：hello / happy / ok / thanks /
@@ -1393,10 +1412,99 @@ class JuzhongApi {
     return asInt(_asMap(data)['id']);
   }
 
+  /// AI 引导流程效果统计（仅管理员，服务端 v4.9.12 候选）：
+  /// 每条运行/完成/卡住/转人工/进行中/完成率（无样本为
+  /// null）/最常卡步、总计与最近 20 次运行记录，不含访客原文。
+  Future<AiFlowStats> getAiFlowStats() async {
+    final data = await _client.call('getAiFlowStats');
+    return AiFlowStats.fromJson(_asMap(data));
+  }
+
   /// 删除 AI 引导流程（仅管理员）。
   Future<bool> deleteAiFlow({required int id}) async {
     final data = await _client.call('deleteAiFlow', _args({'id': id}));
     return _ok(data);
+  }
+
+  /// AI 引导流程保存前校验（仅管理员，服务端 v4.9.19
+  /// 候选）：草稿不落库、不发送，返回 valid/issues
+  /// 逐项问题与草稿节点链；nodeLinks 为拟议连线预检
+  /// （断链/不可达/死循环/死端），仅预检不落库。
+  /// saveAiFlow 保存前跑同一校验，不过拒绝保存。
+  Future<AiFlowValidation> validateAiFlow({
+    required String name,
+    required List<String> triggerKeywords,
+    required List<AiFlowStep> steps,
+    List<AiFlowEdge>? nodeLinks,
+  }) async {
+    final data = await _client.call(
+      'validateAiFlow',
+      _args({
+        'name': name,
+        'triggerKeywords': triggerKeywords,
+        'steps': steps.map((e) => e.toJson()).toList(),
+        'nodeLinks': nodeLinks?.map((e) => e.toJson()).toList(),
+      }),
+    );
+    return AiFlowValidation.fromJson(_asMap(data));
+  }
+
+  /// AI 引导流程试运行 dry-run（仅管理员，服务端
+  /// v4.9.19 候选）：模拟访客消息隔离模拟渠道 AI
+  /// 配置/转人工意图/流程命中/知识检索/动作卡识别，
+  /// 结果标注「试运行，未发送」；绝不真发消息、绝不
+  /// 执行写动作/工具/大模型。flowId 指定已存流程，
+  /// draft 试未保存草稿（二选一，都不传试全部启用
+  /// 流程）。channel 认五渠道枚举，默认网站。
+  Future<AiFlowDryRun> dryRunAiFlow({
+    required String message,
+    String channel = '网站',
+    int? flowId,
+    ({String name, List<String> triggerKeywords, List<AiFlowStep> steps})?
+    draft,
+  }) async {
+    final data = await _client.call(
+      'dryRunAiFlow',
+      _args({
+        'message': message,
+        'channel': channel,
+        'flowId': flowId,
+        'draft': draft == null
+            ? null
+            : {
+                'name': draft.name,
+                'triggerKeywords': draft.triggerKeywords,
+                'steps': draft.steps.map((e) => e.toJson()).toList(),
+              },
+      }),
+    );
+    return AiFlowDryRun.fromJson(_asMap(data));
+  }
+
+  /// 渠道级 AI 配置清单（登录客服只读，服务端
+  /// v4.9.19 候选）：五渠道 AI 模式与转人工阈值的
+  /// 配置值/生效值/来源（渠道独立或沿用全局）+ 全局
+  /// 值；canEdit 认服务端下发（管理员 true）。
+  Future<ChannelAiConfig> getChannelAiConfig() async {
+    final data = await _client.call('getChannelAiConfig');
+    return ChannelAiConfig.fromJson(_asMap(data));
+  }
+
+  /// 保存渠道级 AI 配置（仅管理员，服务端 v4.9.19
+  /// 候选）：只改指定渠道 aiMode（inherit 沿用全局）
+  /// 与转人工阈值（null 沿用全局，须显式传 null）。
+  Future<ChannelAiConfigSaved> saveChannelAiConfig({
+    required String channel,
+    required String aiMode,
+    required double? handoffThreshold,
+  }) async {
+    final data = await _client.call('saveChannelAiConfig', {
+      'channel': channel,
+      'aiMode': aiMode,
+      // 显式 null 表示沿用全局，不能被 _args 丢掉。
+      'handoffThreshold': handoffThreshold,
+    });
+    return ChannelAiConfigSaved.fromJson(_asMap(data));
   }
 
   /// 客服侧链接预览（登录客服）：服务端只抓公网 http/https，
@@ -4588,6 +4696,155 @@ class JuzhongApi {
     );
   }
 
+  /// AI 知识自学状态（仅管理员，服务端 v4.9.9）：每日
+  /// 自动提炼配置、最近 7 次运行记录、待审核候选数、
+  /// 未匹配待处理数与大模型配置状态（未配置时明示
+  /// 本地规则提炼非 AI 生成）。
+  Future<AiLearningStatus> getAiLearningStatus() async {
+    final data = _asMap(await _client.call('getAiLearningStatus', _args({})));
+    return AiLearningStatus.fromJson(data);
+  }
+
+  /// 保存 AI 知识自学配置（仅管理员，服务端 v4.9.9）：
+  /// 开关、每日时刻（HH:MM，工作时间时区）、回看天数
+  /// 1–30；默认关闭，开启后到点由通知轮询懒扫描提炼
+  /// 待审核候选，绝不自动发布。
+  Future<({bool ok, bool enabled, String runTime, int days, String message})>
+  saveAiLearningConfig({
+    required bool enabled,
+    required String runTime,
+    required int days,
+  }) async {
+    final data = _asMap(
+      await _client.call(
+        'saveAiLearningConfig',
+        _args({'enabled': enabled, 'runTime': runTime, 'days': days}),
+      ),
+    );
+    return (
+      ok: asBool(data['ok']),
+      enabled: asBool(data['enabled']),
+      runTime: asString(data['runTime']),
+      days: asInt(data['days']),
+      message: asString(data['message']),
+    );
+  }
+
+  /// AI 判定依据审计链（客服登录可见，服务端 v4.9.10）：
+  /// 本会话每次 AI 接待判定的结果、引用来源、命中知识
+  /// 条目、置信强弱、匹配分、工具成败、模型状态与
+  /// 转人工原因，最近 50 条截断明示；访客不可见，
+  /// 不含访客原文与工具参数/结果。置信认检索重叠口径，
+  /// 未配置大模型时明示本地降级/未调用，不冒充 AI 生成。
+  Future<AiDecisionLogPage> listAiDecisionLogs({
+    required int conversationId,
+  }) async {
+    final data = _asMap(
+      await _client.call(
+        'listAiDecisionLogs',
+        _args({'conversationId': conversationId}),
+      ),
+    );
+    return AiDecisionLogPage.fromJson(data);
+  }
+
+  /// AI 判定链时间线（客服登录可见，服务端 v4.9.15
+  /// 候选，客户端 v0.31.0 候选）：本会话 AI 判定/
+  /// 办事动作卡/引导流程运行/知识自学候选/动作卡
+  /// 执行回收按时刻串成一条链，回 items 每条
+  /// {key/kind decision|action_card|flow_run|
+  /// learning_candidate|recovery/at/title/detail/
+  /// sourceLabel/confidence/reason/status/refId}、
+  /// total、truncated、limit、note（截断与口径照单
+  /// 展示）。访客不可见由服务端拦截；旧服务端无此
+  /// 接口报未知接口，界面如实提示不拖垮页面。
+  Future<AiDecisionChain> getAiDecisionChain({
+    required int conversationId,
+  }) async {
+    final data = _asMap(
+      await _client.call(
+        'getAiDecisionChain',
+        _args({'conversationId': conversationId}),
+      ),
+    );
+    return AiDecisionChain.fromJson(data);
+  }
+
+  /// AI 办事动作卡清单（客服登录可见，服务端 v4.9.13，
+  /// v4.9.14 新增记客户信息 record_customer_info）：
+  /// 默认只列待客服确认（status=pending），status=all
+  /// 含已执行/已拒绝/只读已执行；访客与未登录服务端
+  /// 拒绝。参数摘要已脱敏，记客户信息卡另下发
+  /// customerInfoFields 脱敏字段与预计写入位置（真实
+  /// 值永不下发），来源为本地规则识别（非 AI 生成），
+  /// 写动作未确认不执行、记客户信息未确认不写入。
+  /// 服务端 v4.9.15 候选起卡片可能新增
+  /// recoveredCount/lastRecoveredAt（executing 超
+  /// 10 分钟被回收回 pending 的次数与最近回收时刻），
+  /// 旧服务端缺失按 0/null 兼容不展示回收提示。
+  /// 服务端 v4.9.16 候选起新增查订单物流只读卡
+  /// query_order_logistics（无新 action，访客经
+  /// visitorSend 触发、客服经本清单 status=all 查看）：
+  /// status 新增 failed，卡片新增 queryStatus
+  /// （success/failure/not_configured/missing_param/
+  /// rate_limited/duplicate）、toolKind（http/mcp/
+  /// none）、toolName（MCP 为服务器名/工具名，已
+  /// 脱敏）、queryKind、maskedOrderNo/
+  /// maskedTrackingNo（脱敏，原文永不下发）、
+  /// resultSummary（脱敏摘要，失败为空、原因在
+  /// failureReason）；其它动作类型这些字段为空串，
+  /// 旧服务端缺失按空串兼容。只读卡 confirm/reject
+  /// 服务端明确报错，客户端不给按钮、不误调。
+  Future<AiActionCardPage> listAiActionCards({
+    required int conversationId,
+    String status = 'pending',
+  }) async {
+    final data = _asMap(
+      await _client.call(
+        'listAiActionCards',
+        _args({'conversationId': conversationId, 'status': status}),
+      ),
+    );
+    return AiActionCardPage.fromJson(data);
+  }
+
+  /// 客服确认执行动作卡（服务端 v4.9.13，v4.9.14
+  /// 记客户信息确认才写入客户资料；只读卡查工单
+  /// 状态/查订单物流不可确认，服务端明确报错，
+  /// 界面不给按钮）：建工单/打标签/
+  /// 记客户信息复用现有校验；仅管理员/接待客服/无
+  /// 接待人公共池可确认，非接待客服服务端拒绝；
+  /// 已处理不可再处理，执行失败卡片回待确认并明示
+  /// 原因（服务端错误原样抛出）。
+  Future<({bool ok, AiActionCard card, String message})> confirmAiActionCard({
+    required int id,
+  }) async {
+    final data = _asMap(
+      await _client.call('confirmAiActionCard', _args({'id': id})),
+    );
+    return (
+      ok: asBool(data['ok']),
+      card: AiActionCard.fromJson(asMap(data['card'])),
+      message: asString(data['message']),
+    );
+  }
+
+  /// 客服拒绝动作卡（服务端 v4.9.13）：拒绝后不执行
+  /// （记客户信息拒绝后不写入资料）；权限与重复处理
+  /// 口径同确认，服务端错误原样抛出。
+  Future<({bool ok, AiActionCard card, String message})> rejectAiActionCard({
+    required int id,
+  }) async {
+    final data = _asMap(
+      await _client.call('rejectAiActionCard', _args({'id': id})),
+    );
+    return (
+      ok: asBool(data['ok']),
+      card: AiActionCard.fromJson(asMap(data['card'])),
+      message: asString(data['message']),
+    );
+  }
+
   // ==================== 导出导入组（v0.18.0） ====================
 
   /// 导出客户名单 CSV（仅管理员，按搜索/字段/组织筛选，
@@ -5183,8 +5440,12 @@ class JuzhongApi {
   }
 
   /// 翻译本会话一条文本消息：未开启 disabled、未配置
-  /// Webhook not_configured、失败 failed 均译文为空显示
-  /// 原文不编造；未送达/已撤回/非文本服务端拒绝。
+  /// Webhook not_configured、失败 failed、语言不确定
+  /// uncertain、与目标同语言 same_locale 均译文为空
+  /// 只显示原文不编造；未送达/已撤回/非文本服务端
+  /// 拒绝。响应另带 localeSource（window/text/
+  /// uncertain）、localeUncertain、machineTranslated
+  /// （服务端 v4.9.18，旧服务端缺失兼容）。
   /// 客服模式只带 sessionToken，绝不传 visitorToken。
   Future<TranslateMessageResult> translateMessage({
     required int conversationId,
@@ -5202,6 +5463,28 @@ class JuzhongApi {
       ),
     );
     return TranslateMessageResult.fromJson(data);
+  }
+
+  /// 回复译文预览（服务端 v4.9.18 新增
+  /// previewReplyTranslation）：把客服待发送回复译成
+  /// 访客语言供确认，预览本身不发送、不落消息；
+  /// status ok 才有译文，disabled/not_configured/
+  /// failed/uncertain/same_locale/rate_limited 均
+  /// 译文为空、只能发送原文。响应带 originalText/
+  /// sourceLocale/targetLocale/localeSource/
+  /// localeUncertain/autoReplyEnabled。旧服务端无此
+  /// action 时抛错，调用方如实提示可发原文。
+  Future<PreviewReplyTranslationResult> previewReplyTranslation({
+    required int conversationId,
+    required String text,
+  }) async {
+    final data = _asMap(
+      await _client.call(
+        'previewReplyTranslation',
+        _args({'conversationId': conversationId, 'text': text}),
+      ),
+    );
+    return PreviewReplyTranslationResult.fromJson(data);
   }
 
   /// 账号状态总览：授权/试用维护、在线坐席、AI 额度、
@@ -5248,8 +5531,12 @@ class JuzhongApi {
   }
 
   /// 重新提取访客图片文字（客服）：OCR 未启用/未配置如实
-  /// 回状态不发请求；已配置读回原图调用 OCR Webhook，
-  /// 失败不编造，已有成功文字时保留原文字。
+  /// 回状态不发请求（未配置明示请人工查看原图）；已配置
+  /// 读回原图调用 OCR Webhook，失败不编造，已有成功
+  /// 文字时保留原文字。服务端 v4.9.17 响应带识别摘要
+  /// 下发字段（ocrSummary/ocrSourceLabel/
+  /// ocrHighlights/ocrActionCardIds，与 getConversation
+  /// 消息字段同口径），非接待客服服务端拒绝。
   Future<ExtractImageTextResult> extractImageText({
     required int conversationId,
     required int messageId,
@@ -5266,14 +5553,9 @@ class JuzhongApi {
   /// 测试远程 MCP 服务器（管理员）：握手后拉工具清单；
   /// 未配置/非公网 https/连接失败如实返回。已保存服务器
   /// 服务端用保存的地址/凭据，改地址不能带走凭据。
-  Future<McpTestResult> testMcpServer({
-    required McpServerConfig server,
-  }) async {
+  Future<McpTestResult> testMcpServer({required McpServerConfig server}) async {
     final data = _asMap(
-      await _client.call(
-        'testMcpServer',
-        _args({'server': server.toJson()}),
-      ),
+      await _client.call('testMcpServer', _args({'server': server.toJson()})),
     );
     return McpTestResult.fromJson(data);
   }
@@ -5296,9 +5578,7 @@ class JuzhongApi {
   /// 邮件转工单配置与最近 20 封入站记录（管理员）；
   /// 入站密钥永不回读，只给是否已设标记。
   Future<InboundEmailConfig> getInboundEmailConfig() async {
-    final data = _asMap(
-      await _client.call('getInboundEmailConfig', _args({})),
-    );
+    final data = _asMap(await _client.call('getInboundEmailConfig', _args({})));
     return InboundEmailConfig.fromJson(data);
   }
 

@@ -1166,6 +1166,25 @@ class _AccountSettingsPanelState extends State<AccountSettingsPanel> {
           ],
         ),
         const SizedBox(height: 16),
+        SettingsSectionCard(
+          title: '双向实时互译（只读状态）',
+          subtitle:
+              '自动互译模式由管理员在「基础与聊天窗口」开启，普通客服'
+              '只看状态；翻译未配置或语言不确定时只显示/发送原文。',
+          children: [
+            SettingsSwitchRow(
+              label: '自动互译模式',
+              subtitle: widget.draft.containsKey('translationAutoReplyEnabled')
+                  ? (asBool(widget.draft['translationAutoReplyEnabled'])
+                        ? '已开启：回复将自动译成访客语言'
+                        : '未开启：回复按原文发送，可手动预览翻译')
+                  : '服务端未下发此设置，按未开启显示',
+              value: asBool(widget.draft['translationAutoReplyEnabled']),
+              onChanged: null,
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
         const SettingsSectionCard(
           title: '登录规则',
           children: [

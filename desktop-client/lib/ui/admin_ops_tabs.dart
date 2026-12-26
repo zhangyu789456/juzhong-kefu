@@ -1680,7 +1680,8 @@ class _FaqCandidatesTabState extends State<FaqCandidatesTab> {
         context,
         '提炼完成（${r.sourceType == 'model' ? '大模型' : '本地规则'}）：'
         '扫描 ${r.scannedConversations} 个对话/${r.scannedPairs} 组问答，'
-        '新增候选 ${r.created}、更新 ${r.updated}、跳过 ${r.skipped}'
+        '新增候选 ${r.created}、更新 ${r.updated}、跳过 ${r.skipped}、'
+        '敏感跳过 ${r.skippedSensitive}'
         '${r.truncated ? '（扫描已截断）' : ''}'
         '${r.notice.isEmpty ? '' : '。${r.notice}'}',
       );

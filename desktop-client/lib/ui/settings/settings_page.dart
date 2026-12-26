@@ -24,6 +24,7 @@ import '../../state/auth_state.dart';
 import '../../theme/app_theme.dart';
 import 'group_account.dart';
 import 'group_basic.dart';
+import 'group_channel_ai.dart';
 import 'group_channels.dart';
 import 'group_demo.dart';
 import 'group_http_tools.dart';
@@ -216,6 +217,11 @@ class _SettingsPageState extends State<SettingsPage> {
         !RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(color.trim())) {
       return '挂件主色须为 #RRGGBB 格式';
     }
+    final threshold = d['aiHandoffThreshold'];
+    if (threshold != null &&
+        (threshold is! num || threshold < 0 || threshold > 0.9)) {
+      return '全局转人工阈值须为 0–0.9 的小数（默认 0.3）';
+    }
     final seatLimit = asInt(d['seatLimit'], 0);
     if (seatLimit < 1 || seatLimit > 50) return '坐席上限须为 1–50';
     final unanswered = asInt(d['unansweredAlertMinutes'], 0);
@@ -258,6 +264,21 @@ class _SettingsPageState extends State<SettingsPage> {
         ..._original!,
         ...Settings.fromJson(_draft!).toJson(),
       };
+      // 双向实时互译自动模式（服务端 v4.9.18 新增字段）：
+      // 旧服务端未下发且未开启时不整包带上，避免未知
+      // 字段被旧服务端拒绝；管理员开启时照常提交。
+      if (!_original!.containsKey('translationAutoReplyEnabled') &&
+          body['translationAutoReplyEnabled'] != true) {
+        body.remove('translationAutoReplyEnabled');
+      }
+      // 全局转人工阈值（服务端 v4.9.19 新增字段）：
+      // 旧服务端未下发且为默认 0.3 时不整包带上，
+      // 避免未知字段被旧服务端拒绝；管理员改过
+      // （非默认值）照常提交，新服务端才生效。
+      if (!_original!.containsKey('aiHandoffThreshold') &&
+          body['aiHandoffThreshold'] == 0.3) {
+        body.remove('aiHandoffThreshold');
+      }
       // 秘密字段：草稿里填了新值才提交；留空时服务端保留旧值。
       for (final key in _secretKeys) {
         final v = _draft![key];
@@ -314,6 +335,8 @@ class _SettingsPageState extends State<SettingsPage> {
           draft: draft,
           onChanged: _markChanged,
         );
+      case SettingsGroup.channelAi:
+        return ChannelAiSettingsPanel(key: key, auth: widget.auth);
       case SettingsGroup.members:
         return MembersSettingsPanel(
           key: key,

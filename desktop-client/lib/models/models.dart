@@ -3,6 +3,9 @@ library;
 
 export 'account.dart';
 export 'admin_ops.dart';
+export 'ai_action_card.dart';
+export 'ai_decision.dart';
+export 'ai_flow_orchestration.dart';
 export 'automation_knowledge.dart';
 export 'call.dart';
 export 'channel_admin.dart';

@@ -7,8 +7,10 @@
 /// 维护（界面按 canEdit/isAdmin 收起写入口，服务端仍
 /// 拦截）；合并只认强标识相同且不可撤销，二次确认；
 /// 标签治理仅管理员、系统标签不可改删；交接摘要无交接
-/// 不造、五字段不能全空；翻译未开启/未配置如实显示
-/// 服务端原话、显示原文不编造译文。
+/// 不造、五字段不能全空；翻译未开启/未配置/语言不确定如实显示
+/// 服务端原话、只显示原文不编造译文（服务端
+/// v4.9.18 localeSource/localeUncertain/
+/// machineTranslated，译文标注「机器翻译」）。
 library;
 
 import 'package:flutter/material.dart';
@@ -627,8 +629,10 @@ class _HandoffDialogState extends State<_HandoffDialog> {
 
 // ================= 消息翻译 =================
 
-/// 翻译一条文本消息弹窗：选目标语言后调服务端，未开启/
-/// 未配置/失败如实显示服务端原话与原文，不编造译文。
+/// 翻译一条文本消息弹窗：选目标语言后调服务端，译文
+/// 标注「机器翻译」与语言判定来源；未开启/未配置实时
+/// 互译/语言不确定/同语言/失败如实显示服务端原话，
+/// 明示只显示原文，不编造译文。
 Future<void> showTranslateDialog(
   BuildContext context, {
   required JuzhongApi api,
@@ -695,9 +699,23 @@ class _TranslateDialogState extends State<_TranslateDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('原文', style: _hintStyle),
+            Text(
+              widget.message.hasMachineTranslation ? '原文（正文为机器翻译译文）' : '原文',
+              style: _hintStyle,
+            ),
             const SizedBox(height: 4),
-            SelectableText(widget.message.body),
+            SelectableText(
+              widget.message.hasTranslationOriginal
+                  ? widget.message.translationOriginalBody
+                  : widget.message.body,
+            ),
+            if (widget.message.hasMachineTranslation &&
+                widget.message.hasTranslationOriginal) ...[
+              const SizedBox(height: 8),
+              const Text('译文（机器翻译）', style: _hintStyle),
+              const SizedBox(height: 4),
+              SelectableText(widget.message.body),
+            ],
             const SizedBox(height: 12),
             Row(
               children: [
@@ -727,17 +745,25 @@ class _TranslateDialogState extends State<_TranslateDialog> {
                 style: const TextStyle(color: AppColors.danger),
               )
             else if (r != null && r.isOk) ...[
-              const Text('译文', style: _hintStyle),
+              Text(
+                '译文（机器翻译）'
+                '${r.sourceLocale.isNotEmpty ? '（源语言：${r.sourceLocaleLabel}）' : ''}'
+                '${r.localeSourceLabel.isNotEmpty ? ' · 判定：${r.localeSourceLabel}' : ''}'
+                '${r.cached ? ' · 译文缓存（未再调用翻译服务）' : ''}',
+                style: _hintStyle,
+              ),
               const SizedBox(height: 4),
               SelectableText(r.translatedText),
             ] else if (r != null)
               Text(
-                r.message.isNotEmpty ? r.message : '未返回译文，消息按原文显示',
+                '${r.noticeText}'
+                '${r.sourceLocale.isNotEmpty ? '（识别源语言：${r.sourceLocaleLabel}）' : ''}'
+                '${r.localeSourceLabel.isNotEmpty ? '（判定：${r.localeSourceLabel}）' : ''}',
                 style: const TextStyle(color: AppColors.warningText),
               )
             else
               const Text(
-                '翻译经管理员自备的翻译 Webhook 完成；未开启或未配置时显示原文。',
+                '翻译经管理员自备的翻译 Webhook 完成；未开启、未配置实时互译或语言不确定时只显示原文。',
                 style: _hintStyle,
               ),
           ],

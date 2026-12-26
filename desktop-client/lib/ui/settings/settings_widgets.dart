@@ -16,6 +16,7 @@ import '../../theme/app_theme.dart';
 enum SettingsGroup {
   basic,
   channels,
+  channelAi,
   members,
   httpTools,
   quickLogin,
@@ -34,6 +35,7 @@ extension SettingsGroupInfo on SettingsGroup {
   String get title => switch (this) {
     SettingsGroup.basic => '基础与聊天窗口',
     SettingsGroup.channels => '接入渠道',
+    SettingsGroup.channelAi => '渠道 AI 配置',
     SettingsGroup.members => '团队成员与技能组',
     SettingsGroup.httpTools => 'AI HTTP 工具',
     SettingsGroup.quickLogin => '快捷登录',
@@ -49,6 +51,7 @@ extension SettingsGroupInfo on SettingsGroup {
   IconData get icon => switch (this) {
     SettingsGroup.basic => Icons.chat_bubble_outline,
     SettingsGroup.channels => Icons.hub_outlined,
+    SettingsGroup.channelAi => Icons.smart_toy_outlined,
     SettingsGroup.members => Icons.people_outline,
     SettingsGroup.httpTools => Icons.api_outlined,
     SettingsGroup.quickLogin => Icons.login_outlined,
@@ -62,9 +65,14 @@ extension SettingsGroupInfo on SettingsGroup {
   };
 
   /// 仅管理员可见的分组。快捷键与发送是本机偏好，普通客服也可改
-  /// 自己的；版本更新含服务端更新安装，仅管理员。
+  /// 自己的；渠道 AI 配置登录客服只读可见（服务端
+  /// v4.9.19 getChannelAiConfig，canEdit 认服务端
+  /// 下发，普通客服无编辑控件）；版本更新含服务端
+  /// 更新安装，仅管理员。
   bool get adminOnly =>
-      this != SettingsGroup.account && this != SettingsGroup.shortcuts;
+      this != SettingsGroup.account &&
+      this != SettingsGroup.shortcuts &&
+      this != SettingsGroup.channelAi;
 
   /// 该组在 settings 草稿对象里的键（用于判脏与保存）。
   /// 空 = 该组不读写 settings 草稿（成员/支付/演示走专用动作）。
@@ -74,6 +82,7 @@ extension SettingsGroupInfo on SettingsGroup {
       'welcome',
       'offlineMessage',
       'aiMode',
+      'aiHandoffThreshold',
       'aiName',
       'widgetColor',
       'quickButtons',
@@ -82,6 +91,7 @@ extension SettingsGroupInfo on SettingsGroup {
       'soundReminder',
       'piiMaskEnabled',
       'unansweredAlertMinutes',
+      'translationAutoReplyEnabled',
     ],
     SettingsGroup.channels => [
       'channels',
@@ -110,6 +120,7 @@ extension SettingsGroupInfo on SettingsGroup {
       'conversationRetentionDays',
       'attachmentRetentionDays',
     ],
+    SettingsGroup.channelAi => [],
     SettingsGroup.members => [],
     SettingsGroup.httpTools => ['httpTools'],
     SettingsGroup.quickLogin => [

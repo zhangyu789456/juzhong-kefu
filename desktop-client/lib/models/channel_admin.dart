@@ -94,29 +94,44 @@ class AppIntegrationStatus {
     this.ocr = const IntegrationItemStatus(),
   });
 
-  factory AppIntegrationStatus.fromJson(Map<String, dynamic> j) =>
-      AppIntegrationStatus(
-        push: IntegrationItemStatus.fromJson(
-          j['push'] is Map
-              ? Map<String, dynamic>.from(j['push'] as Map)
-              : const {},
-        ),
-        ocr: IntegrationItemStatus.fromJson(
-          j['ocr'] is Map ? Map<String, dynamic>.from(j['ocr'] as Map) : const {},
-        ),
-      );
+  factory AppIntegrationStatus.fromJson(
+    Map<String, dynamic> j,
+  ) => AppIntegrationStatus(
+    push: IntegrationItemStatus.fromJson(
+      j['push'] is Map ? Map<String, dynamic>.from(j['push'] as Map) : const {},
+    ),
+    ocr: IntegrationItemStatus.fromJson(
+      j['ocr'] is Map ? Map<String, dynamic>.from(j['ocr'] as Map) : const {},
+    ),
+  );
 }
 
 /// extractImageText 结果：disabled/not_configured/done/failed。
+/// 客户端 v0.33.0 候选对齐服务端 v4.9.17 候选：响应
+/// 新增识别摘要下发字段（与 getConversation 消息字段
+/// 同口径）ocrSummary 脱敏要点/未配置/失败文案、
+/// ocrSourceLabel「OCR Webhook」|「未配置」| 空串、
+/// ocrHighlights 脱敏高亮、ocrActionCardIds 关联
+/// 图片识别动作卡编号；旧服务端缺失按空字符串/
+/// 空数组兼容。未配置文案含「未配置图片识别，请
+/// 人工查看原图」，不编造识别结果。
 class ExtractImageTextResult {
   final String status;
   final String ocrText;
   final String message;
+  final String ocrSummary;
+  final String ocrSourceLabel;
+  final List<String> ocrHighlights;
+  final List<int> ocrActionCardIds;
 
   const ExtractImageTextResult({
     this.status = '',
     this.ocrText = '',
     this.message = '',
+    this.ocrSummary = '',
+    this.ocrSourceLabel = '',
+    this.ocrHighlights = const [],
+    this.ocrActionCardIds = const [],
   });
 
   factory ExtractImageTextResult.fromJson(Map<String, dynamic> j) =>
@@ -124,6 +139,12 @@ class ExtractImageTextResult {
         status: asString(j['status']),
         ocrText: asString(j['ocrText']),
         message: asString(j['message']),
+        ocrSummary: asString(j['ocrSummary']),
+        ocrSourceLabel: asString(j['ocrSourceLabel']),
+        ocrHighlights: asStringList(j['ocrHighlights']),
+        ocrActionCardIds: j['ocrActionCardIds'] is List
+            ? (j['ocrActionCardIds'] as List).map(asInt).toList()
+            : const [],
       );
 }
 
@@ -349,7 +370,9 @@ class InboundEmailConfig {
         defaultPriority: asString(j['defaultPriority'], '普通'),
         updatedBy: asString(j['updatedBy']),
         updatedAt: asString(j['updatedAt']),
-        recent: asMapList(j['recent']).map(InboundEmailRecord.fromJson).toList(),
+        recent: asMapList(
+          j['recent'],
+        ).map(InboundEmailRecord.fromJson).toList(),
         total: asInt(j['total']),
       );
 }

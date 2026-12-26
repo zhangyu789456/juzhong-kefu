@@ -1,7 +1,12 @@
 /// 设置分组：基础与聊天窗口。
 ///
 /// 编辑 settings 草稿里的 brandName / welcome / offlineMessage /
-/// aiMode / aiName / widgetColor / quickButtons / 提醒开关。
+/// aiMode / aiHandoffThreshold 全局转人工阈值（服务端
+/// v4.9.19，默认 0.3，渠道未独立配置时沿用）/ aiName /
+/// widgetColor / quickButtons / 提醒开关 /
+/// translationAutoReplyEnabled 双向实时互译自动模式
+/// （服务端 v4.9.18，仅管理员；普通客服在账号组只看
+/// 状态、工作台回复区明示条）。
 /// 本面板只改草稿（[draft]），由设置页统一提交 saveSettings。
 library;
 
@@ -33,6 +38,7 @@ class _BasicSettingsPanelState extends State<BasicSettingsPanel> {
   late final TextEditingController _welcomeController;
   late final TextEditingController _offlineController;
   late final TextEditingController _aiNameController;
+  late final TextEditingController _thresholdController;
   late final TextEditingController _colorController;
   late final List<TextEditingController> _quickButtonControllers;
   late final TextEditingController _unansweredController;
@@ -57,6 +63,9 @@ class _BasicSettingsPanelState extends State<BasicSettingsPanel> {
     );
     _aiNameController = TextEditingController(
       text: asString(d['aiName'], 'AI 客服'),
+    );
+    _thresholdController = TextEditingController(
+      text: asDouble(d['aiHandoffThreshold'], 0.3).toStringAsFixed(2),
     );
     _colorController = TextEditingController(
       text: asString(d['widgetColor'], '#2563eb'),
@@ -84,6 +93,7 @@ class _BasicSettingsPanelState extends State<BasicSettingsPanel> {
     _welcomeController.dispose();
     _offlineController.dispose();
     _aiNameController.dispose();
+    _thresholdController.dispose();
     _colorController.dispose();
     for (final c in _quickButtonControllers) {
       c.dispose();
@@ -221,6 +231,25 @@ class _BasicSettingsPanelState extends State<BasicSettingsPanel> {
               ],
               onChanged: (v) {
                 if (v != null) _set('aiMode', v);
+              },
+            ),
+            const SizedBox(height: 12),
+            TextFormField(
+              controller: _thresholdController,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+              ),
+              decoration: const InputDecoration(
+                labelText: '全局转人工阈值（0–0.9，默认 0.3）',
+                helperText:
+                    '知识问题重叠率低于阈值且匹配分<10 判低置信转人工；'
+                    '渠道可在「渠道 AI 配置」独立设置，未设置沿用此值',
+                prefixIcon: Icon(Icons.swap_horiz_outlined),
+              ),
+              onChanged: (v) {
+                final parsed = double.tryParse(v.trim());
+                // 解析不了先原样存草稿，保存校验明示范围。
+                _set('aiHandoffThreshold', parsed ?? v.trim());
               },
             ),
             const SizedBox(height: 12),
@@ -394,6 +423,27 @@ class _BasicSettingsPanelState extends State<BasicSettingsPanel> {
                 labelText: '隐私政策链接（https，与说明至少填一项）',
               ),
               onChanged: (v) => _set('privacyConsentUrl', v.trim()),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        SettingsSectionCard(
+          title: '双向实时互译',
+          subtitle:
+              '自动互译模式仅管理员开启：开启后访客消息自动译成客服语言、'
+              '客服回复自动译成访客语言，译文标注「机器翻译」并可查看原文；'
+              '也可关闭自动模式，回复前点「译成访客语言」预览确认再发送。'
+              '翻译经管理员自备的翻译 Webhook 完成，未配置实时互译或语言'
+              '不确定时只显示/发送原文，不编造译文。',
+          children: [
+            SettingsSwitchRow(
+              label: '自动互译模式',
+              subtitle: asBool(d['translationAutoReplyEnabled'])
+                  ? '已开启：回复将自动译成访客语言'
+                  : '未开启：回复按原文发送，可手动预览翻译',
+              value: asBool(d['translationAutoReplyEnabled']),
+              onChanged: (v) =>
+                  setState(() => _set('translationAutoReplyEnabled', v)),
             ),
           ],
         ),

@@ -31,16 +31,41 @@ class ChannelSetting {
   final String name;
   final bool enabled;
 
-  const ChannelSetting({this.name = '', this.enabled = true});
+  /// 渠道 AI 接待模式：inherit 沿用全局 / always /
+  /// offline / off（服务端 v2.8.2 起，旧服务端缺失
+  /// 按 inherit 兼容）。改渠道 AI 配置走专用动作
+  /// saveChannelAiConfig，本字段只供整包保存带回
+  /// 防覆盖与只读展示。
+  final String aiMode;
+
+  /// 渠道转人工阈值（服务端 v4.9.19 候选新增
+  /// channels[].aiHandoffThreshold）：null=沿用全局
+  /// aiHandoffThreshold，数值 0–0.9 为本渠道独立
+  /// 阈值；旧服务端缺失按 null 兼容。
+  final double? aiHandoffThreshold;
+
+  const ChannelSetting({
+    this.name = '',
+    this.enabled = true,
+    this.aiMode = 'inherit',
+    this.aiHandoffThreshold,
+  });
 
   factory ChannelSetting.fromJson(Map<String, dynamic> json) {
     return ChannelSetting(
       name: asString(json['name']),
       enabled: asBool(json['enabled'], true),
+      aiMode: asString(json['aiMode'], 'inherit'),
+      aiHandoffThreshold: asNullableDouble(json['aiHandoffThreshold']),
     );
   }
 
-  Map<String, dynamic> toJson() => {'name': name, 'enabled': enabled};
+  Map<String, dynamic> toJson() => {
+    'name': name,
+    'enabled': enabled,
+    'aiMode': aiMode,
+    'aiHandoffThreshold': aiHandoffThreshold,
+  };
 }
 
 /// 访客语言枚举与中文名（服务端 v4.8.2 坐席接待语言 /
@@ -306,6 +331,14 @@ class Settings {
   // -- AI 接待 --
   /// AI 接待方式：always 始终 / offline 仅离线 / off 关闭。
   final String aiMode;
+
+  /// 全局转人工阈值（服务端 v4.9.19 候选新增
+  /// settings.aiHandoffThreshold，默认 0.3 为存量
+  /// 低置信口径）：知识问题重叠率低于此值且匹配分
+  /// <10 判低置信转人工；渠道未独立配置时沿用此值。
+  /// 旧服务端缺失按 0.3 兼容，整包保存时旧服务端
+  /// 未下发且为默认值不带该字段（设置页口径）。
+  final double aiHandoffThreshold;
   final String aiName;
   final String widgetColor;
   final List<String> quickButtons;
@@ -467,11 +500,21 @@ class Settings {
   final int conversationRetentionDays;
   final int attachmentRetentionDays;
 
+  /// 双向实时互译自动模式（服务端 v4.9.18，
+  /// settings.translationAutoReplyEnabled，默认关闭、
+  /// 仅管理员开启）：开启后访客消息自动译成客服语言、
+  /// 客服回复自动译成访客语言；翻译经管理员自备
+  /// Webhook，未配置/语言不确定只显示/发送原文。
+  /// 入模型防整包保存被默认关闭覆盖；普通客服只看
+  /// 状态（工作台明示条/设置页只读行），不改开关。
+  final bool translationAutoReplyEnabled;
+
   const Settings({
     this.brandName = '聚众客服',
     this.welcome = '您好，我是智能客服小助手，有什么可以帮您？',
     this.offlineMessage = '',
     this.aiMode = 'always',
+    this.aiHandoffThreshold = 0.3,
     this.aiName = 'AI 客服',
     this.widgetColor = '#2563eb',
     this.quickButtons = const [],
@@ -542,6 +585,7 @@ class Settings {
     this.mcpServers = const [],
     this.conversationRetentionDays = 0,
     this.attachmentRetentionDays = 0,
+    this.translationAutoReplyEnabled = false,
   });
 
   /// 会员等级名（level 0–3 对应 memberLevelNames[level]）。
@@ -570,6 +614,7 @@ class Settings {
       welcome: asString(json['welcome'], '您好，我是智能客服小助手，有什么可以帮您？'),
       offlineMessage: asString(json['offlineMessage']),
       aiMode: asString(json['aiMode'], 'always'),
+      aiHandoffThreshold: asDouble(json['aiHandoffThreshold'], 0.3),
       aiName: asString(json['aiName'], 'AI 客服'),
       widgetColor: asString(json['widgetColor'], '#2563eb'),
       quickButtons: asStringList(json['quickButtons']),
@@ -652,6 +697,7 @@ class Settings {
       ).map(McpServerConfig.fromJson).toList(),
       conversationRetentionDays: asInt(json['conversationRetentionDays']),
       attachmentRetentionDays: asInt(json['attachmentRetentionDays']),
+      translationAutoReplyEnabled: asBool(json['translationAutoReplyEnabled']),
     );
   }
 
@@ -667,6 +713,7 @@ class Settings {
     'welcome': welcome,
     'offlineMessage': offlineMessage,
     'aiMode': aiMode,
+    'aiHandoffThreshold': aiHandoffThreshold,
     'aiName': aiName,
     'widgetColor': widgetColor,
     'quickButtons': quickButtons,
@@ -747,5 +794,6 @@ class Settings {
     'mcpServers': mcpServers.map((s) => s.toJson()).toList(),
     'conversationRetentionDays': conversationRetentionDays,
     'attachmentRetentionDays': attachmentRetentionDays,
+    'translationAutoReplyEnabled': translationAutoReplyEnabled,
   };
 }

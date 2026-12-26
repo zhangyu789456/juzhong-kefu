@@ -13,6 +13,8 @@ import '../../state/call_state.dart';
 import '../../state/conversation_state.dart';
 import '../../theme/app_theme.dart';
 import '../export_import.dart';
+import 'ai_action_cards_section.dart';
+import 'ai_decision_section.dart';
 import 'chat_format.dart';
 import 'composer.dart';
 import 'message_bubble.dart';
@@ -56,6 +58,14 @@ class _ChatViewState extends State<ChatView> {
 
   /// AI 摘要卡片是否折叠（默认展开）。
   bool _summaryCollapsed = false;
+
+  /// 动作卡处理后递增，通知 AI 判定依据区刷新审计。
+  int _aiAuditRefresh = 0;
+
+  /// 图片重新提取后递增，通知动作卡区刷新（识别
+  /// 可能新生成图片识别卡；与判定链信号分开，避免
+  /// 动作卡确认后重复请求列表）。
+  int _actionCardsRefresh = 0;
 
   ConversationState get _state => widget.state;
 
@@ -195,7 +205,10 @@ class _ChatViewState extends State<ChatView> {
   }
 
   /// 重新提取访客图片文字（服务端 extractImageText）：OCR
-  /// 未启用/未配置如实提示不编造；成功后刷新详情展示文字。
+  /// 未启用/未配置如实提示不编造（未配置明示请人工
+  /// 查看原图）；成功后刷新详情展示识别摘要，并刷新
+  /// 动作卡区与判定链（识别可能新生成图片识别卡，
+  /// 服务端 v4.9.17 响应带 ocrActionCardIds）。
   Future<void> _extractImageText(Message m) async {
     final conv = _state.selectedConversation;
     if (conv == null) return;
@@ -205,10 +218,20 @@ class _ChatViewState extends State<ChatView> {
         messageId: m.id,
       );
       await _state.refreshDetail(silent: true, forceFull: true);
+      if (mounted) {
+        setState(() {
+          _aiAuditRefresh++;
+          _actionCardsRefresh++;
+        });
+      }
+      final cardsNote = r.ocrActionCardIds.isEmpty
+          ? ''
+          : '，已生成图片识别动作卡 ${r.ocrActionCardIds.length} 张'
+                '（编号 ${r.ocrActionCardIds.join('、')}）';
       _snack(
         r.ocrText.isNotEmpty && r.status == 'done'
-            ? '图片文字已提取'
-            : r.message,
+            ? '图片文字已提取$cardsNote'
+            : '${r.message}$cardsNote',
       );
     } on ApiException catch (e) {
       _snack(e.message);
@@ -379,6 +402,30 @@ class _ChatViewState extends State<ChatView> {
             // 每条可直接取消置顶。
             if (conv.pinnedMessages.isNotEmpty)
               _PinnedBar(conv: conv, onUnpin: _unpinById),
+            // 办事动作卡区（服务端 v4.9.13，v4.9.14 含
+            // 记客户信息卡）：待确认卡确认才执行/记入
+            // 资料、拒绝不执行/不写入；处理后刷新审计
+            // 与会话详情（标签/工单/客户资料随之更新）。
+            AiActionCardsSection(
+              key: ValueKey('ai-action-cards-${conv.id}'),
+              api: _state.api,
+              conversationId: conv.id,
+              refreshSignal: _actionCardsRefresh,
+              onChanged: () {
+                setState(() => _aiAuditRefresh++);
+                _state.refreshDetail(silent: true);
+              },
+            ),
+            // AI 判定依据折叠区（服务端 v4.9.15 判定链
+            // 时间线，含判定/动作卡/流程/自学候选/回收）：
+            // 默认折叠，展开才请求；
+            // 切换会话按 id 重置不串记录。
+            AiDecisionSection(
+              key: ValueKey('ai-decision-${conv.id}'),
+              api: _state.api,
+              conversationId: conv.id,
+              refreshSignal: _aiAuditRefresh,
+            ),
             // AI 转人工摘要卡片：固定在聊天区顶部，不随消息流滚动。
             if (conv.aiSummary.isNotEmpty)
               _AiSummaryCard(

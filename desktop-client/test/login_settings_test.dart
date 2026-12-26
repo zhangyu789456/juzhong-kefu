@@ -928,7 +928,7 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    testWidgets('管理员看到全部 12 个分组', (tester) async {
+    testWidgets('管理员看到全部 13 个分组', (tester) async {
       final log = _CallLog();
       final auth = await loggedInAuth(
         mockApi(baseHandlers(log), log),
@@ -937,6 +937,7 @@ void main() {
       for (final title in [
         '基础与聊天窗口',
         '接入渠道',
+        '渠道 AI 配置',
         '团队成员与技能组',
         'AI HTTP 工具',
         '快捷登录',
@@ -952,7 +953,7 @@ void main() {
       }
     });
 
-    testWidgets('普通客服只看到账号与安全、快捷键与发送', (tester) async {
+    testWidgets('普通客服只看到账号与安全、快捷键与发送、渠道 AI 配置（只读）', (tester) async {
       final log = _CallLog();
       final auth = await loggedInAuth(
         mockApi(baseHandlers(log), log),
@@ -961,6 +962,7 @@ void main() {
       await pumpSettings(tester, auth);
       expect(find.text('账号与安全'), findsWidgets);
       expect(find.text('快捷键与发送'), findsWidgets);
+      expect(find.text('渠道 AI 配置'), findsWidgets);
       expect(find.text('团队成员与技能组'), findsNothing);
       expect(find.text('演示数据'), findsNothing);
       expect(find.text('支付配置'), findsNothing);
