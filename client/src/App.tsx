@@ -13216,6 +13216,64 @@ function AiFlows({ toast, invalidate }: { toast: (t: string) => void; invalidate
     onSuccess: () => { toast("引导流程已删除"); invalidate(); },
     onError: () => toast("删除引导流程失败"),
   });
+  /* v4.9.19 节点链/保存前校验/试运行/渠道 AI 配置：
+     校验与试运行仅管理员（服务端复检），渠道配置
+     普通客服只读、管理员可改，来源明示。 */
+  const [validateResult, setValidateResult] = useState<{
+    valid: boolean;
+    issues: { code: string; message: string }[];
+    nodeChain: { nodes: { id: string; label: string }[];
+      note: string };
+  } | null>(null);
+  const draftOf = () => ({
+    name: form.name.trim(),
+    triggerKeywords: form.keywords.split(/[、,，\n]/)
+      .map((x) => x.trim()).filter(Boolean),
+    steps: form.steps.split("\n").map((line) => line.trim())
+      .filter(Boolean).map((line) => {
+        const idx = line.search(/[：:]/);
+        return idx > 0
+          ? { title: line.slice(0, idx).trim(),
+            body: line.slice(idx + 1).trim() }
+          : { title: line, body: "" };
+      }),
+  });
+  const validate = useMutation({
+    mutationFn: () => api.validateAiFlow(draftOf()),
+    onSuccess: (r) => setValidateResult(r),
+    onError: (e) => toast(e instanceof Error && e.message
+      ? e.message : "流程校验失败"),
+  });
+  const [dryMessage, setDryMessage] = useState("");
+  const [dryChannel, setDryChannel] = useState<
+    "网站" | "公众号" | "小程序" | "APP" | "对话链接">("网站");
+  const [dryResult, setDryResult] = useState<{
+    label: string; wouldReply: string; wouldTransfer: boolean;
+    handoffReason: string; maskedMessage: string;
+    stages: { stage: string; label: string; hit: boolean;
+      reason: string; detail: string }[];
+    actionCards: { type: string; paramSummary: string }[];
+    note: string;
+  } | null>(null);
+  const dryRun = useMutation({
+    mutationFn: () => api.dryRunAiFlow({
+      message: dryMessage.trim(), channel: dryChannel }),
+    onSuccess: (r) => setDryResult(r),
+    onError: (e) => toast(e instanceof Error && e.message
+      ? e.message : "试运行失败"),
+  });
+  const channelAiQ = useQuery({ queryKey: ["channel-ai-config"],
+    queryFn: () => api.getChannelAiConfig({}) });
+  const saveChannelAi = useMutation({
+    mutationFn: (v: { channel: "网站" | "公众号" | "小程序"
+      | "APP" | "对话链接";
+      aiMode: "inherit" | "always" | "offline" | "off";
+      handoffThreshold: number | null }) =>
+      api.saveChannelAiConfig(v),
+    onSuccess: () => { toast("渠道 AI 配置已保存"); invalidate(); },
+    onError: (e) => toast(e instanceof Error && e.message
+      ? e.message : "保存渠道 AI 配置失败"),
+  });
   const items = q.data?.items ?? [];
   const [flowSearch, setFlowSearch] = useState("");
   const visibleFlows = items.filter((f) => configSearchHit(flowSearch,
@@ -13263,10 +13321,88 @@ function AiFlows({ toast, invalidate }: { toast: (t: string) => void; invalidate
             </label>
             <span className="ml-auto flex gap-2">
               <button type="button" className={ghostCls} onClick={() => setShowForm(false)}>取消</button>
+              <button type="button" className={ghostCls} disabled={validate.isPending}
+                onClick={() => validate.mutate()}>保存前校验</button>
               <button type="submit" className={btnCls} disabled={save.isPending}>保存流程</button>
             </span>
           </div>
         </form>
+      )}
+      {validateResult && (
+        <div className="rounded-xl border border-[var(--border)] p-3 text-sm">
+          <p className="font-medium">{validateResult.valid
+            ? "校验通过，可以保存" : "校验未通过，请修正后保存"}</p>
+          {validateResult.issues.map((x, i) => (
+            <p key={i} className="mt-1 text-red-600">{x.message}</p>))}
+          <p className="mt-2 text-[var(--dim)]">节点链：{validateResult.nodeChain.nodes.map((n) => n.label).join(" → ")}</p>
+          <p className="mt-1 text-xs text-[var(--dim)]">{validateResult.nodeChain.note}</p>
+        </div>
+      )}
+      <div className="space-y-2 rounded-xl border border-[var(--border)] p-3">
+        <h3 className="text-sm font-medium">流程试运行（dry-run）</h3>
+        <p className="text-xs text-[var(--dim)]">输入模拟访客消息隔离模拟判定：不真发消息、不执行写动作/工具、不写客户资料，结果标注「试运行，未发送」。</p>
+        <div className="flex flex-wrap gap-2">
+          <input aria-label="试运行模拟消息" className={`${inputCls} min-w-52 flex-1`}
+            value={dryMessage} placeholder="如：怎么退货？我的手机号是13800138000"
+            onChange={(e) => setDryMessage(e.target.value)} />
+          <select aria-label="试运行渠道" className={inputCls} value={dryChannel}
+            onChange={(e) => setDryChannel(e.target.value as typeof dryChannel)}>
+            {["网站", "公众号", "小程序", "APP", "对话链接"].map((c) =>
+              <option key={c} value={c}>{c}</option>)}
+          </select>
+          <button type="button" className={btnCls}
+            disabled={dryRun.isPending || !dryMessage.trim()}
+            onClick={() => dryRun.mutate()}>试运行</button>
+        </div>
+        {dryResult && (
+          <div className="space-y-1 text-sm">
+            <p className="font-medium">{dryResult.label} · {dryResult.wouldTransfer
+              ? `将转人工（${dryResult.handoffReason}）` : "将自动回复，不转人工"}</p>
+            <p className="text-[var(--dim)]">模拟消息（脱敏）：{dryResult.maskedMessage}</p>
+            {dryResult.stages.map((st) => (
+              <p key={st.stage} className="text-[var(--dim)]">
+                {st.hit ? "✓" : "·"} {st.label}：{st.reason}
+                {st.detail ? `（${st.detail}）` : ""}</p>))}
+            <p className="whitespace-pre-wrap">将回复：{dryResult.wouldReply}</p>
+            {dryResult.actionCards.map((c, i) => (
+              <p key={i} className="text-[var(--dim)]">将生成动作卡（未执行）：{c.type} · {c.paramSummary}</p>))}
+            <p className="text-xs text-[var(--dim)]">{dryResult.note}</p>
+          </div>
+        )}
+      </div>
+      {channelAiQ.data && (
+        <div className="space-y-2 rounded-xl border border-[var(--border)] p-3">
+          <h3 className="text-sm font-medium">渠道级 AI 配置</h3>
+          <p className="text-xs text-[var(--dim)]">全局 AI 模式 {channelAiQ.data.global.aiMode}、全局转人工阈值 {channelAiQ.data.global.handoffThreshold}；渠道未配置时沿用全局并明示来源。{channelAiQ.data.canEdit ? "管理员可改。" : "普通客服只读。"}</p>
+          {channelAiQ.data.items.map((c) => (
+            <div key={c.channel} className="flex flex-wrap items-center gap-2 text-sm">
+              <span className="font-medium">{c.channel}</span>
+              <span className="text-[var(--dim)]">生效模式 {c.effectiveAiMode}（{c.aiModeSource === "channel" ? "渠道独立配置" : "沿用全局"}）· 生效阈值 {c.effectiveHandoffThreshold}（{c.thresholdSource === "channel" ? "渠道独立配置" : "沿用全局"}）</span>
+              {channelAiQ.data.canEdit && (<>
+                <select aria-label={`${c.channel}渠道AI模式`} className={inputCls} value={c.aiMode}
+                  onChange={(e) => saveChannelAi.mutate({
+                    channel: c.channel as typeof dryChannel,
+                    aiMode: e.target.value as "inherit" | "always" | "offline" | "off",
+                    handoffThreshold: c.handoffThreshold })}>
+                  <option value="inherit">跟随全局</option>
+                  <option value="always">始终 AI 先接待</option>
+                  <option value="offline">客服在线转人工</option>
+                  <option value="off">关闭 AI（全人工）</option>
+                </select>
+                <input aria-label={`${c.channel}转人工阈值`} type="number" min={0} max={0.9} step={0.05}
+                  className={`${inputCls} w-28`} placeholder="空=沿用全局"
+                  defaultValue={c.handoffThreshold ?? ""}
+                  onBlur={(e) => {
+                    const v = e.target.value.trim();
+                    saveChannelAi.mutate({
+                      channel: c.channel as typeof dryChannel,
+                      aiMode: c.aiMode,
+                      handoffThreshold: v === "" ? null : Number(v) });
+                  }} />
+              </>)}
+            </div>
+          ))}
+        </div>
       )}
       {items.length > 0 && (
         <input type="search" maxLength={80} aria-label="搜索引导流程" className={inputCls}
@@ -13312,6 +13448,10 @@ function AiFlows({ toast, invalidate }: { toast: (t: string) => void; invalidate
             <ol className="mt-1.5 list-decimal space-y-0.5 pl-5 text-sm text-[var(--dim)]">
               {f.steps.map((s, i) => <li key={i}>{s.title}{s.body ? `：${s.body}` : ""}</li>)}
             </ol>
+            <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
+              节点链：{f.nodeChain.nodes.map((n) => n.label).join(" → ")}
+              <br />{f.nodeChain.note}
+            </p>
           </article>
         ))}
       {statsQ.data && statsQ.data.totals.runs > 0 && (
@@ -23855,7 +23995,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
     switch (group) {
       case "basic": return JSON.stringify({
         brandName: s.brandName, aiName: s.aiName, channelId: s.channelId, widgetColor: s.widgetColor,
-        welcome: s.welcome, offlineMessage: s.offlineMessage, aiMode: s.aiMode,
+        welcome: s.welcome, offlineMessage: s.offlineMessage, aiMode: s.aiMode, aiHandoffThreshold: s.aiHandoffThreshold,
         welcomeByLocale: s.welcomeByLocale, offlineByLocale: s.offlineByLocale,
         translationEnabled: s.translationEnabled,
         translationAutoReplyEnabled: s.translationAutoReplyEnabled,
@@ -23940,7 +24080,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         next.hasTranslationWebhookToken = settings.hasTranslationWebhookToken;
         next.translationConfigured = settings.translationConfigured;
         next.translationWebhookToken = "";
-        next.aiMode = settings.aiMode; next.intentAutoTag = settings.intentAutoTag;
+        next.aiMode = settings.aiMode; next.aiHandoffThreshold = settings.aiHandoffThreshold; next.intentAutoTag = settings.intentAutoTag;
         next.sensitiveMode = settings.sensitiveMode;
         next.piiMaskEnabled = settings.piiMaskEnabled;
         next.conversationRetentionDays = settings.conversationRetentionDays;
@@ -24116,7 +24256,7 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
         payload.translationAutoReplyEnabled = form.translationAutoReplyEnabled;
         payload.translationWebhookUrl = form.translationWebhookUrl;
         payload.translationWebhookToken = form.translationWebhookToken;
-        payload.aiMode = form.aiMode; payload.intentAutoTag = form.intentAutoTag;
+        payload.aiMode = form.aiMode; payload.aiHandoffThreshold = form.aiHandoffThreshold; payload.intentAutoTag = form.intentAutoTag;
         payload.sensitiveMode = form.sensitiveMode;
         payload.piiMaskEnabled = form.piiMaskEnabled;
         payload.conversationRetentionDays = form.conversationRetentionDays;
@@ -24561,6 +24701,12 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
             访客投诉或明确要求人工（含英文/繁体/日文等说法）会先给知识答案（如有）再转人工队列，不会只回政策就停在 AI 接待；普通咨询仍由 AI 按知识库回答。
           </p>
         </Field>
+        <Field label="全局转人工阈值（0–0.9，默认 0.3；渠道未配置时沿用）">
+          <input aria-label="全局转人工阈值" type="number" min={0} max={0.9} step={0.05}
+            className={inputCls} value={form.aiHandoffThreshold}
+            onChange={(e) => setForm({ ...form, aiHandoffThreshold: Number(e.target.value) || 0 })} />
+          <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">知识问题重叠率低于阈值且匹配分不足时判低置信；渠道可在接入渠道里独立配置，未配置明示沿用全局。</p>
+        </Field>
         <label className="flex items-start gap-2 text-sm">
           <input type="checkbox" className="mt-0.5" checked={form.helpCenterEnabled} aria-label="访客自助问答"
             onChange={(e) => setForm({ ...form, helpCenterEnabled: e.target.checked })} />
@@ -24938,6 +25084,14 @@ function SettingsView({ settings, currentUser, toast, invalidate, onDirtyChange 
                       <option value="offline">客服在线转人工</option>
                       <option value="off">关闭 AI（全人工）</option>
                     </select>
+                  </Field>
+                  <Field label="转人工阈值（空=沿用全局）">
+                    <input aria-label={`${c.name}转人工阈值`} type="number" min={0} max={0.9} step={0.05}
+                      className={inputCls} placeholder="空=沿用全局"
+                      value={c.aiHandoffThreshold ?? ""}
+                      onChange={(e) => patchChannel({
+                        aiHandoffThreshold: e.target.value.trim() === ""
+                          ? null : Number(e.target.value) })} />
                   </Field>
                   <Field label="分配技能组（须已建组，空=不指定）">
                     <input aria-label={`${c.name}分配技能组`} className={inputCls} value={c.assignGroup}
